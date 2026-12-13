@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from snapui_env import NOW, PROJECT_ROOT, Env, iso
+from snapui_env import NOW, PROJECT_ROOT, Env, H, iso
 
 sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -228,6 +228,106 @@ def test_vault_stale_last_success(env: Env) -> None:
         rep.update(last_success=iso(t), last_snapshot=iso(t), snapshots=[{"name": "code-edge", "creation": iso(t), "complete": True}])
         env.vault.write_text(json.dumps(rep), encoding="utf-8")
         assert layer(status(env), "vault")["verdict"] == verdict
+
+
+# ---------------- 时钟异常：报告时间晚于本机当前时间 ----------------
+CENTURY = 36525 * 86400  # 约 100 年：PVE 时钟被错设到 2126 年
+
+
+def write_vault_ahead(env: Env, ahead: int, kind: str = "backed_up", nonce: str | None = None) -> None:
+    """生成 PVE 时钟比本机快 ahead 秒时写出的报告（write_vault 的 host_time 是“当时 - 10 分钟”）。"""
+    env.now += ahead
+    try:
+        env.write_vault(kind, nonce=nonce)
+    finally:
+        env.now -= ahead
+
+
+def test_vault_report_from_future_is_clock_anomaly(env: Env) -> None:
+    """PVE 时钟被错设到 2126 年时完成过一次备份，改回后宿主机发现时钟回拨、不再发报告。
+    本机留着的报告永远不会“超时”：校时后、24 小时后、7 天后都必须判为时钟异常，不能显示正常。"""
+    write_vault_ahead(env, CENTURY)
+    rep = json.loads(env.vault.read_text(encoding="utf-8"))
+    assert rep["last_success"].startswith("2126-") and rep["host_time"].startswith("2126-")
+    v = layer(status(env), "vault")  # 校时后（真实入口 build_status）
+    assert (v["state"], v["verdict"]) == ("error", "clock")
+    assert v["reason"] == "宿主机时间比本机晚 36524 天，可能是 PVE 时钟错误，备份可能已停止"
+    s = Settings()
+    cfg = state.load_config(s)["vault"]
+    for later in (24 * H, 7 * 24 * H):
+        v = vault.layer(s, NOW + later, cfg)
+        assert (v["state"], v["verdict"]) == ("error", "clock"), later
+        assert v["reason"].startswith("宿主机时间比本机晚 ") and "备份可能已停止" in v["reason"]
+
+
+def test_vault_clock_skew_boundary(env: Env) -> None:
+    """允许 300 秒的时钟偏差：比本机晚 299 秒仍按原规则判断，晚 301 秒判为时钟异常。
+    只有 host_time 超前（失败的一轮，last_success 是更早的）同样算，并且排在失败前面。"""
+    s = Settings()
+    cfg = state.load_config(s)["vault"]
+    for kind, ahead, verdict in (("backed_up", 299, "ok"), ("backed_up", 301, "clock"), ("failed", 299, "failed"), ("failed", 301, "clock")):
+        write_vault_ahead(env, ahead + 600, kind)
+        rep = json.loads(env.vault.read_text(encoding="utf-8"))
+        assert rep["host_time"] == iso(NOW + ahead)
+        assert (rep["last_success"] == rep["host_time"]) == (kind == "backed_up")
+        v = vault.layer(s, NOW, cfg)
+        assert v["verdict"] == verdict, (kind, ahead, v["reason"])
+        if verdict == "clock":
+            assert v["state"] == "error" and v["reason"].startswith("宿主机时间比本机晚 5 分钟，可能是 PVE 时钟错误，备份可能已停止")
+            assert kind != "failed" or "最近一次备份失败" in v["reason"]  # 其余原因照常列在后面
+
+
+def test_vault_clock_anomaly_hides_request_done(env: Env) -> None:
+    """按请求同步的那份报告来自未来：不能一直显示「已完成」。"""
+    nonce = f"{NOW}-0123456789abcdef"
+    env.write_request(nonce, at=NOW - 60)
+    write_vault_ahead(env, CENTURY, nonce=nonce)
+    assert now_state(env) == {"state": "idle"}
+
+
+def test_local_snapshot_clock_skew_shares_threshold(env: Env) -> None:
+    """本地快照的时钟异常与保险库用同一个阈值（300 秒）和同一种说法。最新的 15 分钟快照原本在 7 分钟前。"""
+    env.shift_snapshots(-(420 + 299))
+    st = status(env)["status"]
+    assert st["ok"] is True and st["clock_skew"] is False
+    env.shift_snapshots(-2)
+    st = status(env)["status"]
+    assert st["ok"] is False and st["clock_skew"] is True
+    assert st["reason"].endswith("的最新快照时间比本机晚 5 分钟，可能是本机时钟被调回过")
+
+
+@pytest.fixture()
+def no_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """system/zfs-vault-agent 缺失：加载器指向一个没有 system/ 的目录。"""
+    from snapshot_ui import contract
+
+    monkeypatch.setattr(contract, "PROJECT_ROOT", tmp_path / "no-project")
+    contract.vault_agent.cache_clear()
+    yield
+    contract.vault_agent.cache_clear()
+
+
+def test_vault_rules_missing_with_request_degrades(env: Env, no_agent, server) -> None:
+    """校验脚本缺失、请求文件存在：不抛异常，显示「无法加载校验规则」，接口仍返回严格 JSON。"""
+    app = server
+    tok = {"X-Snapshot-Token": app.token}
+    env.write_request(f"{NOW}-0123456789abcdef", at=NOW - 60)
+    for kind in ("backed_up", None):
+        env.write_vault(kind)
+        v = layer(status(env), "vault")
+        assert v["now"]["state"] == "unknown" and v["now"]["error"].startswith("无法加载校验规则（")
+        if kind:
+            assert v["state"] == "error" and v["reason"].startswith("保险库报告无法使用：无法加载校验规则（")
+        else:
+            assert v["state"] == "off"
+        code, raw = req(app, "GET", "/api/status", tok)
+        assert code == 200 and isinstance(raw, dict)
+        json.dumps(raw, allow_nan=False)
+        assert layer(raw, "vault")["now"]["state"] == "unknown"
+    # 仍可以请求立即备份：写请求不需要校验规则
+    code, r = req(app, "POST", "/api/vault/now", tok, {})
+    assert code == 200 and r["ok"] is True and r["now"]["state"] == "unknown"
+    json.dumps(r, allow_nan=False)
 
 
 def test_vault_only_partial_snapshots_never_count_as_success(env: Env) -> None:

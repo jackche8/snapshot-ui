@@ -15,7 +15,6 @@ from .settings import Settings
 
 LOCAL_DEFAULT = {"dirs": DEFAULT_CONFIG["dirs"], "keep": DEFAULT_CONFIG["keep"], "retired": {}}
 ROOT_LABELS = {"data": "数据", "home": "家目录", "root": "root 家目录", "srv": "服务", "etc": "系统配置"}
-CLOCK_SKEW = 120  # 快照时间比“现在”晚这么多秒以上，判为时钟异常
 GUARDS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guards")
 
 
@@ -309,8 +308,9 @@ def build_status(s: Settings) -> dict[str, Any]:
     for ds in active:
         freq = [x for x in snaps.get(ds, []) if x.label == "frequent"]
         entries.append({"dataset": ds, "latest": freq[-1].as_dict() if freq else None, "age": now - freq[-1].creation if freq else None})
-    future = [e for e in entries if e["age"] is not None and e["age"] < -CLOCK_SKEW]
-    problems += [f"{e['dataset']} 的最新快照时间晚于现在 {vault.dur(-e['age'])}，系统时钟可能被调回过（时钟异常）" for e in future]
+    clock = [vault.clock_ahead(f"{e['dataset']} 的最新快照时间", -e["age"], "可能是本机时钟被调回过") for e in entries if e["age"] is not None]
+    future = [x for x in clock if x]
+    problems += future
     missing = [e for e in entries if e["age"] is None]
     worst = missing[0] if missing else max(entries, key=lambda e: e["age"]) if entries else None
     fresh = bool(worst and worst["age"] is not None and worst["age"] <= s.stale_seconds)

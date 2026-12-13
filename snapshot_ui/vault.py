@@ -30,7 +30,7 @@ REQUEST_FILE = "request"
 NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")  # 本机写入的 nonce 格式（与 agent 的 REQUEST_NONCE_RE 相同）
 REQUEST_START_WINDOW = 10 * 60  # 限流时宿主机最多晚 10 分钟才执行请求
 REQUEST_DONE_SHOW = 30 * 60  # 完成后保留提示的时长
-CLOCK_MARGIN = 60  # PVE 与本机时钟的容差
+CLOCK_SKEW = 300  # 允许的时钟偏差（秒）：时间比本机晚超过这么多即判为时钟异常。保险库报告、本地快照、请求窗口共用
 
 
 TS_MIN = 946684800  # 2000-01-01：更早的时间视为无效
@@ -139,6 +139,19 @@ def dur(sec: float) -> str:
     return f"{sec // 86400} 天"
 
 
+def clock_ahead(what: str, ahead: float, cause: str) -> str | None:
+    """时钟异常（本地快照与保险库报告共用一套阈值和说法）：ahead 秒超过 CLOCK_SKEW 时返回「{what}比本机晚 X，{cause}」。"""
+    return f"{what}比本机晚 {dur(ahead)}，{cause}" if ahead > CLOCK_SKEW else None
+
+
+def _rules() -> tuple[Any, str | None]:
+    """加载 agent 的校验规则；system/zfs-vault-agent 缺失或损坏时返回 (None, 原因)，由调用方降级显示。"""
+    try:
+        return vault_agent(), None
+    except Exception as exc:  # 缺文件、语法错误、导入失败都按“无法加载”处理
+        return None, f"无法加载校验规则（{exc}）"
+
+
 def read_report(s: Settings, source: str | None) -> tuple[dict | None, str | None]:
     """返回 (解析后的报告, 不可用的原因)；文件不存在时两者都为 None。
     读取与校验都用 agent 的函数（大小上限、严格 JSON、validate_vault_report），与 agent 写入时的规则相同。"""
@@ -146,10 +159,9 @@ def read_report(s: Settings, source: str | None) -> tuple[dict | None, str | Non
         return None, None
     if not source:
         return None, "保险库报告无法使用：本机未设置保险库电脑名"
-    try:
-        agent = vault_agent()
-    except Exception as exc:  # system/ 缺失或损坏：无法判断，按不可用处理
-        return None, f"保险库报告无法使用：无法加载校验规则（{exc}）"
+    agent, why = _rules()
+    if why:  # system/ 缺失或损坏：无法判断，按不可用处理
+        return None, f"保险库报告无法使用：{why}"
     try:
         with open(s.vault_path, "rb") as fh:
             data = fh.read(agent.MAX_REPORT_BYTES + 1)
@@ -173,6 +185,7 @@ def _request_dir_ok(path: str) -> bool:
 
 
 def _read_request(s: Settings) -> tuple[str, float] | None:
+    """返回 (请求文件的文本, 修改时间)；文件不存在、不是普通文件、为空、超过 64 字节或不是 UTF-8 时为 None。"""
     path = os.path.join(s.vault_request_dir, REQUEST_FILE)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -190,31 +203,36 @@ def _read_request(s: Settings) -> tuple[str, float] | None:
     if not raw or len(raw) > 64:  # 与 agent 相同：超过 64 字节即无效
         return None
     try:
-        nonce = vault_agent().validate_request_nonce(raw.decode("utf-8", errors="strict"))
+        return raw.decode("utf-8", errors="strict"), st.st_mtime
     except UnicodeDecodeError:
         return None
-    return (nonce, st.st_mtime) if nonce else None
 
 
 def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
     """state: not_installed 请求目录不存在 / idle / requested 已请求未满 10 分钟 / late 超过 10 分钟仍没有按它同步 /
-    done 按这次请求同步且 status 为 backed_up、没有异常（保留 30 分钟）/ failed 按这次请求同步但 partial、failed 或有异常。
-    是否按这次请求同步，只看报告的 triggered_by_nonce。"""
+    done 按这次请求同步且 status 为 backed_up、没有异常（保留 30 分钟）/ failed 按这次请求同步但 partial、failed 或有异常 /
+    unknown 有请求文件、但校验规则加载不了，无法判断（error 为原因）。
+    是否按这次请求同步，只看报告的 triggered_by_nonce；完成时间晚于本机超过 CLOCK_SKEW（时钟异常）时不显示完成。"""
     if not _request_dir_ok(s.vault_request_dir):
         return {"state": "not_installed"}
     req = _read_request(s)
     if req is None:
         return {"state": "idle"}
-    nonce, at = req
+    agent, why = _rules()
+    if why:
+        return {"state": "unknown", "error": why}
+    nonce, at = agent.validate_request_nonce(req[0]), req[1]
+    if not nonce:
+        return {"state": "idle"}
     out: dict[str, Any] = {"requested_at": int(at)}
     if rep and rep["triggered_by_nonce"] == nonce:
         fin = rep["host_time"] or at
-        if now - fin > REQUEST_DONE_SHOW:
+        if now - fin > REQUEST_DONE_SHOW or fin - now > CLOCK_SKEW:
             return {"state": "idle"}
         ok = rep["status"] == "backed_up" and not rep["anomalies"]
         return {**out, "state": "done" if ok else "failed", "finished_at": fin, "status": rep["status"]}
     # 宿主机最迟 10 分钟内会执行请求；在那之后才生成的报告却没带这个 nonce，说明请求早已处理过、报告又被之后的定时轮次覆盖
-    if rep and rep["host_time"] and rep["host_time"] > at + REQUEST_START_WINDOW + CLOCK_MARGIN:
+    if rep and rep["host_time"] and rep["host_time"] > at + REQUEST_START_WINDOW + CLOCK_SKEW:
         return {"state": "idle"}
     return {**out, "state": "requested" if now - at <= REQUEST_START_WINDOW else "late"}
 
@@ -256,9 +274,11 @@ def _limit_text(sec: int) -> str:
 
 def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     """verdict：ok 正常（backed_up 且 last_success 未超时）/ partial 部分 / failed 失败 /
-    stale 超时未备份（last_success 不为空且已过旧）。同时满足时按 failed、stale、partial 的顺序取最严重的，原因全部列出。
+    stale 超时未备份（last_success 不为空且已过旧）/ clock 时钟异常（报告里的时间晚于本机超过 CLOCK_SKEW）。
+    同时满足时按 clock、failed、stale、partial 的顺序取最严重的，原因全部列出。
+    时钟异常单独判断：报告来自未来时 now - last 永远不会超时，宿主机发现时钟回拨后又不再发新报告，只看超时会一直显示正常。
     last_success 为空时不算超时（契约补充，第十轮）：partial 显示「部分」并说明「还没有完整的备份」；
-    backed_up 的 last_success 一定存在（校验器保证）。state 供防删保护汇总：ok → on，partial → partial，failed / stale → error。"""
+    backed_up 的 last_success 一定存在（校验器保证）。state 供防删保护汇总：ok → on，partial → partial，其余 → error。"""
     base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
     rep, err = read_report(s, cfg_vault.get("source_name"))
     req = request_state(s, now, rep)
@@ -274,8 +294,11 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     run = {"failed": f"最近一次备份失败：{first_err or '原因未知'}",
            "partial": f"最近一次备份部分完成：{first_err or '有目录没有同步成功'}"}.get(rep["status"])
     late = "还没有完整的备份" if last is None else f"上次成功在 {dur(now - last)}前，超过 {_limit_text(limit)}" if stale else None
-    verdict = "failed" if rep["status"] == "failed" else "stale" if stale else "partial" if rep["status"] == "partial" else "ok"
-    # 关键的原因放在最前面（超时、或还没有完整备份）：界面上原因过长时会截断
-    reasons = [late, run] if stale or last is None else [run, late]
+    newest = max((t for t in (rep["host_time"], last, rep["last_snapshot"]) if t is not None), default=now)
+    clock = clock_ahead("宿主机时间", newest - now, "可能是 PVE 时钟错误，备份可能已停止")
+    verdict = ("clock" if clock else "failed" if rep["status"] == "failed" else "stale" if stale
+               else "partial" if rep["status"] == "partial" else "ok")
+    # 关键的原因放在最前面（时钟异常、超时、或还没有完整备份）：界面上原因过长时会截断
+    reasons = [clock, *([late, run] if stale or last is None else [run, late])]
     state = {"ok": "on", "partial": "partial"}.get(verdict, "error")
     return {**base, "state": state, "verdict": verdict, "reason": "；".join(x for x in reasons if x), "report": rep, "max_age": limit, "now": req}

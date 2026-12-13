@@ -1315,6 +1315,73 @@ def test_r9_vault_drawer_partial_snapshots(env: Env, open_page) -> None:
         env.write_vault("backed_up")
 
 
+CENTURY = 36525 * 86400  # 约 100 年：PVE 时钟被错设到 2126 年
+
+
+def test_r14_vault_clock_anomaly(env: Env, open_page) -> None:
+    """报告来自 2126 年（PVE 时钟被错设过）：总览和抽屉显示「时钟异常」和原因，日期带上年份，不显示正常。"""
+    env.now += CENTURY
+    try:
+        env.write_vault("backed_up")
+    finally:
+        env.now -= CENTURY
+    try:
+        p = open_page()
+        pg = p.page
+        pg.wait_for_selector(f"{VAULT_LAYER}:has(.pstate.error:text-is('时钟异常'))")
+        assert text(pg, f"{VAULT_LAYER} .vb").startswith("上次成功 2126-")
+        assert "宿主机时间比本机晚 36524 天，可能是 PVE 时钟错误，备份可能已停止" in text(pg, f"{VAULT_LAYER} .how")
+        pg.screenshot(path=str(SHOTS / "52-vault-clock-overview.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 180})
+        p.no_overflow()
+        p.close()
+        for width, shot in ((1280, "53-vault-drawer-clock"), (400, "54-narrow-vault-drawer-clock")):
+            p = open_page(width=width, height=860)
+            pg = p.page
+            pg.click(f"{VAULT_LAYER} button[data-action=openVault]")
+            pg.wait_for_selector("#vault:not([hidden]) .vsnap")
+            vs = text(pg, "#vaultBody .vsum").split("\n")
+            assert vs[:3] == ["状态", "时钟异常", "上次成功"] and vs[3].startswith("2126-"), vs
+            # 状态用红色（.vsum b 的默认颜色不能盖过状态色）
+            red = pg.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--red').trim()")
+            assert pg.evaluate("(r) => { const e = document.createElement('i'); e.style.color = r; document.body.append(e); const c = getComputedStyle(e).color; e.remove(); return c }", red) == \
+                pg.evaluate("getComputedStyle(document.querySelector('#vaultBody .vsum b')).color")
+            assert "宿主机时间比本机晚" in text(pg, "#vaultBody .alert-box")
+            assert text(pg, "#vaultBody .vsnap .t").startswith("2126-")  # 快照列表的 PVE 时间同样带年份
+            p.no_overflow()
+            p.shot(shot)
+            p.close()
+    finally:
+        env.write_vault("backed_up")
+
+
+def test_r14_vault_now_unknown_renders(env: Env, open_page) -> None:
+    """请求状态 unknown（校验规则加载不了）：显示原因，仍可以请求立即备份，页面不报错。
+    后端的真实降级由 test_vault_rules_missing_with_request_degrades 覆盖；这里改写接口返回，只验证界面渲染。"""
+    why = "无法加载校验规则（[Errno 2] No such file or directory: 'system/zfs-vault-agent'）"
+
+    def patch(route) -> None:
+        res = route.fetch()
+        body = res.json()
+        next(x for x in body["protection"] if x["key"] == "vault")["now"] = {"state": "unknown", "error": why}
+        route.fulfill(response=res, json=body)
+
+    env.write_vault("backed_up")
+    for width, shot in ((1280, "55-vault-now-unknown"), (400, "56-narrow-vault-now-unknown")):
+        p = open_page(width=width, height=860)
+        pg = p.page
+        pg.route("**/api/status", patch)
+        pg.click("#top button[data-action=refresh]")
+        pg.wait_for_selector(f"{VAULT_LAYER} button[data-action=vaultNow][title^='无法判断立即备份请求的状态']")
+        pg.click("button[data-action=openDirs]")  # 「立即备份」状态框在备份目录抽屉的保险库一节
+        pg.wait_for_selector("#dirs:not([hidden]) #vNowBox .vt-now.unknown")
+        assert text(pg, "#vNowBox .vt-now.unknown") == f"无法判断立即备份请求的状态：{why}"
+        assert pg.locator("#vNowBtn button[data-action=vaultNow]").count() == 1
+        p.no_overflow()
+        p.shot(shot)
+        pg.unroute("**/api/status")
+        p.close()
+
+
 def test_r9_preview_incomplete_still_saves(env: Env, open_page) -> None:
     work = env.add_vault_fixture()
     why = "部分文件或目录无法读取，预览结果不完整 (rsync rc=23): opendir \"logs/private\" failed: Permission denied (13)"

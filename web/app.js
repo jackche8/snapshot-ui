@@ -57,7 +57,10 @@ const hm = (t) => { const d = new Date(t); return `${pad(d.getHours())}:${pad(d.
 const mdhm = (t) => { const d = new Date(t); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm(t)}` }
 const dayKey = (t) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
 const dayStart = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime() }
-const dayName = (t) => { const d = Math.round((dayStart(now()) - dayStart(t)) / 864e5); return d === 0 ? '今天' : d === 1 ? '昨天' : mdhm(t).slice(0, 5) }
+// 不是今年的日期带上年份：例如 PVE 时钟被错设到 2126 年时，不能显示成看似今年的「12-13」
+const otherYear = (t) => new Date(t).getFullYear() !== new Date(now()).getFullYear()
+const mdhmY = (t) => (otherYear(t) ? `${dayKey(t)} ${hm(t)}` : mdhm(t))
+const dayName = (t) => { const d = Math.round((dayStart(now()) - dayStart(t)) / 864e5); return d === 0 ? '今天' : d === 1 ? '昨天' : otherYear(t) ? dayKey(t) : mdhm(t).slice(0, 5) }
 const when = (t) => (t == null ? '—' : `${dayName(t)} ${hm(t)}`)
 const dur = (ms) => { const m = Math.round(ms / 60e3); if (m < 60) return `${Math.max(m, 1)} 分钟`; if (m < 2880) return `${Math.floor(m / 60)} 小时`; return `${Math.floor(m / 1440)} 天` }
 const ago = (t) => (now() - t < 60e3 ? '刚刚' : `${dur(now() - t)}前`)
@@ -114,7 +117,7 @@ const maxItems = () => ST?.limits?.restore_max_items || 500 // 一次最多找�
 const P_ICON = { hold: 'lock', guard: 'shield', vault: 'hardDrive' }
 const P_STATE = { on: '已启用', partial: '部分启用', off: '未启用', error: '异常' }
 // 异地备份的结论（第九轮契约）：正常时与其他两层一样显示「已启用」
-const V_VERDICT = { ok: '已启用', partial: '部分', failed: '失败', stale: '超时未备份' }
+const V_VERDICT = { ok: '已启用', partial: '部分', failed: '失败', stale: '超时未备份', clock: '时钟异常' }
 const staleHint = '应每 15 分钟生成一次。自动快照可能已停止，已有快照仍可正常找回文件。'
 
 let ST = null // /api/status
@@ -715,7 +718,7 @@ function keepWarnUpdate() {
 /* ---------- 保险库提示：大规模删除、电脑离线、立即备份 ---------- */
 function anomalyOne(a) {
   if (!a.last_snapshot_before) return '检测到大规模删除'
-  return `检测到大规模删除，删除前的快照（${mdhm(sec(a.last_snapshot_before))}）可找回到 ${a.recoverable_until ? mdhm(sec(a.recoverable_until)) : '（时间未知）'}`
+  return `检测到大规模删除，删除前的快照（${mdhmY(sec(a.last_snapshot_before))}）可找回到 ${a.recoverable_until ? mdhmY(sec(a.recoverable_until)) : '（时间未知）'}`
 }
 function anomalyText(r) {
   const a = r?.anomalies || []
@@ -735,9 +738,10 @@ const NOW_TEXT = {
   done: (n) => `已完成 · ${hm(sec(n.finished_at))} 按请求备份成功`,
   failed: (n) => `已按请求备份（${hm(sec(n.finished_at))}），但${n.status === 'failed' ? '备份失败' : n.status === 'partial' ? '有目录没有同步成功' : '检测到大规模删除'}，详见保险库快照`,
   not_installed: () => '保险库尚未安装，暂时不能立即备份',
+  unknown: (n) => `无法判断立即备份请求的状态：${n.error}`,
 }
-const NOW_ICON = { done: 'checkCircle', failed: 'alert', late: 'alert', not_installed: 'info' }
-const canRequest = (n) => !!n && ['idle', 'late', 'done', 'failed'].includes(n.state)
+const NOW_ICON = { done: 'checkCircle', failed: 'alert', late: 'alert', not_installed: 'info', unknown: 'alert' }
+const canRequest = (n) => !!n && ['idle', 'late', 'done', 'failed', 'unknown'].includes(n.state)
 const nowBox = (n) => (!n || n.state === 'idle' ? '' : `<div class="vt-now ${n.state}" role="status" tabindex="-1">${NOW_ICON[n.state] ? icon(NOW_ICON[n.state]) : '<span class="spin"></span>'}<span>${esc(NOW_TEXT[n.state](n))}</span></div>`)
 const nowButton = (n) => (canRequest(n) ? `<button class="text" data-action="vaultNow" data-icon="upload" title="${NOW_TIP}">立即备份</button>` : '')
 function nowMini(n) {
@@ -1159,7 +1163,7 @@ function renderVault() {
     <h4 class="vsnap-h" style="margin:14px 0 4px">快照列表 <small>${rep.snapshot_count} 个，完整 ${rep.complete_count} 个，PVE 时间</small></h4>
     <div>${rep.snapshots.map((s) => {
       const [tag, cls, tip] = SNAP_TAG[s.complete] || ['', '', '']
-      return `<div class="vsnap"><span class="t">${s.time ? mdhm(sec(s.time)) : '—'}</span><span class="nm"><span class="ellipsis" title="${esc(s.name)}">${esc(s.name)}</span></span><span class="r ${cls}" ${tip ? `title="${esc(tip)}"` : ''}>${tag}</span></div>`
+      return `<div class="vsnap"><span class="t">${s.time ? mdhmY(sec(s.time)) : '—'}</span><span class="nm"><span class="ellipsis" title="${esc(s.name)}">${esc(s.name)}</span></span><span class="r ${cls}" ${tip ? `title="${esc(tip)}"` : ''}>${tag}</span></div>`
     }).join('') || '<small>报告里没有快照列表。</small>'}</div>`
   hydrate($('#vaultBody'))
 }
