@@ -1,0 +1,10 @@
+[Unit]
+Description=Pull ZFS hourly snapshots into vault
+After=network-online.target zfs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/zfs-vault-pull
+User=root
+Group=root

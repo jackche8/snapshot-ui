@@ -1,0 +1,565 @@
+#!/usr/bin/python3 -I
+"""ZFS automatic snapshot manager with holds, migration, and retention cleanup."""
+
+from __future__ import annotations
+
+import copy
+import datetime
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+LABELS = ("frequent", "hourly", "daily", "weekly")
+INTERVAL_SECONDS = {
+    "frequent": 15 * 60,
+    "hourly": 60 * 60,
+    "daily": 24 * 60 * 60,
+    "weekly": 7 * 24 * 60 * 60,
+}
+DEFAULT_CONFIG: dict[str, Any] = {
+    "dirs": ["/data", "/home/spp"],
+    "keep": {
+        "frequent": 96,
+        "hourly": 48,
+        "daily": 90,
+        "weekly": 52,
+    },
+}
+DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
+DEFAULT_STATUS_PATH = "/var/lib/zfs-autosnap/status.json"
+HOLD_TAG = "autosnap"
+HOLDS_BATCH_SIZE = 100
+
+
+def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
+    override = os.environ.get(env_name)
+    if override:
+        return override
+    found = shutil.which(cmd_name)
+    if found:
+        return found
+    for path in fallbacks:
+        if os.path.exists(path):
+            return path
+    return cmd_name
+
+
+def get_now() -> float:
+    override = os.environ.get("ZFS_AUTOSNAP_NOW")
+    if override:
+        return float(override)
+    return time.time()
+
+
+def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+def log_info(logger_bin: str, message: str) -> None:
+    clean = message.replace("\n", " ").replace("\r", " ")
+    print(f"[INFO] {clean}", flush=True)
+    try:
+        run_cmd([logger_bin, "-t", "zfs-autosnap", "--", clean])
+    except OSError:
+        pass
+
+
+def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_config(config_path: str, label: str) -> tuple[dict[str, Any] | None, str | None]:
+    if not os.path.exists(config_path):
+        return copy.deepcopy(DEFAULT_CONFIG), None
+    try:
+        with open(config_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"failed to read config {config_path}: {exc}"
+
+    if not isinstance(raw, dict):
+        return None, f"invalid config {config_path}: root must be JSON object"
+
+    dirs = raw.get("dirs")
+    if not isinstance(dirs, list) or not dirs or not all(isinstance(d, str) and d for d in dirs):
+        return None, f"invalid config {config_path}: dirs must be a non-empty list of paths"
+
+    keep_raw = raw.get("keep")
+    if not isinstance(keep_raw, dict):
+        return None, f"invalid config {config_path}: keep must be an object"
+
+    keep: dict[str, int] = {}
+    for k in LABELS:
+        val = keep_raw.get(k, DEFAULT_CONFIG["keep"][k])
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            return None, f"invalid config {config_path}: keep.{k} must be a positive integer"
+        keep[k] = val
+
+    if label not in keep:
+        return None, f"invalid config {config_path}: missing keep.{label}"
+
+    return {"dirs": list(dirs), "keep": keep}, None
+
+
+def load_status(status_path: str) -> tuple[dict[str, Any], str | None]:
+    if not os.path.exists(status_path):
+        return {}, None
+    try:
+        with open(status_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {}, f"corrupt status file {status_path}: root is not JSON object"
+        return data, None
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, f"corrupt status file {status_path}: {exc}"
+
+
+def list_filesystems(zfs_bin: str) -> tuple[set[str], list[tuple[str, str]], str | None]:
+    proc = run_cmd([zfs_bin, "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted"])
+    if proc.returncode != 0:
+        return set(), [], f"zfs list filesystems failed: {proc.stderr.strip() or proc.returncode}"
+
+    all_datasets: set[str] = set()
+    mounted_fs: list[tuple[str, str]] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name = parts[0]
+        mountpoint = parts[1]
+        mounted = parts[2] if len(parts) >= 3 else "yes"
+        all_datasets.add(name)
+        if mounted == "yes" and mountpoint.startswith("/"):
+            norm_mp = os.path.realpath(mountpoint) if os.path.exists(mountpoint) else os.path.normpath(mountpoint)
+            mounted_fs.append((name, norm_mp))
+    return all_datasets, mounted_fs, None
+
+
+def is_path_prefix(path: str, mountpoint: str) -> bool:
+    if mountpoint == "/":
+        return path.startswith("/")
+    return path == mountpoint or path.startswith(mountpoint + "/")
+
+
+def deepest_existing_path(path: str) -> str | None:
+    cur = path
+    while True:
+        if os.path.exists(cur):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def resolve_dataset_for_dir(
+    dir_path: str, mounted_fs: list[tuple[str, str]]
+) -> tuple[str | None, str | None]:
+    if not os.path.isabs(dir_path):
+        return None, f"directory path is not absolute: {dir_path}"
+
+    real_path = os.path.realpath(dir_path)
+    best_ds: str | None = None
+    best_mp: str | None = None
+    for ds_name, mp in mounted_fs:
+        if is_path_prefix(real_path, mp):
+            if best_mp is None or len(mp) > len(best_mp):
+                best_ds = ds_name
+                best_mp = mp
+
+    if best_ds is None or best_mp is None:
+        return None, f"directory is not on a mounted ZFS filesystem: {dir_path}"
+
+    if os.path.exists(best_mp):
+        probe = deepest_existing_path(real_path)
+        if probe is not None:
+            try:
+                if os.stat(probe).st_dev != os.stat(best_mp).st_dev:
+                    return (
+                        None,
+                        f"directory is on a non-ZFS filesystem mounted under {best_mp}: {dir_path}",
+                    )
+            except OSError as exc:
+                return None, f"failed to stat {dir_path}: {exc}"
+
+    return best_ds, None
+
+
+def list_snapshots(
+    zfs_bin: str, ds: str, snap_prefix: str
+) -> tuple[list[tuple[str, int]], str | None]:
+    proc = run_cmd(
+        [
+            zfs_bin,
+            "list",
+            "-H",
+            "-p",
+            "-t",
+            "snapshot",
+            "-o",
+            "name,creation",
+            "-s",
+            "creation",
+            "-d",
+            "1",
+            ds,
+        ]
+    )
+    if proc.returncode != 0:
+        return [], f"zfs list snapshots failed for {ds}: {proc.stderr.strip() or proc.returncode}"
+
+    full_prefix = f"{ds}@{snap_prefix}"
+    snaps: list[tuple[str, int]] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name, creation_raw = parts[0], parts[1]
+        if not name.startswith(full_prefix):
+            continue
+        try:
+            creation = int(creation_raw)
+        except ValueError:
+            return [], f"invalid creation timestamp for {name}: {creation_raw}"
+        snaps.append((name, creation))
+
+    snaps.sort(key=lambda item: (item[1], item[0]))
+    return snaps, None
+
+
+def get_holds_for_snapshots(
+    zfs_bin: str, snaps: list[str]
+) -> tuple[dict[str, set[str]], list[str]]:
+    holds_map: dict[str, set[str]] = {s: set() for s in snaps}
+    errors: list[str] = []
+    if not snaps:
+        return holds_map, errors
+
+    def parse_holds_output(output: str) -> None:
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                snap_name, tag = parts[0], parts[1]
+                holds_map.setdefault(snap_name, set()).add(tag)
+
+    for idx in range(0, len(snaps), HOLDS_BATCH_SIZE):
+        batch = snaps[idx : idx + HOLDS_BATCH_SIZE]
+        proc = run_cmd([zfs_bin, "holds", "-H", *batch])
+        if proc.returncode == 0:
+            parse_holds_output(proc.stdout)
+        else:
+            for snap in batch:
+                one = run_cmd([zfs_bin, "holds", "-H", snap])
+                if one.returncode == 0:
+                    parse_holds_output(one.stdout)
+                else:
+                    errors.append(
+                        f"zfs holds failed for {snap}: {one.stderr.strip() or one.returncode}"
+                    )
+    return holds_map, errors
+
+
+def ensure_hold(zfs_bin: str, snap: str, tag: str) -> str | None:
+    holds_map, hold_errs = get_holds_for_snapshots(zfs_bin, [snap])
+    if hold_errs:
+        return hold_errs[0]
+    if tag in holds_map.get(snap, set()):
+        return None
+    proc = run_cmd([zfs_bin, "hold", tag, snap])
+    if proc.returncode != 0:
+        if "tag already exists" in proc.stderr.lower():
+            return None
+        return f"zfs hold {tag} {snap} failed: {proc.stderr.strip() or proc.returncode}"
+    return None
+
+
+def migrate_dataset_holds(zfs_bin: str, ds: str) -> list[str]:
+    snaps, err = list_snapshots(zfs_bin, ds, "auto-")
+    if err:
+        return [err]
+    snap_names = [name for name, _ in snaps]
+    if not snap_names:
+        return []
+    holds_map, errors = get_holds_for_snapshots(zfs_bin, snap_names)
+    for snap in snap_names:
+        if HOLD_TAG in holds_map.get(snap, set()):
+            continue
+        proc = run_cmd([zfs_bin, "hold", HOLD_TAG, snap])
+        if proc.returncode != 0 and "tag already exists" not in proc.stderr.lower():
+            errors.append(
+                f"migration hold failed for {snap}: {proc.stderr.strip() or proc.returncode}"
+            )
+    return errors
+
+
+def create_snapshot_and_hold(zfs_bin: str, ds: str, label: str, stamp: str) -> str | None:
+    snap = f"{ds}@auto-{label}-{stamp}"
+    proc = run_cmd([zfs_bin, "snapshot", snap])
+    if proc.returncode != 0:
+        stderr_lower = proc.stderr.lower()
+        exists_check = run_cmd([zfs_bin, "list", "-H", "-t", "snapshot", "-o", "name", snap])
+        if not ("already exists" in stderr_lower and exists_check.returncode == 0):
+            return f"zfs snapshot {snap} failed: {proc.stderr.strip() or proc.returncode}"
+    return ensure_hold(zfs_bin, snap, HOLD_TAG)
+
+
+def cleanup_dataset(
+    zfs_bin: str,
+    logger_bin: str,
+    ds: str,
+    label: str,
+    keep: int,
+    is_active: bool,
+    now_ts: float,
+) -> tuple[str | None, list[str]]:
+    snaps, err = list_snapshots(zfs_bin, ds, f"auto-{label}-")
+    if err:
+        return None, [err]
+    if not snaps:
+        return None, []
+
+    latest_snap = snaps[-1][0]
+    n = len(snaps)
+    if n <= 1:
+        return latest_snap, []
+
+    cutoff_ts = now_ts - keep * INTERVAL_SECONDS[label]
+    to_delete: list[str] = []
+    # Never delete index n-1 (the newest snapshot of this dataset/label).
+    for idx in range(n - 1):
+        snap_name, creation_ts = snaps[idx]
+        outside_keep = idx < n - keep
+        expired_removed = (not is_active) and (creation_ts < cutoff_ts)
+        if outside_keep or expired_removed:
+            to_delete.append(snap_name)
+
+    if not to_delete:
+        return latest_snap, []
+
+    holds_map, errors = get_holds_for_snapshots(zfs_bin, to_delete)
+    for snap in to_delete:
+        snap_holds = holds_map.get(snap, set())
+        if HOLD_TAG in snap_holds:
+            rel = run_cmd([zfs_bin, "release", HOLD_TAG, snap])
+            if rel.returncode != 0 and "no such tag" not in rel.stderr.lower():
+                errors.append(
+                    f"zfs release {HOLD_TAG} {snap} failed: {rel.stderr.strip() or rel.returncode}"
+                )
+                continue
+
+        dest = run_cmd([zfs_bin, "destroy", snap])
+        if dest.returncode != 0:
+            # Re-check holds to distinguish held-by-other-tag (e.g. vault) from real failure.
+            remaining_map, check_errs = get_holds_for_snapshots(zfs_bin, [snap])
+            remaining_holds = remaining_map.get(snap, set())
+            if not check_errs and remaining_holds:
+                tags = ",".join(sorted(remaining_holds))
+                log_info(
+                    logger_bin,
+                    f"skip destroy {snap}: held by tags [{tags}] (autosnap hold not re-added)",
+                )
+                continue
+            errors.append(
+                f"zfs destroy {snap} failed: {dest.stderr.strip() or dest.returncode}"
+            )
+
+    return latest_snap, errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1 or args[0] not in LABELS:
+        print(
+            "usage: zfs-autosnap frequent|hourly|daily|weekly",
+            file=sys.stderr,
+        )
+        return 2
+
+    label = args[0]
+    zfs_bin = find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/usr/bin/zfs", "/sbin/zfs"))
+    logger_bin = find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
+    config_path = os.environ.get("ZFS_AUTOSNAP_CONFIG", DEFAULT_CONFIG_PATH)
+    status_path = os.environ.get("ZFS_AUTOSNAP_STATUS", DEFAULT_STATUS_PATH)
+    lock_path = os.environ.get(
+        "ZFS_AUTOSNAP_LOCK",
+        os.path.join(os.path.dirname(os.path.abspath(status_path)), ".zfs-autosnap.lock"),
+    )
+
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        return _run_locked(label, zfs_bin, logger_bin, config_path, status_path)
+
+
+def _run_locked(
+    label: str,
+    zfs_bin: str,
+    logger_bin: str,
+    config_path: str,
+    status_path: str,
+) -> int:
+    now_ts = get_now()
+    last_run_iso = datetime.datetime.fromtimestamp(now_ts, datetime.timezone.utc).isoformat()
+    stamp = datetime.datetime.fromtimestamp(now_ts).strftime("%Y%m%d-%H%M")
+
+    errors: list[str] = []
+    snapshots_status: dict[str, str] = {}
+
+    status, status_err = load_status(status_path)
+    if status_err:
+        errors.append(status_err)
+
+    existing_known = {
+        d for d in status.get("datasets_known", []) if isinstance(d, str) and d
+    }
+    migrated_datasets = {
+        d for d in status.get("migrated_datasets", []) if isinstance(d, str) and d
+    }
+
+    config, cfg_err = load_config(config_path, label)
+    if cfg_err or config is None:
+        errors.append(cfg_err or "invalid configuration")
+        _finalize_status(
+            status_path, status, label, last_run_iso, errors, snapshots_status, existing_known, migrated_datasets
+        )
+        return 1
+
+    all_datasets, mounted_fs, fs_err = list_filesystems(zfs_bin)
+    if fs_err:
+        errors.append(fs_err)
+        _finalize_status(
+            status_path, status, label, last_run_iso, errors, snapshots_status, existing_known, migrated_datasets
+        )
+        return 1
+
+    active_datasets: list[str] = []
+    active_set: set[str] = set()
+    for dir_path in config["dirs"]:
+        ds, res_err = resolve_dataset_for_dir(dir_path, mounted_fs)
+        if res_err or ds is None:
+            errors.append(res_err or f"failed to resolve directory: {dir_path}")
+            continue
+        if ds not in active_set:
+            active_set.add(ds)
+            active_datasets.append(ds)
+
+    datasets_known = existing_known | active_set
+
+    # First-run migration: add autosnap holds to all pre-existing @auto-* snapshots once per dataset.
+    for ds in active_datasets:
+        if ds in migrated_datasets:
+            continue
+        mig_errs = migrate_dataset_holds(zfs_bin, ds)
+        if mig_errs:
+            errors.extend(mig_errs)
+        else:
+            migrated_datasets.add(ds)
+
+    # Create snapshot + autosnap hold for every active dataset.
+    for ds in active_datasets:
+        snap_err = create_snapshot_and_hold(zfs_bin, ds, label, stamp)
+        if snap_err:
+            errors.append(snap_err)
+
+    # Cleanup for active datasets and previously managed datasets no longer in config.
+    keep = config["keep"][label]
+    cleanup_targets: list[tuple[str, bool]] = [(ds, True) for ds in active_datasets]
+    for ds in sorted(datasets_known - active_set):
+        if ds in all_datasets:
+            cleanup_targets.append((ds, False))
+
+    for ds, is_active in cleanup_targets:
+        latest_snap, clean_errs = cleanup_dataset(
+            zfs_bin, logger_bin, ds, label, keep, is_active, now_ts
+        )
+        errors.extend(clean_errs)
+        if is_active and latest_snap is not None:
+            snapshots_status[ds] = latest_snap
+
+    write_err = _finalize_status(
+        status_path,
+        status,
+        label,
+        last_run_iso,
+        errors,
+        snapshots_status,
+        datasets_known,
+        migrated_datasets,
+    )
+    if write_err:
+        return 1
+    return 1 if errors else 0
+
+
+def _finalize_status(
+    status_path: str,
+    status: dict[str, Any],
+    label: str,
+    last_run_iso: str,
+    errors: list[str],
+    snapshots_status: dict[str, str],
+    datasets_known: set[str],
+    migrated_datasets: set[str],
+) -> str | None:
+    status["datasets_known"] = sorted(datasets_known)
+    status["migrated_datasets"] = sorted(migrated_datasets)
+    status[label] = {
+        "last_run": last_run_iso,
+        "ok": len(errors) == 0,
+        "errors": list(errors),
+        "snapshots": dict(snapshots_status),
+    }
+
+    write_err: str | None = None
+    try:
+        atomic_write_json(status_path, status, mode=0o644)
+    except OSError as exc:
+        write_err = f"failed to write status file {status_path}: {exc}"
+        errors.append(write_err)
+
+    for err in errors:
+        print(f"ERROR: {err}", file=sys.stderr)
+    return write_err
+
+
+if __name__ == "__main__":
+    sys.exit(main())

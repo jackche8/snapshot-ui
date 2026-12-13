@@ -1,0 +1,480 @@
+#!/usr/bin/python3 -I
+"""Restricted SSH forced-command server for ZFS vault pull (runs as zfsbackup)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
+DEFAULT_STATUS_PATH = "/var/lib/zfs-autosnap/status.json"
+DEFAULT_REPORT_PATH = "/var/lib/zfs-autosnap/vault/vault.json"
+DEFAULT_DIRS = ["/data", "/home/spp"]
+
+SNAP_RE = re.compile(r"^auto-(frequent|hourly|daily|weekly)-[0-9]{8}-[0-9]{4}$")
+DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
+RAW_CMD_ALLOWED_RE = re.compile(r"^[A-Za-z0-9_.:/ -]+$")
+
+MAX_CMD_LEN = 1024
+MAX_REPORT_BYTES = 64 * 1024
+VAULT_HOLD_TAG = "vault"
+HOLDS_BATCH_SIZE = 100
+
+
+def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
+    override = os.environ.get(env_name)
+    if override:
+        return override
+    found = shutil.which(cmd_name)
+    if found:
+        return found
+    for path in fallbacks:
+        if os.path.exists(path):
+            return path
+    return cmd_name
+
+
+def sanitize_log_text(text: str, max_len: int = 200) -> str:
+    cleaned = "".join(ch if 32 <= ord(ch) <= 126 else "?" for ch in text)
+    return cleaned[:max_len]
+
+
+def log_reject(logger_bin: str, reason: str, raw_cmd: str = "") -> None:
+    detail = f"rejected: {sanitize_log_text(reason)}"
+    if raw_cmd:
+        detail += f" cmd={sanitize_log_text(raw_cmd)}"
+    try:
+        subprocess.run(
+            [logger_bin, "-t", "zfs-vault-serve", "--", detail],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        pass
+    print(f"ERROR: {reason}", file=sys.stderr)
+
+
+def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def is_valid_dataset_name(ds: str) -> bool:
+    if not ds or not DATASET_RE.fullmatch(ds):
+        return False
+    if "//" in ds or ds.endswith("/") or ".." in ds.split("/"):
+        return False
+    return True
+
+
+def is_path_prefix(path: str, mountpoint: str) -> bool:
+    if mountpoint == "/":
+        return path.startswith("/")
+    return path == mountpoint or path.startswith(mountpoint + "/")
+
+
+def deepest_existing_path(path: str) -> str | None:
+    cur = path
+    while True:
+        if os.path.exists(cur):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def list_filesystems(zfs_bin: str) -> tuple[set[str], list[tuple[str, str]], str | None]:
+    proc = run_cmd([zfs_bin, "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted"])
+    if proc.returncode != 0:
+        return set(), [], f"zfs list filesystems failed: {proc.stderr.strip() or proc.returncode}"
+
+    all_datasets: set[str] = set()
+    mounted_fs: list[tuple[str, str]] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name = parts[0]
+        mountpoint = parts[1]
+        mounted = parts[2] if len(parts) >= 3 else "yes"
+        all_datasets.add(name)
+        if mounted == "yes" and mountpoint.startswith("/"):
+            norm_mp = os.path.realpath(mountpoint) if os.path.exists(mountpoint) else os.path.normpath(mountpoint)
+            mounted_fs.append((name, norm_mp))
+    return all_datasets, mounted_fs, None
+
+
+def resolve_dataset_for_dir(dir_path: str, mounted_fs: list[tuple[str, str]]) -> str | None:
+    if not isinstance(dir_path, str) or not os.path.isabs(dir_path):
+        return None
+    real_path = os.path.realpath(dir_path)
+    best_ds: str | None = None
+    best_mp: str | None = None
+    for ds_name, mp in mounted_fs:
+        if is_path_prefix(real_path, mp):
+            if best_mp is None or len(mp) > len(best_mp):
+                best_ds = ds_name
+                best_mp = mp
+
+    if best_ds is None or best_mp is None:
+        return None
+
+    if os.path.exists(best_mp):
+        probe = deepest_existing_path(real_path)
+        if probe is not None:
+            try:
+                if os.stat(probe).st_dev != os.stat(best_mp).st_dev:
+                    return None
+            except OSError:
+                return None
+
+    return best_ds
+
+
+def get_allowed_datasets(
+    zfs_bin: str, config_path: str, status_path: str
+) -> tuple[set[str], set[str], str | None]:
+    all_datasets, mounted_fs, fs_err = list_filesystems(zfs_bin)
+    if fs_err:
+        return set(), set(), fs_err
+
+    dirs: list[str] = list(DEFAULT_DIRS)
+    if os.path.exists(config_path):
+        try:
+            with open(config_path, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict) and isinstance(cfg.get("dirs"), list):
+                dirs = [d for d in cfg["dirs"] if isinstance(d, str)]
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"WARNING: failed to read config {config_path}: {exc}", file=sys.stderr)
+
+    allowed: set[str] = set()
+    for d in dirs:
+        ds = resolve_dataset_for_dir(d, mounted_fs)
+        if ds and is_valid_dataset_name(ds):
+            allowed.add(ds)
+
+    if os.path.exists(status_path):
+        try:
+            with open(status_path, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            if isinstance(st, dict) and isinstance(st.get("datasets_known"), list):
+                for ds in st["datasets_known"]:
+                    if isinstance(ds, str) and is_valid_dataset_name(ds):
+                        allowed.add(ds)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"WARNING: failed to read status {status_path}: {exc}", file=sys.stderr)
+
+    return allowed, all_datasets, None
+
+
+def get_vault_held_snapshots(zfs_bin: str, snaps: list[str]) -> tuple[set[str], str | None]:
+    held: set[str] = set()
+    if not snaps:
+        return held, None
+
+    def parse_output(output: str) -> None:
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1] == VAULT_HOLD_TAG:
+                held.add(parts[0])
+
+    for idx in range(0, len(snaps), HOLDS_BATCH_SIZE):
+        batch = snaps[idx : idx + HOLDS_BATCH_SIZE]
+        proc = run_cmd([zfs_bin, "holds", "-H", *batch])
+        if proc.returncode == 0:
+            parse_output(proc.stdout)
+        else:
+            for snap in batch:
+                one = run_cmd([zfs_bin, "holds", "-H", snap])
+                if one.returncode != 0:
+                    return set(), f"zfs holds failed for {snap}: {one.stderr.strip() or one.returncode}"
+                parse_output(one.stdout)
+    return held, None
+
+
+def cmd_list(zfs_bin: str, config_path: str, status_path: str) -> int:
+    allowed, all_datasets, err = get_allowed_datasets(zfs_bin, config_path, status_path)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    result: dict[str, list[dict[str, Any]]] = {}
+    for ds in sorted(allowed):
+        if ds not in all_datasets:
+            continue
+        proc = run_cmd(
+            [
+                zfs_bin,
+                "list",
+                "-H",
+                "-p",
+                "-t",
+                "snapshot",
+                "-o",
+                "name,guid,creation",
+                "-s",
+                "creation",
+                "-d",
+                "1",
+                ds,
+            ]
+        )
+        if proc.returncode != 0:
+            print(
+                f"ERROR: zfs list snapshots failed for {ds}: {proc.stderr.strip() or proc.returncode}",
+                file=sys.stderr,
+            )
+            return 1
+
+        snaps_raw: list[tuple[str, str, str, int]] = []
+        prefix = f"{ds}@auto-"
+        for line in proc.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            full_name, guid, creation_raw = parts[0], parts[1], parts[2]
+            if not full_name.startswith(prefix):
+                continue
+            short_name = full_name.split("@", 1)[1]
+            try:
+                creation = int(creation_raw)
+            except ValueError:
+                print(f"ERROR: invalid creation timestamp for {full_name}", file=sys.stderr)
+                return 1
+            snaps_raw.append((full_name, short_name, guid, creation))
+
+        snaps_raw.sort(key=lambda item: (item[3], item[1]))
+        held, holds_err = get_vault_held_snapshots(zfs_bin, [s[0] for s in snaps_raw])
+        if holds_err:
+            print(f"ERROR: {holds_err}", file=sys.stderr)
+            return 1
+
+        result[ds] = [
+            {
+                "name": short_name,
+                "guid": guid,
+                "creation": creation,
+                "vault_hold": full_name in held,
+            }
+            for full_name, short_name, guid, creation in snaps_raw
+        ]
+
+    print(json.dumps({"datasets": result}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_send(
+    zfs_bin: str,
+    logger_bin: str,
+    config_path: str,
+    status_path: str,
+    ds: str,
+    snap: str,
+    from_snap: str | None,
+    raw_cmd: str,
+) -> int:
+    if not is_valid_dataset_name(ds):
+        log_reject(logger_bin, f"invalid dataset name: {ds}", raw_cmd)
+        return 2
+    if not SNAP_RE.fullmatch(snap):
+        log_reject(logger_bin, f"invalid snapshot name: {snap}", raw_cmd)
+        return 2
+    if from_snap is not None:
+        if not SNAP_RE.fullmatch(from_snap):
+            log_reject(logger_bin, f"invalid incremental base snapshot name: {from_snap}", raw_cmd)
+            return 2
+        if from_snap == snap:
+            log_reject(logger_bin, f"incremental base equals target snapshot: {snap}", raw_cmd)
+            return 2
+
+    allowed, _, err = get_allowed_datasets(zfs_bin, config_path, status_path)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    if ds not in allowed:
+        log_reject(logger_bin, f"dataset not allowed: {ds}", raw_cmd)
+        return 2
+
+    if from_snap is None:
+        cmd = [zfs_bin, "send", f"{ds}@{snap}"]
+    else:
+        cmd = [zfs_bin, "send", "-i", f"@{from_snap}", f"{ds}@{snap}"]
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False)
+    return proc.returncode
+
+
+def cmd_hold_or_release(
+    zfs_bin: str,
+    logger_bin: str,
+    config_path: str,
+    status_path: str,
+    action: str,
+    ds: str,
+    snap: str,
+    raw_cmd: str,
+) -> int:
+    if not is_valid_dataset_name(ds):
+        log_reject(logger_bin, f"invalid dataset name: {ds}", raw_cmd)
+        return 2
+    if not SNAP_RE.fullmatch(snap):
+        log_reject(logger_bin, f"invalid snapshot name: {snap}", raw_cmd)
+        return 2
+
+    allowed, _, err = get_allowed_datasets(zfs_bin, config_path, status_path)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    if ds not in allowed:
+        log_reject(logger_bin, f"dataset not allowed: {ds}", raw_cmd)
+        return 2
+
+    full_snap = f"{ds}@{snap}"
+    holds_proc = run_cmd([zfs_bin, "holds", "-H", full_snap])
+    if holds_proc.returncode != 0:
+        print(
+            f"ERROR: zfs holds failed for {full_snap}: {holds_proc.stderr.strip() or holds_proc.returncode}",
+            file=sys.stderr,
+        )
+        return holds_proc.returncode or 1
+
+    has_vault = any(
+        len(line.split("\t")) >= 2 and line.split("\t")[1] == VAULT_HOLD_TAG
+        for line in holds_proc.stdout.splitlines()
+        if line.strip()
+    )
+
+    if action == "hold":
+        if has_vault:
+            return 0
+        proc = run_cmd([zfs_bin, "hold", VAULT_HOLD_TAG, full_snap])
+        if proc.returncode != 0 and "tag already exists" not in proc.stderr.lower():
+            print(
+                f"ERROR: zfs hold failed: {proc.stderr.strip() or proc.returncode}",
+                file=sys.stderr,
+            )
+            return proc.returncode or 1
+        return 0
+
+    if not has_vault:
+        return 0
+    proc = run_cmd([zfs_bin, "release", VAULT_HOLD_TAG, full_snap])
+    if proc.returncode != 0 and "no such tag" not in proc.stderr.lower():
+        print(
+            f"ERROR: zfs release failed: {proc.stderr.strip() or proc.returncode}",
+            file=sys.stderr,
+        )
+        return proc.returncode or 1
+    return 0
+
+
+def cmd_report(logger_bin: str, report_path: str, raw_cmd: str) -> int:
+    data = sys.stdin.buffer.read(MAX_REPORT_BYTES + 1)
+    if len(data) > MAX_REPORT_BYTES:
+        log_reject(logger_bin, f"report payload exceeds {MAX_REPORT_BYTES} bytes", raw_cmd)
+        return 2
+    try:
+        text = data.decode("utf-8")
+        parsed = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        log_reject(logger_bin, f"invalid report JSON: {exc}", raw_cmd)
+        return 2
+
+    if not isinstance(parsed, dict):
+        log_reject(logger_bin, "report payload must be a JSON object", raw_cmd)
+        return 2
+
+    try:
+        atomic_write_json(report_path, parsed, mode=0o644)
+    except OSError as exc:
+        print(f"ERROR: failed to write report {report_path}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main() -> int:
+    zfs_bin = find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/usr/bin/zfs", "/sbin/zfs"))
+    logger_bin = find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
+    config_path = os.environ.get("ZFS_AUTOSNAP_CONFIG", DEFAULT_CONFIG_PATH)
+    status_path = os.environ.get("ZFS_AUTOSNAP_STATUS", DEFAULT_STATUS_PATH)
+    report_path = os.environ.get("ZFS_VAULT_REPORT", DEFAULT_REPORT_PATH)
+
+    raw_cmd = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    if not raw_cmd or len(raw_cmd) > MAX_CMD_LEN or not RAW_CMD_ALLOWED_RE.fullmatch(raw_cmd):
+        log_reject(logger_bin, "missing or disallowed SSH_ORIGINAL_COMMAND", raw_cmd)
+        return 2
+
+    tokens = raw_cmd.strip().split()
+    if not tokens:
+        log_reject(logger_bin, "empty SSH_ORIGINAL_COMMAND", raw_cmd)
+        return 2
+
+    action = tokens[0]
+    if action == "list" and len(tokens) == 1:
+        return cmd_list(zfs_bin, config_path, status_path)
+    if action == "send" and len(tokens) in (3, 4):
+        from_snap = tokens[3] if len(tokens) == 4 else None
+        return cmd_send(
+            zfs_bin, logger_bin, config_path, status_path, tokens[1], tokens[2], from_snap, raw_cmd
+        )
+    if action in ("hold", "release") and len(tokens) == 3:
+        return cmd_hold_or_release(
+            zfs_bin, logger_bin, config_path, status_path, action, tokens[1], tokens[2], raw_cmd
+        )
+    if action == "report" and len(tokens) == 1:
+        return cmd_report(logger_bin, report_path, raw_cmd)
+
+    log_reject(logger_bin, f"unsupported command or argument count: {action}", raw_cmd)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,640 @@
+#!/usr/bin/python3
+"""Fake `zfs` CLI backed by a JSON state file (for unit and integration tests)."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import sys
+import tempfile
+import time
+from typing import Any
+
+
+def _state_path() -> str:
+    path = os.environ.get("FAKEZFS_STATE")
+    if not path:
+        print("fakezfs: FAKEZFS_STATE environment variable not set", file=sys.stderr)
+        sys.exit(127)
+    return path
+
+
+def _now_int() -> int:
+    for var in ("FAKEZFS_NOW", "ZFS_AUTOSNAP_NOW", "ZFS_VAULT_NOW"):
+        raw = os.environ.get(var)
+        if raw:
+            return int(float(raw))
+    return int(time.time())
+
+
+def init_state(
+    path: str,
+    pools: dict[str, dict[str, Any]] | None = None,
+    datasets: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "pools": pools if pools is not None else {},
+        "datasets": datasets if datasets is not None else {},
+        "next_guid": 1000000000000000001,
+        "fail_rules": [],
+        "history": [],
+    }
+    save_state(path, state)
+    return state
+
+
+def load_state(path: str) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def save_state(path: str, state: dict[str, Any]) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".fakezfs.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def add_dataset(
+    state: dict[str, Any],
+    name: str,
+    mountpoint: str = "none",
+    mounted: str = "yes",
+    canmount: str = "on",
+    readonly: str = "off",
+    allow: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    pool = name.split("/", 1)[0]
+    state.setdefault("pools", {}).setdefault(pool, {"capacity": 15})
+    ds = {
+        "mountpoint": mountpoint,
+        "mounted": mounted,
+        "canmount": canmount,
+        "readonly": readonly,
+        "allow": allow if allow is not None else {},
+        "snapshots": [],
+    }
+    state.setdefault("datasets", {})[name] = ds
+    return ds
+
+
+def add_snapshot(
+    state: dict[str, Any],
+    ds_name: str,
+    snap_name: str,
+    creation: int,
+    guid: str | None = None,
+    holds: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    ds = state["datasets"][ds_name]
+    if guid is None:
+        guid = str(state["next_guid"])
+        state["next_guid"] += 1
+    snap = {
+        "name": snap_name,
+        "guid": str(guid),
+        "creation": int(creation),
+        "holds": dict(holds) if holds else {},
+    }
+    ds["snapshots"].append(snap)
+    return snap
+
+
+def _check_fail_rule(state: dict[str, Any], subcmd: str, args: list[str]) -> tuple[int, str] | None:
+    rules = state.get("fail_rules", [])
+    joined = " ".join(args)
+    for idx, rule in enumerate(rules):
+        if rule.get("cmd") != subcmd:
+            continue
+        target = rule.get("target")
+        if target is None or target in args or target in joined:
+            if rule.get("once", False):
+                rules.pop(idx)
+            return int(rule.get("rc", 1)), str(rule.get("stderr", f"injected failure for {subcmd}"))
+    return None
+
+
+def _check_delegation(state: dict[str, Any], ds_name: str, perm: str) -> str | None:
+    user = os.environ.get("FAKEZFS_USER")
+    if not user or user == "root":
+        return None
+    ds = state.get("datasets", {}).get(ds_name)
+    if ds is None:
+        return None
+    # Check dataset itself or ancestor dataset delegations (mirrors ZFS inheritance).
+    parts = ds_name.split("/")
+    for i in range(len(parts), 0, -1):
+        anc = "/".join(parts[:i])
+        anc_ds = state.get("datasets", {}).get(anc)
+        if anc_ds and perm in anc_ds.get("allow", {}).get(user, []):
+            return None
+    return f"cannot {perm} '{ds_name}': permission denied for user {user}"
+
+
+def _find_snap(state: dict[str, Any], full_snap: str) -> tuple[str, dict[str, Any] | None, int]:
+    if "@" not in full_snap:
+        return "", None, -1
+    ds_name, snap_name = full_snap.split("@", 1)
+    ds = state.get("datasets", {}).get(ds_name)
+    if ds is None:
+        return ds_name, None, -1
+    for idx, snap in enumerate(ds.get("snapshots", [])):
+        if snap["name"] == snap_name:
+            return ds_name, snap, idx
+    return ds_name, None, -1
+
+
+def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
+    types = {"filesystem"}
+    props = ["name"]
+    sort_prop: str | None = None
+    depth: int | None = None
+    targets: list[str] = []
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-H", "-p"):
+            i += 1
+        elif tok == "-t" and i + 1 < len(args):
+            types = set(args[i + 1].split(","))
+            i += 2
+        elif tok == "-o" and i + 1 < len(args):
+            props = args[i + 1].split(",")
+            i += 2
+        elif tok == "-s" and i + 1 < len(args):
+            sort_prop = args[i + 1]
+            i += 2
+        elif tok == "-d" and i + 1 < len(args):
+            depth = int(args[i + 1])
+            i += 2
+        elif tok == "-r":
+            depth = None
+            i += 1
+        elif tok.startswith("-"):
+            print(f"invalid option {tok}", file=sys.stderr)
+            return 2
+        else:
+            targets.append(tok)
+            i += 1
+
+    datasets: dict[str, dict[str, Any]] = state.get("datasets", {})
+    rows: list[dict[str, Any]] = []
+
+    if targets:
+        for tgt in targets:
+            if "@" in tgt:
+                ds_name, snap, _ = _find_snap(state, tgt)
+                if snap is None:
+                    print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
+                    return 1
+                if "snapshot" in types or "all" in types:
+                    rows.append(
+                        {
+                            "name": tgt,
+                            "guid": str(snap["guid"]),
+                            "creation": int(snap["creation"]),
+                            "type": "snapshot",
+                        }
+                    )
+                continue
+
+            if tgt not in datasets:
+                print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
+                return 1
+
+            tgt_depth = tgt.count("/")
+            for ds_name, ds in sorted(datasets.items()):
+                if ds_name != tgt and not ds_name.startswith(tgt + "/"):
+                    continue
+                rel_depth = ds_name.count("/") - tgt_depth
+                if depth is not None and rel_depth > depth:
+                    continue
+                if "filesystem" in types or "all" in types:
+                    rows.append(
+                        {
+                            "name": ds_name,
+                            "mountpoint": ds.get("mountpoint", "none"),
+                            "mounted": ds.get("mounted", "yes"),
+                            "canmount": ds.get("canmount", "on"),
+                            "readonly": ds.get("readonly", "off"),
+                            "type": "filesystem",
+                        }
+                    )
+                if ("snapshot" in types or "all" in types) and (
+                    depth is None or rel_depth < depth
+                ):
+                    for snap in ds.get("snapshots", []):
+                        rows.append(
+                            {
+                                "name": f"{ds_name}@{snap['name']}",
+                                "guid": str(snap["guid"]),
+                                "creation": int(snap["creation"]),
+                                "type": "snapshot",
+                            }
+                        )
+    else:
+        for ds_name, ds in sorted(datasets.items()):
+            if "filesystem" in types or "all" in types:
+                rows.append(
+                    {
+                        "name": ds_name,
+                        "mountpoint": ds.get("mountpoint", "none"),
+                        "mounted": ds.get("mounted", "yes"),
+                        "canmount": ds.get("canmount", "on"),
+                        "readonly": ds.get("readonly", "off"),
+                        "type": "filesystem",
+                    }
+                )
+            if "snapshot" in types or "all" in types:
+                for snap in ds.get("snapshots", []):
+                    rows.append(
+                        {
+                            "name": f"{ds_name}@{snap['name']}",
+                            "guid": str(snap["guid"]),
+                            "creation": int(snap["creation"]),
+                            "type": "snapshot",
+                        }
+                    )
+
+    if sort_prop == "creation":
+        rows.sort(key=lambda r: (int(r.get("creation", 0)), r["name"]))
+    elif sort_prop:
+        rows.sort(key=lambda r: str(r.get(sort_prop, "")))
+
+    for row in rows:
+        print("\t".join(str(row.get(p, "-")) for p in props))
+    return 0
+
+
+def _cmd_snapshot(state: dict[str, Any], args: list[str]) -> int:
+    if len(args) != 1 or args[0].startswith("-") or "@" not in args[0]:
+        print(f"invalid snapshot arguments: {args}", file=sys.stderr)
+        return 2
+    full_snap = args[0]
+    ds_name, snap_name = full_snap.split("@", 1)
+    ds = state.get("datasets", {}).get(ds_name)
+    if ds is None:
+        print(f"cannot create snapshot '{full_snap}': dataset does not exist", file=sys.stderr)
+        return 1
+    for snap in ds.get("snapshots", []):
+        if snap["name"] == snap_name:
+            print(
+                f"cannot create snapshot '{full_snap}': dataset already exists",
+                file=sys.stderr,
+            )
+            return 1
+    add_snapshot(state, ds_name, snap_name, creation=_now_int())
+    return 0
+
+
+def _cmd_hold(state: dict[str, Any], args: list[str]) -> int:
+    if len(args) != 2:
+        print(f"invalid hold arguments: {args}", file=sys.stderr)
+        return 2
+    tag, full_snap = args
+    ds_name, snap, _ = _find_snap(state, full_snap)
+    if snap is None:
+        print(f"cannot hold snapshot '{full_snap}': dataset does not exist", file=sys.stderr)
+        return 1
+    perm_err = _check_delegation(state, ds_name, "hold")
+    if perm_err:
+        print(perm_err, file=sys.stderr)
+        return 1
+    if tag in snap["holds"]:
+        print(
+            f"cannot hold snapshot '{full_snap}': tag already exists on this dataset",
+            file=sys.stderr,
+        )
+        return 1
+    snap["holds"][tag] = _now_int()
+    return 0
+
+
+def _cmd_holds(state: dict[str, Any], args: list[str]) -> int:
+    snaps = [a for a in args if a != "-H"]
+    if not snaps:
+        print("missing snapshot argument", file=sys.stderr)
+        return 2
+    out_lines: list[str] = []
+    for full_snap in snaps:
+        _, snap, _ = _find_snap(state, full_snap)
+        if snap is None:
+            print(f"cannot open '{full_snap}': dataset does not exist", file=sys.stderr)
+            return 1
+        for tag, ts in sorted(snap.get("holds", {}).items()):
+            out_lines.append(f"{full_snap}\t{tag}\t{ts}")
+    for line in out_lines:
+        print(line)
+    return 0
+
+
+def _cmd_release(state: dict[str, Any], args: list[str]) -> int:
+    if len(args) != 2:
+        print(f"invalid release arguments: {args}", file=sys.stderr)
+        return 2
+    tag, full_snap = args
+    ds_name, snap, _ = _find_snap(state, full_snap)
+    if snap is None:
+        print(f"cannot release snapshot '{full_snap}': dataset does not exist", file=sys.stderr)
+        return 1
+    perm_err = _check_delegation(state, ds_name, "release")
+    if perm_err:
+        print(perm_err, file=sys.stderr)
+        return 1
+    if tag not in snap["holds"]:
+        print(
+            f"cannot release snapshot '{full_snap}': no such tag on this dataset",
+            file=sys.stderr,
+        )
+        return 1
+    del snap["holds"][tag]
+    return 0
+
+
+def _cmd_destroy(state: dict[str, Any], args: list[str]) -> int:
+    if len(args) != 1 or args[0].startswith("-"):
+        print(f"invalid destroy arguments: {args}", file=sys.stderr)
+        return 2
+    target = args[0]
+    if "@" not in target:
+        if target not in state.get("datasets", {}):
+            print(f"cannot open '{target}': dataset does not exist", file=sys.stderr)
+            return 1
+        del state["datasets"][target]
+        return 0
+
+    ds_name, snap, idx = _find_snap(state, target)
+    if snap is None:
+        print(f"could not find any snapshots to destroy; check snapshot names.", file=sys.stderr)
+        return 1
+    if snap.get("holds"):
+        print(f"cannot destroy '{target}': dataset is busy", file=sys.stderr)
+        return 1
+    state["datasets"][ds_name]["snapshots"].pop(idx)
+    return 0
+
+
+def _cmd_allow(state: dict[str, Any], args: list[str]) -> int:
+    if len(args) == 4 and args[0] == "-u":
+        user, perms_raw, ds_name = args[1], args[2], args[3]
+        ds = state.get("datasets", {}).get(ds_name)
+        if ds is None:
+            print(f"cannot open '{ds_name}': dataset does not exist", file=sys.stderr)
+            return 1
+        existing = set(ds.setdefault("allow", {}).get(user, []))
+        existing.update(p for p in perms_raw.split(",") if p)
+        ds["allow"][user] = sorted(existing)
+        return 0
+    print(f"unsupported allow args: {args}", file=sys.stderr)
+    return 2
+
+
+def _cmd_send(state: dict[str, Any], args: list[str]) -> int:
+    from_arg: str | None = None
+    i = 0
+    positional: list[str] = []
+    while i < len(args):
+        tok = args[i]
+        if tok == "-i" and i + 1 < len(args):
+            from_arg = args[i + 1]
+            i += 2
+        elif tok.startswith("-"):
+            print(f"unsupported send option: {tok}", file=sys.stderr)
+            return 2
+        else:
+            positional.append(tok)
+            i += 1
+
+    if len(positional) != 1 or "@" not in positional[0]:
+        print(f"invalid send arguments: {args}", file=sys.stderr)
+        return 2
+
+    full_snap = positional[0]
+    ds_name, snap, snap_idx = _find_snap(state, full_snap)
+    if snap is None:
+        print(f"cannot send '{full_snap}': dataset does not exist", file=sys.stderr)
+        return 1
+
+    perm_err = _check_delegation(state, ds_name, "send")
+    if perm_err:
+        print(perm_err, file=sys.stderr)
+        return 1
+
+    payload: dict[str, Any] = {
+        "kind": "fakezfs-stream",
+        "incremental": False,
+        "dataset": ds_name,
+        "name": snap["name"],
+        "guid": str(snap["guid"]),
+        "creation": int(snap["creation"]),
+    }
+
+    if from_arg is not None:
+        if from_arg.startswith("@"):
+            from_full = f"{ds_name}{from_arg}"
+        elif "@" in from_arg:
+            from_full = from_arg
+        else:
+            from_full = f"{ds_name}@{from_arg}"
+        from_ds, from_snap, from_idx = _find_snap(state, from_full)
+        if from_snap is None or from_ds != ds_name:
+            print(f"cannot send '{full_snap}': incremental source '{from_full}' does not exist", file=sys.stderr)
+            return 1
+        if from_idx >= snap_idx:
+            print(f"cannot send '{full_snap}': incremental source is not earlier", file=sys.stderr)
+            return 1
+        payload["incremental"] = True
+        payload["from_name"] = from_snap["name"]
+        payload["from_guid"] = str(from_snap["guid"])
+
+    sys.stdout.buffer.write((json.dumps(payload) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def _cmd_recv(state: dict[str, Any], args: list[str]) -> int:
+    props: dict[str, str] = {}
+    force = False
+    unmounted = False
+    positional: list[str] = []
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "-u":
+            unmounted = True
+            i += 1
+        elif tok == "-F":
+            force = True
+            i += 1
+        elif tok == "-o" and i + 1 < len(args):
+            kv = args[i + 1]
+            if "=" not in kv:
+                print(f"invalid -o property: {kv}", file=sys.stderr)
+                return 2
+            k, v = kv.split("=", 1)
+            props[k] = v
+            i += 2
+        elif tok.startswith("-"):
+            print(f"unsupported recv option: {tok}", file=sys.stderr)
+            return 2
+        else:
+            positional.append(tok)
+            i += 1
+
+    if len(positional) != 1:
+        print(f"invalid recv target: {args}", file=sys.stderr)
+        return 2
+
+    target_ds = positional[0]
+    raw = sys.stdin.buffer.read()
+    if not raw:
+        print("cannot receive: empty stream", file=sys.stderr)
+        return 1
+    try:
+        stream = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"cannot receive: invalid stream ({exc})", file=sys.stderr)
+        return 1
+
+    if not isinstance(stream, dict) or stream.get("kind") != "fakezfs-stream":
+        print("cannot receive: unrecognized stream format", file=sys.stderr)
+        return 1
+
+    datasets: dict[str, dict[str, Any]] = state.setdefault("datasets", {})
+    parent = target_ds.rsplit("/", 1)[0] if "/" in target_ds else ""
+    if parent and parent not in datasets:
+        print(f"cannot receive: parent dataset '{parent}' does not exist", file=sys.stderr)
+        return 1
+
+    is_inc = bool(stream.get("incremental", False))
+    if not is_inc:
+        if target_ds in datasets and not force:
+            print(
+                f"cannot receive new filesystem stream: destination '{target_ds}' exists",
+                file=sys.stderr,
+            )
+            return 1
+        ds_obj = add_dataset(
+            state,
+            target_ds,
+            mountpoint="none",
+            mounted="no" if (unmounted or props.get("canmount") == "off") else "yes",
+            canmount=props.get("canmount", "on"),
+            readonly=props.get("readonly", "off"),
+        )
+        add_snapshot(
+            state,
+            target_ds,
+            stream["name"],
+            creation=int(stream["creation"]),
+            guid=str(stream["guid"]),
+        )
+        return 0
+
+    # Incremental receive
+    if target_ds not in datasets:
+        print(
+            f"cannot receive incremental stream: destination '{target_ds}' does not exist",
+            file=sys.stderr,
+        )
+        return 1
+    ds_obj = datasets[target_ds]
+    snaps = ds_obj.get("snapshots", [])
+    if not snaps:
+        print(
+            f"cannot receive incremental stream: destination '{target_ds}' has no snapshots",
+            file=sys.stderr,
+        )
+        return 1
+
+    snaps_sorted = sorted(snaps, key=lambda s: (int(s["creation"]), s["name"]))
+    latest = snaps_sorted[-1]
+    if not force and (
+        latest["name"] != stream.get("from_name")
+        or str(latest["guid"]) != str(stream.get("from_guid"))
+    ):
+        print(
+            f"cannot receive incremental stream: most recent snapshot of {target_ds} "
+            f"does not match incremental source",
+            file=sys.stderr,
+        )
+        return 1
+
+    for k, v in props.items():
+        ds_obj[k] = v
+    if unmounted or props.get("canmount") == "off":
+        ds_obj["mounted"] = "no"
+
+    add_snapshot(
+        state,
+        target_ds,
+        stream["name"],
+        creation=int(stream["creation"]),
+        guid=str(stream["guid"]),
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        print("missing zfs subcommand", file=sys.stderr)
+        return 2
+
+    state_file = _state_path()
+    lock_file = f"{state_file}.lock"
+    os.makedirs(os.path.dirname(os.path.abspath(state_file)), exist_ok=True)
+
+    with open(lock_file, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        state = load_state(state_file)
+        state.setdefault("history", []).append(list(args))
+
+        subcmd = args[0]
+        rest = args[1:]
+
+        injected = _check_fail_rule(state, subcmd, rest)
+        if injected is not None:
+            rc, msg = injected
+            save_state(state_file, state)
+            print(msg, file=sys.stderr)
+            return rc
+
+        handlers = {
+            "list": _cmd_list,
+            "snapshot": _cmd_snapshot,
+            "hold": _cmd_hold,
+            "holds": _cmd_holds,
+            "release": _cmd_release,
+            "destroy": _cmd_destroy,
+            "allow": _cmd_allow,
+            "send": _cmd_send,
+            "recv": _cmd_recv,
+            "receive": _cmd_recv,
+        }
+        handler = handlers.get(subcmd)
+        if handler is None:
+            save_state(state_file, state)
+            print(f"unrecognized command '{subcmd}'", file=sys.stderr)
+            return 2
+
+        rc = handler(state, rest)
+        save_state(state_file, state)
+        return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

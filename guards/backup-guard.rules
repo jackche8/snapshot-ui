@@ -1,0 +1,9 @@
+# Codex execpolicy: forbid commands that destroy or weaken backups (installed to ~/.codex/rules/).
+ZFS_DANGER = ["destroy", "release", "rollback", "rename", "promote", "allow", "unallow", "inherit", "set", "recv", "receive", "redact", "change-key", "unload-key", "bookmark"]
+ZPOOL_DANGER = ["destroy", "labelclear", "export", "remove", "detach", "offline", "split", "reguid", "attach", "replace", "create", "add", "upgrade", "checkpoint", "set", "initialize", "trim"]
+WHY = "已拦截（备份保护）：快照、保险库和防护规则只能由用户本人修改，不要换写法绕过，需要时向用户说明原因。"
+
+for prefix in [[], ["sudo"], ["sudo", "-n"], ["doas"]]:
+    prefix_rule(pattern = prefix + ["zfs", ZFS_DANGER], decision = "forbidden", justification = WHY)
+    prefix_rule(pattern = prefix + ["zpool", ZPOOL_DANGER], decision = "forbidden", justification = WHY)
+    prefix_rule(pattern = prefix + ["pkexec", "/usr/local/sbin/zfs-autosnap-admin"], decision = "forbidden", justification = WHY)
