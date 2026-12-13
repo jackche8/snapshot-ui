@@ -21,7 +21,7 @@ from snapui_env import NOW, PROJECT_ROOT, Env, H, iso
 
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from snapshot_ui import admin, files, restore, state, vault  # noqa: E402
+from snapshot_ui import admin, contract, files, restore, state, vault  # noqa: E402
 from snapshot_ui.server import make_server  # noqa: E402
 from snapshot_ui.settings import Settings  # noqa: E402
 
@@ -372,7 +372,7 @@ def test_vault_only_partial_snapshots_never_count_as_success(env: Env) -> None:
 
 def test_vault_report_rejected_when_not_contract(env: Env) -> None:
     """是否可用只由 zfs-vault-agent 的 validate_vault_report 决定，原因原样附上。"""
-    for kind, why in (("v1", "report contains unknown keys"), ("mismatch", "inconsistent with status")):
+    for kind, why in (("v1", "report contains unknown keys"), ("mismatch", "report inconsistent ok=")):
         env.write_vault(kind)
         v = layer(status(env), "vault")
         assert v["state"] == "error" and v["report"] is None and v["reason"].startswith("保险库报告无法使用：") and why in v["reason"], (kind, v["reason"])
@@ -419,6 +419,7 @@ def test_agent_loader_writes_no_bytecode(tmp_path: Path) -> None:
     copy = tmp_path / "system" / "zfs-vault-agent"
     copy.parent.mkdir()
     shutil.copy2(PROJECT_ROOT / "system" / "zfs-vault-agent", copy)
+    shutil.copy2(PROJECT_ROOT / "system" / "code_vault_common.py", copy.parent)  # agent 的校验规则都从它导入
     mod = contract.load_script(copy, "agent_copy")
     assert callable(mod.validate_vault_report) and mod.__name__ == "agent_copy"
     assert not (copy.parent / "__pycache__").exists() and not list(tmp_path.rglob("*.pyc"))
@@ -908,7 +909,7 @@ def test_vault_request_states(env: Env) -> None:
     r = vault.request_now(s, NOW)
     nonce = env.request_nonce()
     assert r["ok"] is True and r["now"] == {"state": "requested", "requested_at": NOW}
-    assert vault.NONCE_RE.fullmatch(nonce) and len(nonce) <= 64
+    assert contract.vault_agent().validate_request_nonce(nonce) == nonce and len(nonce) <= 64
     st = (env.request_dir / "request").stat()
     assert oct(st.st_mode & 0o777) == "0o644" and int(st.st_mtime) == NOW
     assert sorted(os.listdir(env.request_dir)) == ["request"]  # 原子替换，不留临时文件

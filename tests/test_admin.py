@@ -1132,6 +1132,14 @@ def test_shared_vault_validator_parity_across_admin_agent_and_common() -> None:
     agent_mod = load_script_module(Path(AGENT_BIN), "parity_agent")
     common_mod = load_script_module(CODE_VAULT_COMMON_PATH, "parity_common")
 
+    # The scripts carry no copy of their own: every validator they expose is code_vault_common's.
+    for mod, names in (
+        (admin_mod, ("validate_vault_config", "validate_vault_root", "validate_exclude_pattern")),
+        (agent_mod, ("validate_vault_config", "validate_vault_report", "validate_source_name", "validate_request_nonce")),
+    ):
+        for name in names:
+            assert getattr(mod, name).__module__ == "code_vault_common", (mod.__name__, name)
+
     base = {
         "dirs": ["/data/projects"],
         "exclude": ["node_modules/"],

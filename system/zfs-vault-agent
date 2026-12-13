@@ -10,19 +10,35 @@ Any other command or invalid input exits with code 2 and logs via logger.
 
 from __future__ import annotations
 
-import datetime
 import errno
 import fcntl
 import json
 import os
-import posixpath
-import re
-import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 from typing import Any
+
+sys.dont_write_bytecode = True
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+# Vault config/report contract: one copy in code_vault_common.py, installed next to this script.
+# parse_iso_utc is not used here; it is re-exported for snapshot_ui, which reads the report rules through this agent.
+from code_vault_common import (  # noqa: E402,F401
+    MAX_REPORT_BYTES,
+    MAX_REQUEST_NONCE_BYTES,
+    _is_strict_int,
+    find_bin,
+    load_json_no_dup_keys,
+    parse_iso_utc,
+    validate_request_nonce,
+    validate_source_name,
+    validate_vault_config,
+    validate_vault_report,
+)
 
 DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
 DEFAULT_REPORT_PATH = "/var/lib/zfs-autosnap/vault/vault.json"
@@ -30,89 +46,6 @@ DEFAULT_REQUEST_PATH = "/var/lib/zfs-autosnap/vault-request/request"
 
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_CONFIG_OUT_BYTES = 64 * 1024
-MAX_REPORT_BYTES = 256 * 1024
-MAX_REPORT_SNAPSHOTS = 200
-MAX_REQUEST_NONCE_BYTES = 64
-MAX_JSON_DEPTH = 20
-
-REPORT_SCHEMA_VERSION = 3
-REPORT_STATUSES = frozenset({"backed_up", "partial", "failed"})
-ALLOWED_REPORT_TRUNCATED_FIELDS = frozenset({"snapshots", "anomalies", "errors", "payload"})
-ALLOWED_REPORT_KEYS = frozenset(
-    {
-        "schema_version",
-        "source",
-        "run_id",
-        "host_time",
-        "host_seq",
-        "status",
-        "ok",
-        "triggered_by_nonce",
-        "last_success",
-        "last_snapshot",
-        "unreachable_since_last_report",
-        "snapshots",
-        "anomalies",
-        "errors",
-        "effective_config",
-        "truncated",
-        "truncated_fields",
-    }
-)
-ALLOWED_REPORT_EFFECTIVE_CONFIG_KEYS = frozenset(
-    {
-        "keep_all_days",
-        "keep_daily_days",
-        "keep_all_days_floor",
-        "keep_daily_days_floor",
-        "every_minutes",
-        "dirs",
-        "using_fallback_config",
-    }
-)
-
-DEFAULT_VAULT_ROOT = "/data"
-VAULT_ROOT_PREFIX = "/data/"
-VAULT_MAX_DIRS = 50
-VAULT_MAX_EXCLUDES = 200
-VAULT_MAX_PATTERN_LEN = 200
-VAULT_INT_BOUNDS = {
-    "every_minutes": (10, 1440),
-    "keep_all_days": (7, 3650),
-    "keep_daily_days": (7, 3650),
-}
-VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
-ALLOWED_VAULT_KEYS = frozenset(
-    {
-        "source_name",
-        "root",
-        "dirs",
-        "exclude",
-        "dir_excludes",
-        "keep_env",
-        "respect_gitignore",
-        "every_minutes",
-        "keep_all_days",
-        "keep_daily_days",
-    }
-)
-GLOB_CHARS = set("*?[]{}")
-SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
-REQUEST_NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
-
-
-def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
-    override = os.environ.get(env_name)
-    if override:
-        return override
-    found = shutil.which(cmd_name)
-    if found:
-        return found
-    for path in fallbacks:
-        if os.path.exists(path):
-            return path
-    return cmd_name
 
 
 def sanitize_log_text(text: str, max_len: int = 200) -> str:
@@ -132,90 +65,6 @@ def log_reject(logger_bin: str, reason: str) -> None:
     except OSError:
         pass
     print(f"ERROR: {reason}", file=sys.stderr)
-
-
-def has_surrogate_or_unencodable(obj: Any, *, depth: int = 0) -> str | None:
-    if depth > MAX_JSON_DEPTH + 4:
-        return f"nesting exceeds max depth {MAX_JSON_DEPTH}"
-    if isinstance(obj, str):
-        for ch in obj:
-            code = ord(ch)
-            if 0xD800 <= code <= 0xDFFF:
-                return f"string contains lone Unicode surrogate U+{code:04X}"
-        try:
-            obj.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            return f"string is not valid UTF-8: {exc}"
-        return None
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            err = has_surrogate_or_unencodable(k, depth=depth + 1)
-            if err:
-                return err
-            err = has_surrogate_or_unencodable(v, depth=depth + 1)
-            if err:
-                return err
-        return None
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            err = has_surrogate_or_unencodable(item, depth=depth + 1)
-            if err:
-                return err
-        return None
-    return None
-
-
-def check_json_depth(obj: Any, depth: int = 0) -> bool:
-    if depth > MAX_JSON_DEPTH:
-        return False
-    if isinstance(obj, dict):
-        return all(check_json_depth(v, depth + 1) for v in obj.values())
-    if isinstance(obj, list):
-        return all(check_json_depth(v, depth + 1) for v in obj)
-    return True
-
-
-def _reject_non_finite(token: str) -> Any:
-    raise ValueError(f"non-finite JSON constant not allowed: {token}")
-
-
-def load_json_strict(raw_text: str) -> Any:
-    pre_err = has_surrogate_or_unencodable(raw_text)
-    if pre_err:
-        raise ValueError(pre_err)
-
-    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"duplicate JSON key: {k!r}")
-            out[k] = v
-        return out
-
-    parsed = json.loads(raw_text, object_pairs_hook=_no_dups, parse_constant=_reject_non_finite)
-    if not check_json_depth(parsed):
-        raise ValueError(f"JSON nesting exceeds max depth {MAX_JSON_DEPTH}")
-    surr_err = has_surrogate_or_unencodable(parsed)
-    if surr_err:
-        raise ValueError(surr_err)
-    return parsed
-
-
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def parse_iso_utc(raw: Any) -> datetime.datetime | None:
-    if not isinstance(raw, str) or not raw or len(raw) > 64:
-        return None
-    text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    try:
-        dt = datetime.datetime.fromisoformat(text)
-        if dt.tzinfo is None or dt.utcoffset() is None:
-            return None
-        return dt.astimezone(datetime.timezone.utc)
-    except (ValueError, OverflowError):
-        return None
 
 
 def atomic_write_bytes(path: str, raw_bytes: bytes, mode: int = 0o644) -> None:
@@ -239,153 +88,6 @@ def atomic_write_bytes(path: str, raw_bytes: bytes, mode: int = 0o644) -> None:
         except OSError:
             pass
         raise
-
-
-def validate_vault_report(
-    raw: Any, *, expected_source: str
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate report strictly per vault-contract-r9.md (schema_version=2)."""
-    if not isinstance(raw, dict):
-        return None, "report payload must be a JSON object"
-    if not check_json_depth(raw):
-        return None, "report payload exceeds max JSON depth"
-    surr_err = has_surrogate_or_unencodable(raw)
-    if surr_err:
-        return None, f"report invalid unicode: {surr_err}"
-
-    unknown = sorted(set(raw.keys()) - ALLOWED_REPORT_KEYS)
-    if unknown:
-        return None, f"report contains unknown keys: {unknown}"
-    missing = sorted(ALLOWED_REPORT_KEYS - set(raw.keys()))
-    if missing:
-        return None, f"report missing required keys: {missing}"
-
-    sv = raw.get("schema_version")
-    if isinstance(sv, bool) or sv != REPORT_SCHEMA_VERSION:
-        return None, f"report unsupported schema_version: {sv!r}"
-
-    rep_source = raw.get("source")
-    if not isinstance(rep_source, str) or rep_source != expected_source:
-        return None, f"report source mismatch for local host {expected_source}"
-
-    run_id = raw.get("run_id")
-    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
-        return None, f"report invalid run_id: {run_id!r}"
-
-    if parse_iso_utc(raw.get("host_time")) is None:
-        return None, f"report invalid host_time: {raw.get('host_time')!r}"
-
-    host_seq = raw.get("host_seq")
-    if not _is_strict_int(host_seq) or host_seq < 0 or host_seq > 2**62:
-        return None, f"report invalid host_seq: {host_seq!r}"
-
-    status = raw.get("status")
-    if not isinstance(status, str) or status not in REPORT_STATUSES:
-        return None, f"report invalid status: {status!r}"
-
-    ok = raw.get("ok")
-    if not isinstance(ok, bool):
-        return None, "report ok must be a boolean"
-    expected_ok = status == "backed_up"
-    if ok is not expected_ok:
-        return None, f"report ok={ok!r} inconsistent with status={status!r}"
-
-    raw_nonce = raw.get("triggered_by_nonce")
-    if raw_nonce is not None and validate_request_nonce(raw_nonce) is None:
-        return None, f"report invalid triggered_by_nonce: {raw_nonce!r}"
-
-    for ts_field in ("last_success", "last_snapshot"):
-        val = raw.get(ts_field)
-        if val is not None and parse_iso_utc(val) is None:
-            return None, f"report invalid {ts_field}: {val!r}"
-
-    unreach = raw.get("unreachable_since_last_report")
-    if not isinstance(unreach, dict) or set(unreach.keys()) != {"count", "first", "last"}:
-        return None, "report invalid unreachable_since_last_report object"
-    u_cnt = unreach["count"]
-    if not _is_strict_int(u_cnt) or u_cnt < 0 or u_cnt > 10_000_000:
-        return None, f"report invalid unreachable_since_last_report.count: {u_cnt!r}"
-    for uf in ("first", "last"):
-        if unreach[uf] is not None and parse_iso_utc(unreach[uf]) is None:
-            return None, f"report invalid unreachable_since_last_report.{uf}: {unreach[uf]!r}"
-    if u_cnt == 0 and (unreach["first"] is not None or unreach["last"] is not None):
-        return None, "report unreachable_since_last_report count=0 must have first=null and last=null"
-    if u_cnt > 0 and (unreach["first"] is None or unreach["last"] is None):
-        return None, "report unreachable_since_last_report count>0 must have first and last timestamps"
-
-    snaps = raw.get("snapshots")
-    if not isinstance(snaps, list) or len(snaps) > MAX_REPORT_SNAPSHOTS:
-        return None, f"report snapshots must be a list of at most {MAX_REPORT_SNAPSHOTS} entries"
-    for item in snaps:
-        if not isinstance(item, dict) or set(item.keys()) != {"name", "creation", "complete"}:
-            return None, "report snapshot entry must have exact keys {'name', 'creation', 'complete'}"
-        if not isinstance(item["name"], str) or not item["name"] or len(item["name"]) > 128:
-            return None, "report snapshot entry has invalid name"
-        if parse_iso_utc(item["creation"]) is None:
-            return None, f"report snapshot entry has invalid creation: {item['creation']!r}"
-        if not isinstance(item["complete"], bool):
-            return None, "report snapshot entry complete must be a boolean"
-
-    anoms = raw.get("anomalies")
-    if not isinstance(anoms, list) or len(anoms) > 100:
-        return None, "report anomalies must be a list of at most 100 entries"
-    for a in anoms:
-        if not isinstance(a, dict) or set(a.keys()) != {"dir", "reason", "last_snapshot_before", "recoverable_until"}:
-            return None, "report anomaly entry must have exact keys {'dir', 'reason', 'last_snapshot_before', 'recoverable_until'}"
-        if not isinstance(a["dir"], str) or not a["dir"] or len(a["dir"]) > 512:
-            return None, "report anomaly has invalid dir"
-        if not isinstance(a["reason"], str) or not a["reason"] or len(a["reason"]) > 500:
-            return None, "report anomaly has invalid reason"
-        for af in ("last_snapshot_before", "recoverable_until"):
-            if a[af] is not None and parse_iso_utc(a[af]) is None:
-                return None, f"report anomaly has invalid {af}: {a[af]!r}"
-
-    errs = raw.get("errors")
-    if not isinstance(errs, list) or len(errs) > 100 or not all(isinstance(e, str) and len(e) <= 500 for e in errs):
-        return None, "report errors must be a list of at most 100 strings"
-
-    eff = raw.get("effective_config")
-    if not isinstance(eff, dict) or set(eff.keys()) != ALLOWED_REPORT_EFFECTIVE_CONFIG_KEYS:
-        return None, "report effective_config must have exact contract keys"
-    for ik in ("keep_all_days", "keep_daily_days", "keep_all_days_floor", "keep_daily_days_floor"):
-        if not _is_strict_int(eff[ik]) or eff[ik] < 7 or eff[ik] > 3650:
-            return None, f"report effective_config.{ik} out of range: {eff[ik]!r}"
-    if eff["every_minutes"] is not None:
-        if not _is_strict_int(eff["every_minutes"]) or eff["every_minutes"] < 10 or eff["every_minutes"] > 1440:
-            return None, f"report effective_config.every_minutes out of range: {eff['every_minutes']!r}"
-    if not isinstance(eff["dirs"], list) or len(eff["dirs"]) > VAULT_MAX_DIRS or not all(isinstance(d, str) and d.startswith("/") for d in eff["dirs"]):
-        return None, "report effective_config.dirs invalid"
-    if not isinstance(eff["using_fallback_config"], bool):
-        return None, "report effective_config.using_fallback_config must be boolean"
-
-    if not isinstance(raw.get("truncated"), bool):
-        return None, "report truncated must be a boolean"
-    tf = raw.get("truncated_fields")
-    if (
-        not isinstance(tf, list)
-        or len(tf) > 20
-        or not all(isinstance(x, str) and x in ALLOWED_REPORT_TRUNCATED_FIELDS for x in tf)
-    ):
-        return None, f"report truncated_fields must contain only values in {sorted(ALLOWED_REPORT_TRUNCATED_FIELDS)}"
-
-    eff_dir_set = set(eff["dirs"])
-    for a in anoms:
-        if eff_dir_set:
-            if a["dir"] not in eff_dir_set:
-                return None, f"report anomaly dir {a['dir']!r} is not in effective_config.dirs"
-        else:
-            return None, "report cannot include anomalies when effective_config.dirs is empty"
-
-    # 契约补充：backed_up 必有完整快照，last_success 等于 snapshots[] 中第一个 complete 条目的 creation（按列表顺序）。
-    if status == "backed_up":
-        first_complete_dt = next((parse_iso_utc(s["creation"]) for s in snaps if s["complete"]), None)
-        last_success_dt = parse_iso_utc(raw.get("last_success"))
-        if last_success_dt is None or first_complete_dt is None:
-            return None, "report status=backed_up requires last_success and a complete snapshot"
-        if last_success_dt != first_complete_dt:
-            return None, "report last_success does not match the newest complete snapshot"
-
-    return raw, None
 
 
 def _read_prev_report_meta(report_path: str) -> tuple[int | None, str | None, str | None]:
@@ -419,7 +121,7 @@ def _read_prev_report_meta(report_path: str) -> tuple[int | None, str | None, st
     if len(raw) > MAX_REPORT_BYTES:
         return None, None, f"existing report {report_path} exceeds {MAX_REPORT_BYTES} bytes; refusing overwrite"
     try:
-        prev = load_json_strict(raw.decode("utf-8", errors="strict"))
+        prev = load_json_no_dup_keys(raw.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         return None, None, f"existing report {report_path} is corrupt JSON: {exc}"
     if not isinstance(prev, dict):
@@ -429,229 +131,6 @@ def _read_prev_report_meta(report_path: str) -> tuple[int | None, str | None, st
         return None, None, f"existing report {report_path} has missing or invalid host_seq; refusing overwrite"
     prev_rid = prev.get("run_id") if isinstance(prev.get("run_id"), str) else None
     return prev_seq, prev_rid, None
-
-
-def validate_source_name(raw_name: Any) -> tuple[str | None, str | None]:
-    if not isinstance(raw_name, str) or not raw_name:
-        return None, "source name must be a non-empty string"
-    if not SOURCE_NAME_RE.fullmatch(raw_name):
-        return (
-            None,
-            f"invalid source name {raw_name!r}: must match ^[a-z0-9][a-z0-9-]{{0,31}}$",
-        )
-    return raw_name, None
-
-
-def paths_overlap(a: str, b: str) -> bool:
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
-
-
-def validate_exclude_pattern(pattern: Any) -> str | None:
-    if not isinstance(pattern, str) or not pattern:
-        return "exclude pattern must be a non-empty string"
-    surr = has_surrogate_or_unencodable(pattern)
-    if surr:
-        return f"exclude pattern invalid unicode: {surr}"
-    if len(pattern) > VAULT_MAX_PATTERN_LEN:
-        return f"exclude pattern length exceeds {VAULT_MAX_PATTERN_LEN}"
-    if "\x00" in pattern or "\n" in pattern or "\r" in pattern:
-        return "exclude pattern must not contain NUL or newline characters"
-    if pattern[0].isspace():
-        return "exclude pattern must not start with whitespace"
-    if pattern[0] in ("+", "-", ":", "!"):
-        return f"exclude pattern must not start with {pattern[0]!r}"
-    if pattern.startswith(".") and len(pattern) >= 2 and pattern[1].isspace():
-        return "exclude pattern must not start with '.' followed by whitespace"
-    if ".." in pattern:
-        return "exclude pattern must not contain '..'"
-    return None
-
-
-def validate_vault_root(raw_root: Any) -> tuple[str | None, str | None]:
-    if not isinstance(raw_root, str) or not raw_root:
-        return None, "vault root must be a non-empty string"
-    surr = has_surrogate_or_unencodable(raw_root)
-    if surr:
-        return None, f"vault root invalid unicode: {surr}"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root):
-        return None, "vault root must not contain control or NUL characters"
-    if any(ch in GLOB_CHARS for ch in raw_root):
-        return None, f"vault root must not contain glob characters: {raw_root}"
-    if not raw_root.startswith("/"):
-        return None, f"vault root must be absolute: {raw_root}"
-    if ".." in raw_root.split("/"):
-        return None, f"vault root must not contain '..': {raw_root}"
-    norm = posixpath.normpath(raw_root)
-    if norm != raw_root:
-        return None, f"vault root must be normalized (got {raw_root!r}, expected {norm!r})"
-    if norm == "/":
-        return None, "vault root cannot be '/'"
-    return norm, None
-
-
-def validate_vault_dir(
-    raw_path: Any, vault_root: str | None = DEFAULT_VAULT_ROOT
-) -> tuple[str | None, str | None]:
-    if not isinstance(raw_path, str) or not raw_path:
-        return None, "vault directory must be a non-empty string"
-    surr = has_surrogate_or_unencodable(raw_path)
-    if surr:
-        return None, f"vault directory invalid unicode: {surr}"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
-        return None, "vault directory must not contain control or NUL characters"
-    if any(ch in GLOB_CHARS for ch in raw_path):
-        return None, f"vault directory must not contain glob characters: {raw_path}"
-    if not raw_path.startswith("/"):
-        return None, f"vault directory must be absolute: {raw_path}"
-    if ".." in raw_path.split("/"):
-        return None, f"vault directory must not contain '..': {raw_path}"
-    norm = posixpath.normpath(raw_path)
-    if norm != raw_path:
-        return None, f"vault directory must be normalized (got {raw_path!r}, expected {norm!r})"
-    if norm == "/":
-        return None, "vault directory cannot be '/'"
-    if vault_root is not None:
-        clean_root, r_err = validate_vault_root(vault_root)
-        if r_err or clean_root is None:
-            return None, r_err or "invalid vault root"
-        prefix = f"{clean_root}/"
-        if not raw_path.startswith(prefix):
-            return None, f"vault directory must be under {prefix}: {raw_path}"
-    return raw_path, None
-
-
-def validate_vault_config(
-    raw_vault: Any, *, expected_root: str | None = None
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Canonical vault config validator (identical across admin, agent, sync, and snap)."""
-    if not isinstance(raw_vault, dict):
-        return None, "vault section must be a JSON object"
-    surr_err = has_surrogate_or_unencodable(raw_vault)
-    if surr_err:
-        return None, f"vault config invalid unicode: {surr_err}"
-
-    unknown_keys = sorted(set(raw_vault.keys()) - ALLOWED_VAULT_KEYS)
-    if unknown_keys:
-        return None, f"unknown vault config keys: {unknown_keys}"
-
-    source_name_val: str | None = None
-    if "source_name" in raw_vault and raw_vault["source_name"] is not None:
-        sn, sn_err = validate_source_name(raw_vault["source_name"])
-        if sn_err or sn is None:
-            return None, f"vault.source_name: {sn_err}"
-        source_name_val = sn
-
-    raw_root = raw_vault.get("root", DEFAULT_VAULT_ROOT)
-    cfg_root, root_err = validate_vault_root(raw_root)
-    if root_err or cfg_root is None:
-        return None, root_err or "invalid vault.root"
-
-    if expected_root is not None:
-        clean_expected, exp_err = validate_vault_root(expected_root)
-        if exp_err or clean_expected is None:
-            return None, exp_err or "invalid expected_root"
-        if "root" in raw_vault and cfg_root != clean_expected:
-            return (
-                None,
-                f"vault.root ({cfg_root}) does not match expected rrsync_root ({clean_expected})",
-            )
-        effective_root = clean_expected
-    else:
-        effective_root = cfg_root
-
-    raw_dirs = raw_vault.get("dirs")
-    if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
-        return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
-    dirs: list[str] = []
-    for d in raw_dirs:
-        norm_d, err = validate_vault_dir(d, vault_root=effective_root)
-        if err or norm_d is None:
-            return None, err or "invalid vault directory"
-        for existing in dirs:
-            if paths_overlap(norm_d, existing):
-                return None, f"vault directories overlap: {norm_d} and {existing}"
-        dirs.append(norm_d)
-    dir_set = set(dirs)
-
-    raw_excl = raw_vault.get("exclude")
-    if not isinstance(raw_excl, list) or len(raw_excl) > VAULT_MAX_EXCLUDES:
-        return None, f"vault.exclude must be a list of at most {VAULT_MAX_EXCLUDES} patterns"
-    excludes: list[str] = []
-    seen_excl: set[str] = set()
-    for pat in raw_excl:
-        err = validate_exclude_pattern(pat)
-        if err:
-            return None, err
-        if pat in seen_excl:
-            return None, f"duplicate exclude pattern: {pat}"
-        seen_excl.add(pat)
-        excludes.append(pat)
-
-    raw_dir_excl = raw_vault.get("dir_excludes", {})
-    if not isinstance(raw_dir_excl, dict):
-        return None, "vault.dir_excludes must be a JSON object"
-    dir_excludes: dict[str, list[str]] = {}
-    for d_key, pat_list in raw_dir_excl.items():
-        if not isinstance(d_key, str) or d_key not in dir_set:
-            return None, f"vault.dir_excludes key is not a configured directory: {d_key!r}"
-        if not isinstance(pat_list, list) or len(pat_list) > VAULT_MAX_EXCLUDES:
-            return (
-                None,
-                f"vault.dir_excludes[{d_key!r}] must be a list of at most {VAULT_MAX_EXCLUDES} patterns",
-            )
-        seen_dp: set[str] = set()
-        clean_dp: list[str] = []
-        for pat in pat_list:
-            err = validate_exclude_pattern(pat)
-            if err:
-                return None, f"vault.dir_excludes[{d_key!r}]: {err}"
-            if pat in seen_dp:
-                return None, f"duplicate exclude pattern for {d_key}: {pat}"
-            seen_dp.add(pat)
-            clean_dp.append(pat)
-        if clean_dp:
-            dir_excludes[d_key] = clean_dp
-
-    result: dict[str, Any] = {
-        "root": effective_root,
-        "dirs": dirs,
-        "exclude": excludes,
-        "dir_excludes": dir_excludes,
-    }
-    if source_name_val is not None:
-        result["source_name"] = source_name_val
-
-    for bkey in VAULT_BOOL_KEYS:
-        val = raw_vault.get(bkey)
-        if not isinstance(val, bool):
-            return None, f"vault.{bkey} must be a boolean"
-        result[bkey] = val
-
-    for ikey, (lo, hi) in VAULT_INT_BOUNDS.items():
-        val = raw_vault.get(ikey)
-        if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
-            return None, f"vault.{ikey} must be an integer in [{lo}, {hi}]"
-        result[ikey] = val
-
-    if result["keep_daily_days"] < result["keep_all_days"]:
-        return (
-            None,
-            f"vault.keep_daily_days ({result['keep_daily_days']}) must be >= "
-            f"vault.keep_all_days ({result['keep_all_days']})",
-        )
-
-    return result, None
-
-
-def validate_request_nonce(raw: Any) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.rstrip("\r\n")
-    if not cleaned or len(cleaned.encode("utf-8", errors="ignore")) > MAX_REQUEST_NONCE_BYTES:
-        return None
-    if not REQUEST_NONCE_RE.fullmatch(cleaned):
-        return None
-    return cleaned
 
 
 def read_request_nonce(request_path: str) -> str | None:
@@ -695,7 +174,7 @@ def _read_local_config_vault(config_path: str) -> tuple[dict[str, Any] | None, s
         return None, f"config file exceeds {MAX_CONFIG_BYTES} bytes limit"
 
     try:
-        parsed = load_json_strict(raw_bytes.decode("utf-8", errors="strict"))
+        parsed = load_json_no_dup_keys(raw_bytes.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         return None, f"invalid config JSON: {exc}"
 
@@ -760,7 +239,7 @@ def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
 
     try:
         text = raw.decode("utf-8", errors="strict")
-        parsed = load_json_strict(text)
+        parsed = load_json_no_dup_keys(text)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         log_reject(logger_bin, f"invalid JSON payload: {exc}")
         return 2

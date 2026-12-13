@@ -8,6 +8,7 @@
 多台 Linux 电脑（主电脑名默认 desktop，其他电脑如 laptop，电脑名满足 ^[a-z0-9][a-z0-9-]{0,31}$）
   ├── zfs-autosnap + zfs-autosnap-admin（按 vault.root 校验，默认 /data，其他电脑可用 /home/<用户>）
   ├── zfs-vault-agent（zfsbackup 受限账号：config / report；report 强制核对本机 vault.source_name）
+  ├── code_vault_common.py（admin 与 agent 共用的保险库校验规则，与 PVE 宿主机、容器内是同一份）
   └── root 专用密钥：command="/usr/bin/rrsync -ro <rrsync_root>",from="<CT_IP>",restrict
         ▲                                     │
         │ (步骤 4：汇报确认后的 vault.json)    ▼ (步骤 1：SSH 只读拉取)
@@ -37,6 +38,9 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | `system/zfs-autosnap-admin` | `/usr/local/sbin/zfs-autosnap-admin` | `root:root` | `0755` | 配置助手（写命令需 `pkexec` root；`vault-check-dir` / `vault-preview` 无需 root；`seed-map` 识别未挂载子数据集并校验 `findmnt`） |
 | `system/org.ppbox.zfs-autosnap.policy` | `/usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy` | `root:root` | `0644` | Polkit 策略（`auth_admin`，无 keep） |
 | `system/zfs-vault-agent` | `/usr/local/sbin/zfs-vault-agent` | `root:root` | `0755` | `zfsbackup` 的 SSH forced command（仅 `config` / `report`，强校验 `vault.source_name`） |
+| `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 保险库配置与报告的校验规则，`zfs-autosnap-admin` 和 `zfs-vault-agent` 启动时从同目录导入；与宿主机、容器内是同一份 |
+
+> **升级已有安装时注意**：`zfs-autosnap-admin` 和 `zfs-vault-agent` 不再自带校验代码，必须与 `code_vault_common.py` 放在同一目录、同时更新。缺少该文件时两个程序都会在启动时报 `ModuleNotFoundError` 并退出：配置无法修改，保险库的配置拉取与报告回传会失败（不会写入任何未经校验的内容）。
 
 本机运行时目录与文件：
 
@@ -670,6 +674,7 @@ from="<CT_IP>",command="/usr/local/sbin/zfs-vault-agent",no-pty,no-port-forwardi
 EOF
 
 precheck_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap
+precheck_install_file system/code_vault_common.py /usr/local/sbin/code_vault_common.py
 precheck_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin
 precheck_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent
 precheck_install_file system/org.ppbox.zfs-autosnap.policy /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy
@@ -695,6 +700,7 @@ safe_mkdir_tracked /var/lib/zfsbackup/.ssh 0700 zfsbackup zfsbackup "$CLIENT_DIR
 
 # 6) 全部安装目标统一通过 safe_install_file 落盘（目标存在即停，config.json 安装的是 seed-map 后的最终版本，清单摘要与最终文件一致！）
 safe_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap 0755 "$CLIENT_FILES_LOG"
+safe_install_file system/code_vault_common.py /usr/local/sbin/code_vault_common.py 0644 "$CLIENT_FILES_LOG"
 safe_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin 0755 "$CLIENT_FILES_LOG"
 safe_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent 0755 "$CLIENT_FILES_LOG"
 safe_install_file system/org.ppbox.zfs-autosnap.policy \
@@ -831,7 +837,7 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
 
 ### 4. 在新电脑上安装 `zfs-vault-agent` 与 `authorized_keys`，并核对主机指纹
 
-1. **在新电脑 (`<LAPTOP_IP>`)** 按步骤 1C 安装 `rsync`（确认 `/usr/bin/rrsync`）、`zfs-vault-agent` 与目录，写 `/etc/zfs-autosnap/config.json`：
+1. **在新电脑 (`<LAPTOP_IP>`)** 按步骤 1C 安装 `rsync`（确认 `/usr/bin/rrsync`）、`zfs-vault-agent`、同目录的 `code_vault_common.py` 与目录，写 `/etc/zfs-autosnap/config.json`：
    - `"source_name": "laptop"`（强制绑定本机身份，防跨机报告写入）；
    - `"root": "/home/alice"`，且 `dirs` 均位于 `/home/alice/` 之下（如 `["/home/alice/code"]`）。
 2. **在新电脑**使用 `safe_append_marked_auth_line` 配置 `laptop` 专属公钥：

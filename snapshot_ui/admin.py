@@ -1,6 +1,6 @@
 """调用 zfs-autosnap-admin：修改配置经 pkexec（系统弹密码框）；只读的检查与预览以本机用户身份直接调用。
 
-只解析 admin 输出的 JSON，不自行改配置、不复算规则。取值范围从 admin 源码里解析（contract），
+只解析 admin 输出的 JSON，不自行改配置、不复算规则。取值范围直接取自 admin 脚本（contract），
 这里只做基本格式检查，避免把明显不合法的参数交给 pkexec。
 """
 
@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 from . import zfs
-from .contract import KEEP_MAX, VAULT_INT_BOUNDS, VAULT_MAX_EXCLUDES, VAULT_MAX_PATTERN_LEN
+from .contract import KEEP_MAX, VAULT_BOOL_KEYS, VAULT_INT_BOUNDS, VAULT_MAX_EXCLUDES, VAULT_MAX_PATTERN_LEN
 from .settings import Settings
 
 CANCEL_CODES = (126, 127)
@@ -21,7 +21,6 @@ LIMITS = {
     "vault_max_excludes": VAULT_MAX_EXCLUDES,
     "vault_max_pattern_len": VAULT_MAX_PATTERN_LEN,
 }
-VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
 PATH_ACTIONS = {"add-dir", "remove-dir", "vault-remove-dir"}
 PATTERN_ACTIONS = {"vault-add-exclude", "vault-remove-exclude"}
 REPLACE_ACTIONS = {"replace-dir", "vault-replace-dir"}  # OLD NEW，一次 pkexec，admin 保证原子
