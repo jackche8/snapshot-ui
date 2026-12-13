@@ -265,50 +265,53 @@ def test_vault_report_rejected_when_not_contract(env: Env) -> None:
     assert layer(status(env), "vault")["state"] == "error"
 
 
-# 契约补充（第十轮）的一致性规则：与 tests/test_vault_report_consistency.py 用同一组正例和反例，
-# 界面的 invalid() 必须与 code_vault_common / zfs-vault-agent 的校验结论一致
-T_NEW, T_OLD = "2026-12-13T10:00:00Z", "2026-12-13T09:00:00Z"
-COMPLETE_NEW = {"name": "code-20261213-100000", "creation": T_NEW, "complete": True}
-PARTIAL_NEW = {"name": "code-20261213-100000", "creation": T_NEW, "complete": False}
-COMPLETE_OLD = {"name": "code-20261213-090000", "creation": T_OLD, "complete": True}
-INCONSISTENT = [
-    dict(status="backed_up", last_success=None, snapshots=[COMPLETE_NEW]),
-    dict(status="backed_up", last_success=T_NEW, snapshots=[PARTIAL_NEW]),
-    dict(status="backed_up", last_success=T_OLD, last_snapshot=T_NEW, snapshots=[COMPLETE_NEW, COMPLETE_OLD]),
-]
-CONSISTENT = [
-    dict(status="backed_up", last_success=T_NEW, snapshots=[COMPLETE_NEW, COMPLETE_OLD]),
-    dict(status="partial", last_success=None, last_snapshot=T_NEW, snapshots=[PARTIAL_NEW]),
-    dict(status="partial", last_success=T_OLD, last_snapshot=T_NEW, snapshots=[PARTIAL_NEW, COMPLETE_OLD]),
-    dict(status="failed", last_success=T_OLD, last_snapshot=T_OLD, snapshots=[COMPLETE_OLD]),
+# 契约补充（第十轮）的一致性规则：直接复用 tests/test_vault_report_consistency.py 的样例，
+# 界面的 invalid() 与 code_vault_common / zfs-vault-agent 两个系统校验器结论必须一致
+import test_vault_report_consistency as consistency  # noqa: E402  只导入模块，不会重复收集其中的测试
+from test_vault_sync import make_v2_report  # noqa: E402
+
+T_NEW, T_OLD = consistency.T_NEW, consistency.T_OLD
+
+
+def _system_cases() -> list:
+    out = []
+    for fn, accepted in ((consistency.test_inconsistent_backed_up_rejected, False), (consistency.test_consistent_reports_accepted, True)):
+        mark = next(m for m in fn.pytestmark if m.name == "parametrize")
+        out += [pytest.param(kw, accepted, id=f"system-{i}") for kw, i in zip(mark.args[1], mark.kwargs["ids"])]
+    return out
+
+
+EXTRA_CASES = [
+    # 复审 snap9 第二节第 2 项的两个反例：系统校验器拒绝，界面也必须判为不可用
+    pytest.param(dict(status="backed_up", last_success=T_NEW, snapshots=[{"creation": T_NEW, "complete": True}]), False, id="complete_without_name"),
+    pytest.param(dict(status="backed_up", last_success="2026-12-13", last_snapshot="2026-12-13T00:00:00Z",
+                      snapshots=[{"name": "code-20261213-000000", "creation": "2026-12-13T00:00:00Z", "complete": True}]), False, id="date_only_last_success"),
+    pytest.param(dict(status="backed_up", last_success="2026-12-13T10:00:00", snapshots=[consistency.COMPLETE_NEW]), False, id="naive_last_success"),
+    pytest.param(dict(status="backed_up", last_success=T_NEW,
+                      snapshots=[{"name": "code-20261213-100000", "creation": "2026-12-13T10:00:00", "complete": True}]), False, id="naive_creation"),
+    pytest.param(dict(status="partial", last_success="2026-12-13", last_snapshot=T_NEW, snapshots=[consistency.PARTIAL_NEW]), False, id="partial_date_only_last_success"),
     # 按时间比较，不按字符串比较：同一时刻的不同写法
-    dict(status="backed_up", last_success="2026-12-13T10:00:00+00:00", snapshots=[COMPLETE_NEW, COMPLETE_OLD]),
-    dict(status="backed_up", last_success="2026-12-13T02:00:00-08:00", snapshots=[COMPLETE_OLD, COMPLETE_NEW]),
+    pytest.param(dict(status="backed_up", last_success="2026-12-13T10:00:00+00:00", snapshots=[consistency.COMPLETE_NEW, consistency.COMPLETE_OLD]), True, id="same_instant_utc"),
+    pytest.param(dict(status="backed_up", last_success="2026-12-13T02:00:00-08:00", snapshots=[consistency.COMPLETE_NEW, consistency.COMPLETE_OLD]), True, id="same_instant_offset"),
 ]
 
 
-def _v2(**kw) -> dict:
-    status = kw["status"]
-    return {
-        "schema_version": 2, "source": "desktop", "run_id": "run-1", "host_time": "2026-12-13T10:00:05Z",
-        "status": status, "ok": status == "backed_up", "triggered_by_nonce": None,
-        "last_success": kw.get("last_success"), "last_snapshot": kw.get("last_snapshot", kw.get("last_success")),
-        "unreachable_since_last_report": {"count": 0, "first": None, "last": None}, "snapshots": kw["snapshots"],
-        "anomalies": [], "errors": [] if status == "backed_up" else ["rsync failed (rc=23)"],
-        "effective_config": {"keep_all_days": 7, "keep_daily_days": 30, "keep_all_days_floor": 7, "keep_daily_days_floor": 30,
-                             "every_minutes": 20, "dirs": ["/data/projects"], "using_fallback_config": False},
-        "truncated": False, "truncated_fields": [],
-    }
+@pytest.fixture(scope="module")
+def system_validators():
+    from conftest import CODE_VAULT_COMMON_PATH, SYSTEM_DIR, load_script_module
+
+    mods = {"common": load_script_module(CODE_VAULT_COMMON_PATH, "cvc_ui_compare"),
+            "agent": load_script_module(SYSTEM_DIR / "zfs-vault-agent", "agent_ui_compare")}
+    return {k: (lambda rep, m=m: m.validate_vault_report(rep, expected_source="desktop")[1]) for k, m in mods.items()}
 
 
-@pytest.mark.parametrize("kw", INCONSISTENT, ids=["no_last_success", "no_complete_snapshot", "last_success_not_newest_complete"])
-def test_vault_inconsistent_backed_up_rejected(kw: dict) -> None:
-    assert vault.invalid(_v2(**kw)) is not None
-
-
-@pytest.mark.parametrize("kw", CONSISTENT, ids=["backed_up", "first_partial", "partial_after_complete", "failed", "same_instant_utc", "same_instant_offset"])
-def test_vault_consistent_reports_accepted(kw: dict) -> None:
-    assert vault.invalid(_v2(**kw)) is None
+@pytest.mark.parametrize("kw, accepted", _system_cases() + EXTRA_CASES)
+def test_vault_ui_agrees_with_system_validators(kw: dict, accepted: bool, system_validators) -> None:
+    rep = make_v2_report(**kw)
+    for name, validate in system_validators.items():
+        assert (validate(rep) is None) is accepted, f"系统校验器 {name} 的结论与样例不符：{validate(rep)}"
+    why = vault.invalid(rep)
+    assert (why is None) is accepted, why
 
 
 def test_vault_inconsistent_report_never_shows_ok(env: Env) -> None:
@@ -319,15 +322,21 @@ def test_vault_inconsistent_report_never_shows_ok(env: Env) -> None:
         "不是最新完整快照": dict(last_success=iso(older), snapshots=[{"name": "code-b", "creation": iso(newest), "complete": True},
                                                                   {"name": "code-a", "creation": iso(older), "complete": True}]),
         "last_success 为空": dict(last_success=None, snapshots=[{"name": "code-b", "creation": iso(newest), "complete": True}]),
+        # 复审 snap9：唯一的完整快照缺少名称（展示时会被丢掉，判定也不能用它）
+        "完整快照缺少名称": dict(last_success=iso(newest), snapshots=[{"creation": iso(newest), "complete": True}]),
+        # 复审 snap9：last_success 只有日期，最新完整快照恰好是当天零点（UTC）；间隔放宽到 200 分钟，单看时间不会超时
+        "last_success 只有日期": dict(last_success="2026-12-13", snapshots=[{"name": "code-b", "creation": "2026-12-13T00:00:00Z", "complete": True}]),
+        "last_success 没有时区": dict(last_success="2026-12-13T00:00:00", snapshots=[{"name": "code-b", "creation": "2026-12-13T00:00:00Z", "complete": True}]),
     }
     for name, kw in cases.items():
         env.write_vault("backed_up")
         rep = json.loads(env.vault.read_text(encoding="utf-8"))
         rep.update(last_snapshot=iso(newest), **kw)
+        rep["effective_config"]["every_minutes"] = 200
         env.vault.write_text(json.dumps(rep), encoding="utf-8")
         v = layer(status(env), "vault")
-        assert v["state"] == "error" and v["verdict"] is None and v["report"] is None, name
-        assert v["reason"].startswith("保险库报告无法使用：") and "last_success" in v["reason"], (name, v["reason"])
+        assert v["state"] == "error" and v["verdict"] is None and v["report"] is None, (name, v["reason"])
+        assert v["reason"].startswith("保险库报告无法使用："), (name, v["reason"])
 
 
 def test_vault_report_garbage_does_not_crash(env: Env) -> None:
@@ -336,7 +345,7 @@ def test_vault_report_garbage_does_not_crash(env: Env) -> None:
     r = v["report"]
     assert v["state"] == "partial" and v["verdict"] == "partial" and "还没有完整的备份" in v["reason"]  # last_success 无效：不能算成功
     assert r["last_success"] is None and r["host_time"] is None and r["last_snapshot"] is None and r["run_id"] is None
-    assert r["snapshots"] == [{"name": "code-y", "time": None, "complete": None}]
+    assert r["snapshots"] == []  # 缺名称、时间无效或 complete 不是布尔值的条目一律丢弃，与系统校验器的条目规则相同
     assert r["errors"] == [] and r["anomalies"] == [] and r["triggered_by_nonce"] is None
     assert r["unreachable_since_last_report"] == {"count": 0, "first": None, "last": None}
     assert r["truncated"] is False and r["truncated_fields"] == []

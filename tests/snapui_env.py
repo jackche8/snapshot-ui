@@ -237,7 +237,7 @@ class Env:
         if kind == "garbage":
             rep: dict = {
                 "schema_version": 2, "source": "desktop", "status": "partial", "ok": False,
-                "run_id": 5, "host_time": "bad", "last_success": 12, "last_snapshot": "x", "triggered_by_nonce": "含空格 的值",
+                "run_id": 5, "host_time": "bad", "last_success": None, "last_snapshot": "x", "triggered_by_nonce": "含空格 的值",
                 "unreachable_since_last_report": [], "snapshots": [1, "code-x", {"creation": "bad"}, {"name": "code-y", "complete": "yes"}],
                 "anomalies": "x", "errors": "注意", "effective_config": [], "truncated": "yes", "truncated_fields": "snapshots",
             }

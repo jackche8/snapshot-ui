@@ -1128,7 +1128,7 @@ function vaultStepsBox(rep) {
     <small>落点必须是第 3 步新建的空目录；复制完核对内容，再手动挪回需要的位置。</small>`
 }
 const TRUNC_TEXT = { snapshots: '快照列表', anomalies: '异常', errors: '错误', payload: '报告内容' }
-const SNAP_TAG = { false: ['部分', 'part', '拍这个快照时有目录没有同步成功，内容可能不全'], null: ['未确认', '', '报告没有说明这个快照是否完整'] }
+const SNAP_TAG = { false: ['部分', 'part', '拍这个快照时有目录没有同步成功，内容可能不全'] } // complete 一定是布尔值：无效条目后端已丢弃
 function renderVault() {
   const p = vaultLayer(), rep = p?.report
   const stepsBox = vaultStepsBox(rep)
