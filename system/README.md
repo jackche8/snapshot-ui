@@ -20,13 +20,14 @@ PVE 非特权 LXC 容器 code-vault-sync (<CT_IP>，容器内【无任何 system
 PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分钟按电脑顺序执行)
   ├── 父数据集 vault/sources（总 quota 180G），子数据集 vault/sources/<name>（独立 quota，snapdir=hidden）
   ├── 校验 zfs_admin_snapshot == 0、thinpool、父/子配额、挂载/findmnt、0700+UID+LXC mp 三者一致
-  ├── 1) pct exec ... runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>
-  ├── 2) 严格校验 stdout JSON（拒重复键/孤立代理字符、run_id 匹配、目录/退出码/配置自洽）
-  ├── 3) 确认 zfs snapshot + zfs hold vault 均完成后才进入清理（硬编码保底 keep_all>=7 天、keep_daily>=30 天，时间取 ZFS creation）
-  └── 4) pct exec ... runuser -u vs-<name> -- code-vault-sync report --source <name> --run-id <id>（仅确认快照+hold 后报 backed_up）
+  ├── 1) 宿主机先扫描 /proc 清零 host_uid 残留进程并校验 min_interval_minutes 限流（限流时不调用 sync）
+  ├── 2) pct exec ... runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>（mirror 固定为代码常量 /mirror/<name>）
+  ├── 3) 退出后立即再扫 /proc 清零残留进程；pct 非 0 退出码一律判 failed；严格校验 stdout JSON（拒重复键/孤立代理字符、run_id 与全部来源字段一致、目录与统计齐全）
+  ├── 4) 拍快照写入 ZFS 属性 codevault:complete=1|0 与 codevault:run_id=<id>，先落盘 held=false，再加 hold vault 并改为 held=true；每日稀疏化优先保留 complete 版本
+  └── 5) 仅在尝试过同步的轮次经 code-vault-sync report 发回 v2 契约报告（backed_up | partial | failed，紧凑 JSON ≤256KB）
 ```
 
-> **残余风险说明（B4）**：每台电脑在容器内使用独立的非特权用户 `vs-<name>`、独立的拉取/汇报密钥以及 `0700` 权限的 `/mirror/<name>` 挂载点，彼此无法越权读写；但若容器内部 `root` 被攻破，攻击者仍可跨 `vs-<name>` 用户访问容器内各电脑的镜像与 SSH 密钥。即便如此，**历史 ZFS 快照与 `vault` hold 均由离线宿主机控制**（且 `zfs_admin_snapshot=0`、`snapdir=hidden`、容器无 ZFS 工具），容器内即使拿到 root 也无法删除任何历史快照。
+> **残余风险说明（B4 / 报告无签名）**：每台电脑在容器内使用独立的非特权用户 `vs-<name>`、独立的拉取/汇报密钥以及 `0700` 权限的 `/mirror/<name>` 挂载点，且宿主机校验 `host_uid` 属于容器非特权映射区间并不与宿主机 `/etc/passwd` 冲突，普通同步用户彼此无法越权读写；但若容器内部 `root` 被攻破，攻击者仍可跨 `vs-<name>` 用户访问容器内各电脑的镜像与 SSH 密钥，亦可能伪造发回本机的 `vault.json` 报告（本方案不做报告签名，属于已接受的容器 root 风险）。即便如此，**历史 ZFS 快照与 `vault` hold 均由离线宿主机控制**（且 `zfs_admin_snapshot=0`、`snapdir=hidden`、容器无 ZFS 工具），容器内即使拿到 root 也无法删除任何历史快照。
 
 ### 1. 本机（主电脑 `desktop`，默认 `10.0.0.176`）
 
@@ -54,7 +55,7 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | --- | --- | --- | --- | --- |
 | `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 共享校验函数、硬编码保底常量、契约 schema 与受限子进程封装 |
 | `system/code-vault-snap` | `/usr/local/sbin/code-vault-snap` | `root:root` | `0755` | 顺序驱动 `pct exec` 同步、严格校验、拍快照加锁、按 ZFS `creation` 清理并汇报 |
-| `system/code-vault-snap.service` | `/etc/systemd/system/code-vault-snap.service` | `root:root` | `0644` | `TimeoutStartSec=3600`、`MemoryMax=512M`、`TasksMax=64` |
+| `system/code-vault-snap.service` | `/etc/systemd/system/code-vault-snap.service` | `root:root` | `0644` | `TimeoutStartSec=2400`、`MemoryMax=512M`、`TasksMax=64`（匹配默认 `sync_timeout_seconds=900`） |
 | `system/code-vault-snap.timer` | `/etc/systemd/system/code-vault-snap.timer` | `root:root` | `0644` | 唯一系统定时器：`OnCalendar=*:0/5`、`Persistent=true` |
 
 宿主机运行时目录与数据集：
@@ -145,7 +146,7 @@ cat <<'EOF' > /etc/code-vault/snap.json
   "ctid": 120,
   "pct_config_path": "/etc/pve/lxc/120.conf",
   "container_sync_bin": "/usr/local/bin/code-vault-sync",
-  "sync_timeout_seconds": 1800,
+  "sync_timeout_seconds": 900,
   "report_timeout_seconds": 60,
   "parent_dataset": "vault/sources",
   "thinpool": "pve/data",
@@ -221,9 +222,9 @@ chown vs-desktop:vs-desktop /var/lib/code-vault-sync/desktop/.ssh/known_hosts
 chmod 0644 /var/lib/code-vault-sync/desktop/.ssh/known_hosts
 
 install -d -o root -g root -m 0755 /etc/code-vault
+# 注意：容器镜像根目录固定为代码常量 /mirror/<name>，sync.json 禁止配置 mirror_dir
 cat <<EOF > /etc/code-vault/sync.json
 {
-  "mirror_dir": "/mirror",
   "state_dir": "/var/lib/code-vault-sync",
   "delete_alert_min": 20,
   "delete_alert_ratio": 0.10,
@@ -333,6 +334,74 @@ safe_append_marked_auth_line() {
 }
 # END safe_append_marked_auth_line
 
+# BEGIN safe_install_file
+safe_install_file() {
+  local src="$1"
+  local dst="$2"
+  local mode="$3"
+  local created_log="$4"
+  local src_sha dst_sha
+
+  if [[ -L "$dst" ]]; then
+    echo "ERROR: refusing to install over symlink: ${dst}" >&2
+    return 1
+  fi
+  src_sha="$(sha256sum "$src" | awk '{print $1}')"
+  if [[ -e "$dst" ]]; then
+    if [[ ! -f "$dst" ]]; then
+      echo "ERROR: target exists and is not a regular file: ${dst}" >&2
+      return 1
+    fi
+    dst_sha="$(sha256sum "$dst" | awk '{print $1}')"
+    if [[ "$src_sha" == "$dst_sha" ]]; then
+      echo "INFO: ${dst} already identical (sha256=${dst_sha}); skipping without recording in manifest"
+      return 0
+    fi
+    echo "ERROR: target file already exists with different content: ${dst}; aborting install" >&2
+    return 1
+  fi
+  install -m "$mode" "$src" "$dst"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown root:root "$dst"
+  fi
+  dst_sha="$(sha256sum "$dst" | awk '{print $1}')"
+  printf '%s\t%s\n' "$dst" "$dst_sha" >> "$created_log"
+}
+# END safe_install_file
+
+# BEGIN safe_backup_and_replace
+safe_backup_and_replace() {
+  local src="$1"
+  local dst="$2"
+  local mode="$3"
+  local backup_log="$4"
+  local ts bak new_sha
+
+  if [[ -L "$dst" ]]; then
+    echo "ERROR: refusing to replace symlink: ${dst}" >&2
+    return 1
+  fi
+  if [[ ! -f "$dst" ]]; then
+    echo "ERROR: expected existing file to back up before replace: ${dst}" >&2
+    return 1
+  fi
+  ts="$(date +%Y%m%d-%H%M%S)"
+  bak="$(mktemp "${dst}.pre-install.${ts}.XXXXXX")"
+  cp -a -- "$dst" "$bak"
+  cmp -s "$dst" "$bak" || {
+    rm -f -- "$bak"
+    echo "ERROR: backup verification failed for ${dst}" >&2
+    return 1
+  }
+  install -m "$mode" "$src" "$dst"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown root:root "$dst"
+  fi
+  new_sha="$(sha256sum "$dst" | awk '{print $1}')"
+  printf '%s\t%s\t%s\n' "$dst" "$bak" "$new_sha" >> "$backup_log"
+}
+# END safe_backup_and_replace
+
 # 1) 冲突检查：若 config.json 或 install-manifest.json 已存在，立即停止（防止无备份覆盖）
 if [[ -e /etc/zfs-autosnap/config.json ]]; then
   echo "ERROR: /etc/zfs-autosnap/config.json already exists; back up and resolve conflict before installing" >&2
@@ -355,13 +424,20 @@ else
   CREATED_ZFSBACKUP="true"
 fi
 
-# 3) 备份旧脚本并安装新文件
-cp -a /usr/local/sbin/zfs-autosnap /usr/local/sbin/zfs-autosnap.orig
-install -o root -g root -m 0755 system/zfs-autosnap /usr/local/sbin/zfs-autosnap
-install -o root -g root -m 0755 system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin
-install -o root -g root -m 0755 system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent
-install -o root -g root -m 0644 system/org.ppbox.zfs-autosnap.policy \
-  /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy
+# 3) 带时间戳备份旧脚本，并按冲突保护安装新文件（仅记录本次实际新建文件及其 sha256）
+CREATED_LOG="$(mktemp /tmp/snapui-created.XXXXXX)"
+BACKUP_LOG="$(mktemp /tmp/snapui-backup.XXXXXX)"
+trap 'rm -f -- "$CREATED_LOG" "$BACKUP_LOG"' EXIT
+
+if [[ -f /usr/local/sbin/zfs-autosnap ]]; then
+  safe_backup_and_replace system/zfs-autosnap /usr/local/sbin/zfs-autosnap 0755 "$BACKUP_LOG"
+else
+  safe_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap 0755 "$CREATED_LOG"
+fi
+safe_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin 0755 "$CREATED_LOG"
+safe_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent 0755 "$CREATED_LOG"
+safe_install_file system/org.ppbox.zfs-autosnap.policy \
+  /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy 0644 "$CREATED_LOG"
 
 # 4) 初始化配置与状态目录（明确写入 source_name: "desktop" 和 root: "/data"）
 install -d -o root -g root -m 0755 /etc/zfs-autosnap /var/lib/zfs-autosnap
@@ -429,22 +505,32 @@ install -d -o root -g root -m 0700 /root/.ssh
 ROOT_AUTH_LINE='command="/usr/bin/rrsync -ro /data",from="<CT_IP>",restrict <粘贴 desktop pull_key.pub 整行> # snapshot-ui:code-vault'
 safe_append_marked_auth_line /root/.ssh/authorized_keys "$ROOT_AUTH_LINE"
 
-# 7) 写入安装清单 /var/lib/zfs-autosnap/install-manifest.json（供回退精确撤销）
-python3 - "$CREATED_ZFSBACKUP" <<'PY'
+# 7) 写入安装清单 /var/lib/zfs-autosnap/install-manifest.json（只记录本次实际创建文件及其 sha256 与带时间戳备份）
+python3 - "$CREATED_ZFSBACKUP" "$CREATED_LOG" "$BACKUP_LOG" <<'PY'
 import datetime, json, os, sys
 created_users = ["zfsbackup"] if sys.argv[1] == "true" else []
+created_files = []
+with open(sys.argv[2], encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        path, sha = line.split("\t", 1)
+        created_files.append({"path": path, "sha256": sha})
+backed_up_files = []
+with open(sys.argv[3], encoding="utf-8") as fh:
+    for line in fh:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        path, bak, new_sha = line.split("\t", 2)
+        backed_up_files.append({"path": path, "backup": bak, "installed_sha256": new_sha})
 manifest = {
-    "schema_version": 1,
-    "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "schema_version": 2,
+    "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "created_users": created_users,
-    "created_files": [
-        "/usr/local/sbin/zfs-autosnap-admin",
-        "/usr/local/sbin/zfs-vault-agent",
-        "/usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy",
-    ],
-    "backed_up_files": {
-        "/usr/local/sbin/zfs-autosnap": "/usr/local/sbin/zfs-autosnap.orig"
-    },
+    "created_files": created_files,
+    "backed_up_files": backed_up_files,
     "authorized_keys_entries": [
         {"file": "/root/.ssh/authorized_keys", "marker": " # snapshot-ui:code-vault"}
     ],
@@ -485,10 +571,10 @@ PY
 2. **在 PVE 宿主机**手动运行一次 `code-vault-snap`（它将顺序驱动容器拉取 → 拍快照加锁 → 发回报告）：
    ```bash
    /usr/local/sbin/code-vault-snap
-   zfs list -t snapshot -o name,creation,createtxg,guid -s createtxg -d 1 vault/sources/desktop
+   zfs list -t snapshot -o name,creation,createtxg,guid,codevault:complete,codevault:run_id -s createtxg -d 1 vault/sources/desktop
    zfs holds -H "$(zfs list -H -t snapshot -o name -s createtxg -d 1 vault/sources/desktop | tail -n 1)"
    ```
-3. **在主电脑**核对 `/var/lib/zfs-autosnap/vault/vault.json`：确认 `"source": "desktop"`、`"status": "backed_up"`、`"ok": true` 且 `snapshots` 非空。
+3. **在主电脑**核对 `/var/lib/zfs-autosnap/vault/vault.json`：确认 `"schema_version": 2`、`"source": "desktop"`、`"status": "backed_up"`、`"ok": true`、`last_success` 非空且 `snapshots` 按时间从新到旧排列。
 4. **执行一次恢复验收**：按「六、从宿主机 `.zfs/snapshot` 手动找回文件」演练恢复一个小目录到本机 `/data/restore/vault-<快照名>/`，核对无误后清理该演练目录。
 
 ### 步骤 4：最后启用宿主机定时器（容器内无 timer）
@@ -738,37 +824,64 @@ for e in m.get("authorized_keys_entries", []):
 PY
   )
 
-  # 2) Restore backed-up files listed in manifest
-  while IFS=$'\t' read -r target_f bak_f; do
+  # 2) Restore backed-up files listed in manifest (verify timestamped backup exists and is non-symlink)
+  while IFS=$'\t' read -r target_f bak_f exp_sha; do
     [[ -n "$target_f" ]] || continue
     if [[ -L "$target_f" || -L "$bak_f" || ! -f "$bak_f" ]]; then
       echo "ERROR: invalid backup restore entry: ${target_f} <- ${bak_f}" >&2
       return 1
     fi
+    if [[ -n "$exp_sha" && -f "$target_f" ]]; then
+      local cur_sha
+      cur_sha="$(sha256sum "$target_f" | awk '{print $1}')"
+      if [[ "$cur_sha" != "$exp_sha" ]]; then
+        echo "WARNING: preserving modified ${target_f} (sha256 mismatch: expected ${exp_sha}, actual ${cur_sha}); backup remains at ${bak_f}" >&2
+        continue
+      fi
+    fi
     cp -a -- "$bak_f" "$target_f"
   done < <(python3 - "$manifest_path" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
-for k, v in m.get("backed_up_files", {}).items():
-    print(f"{k}\t{v}")
+bu = m.get("backed_up_files", [])
+if isinstance(bu, dict):
+    for k, v in bu.items():
+        print(f"{k}\t{v}\t")
+elif isinstance(bu, list):
+    for e in bu:
+        print(f"{e['path']}\t{e['backup']}\t{e.get('installed_sha256', '')}")
 PY
   )
 
-  # 3) Remove ONLY files created by this install (refuse symlinks)
-  while IFS= read -r created_f; do
+  # 3) Remove ONLY files created by this install AND whose sha256 still matches (preserve modified files with notice!)
+  while IFS=$'\t' read -r created_f expected_sha; do
     [[ -n "$created_f" ]] || continue
     if [[ -L "$created_f" ]]; then
       echo "ERROR: refusing to remove symlink listed in manifest: ${created_f}" >&2
       return 1
     fi
-    if [[ -f "$created_f" ]]; then
-      rm -f -- "$created_f"
+    if [[ ! -f "$created_f" ]]; then
+      continue
     fi
+    if [[ -z "$expected_sha" ]]; then
+      echo "WARNING: manifest entry for ${created_f} missing sha256; preserving file" >&2
+      continue
+    fi
+    local actual_sha
+    actual_sha="$(sha256sum "$created_f" | awk '{print $1}')"
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+      echo "WARNING: preserving modified file ${created_f} (sha256 mismatch: expected ${expected_sha}, actual ${actual_sha})" >&2
+      continue
+    fi
+    rm -f -- "$created_f"
   done < <(python3 - "$manifest_path" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
-for f in m.get("created_files", []):
-    print(f)
+for item in m.get("created_files", []):
+    if isinstance(item, dict):
+        print(f"{item['path']}\t{item.get('sha256', '')}")
+    elif isinstance(item, str):
+        print(f"{item}\t")
 PY
   )
 

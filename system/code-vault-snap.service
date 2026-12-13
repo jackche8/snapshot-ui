@@ -5,7 +5,7 @@ After=zfs-mount.service pve-container.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/code-vault-snap
-TimeoutStartSec=3600
+TimeoutStartSec=2400
 MemoryMax=512M
 TasksMax=64
 StandardOutput=journal

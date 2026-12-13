@@ -1,19 +1,27 @@
 #!/usr/bin/python3 -I
-"""Host-driven PVE code-vault orchestrator (sequential per source: pct exec sync -> validate -> snapshot/hold/prune -> pct exec report).
+"""Host-driven sequential PVE code-vault orchestrator (runs as root via systemd timer).
 
-Runs as root on the PVE host on a single systemd timer (`code-vault-snap.timer`, every 5 minutes).
-There is NO systemd timer inside the LXC container and NO sync-result.json file handoff:
-  1. Verifies global ZFS security (`zfs_admin_snapshot == 0`), thinpool, and parent dataset quota.
-  2. For each registered source `<name>` (with independent exception boundary):
-     - Verifies 1:1 consistency between ZFS dataset, mountpoint (`0700` owned by `host_uid`), findmnt, and LXC `<container_mp>`.
-     - Runs `pct exec <ctid> -- runuser -u vs-<name> -- /usr/local/bin/code-vault-sync sync --source <name> --run-id <host_run_id>`
-       with bounded stdout (<=256KB) and timeout (killing full process group).
-     - Strictly validates stdout JSON (no duplicate keys, no surrogates, exact `run_id` & `source`, self-consistent fields).
-     - Takes ZFS snapshot + `vault` hold + verifies creation/createtxg/guid/hold BEFORE reporting `backed_up` (`ok=true`).
-     - Runs retention cleanup ONLY after confirmed new snapshot on a clean `synced` run, using ZFS `creation` & `createtxg`,
-       hardcoded non-lowerable host floors (`keep_all_days >= 7`, `keep_daily_days >= 30`), strict conservative bounds, and
-       cross-checked state timestamps.
-     - Delivers sanitized, hard-bounded (<=256KB) report JSON back to `<name>` via `pct exec ... code-vault-sync report`.
+Round 9 architecture (single contract source: vault-contract-r9.md):
+  - Global non-blocking flock skips overlapping runs cleanly (exit 0).
+  - Processes registered sources sequentially, ordered least-recently-attempted first.
+  - Per source:
+      1) Host pre-checks: zfs_admin_snapshot==0, thinpool, parent quota, 0700 mountpoint,
+         host_uid within LXC non-root mapping and NOT in host /etc/passwd, LXC mpN match,
+         findmnt zfs backing, pool/dataset quota.
+      2) Complete any unfinished `held=false` holds from prior runs.
+      3) Scan /proc for host_uid processes -> SIGKILL + wait up to 10s -> fail if residual.
+      4) Pre-sync min_interval_minutes rate-limit check -> if throttled, skip sync & report.
+      5) `pct exec <ctid> -- runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>`
+         with hard 256KB stdout cap and 900s default timeout.
+      6) Immediately re-scan /proc for host_uid processes -> SIGKILL + wait up to 10s.
+      7) Strict exit-code & schema validation: pct rc != 0 => failed unconditionally.
+      8) Re-verify zero /proc writers -> `zfs snapshot -o codevault:complete=1|0 -o codevault:run_id=<id>`
+         -> persist state (`held=false`) -> `zfs hold vault` + verify -> persist `held=true`.
+      9) Retention cleanup ONLY after confirmed new snapshot+hold: 7d/30d hardcoded floors,
+         authoritative ZFS `creation` + `createtxg`, daily thinning prefers latest complete
+         snapshot over partial.
+     10) On sync-attempt rounds ONLY, deliver compact <=256KB v2 contract report (`backed_up`,
+         `partial`, `failed`) via `code-vault-sync report`.
 """
 
 from __future__ import annotations
@@ -25,8 +33,10 @@ import math
 import os
 import posixpath
 import re
+import signal
 import stat
 import sys
+import time
 import uuid
 from typing import Any
 
@@ -38,11 +48,15 @@ if _SCRIPT_DIR not in sys.path:
 import code_vault_common as cvc  # noqa: E402
 
 DEFAULT_CONFIG_PATH = "/etc/code-vault/snap.json"
-DEFAULT_LOCK_PATH = "/run/lock/code-vault-snap.lock"
-DEFAULT_HOST_STATE_DIR = "/var/lib/code-vault/sources"
+DEFAULT_HOST_STATE_DIR = "/var/lib/code-vault/host/sources"
 DEFAULT_CONTAINER_SYNC_BIN = "/usr/local/bin/code-vault-sync"
 DEFAULT_ZFS_ADMIN_SNAPSHOT_PARAM = "/sys/module/zfs/parameters/zfs_admin_snapshot"
-MAX_CREATION_DRIFT_SECONDS = 60
+DEFAULT_HOST_SUBUID_PATH = "/etc/subuid"
+DEFAULT_HOST_PASSWD_PATH = "/etc/passwd"
+DEFAULT_PROC_ROOT = "/proc"
+DEFAULT_SYNC_TIMEOUT_SECONDS = 900
+WRITER_KILL_WAIT_SECONDS = 10.0
+MAX_CREATION_DRIFT_SECONDS = 300
 
 ALLOWED_SNAP_CONFIG_KEYS = frozenset(
     {
@@ -75,6 +89,12 @@ ALLOWED_SNAP_SOURCE_KEYS = frozenset(
 )
 
 MP_LINE_RE = re.compile(r"^(mp[0-9]+)\s*:\s*(.+)$")
+IDMAP_LINE_RE = re.compile(r"^lxc\.idmap\s*[:=]\s*u\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
+UNPRIV_LINE_RE = re.compile(r"^unprivileged\s*:\s*(\S+)\s*$")
+
+
+def _empty_unreachable_counter() -> dict[str, Any]:
+    return {"count": 0, "first": None, "last": None}
 
 
 def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -111,7 +131,7 @@ def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
         return None, f"invalid snap config: container_sync_bin must be a non-root absolute path: {sync_bin!r}"
     cfg["container_sync_bin"] = posixpath.normpath(sync_bin)
 
-    sync_timeout = raw.get("sync_timeout_seconds", 1800)
+    sync_timeout = raw.get("sync_timeout_seconds", DEFAULT_SYNC_TIMEOUT_SECONDS)
     report_timeout = raw.get("report_timeout_seconds", 60)
     for key, val, lo, hi in (
         ("sync_timeout_seconds", sync_timeout, 5, 86400),
@@ -299,7 +319,9 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "snapshots": {},
             "last_run_id": None,
             "last_snapshot_creation": None,
-            "awaiting_snapshot": None,
+            "last_attempt_ts": None,
+            "last_throttled_at": None,
+            "unreachable_since_last_report": _empty_unreachable_counter(),
             "pending_report": None,
         }, False, None
     try:
@@ -310,35 +332,51 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         data.setdefault("snapshots", {})
         data.setdefault("last_run_id", None)
         data.setdefault("last_snapshot_creation", None)
-        data.setdefault("awaiting_snapshot", None)
+        data.setdefault("last_attempt_ts", None)
+        data.setdefault("last_throttled_at", None)
+        if not isinstance(data.get("unreachable_since_last_report"), dict):
+            data["unreachable_since_last_report"] = _empty_unreachable_counter()
         data.setdefault("pending_report", None)
-        if not isinstance(data["snapshots"], dict):
-            return {}, True, f"corrupt host state {state_path}: snapshots must be object"
         return data, False, None
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         return {}, True, f"corrupt host state {state_path}: {exc}"
 
 
-def parse_lxc_mp_mounts(pct_config_path: str) -> tuple[dict[str, tuple[str, str]], str | None]:
-    """B4: Parse PVE LXC config `mpN: <host_path>,mp=<ct_path>...` entries."""
-    if not os.path.exists(pct_config_path):
-        return {}, f"LXC config file not found: {pct_config_path}"
+def parse_lxc_config(
+    pct_config_path: str,
+) -> tuple[bool, dict[str, tuple[str, str]], list[tuple[int, int, int]], str | None]:
+    """Parse LXC <ctid>.conf returning (unprivileged, {mpN: (host_path, ct_mp)}, [(ct_start, host_start, count)], err)."""
     try:
+        st = os.lstat(pct_config_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return False, {}, [], f"LXC config must be a regular non-symlink file: {pct_config_path}"
         with open(pct_config_path, "r", encoding="utf-8") as fh:
-            lines = fh.readlines()
+            text = fh.read(256 * 1024)
     except OSError as exc:
-        return {}, f"failed to read LXC config {pct_config_path}: {exc}"
+        return False, {}, [], f"failed to read LXC config {pct_config_path}: {exc}"
 
+    unprivileged = False
     mounts: dict[str, tuple[str, str]] = {}
-    for raw_line in lines:
+    idmaps: list[tuple[int, int, int]] = []
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        m = MP_LINE_RE.match(line)
-        if not m:
+        m_unp = UNPRIV_LINE_RE.match(line)
+        if m_unp:
+            unprivileged = m_unp.group(1) in ("1", "true", "yes")
             continue
-        mp_key = m.group(1)
-        spec = m.group(2).strip()
+        m_id = IDMAP_LINE_RE.match(line)
+        if m_id:
+            ct_s, h_s, cnt = int(m_id.group(1)), int(m_id.group(2)), int(m_id.group(3))
+            if cnt > 0:
+                idmaps.append((ct_s, h_s, cnt))
+            continue
+        m_mp = MP_LINE_RE.match(line)
+        if not m_mp:
+            continue
+        mp_key = m_mp.group(1)
+        spec = m_mp.group(2).strip()
         parts = [p.strip() for p in spec.split(",") if p.strip()]
         if not parts:
             continue
@@ -349,20 +387,87 @@ def parse_lxc_mp_mounts(pct_config_path: str) -> tuple[dict[str, tuple[str, str]
                 ct_mp = kv[3:]
         if host_path.startswith("/") and ct_mp and ct_mp.startswith("/"):
             mounts[mp_key] = (posixpath.normpath(host_path), posixpath.normpath(ct_mp))
-    return mounts, None
+    return unprivileged, mounts, idmaps, None
+
+
+def resolve_container_nonroot_uid_ranges(
+    unprivileged: bool,
+    idmaps: list[tuple[int, int, int]],
+    subuid_path: str,
+) -> tuple[list[tuple[int, int]], str | None]:
+    """Ruling #3: Compute allowed host UID ranges [lo, hi) for non-root container users."""
+    if not unprivileged:
+        return [], "LXC container must be unprivileged (unprivileged: 1)"
+
+    ranges: list[tuple[int, int]] = []
+    if idmaps:
+        for ct_start, host_start, count in idmaps:
+            if ct_start == 0:
+                if count > 1:
+                    ranges.append((host_start + 1, host_start + count))
+            else:
+                ranges.append((host_start, host_start + count))
+    else:
+        try:
+            with open(subuid_path, "r", encoding="utf-8") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split(":")
+                    if len(parts) != 3 or parts[0] != "root":
+                        continue
+                    host_start = int(parts[1])
+                    count = int(parts[2])
+                    if count > 1:
+                        ranges.append((host_start + 1, host_start + count))
+        except (OSError, ValueError) as exc:
+            return [], f"failed to read container UID mapping from {subuid_path}: {exc}"
+
+    if not ranges:
+        return [], f"no non-root LXC UID mapping ranges found in LXC config or {subuid_path}"
+    return ranges, None
+
+
+def load_host_passwd_uids(passwd_path: str) -> tuple[set[int], str | None]:
+    """Ruling #3: Load all existing host UIDs from /etc/passwd."""
+    uids: set[int] = set()
+    try:
+        with open(passwd_path, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(":")
+                if len(parts) >= 3 and parts[2].isdigit():
+                    uids.add(int(parts[2]))
+    except OSError as exc:
+        return set(), f"failed to read host passwd file {passwd_path}: {exc}"
+    return uids, None
 
 
 def verify_source_isolation(
     src_cfg: dict[str, Any],
     lxc_mounts: dict[str, tuple[str, str]],
+    allowed_uid_ranges: list[tuple[int, int]],
+    host_passwd_uids: set[int],
 ) -> list[str]:
-    """B4: Verify mountpoint permissions (0700, owned by host_uid) and 1:1 LXC mp binding."""
+    """B4 + Ruling #3: Verify mountpoint 0700/host_uid, host_uid in LXC range & not in /etc/passwd, and 1:1 LXC mpN."""
     errors: list[str] = []
     name = src_cfg["name"]
     mp = src_cfg["mountpoint"]
     expected_uid = src_cfg["host_uid"]
     expected_mp_key = src_cfg["container_mp"]
     expected_ct_path = f"/mirror/{name}"
+
+    if not any(lo <= expected_uid < hi for lo, hi in allowed_uid_ranges):
+        errors.append(
+            f"host_uid {expected_uid} for {name} is outside container non-root UID mapping ranges {allowed_uid_ranges}"
+        )
+    if expected_uid in host_passwd_uids:
+        errors.append(
+            f"host_uid {expected_uid} for {name} collides with an existing host /etc/passwd account"
+        )
 
     try:
         st = os.lstat(mp)
@@ -402,6 +507,75 @@ def verify_source_isolation(
             )
 
     return errors
+
+
+def find_pids_by_uid(target_uid: int, *, proc_root: str = DEFAULT_PROC_ROOT) -> list[int]:
+    """Ruling #3: Scan procfs for live (non-zombie) processes whose real/eff/saved/fs UID equals target_uid."""
+    matched: list[int] = []
+    self_pid = os.getpid()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return matched
+
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid or pid <= 1:
+            continue
+        status_path = os.path.join(proc_root, name, "status")
+        try:
+            with open(status_path, "r", encoding="utf-8", errors="replace") as fh:
+                is_zombie = False
+                uid_hit = False
+                for line in fh:
+                    if line.startswith("State:"):
+                        val = line.split(":", 1)[1].strip()
+                        if val.startswith("Z"):
+                            is_zombie = True
+                            break
+                    elif line.startswith("Uid:"):
+                        parts = line.split(":", 1)[1].split()
+                        for tok in parts[:4]:
+                            if tok.isdigit() and int(tok) == target_uid:
+                                uid_hit = True
+                                break
+                if uid_hit and not is_zombie:
+                    matched.append(pid)
+        except OSError:
+            continue
+    return sorted(matched)
+
+
+def ensure_no_writer_processes(
+    target_uid: int,
+    *,
+    proc_root: str = DEFAULT_PROC_ROOT,
+    wait_seconds: float = WRITER_KILL_WAIT_SECONDS,
+) -> tuple[bool, list[int]]:
+    """Ruling #3: Ensure zero live host_uid processes exist; SIGKILL any found, wait up to 10s, re-verify."""
+    pids = find_pids_by_uid(target_uid, proc_root=proc_root)
+    if not pids:
+        return True, []
+
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        time.sleep(0.05)
+        pids = find_pids_by_uid(target_uid, proc_root=proc_root)
+        if not pids:
+            return True, []
+        if time.monotonic() >= deadline:
+            break
+
+    # Final verification scan after deadline.
+    remaining = find_pids_by_uid(target_uid, proc_root=proc_root)
+    return (len(remaining) == 0), remaining
 
 
 def check_zfs_admin_snapshot_disabled(param_path: str) -> str | None:
@@ -554,8 +728,9 @@ def get_dataset_space(zfs_bin: str, dataset: str) -> tuple[int | None, int | Non
 
 def list_code_snapshots(
     zfs_bin: str, dataset: str
-) -> tuple[list[tuple[str, int, int, str]], str | None]:
-    """B1: Return [(short_name, creation_sec, createtxg, guid), ...] ordered by (createtxg, name)."""
+) -> tuple[list[dict[str, Any]], str | None]:
+    """B1 + Ruling #5: Return [{name, creation, createtxg, guid, complete, run_id}, ...] ordered by (createtxg, name)."""
+    props = f"name,creation,createtxg,guid,{cvc.ZFS_PROP_COMPLETE},{cvc.ZFS_PROP_RUN_ID}"
     rc, out_b, err_b, bound_err = cvc.run_bounded(
         [
             zfs_bin,
@@ -565,7 +740,7 @@ def list_code_snapshots(
             "-t",
             "snapshot",
             "-o",
-            "name,creation,createtxg,guid",
+            props,
             "-s",
             "createtxg",
             "-d",
@@ -579,33 +754,48 @@ def list_code_snapshots(
     if rc != 0:
         err_txt = err_b.decode("utf-8", errors="replace").strip()
         return [], f"zfs list snapshots failed for {dataset}: {err_txt or rc}"
-
+    snaps: list[dict[str, Any]] = []
     prefix = f"{dataset}@{cvc.SNAP_PREFIX}"
-    snaps: list[tuple[str, int, int, str]] = []
     for line in out_b.decode("utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) < 4 or not parts[0].startswith(prefix):
+        if len(parts) < 4:
             continue
-        short_name = parts[0].split("@", 1)[1]
+        full_name = parts[0]
+        if not full_name.startswith(prefix):
+            continue
+        short_name = full_name.split("@", 1)[1]
         try:
             creation = int(parts[1])
             txg = int(parts[2])
         except ValueError:
-            return [], f"invalid creation/createtxg for {parts[0]}: {parts[1:3]!r}"
-        guid = parts[3].strip()
-        if not guid or guid == "-":
-            return [], f"invalid guid for {parts[0]}: {parts[3]!r}"
-        snaps.append((short_name, creation, txg, guid))
-    snaps.sort(key=lambda item: (item[2], item[0]))
+            return [], f"invalid creation/createtxg for {full_name}: {parts[1:3]!r}"
+        guid = parts[3]
+        raw_comp = parts[4].strip() if len(parts) >= 5 else "-"
+        raw_rid = parts[5].strip() if len(parts) >= 6 else "-"
+        comp_val: bool | None = True if raw_comp == "1" else (False if raw_comp == "0" else None)
+        rid_val: str | None = None if raw_rid in ("", "-") else raw_rid
+        snaps.append(
+            {
+                "name": short_name,
+                "creation": creation,
+                "createtxg": txg,
+                "guid": guid,
+                "complete": comp_val,
+                "run_id": rid_val,
+            }
+        )
+    snaps.sort(key=lambda item: (item["createtxg"], item["name"]))
     return snaps, None
 
 
 def get_snapshot_holds(zfs_bin: str, full_snap: str) -> tuple[set[str], str | None]:
     rc, out_b, err_b, bound_err = cvc.run_bounded([zfs_bin, "holds", "-H", full_snap], timeout=30)
-    if bound_err or rc != 0:
-        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
+    if bound_err:
+        return set(), f"zfs holds failed: {bound_err}"
+    if rc != 0:
+        err_txt = err_b.decode("utf-8", errors="replace").strip()
         return set(), f"zfs holds failed for {full_snap}: {err_txt or rc}"
     tags: set[str] = set()
     for line in out_b.decode("utf-8", errors="replace").splitlines():
@@ -617,83 +807,112 @@ def get_snapshot_holds(zfs_bin: str, full_snap: str) -> tuple[set[str], str | No
     return tags, None
 
 
-def ensure_hold(zfs_bin: str, full_snap: str, tag: str) -> str | None:
-    tags, err = get_snapshot_holds(zfs_bin, full_snap)
-    if err:
-        return err
+def add_hold_and_verify(zfs_bin: str, full_snap: str, tag: str = cvc.VAULT_HOLD_TAG) -> str | None:
+    rc, _out_b, err_b, bound_err = cvc.run_bounded([zfs_bin, "hold", tag, full_snap], timeout=30)
+    if bound_err:
+        return f"zfs hold {tag} {full_snap} failed: {bound_err}"
+    if rc != 0:
+        err_txt = err_b.decode("utf-8", errors="replace").strip()
+        if "tag already exists" not in err_txt.lower():
+            return f"zfs hold {tag} {full_snap} failed: {err_txt or rc}"
+    tags, h_err = get_snapshot_holds(zfs_bin, full_snap)
+    if h_err:
+        return f"failed to verify hold on {full_snap}: {h_err}"
     if tag not in tags:
-        rc, _out, err_b, bound_err = cvc.run_bounded([zfs_bin, "hold", tag, full_snap], timeout=30)
-        if bound_err or rc != 0:
-            err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
-            if "tag already exists" not in err_txt.lower():
-                return f"zfs hold {tag} {full_snap} failed: {err_txt or rc}"
-    # Explicitly confirm hold is present on ZFS before declaring success (B6).
-    tags_after, err2 = get_snapshot_holds(zfs_bin, full_snap)
-    if err2:
-        return err2
-    if tag not in tags_after:
-        return f"zfs hold {tag} verification failed for {full_snap}: tag missing after hold"
+        return f"hold {tag!r} missing after zfs hold on {full_snap}"
     return None
 
 
 def release_hold_if_present(zfs_bin: str, full_snap: str, tag: str) -> str | None:
-    tags, err = get_snapshot_holds(zfs_bin, full_snap)
-    if err:
-        return err
-    if tag not in tags:
-        return None
-    rc, _out, err_b, bound_err = cvc.run_bounded([zfs_bin, "release", tag, full_snap], timeout=30)
-    if bound_err or rc != 0:
-        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
-        if "no such tag" in err_txt.lower():
-            return None
-        return f"zfs release {tag} {full_snap} failed: {err_txt or rc}"
+    rc, _out_b, err_b, bound_err = cvc.run_bounded([zfs_bin, "release", tag, full_snap], timeout=30)
+    if bound_err:
+        return f"zfs release {tag} {full_snap} failed: {bound_err}"
+    if rc != 0:
+        err_txt = err_b.decode("utf-8", errors="replace").strip()
+        if "no such tag" not in err_txt.lower():
+            return f"zfs release {tag} {full_snap} failed: {err_txt or rc}"
     return None
 
 
-def create_snapshot_and_hold(
-    zfs_bin: str, dataset: str, snap_ts: float, run_id: str
+def create_snapshot_only(
+    zfs_bin: str, dataset: str, now_ts: float, run_id: str, *, complete: bool
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Snapshot name uses ONLY host clock; verifies snapshot, vault hold, creation, createtxg, and guid."""
-    stamp = datetime.datetime.fromtimestamp(snap_ts).strftime("%Y%m%d-%H%M%S")
-    snap_short = f"{cvc.SNAP_PREFIX}{stamp}"
-    full_snap = f"{dataset}@{snap_short}"
+    """Ruling #5 + #7: Create ZFS snapshot with `codevault:complete` and `codevault:run_id` properties (before hold)."""
+    stamp = datetime.datetime.fromtimestamp(now_ts).strftime("%Y%m%d-%H%M%S")
+    snap_name = f"{cvc.SNAP_PREFIX}{stamp}"
+    full_snap = f"{dataset}@{snap_name}"
+    comp_str = "1" if complete else "0"
 
-    rc, _out, err_b, bound_err = cvc.run_bounded([zfs_bin, "snapshot", full_snap], timeout=60)
+    rc, _out_b, err_b, bound_err = cvc.run_bounded(
+        [
+            zfs_bin,
+            "snapshot",
+            "-o",
+            f"{cvc.ZFS_PROP_COMPLETE}={comp_str}",
+            "-o",
+            f"{cvc.ZFS_PROP_RUN_ID}={run_id}",
+            full_snap,
+        ],
+        timeout=60,
+    )
     if bound_err or rc != 0:
         err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
-        return None, f"zfs snapshot {full_snap} failed (rc={rc}): {err_txt}"
+        return None, f"zfs snapshot {full_snap} failed: {err_txt or rc}"
 
-    hold_err = ensure_hold(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
-    if hold_err:
-        return None, hold_err
+    snaps, list_err = list_code_snapshots(zfs_bin, dataset)
+    if list_err:
+        return None, f"failed to inspect created snapshot {full_snap}: {list_err}"
+    match = [s for s in snaps if s["name"] == snap_name]
+    if not match:
+        return None, f"created snapshot {full_snap} not found in zfs list"
+    item = match[0]
+    if item["complete"] is not complete or item["run_id"] != run_id:
+        return (
+            None,
+            f"snapshot {full_snap} property mismatch (complete={item['complete']!r}, run_id={item['run_id']!r})",
+        )
 
-    rc_q, out_q, err_q, bound_q = cvc.run_bounded(
-        [zfs_bin, "list", "-H", "-p", "-t", "snapshot", "-o", "name,creation,createtxg,guid", full_snap],
-        timeout=30,
-    )
-    if bound_q or rc_q != 0:
-        err_txt = bound_q or err_q.decode("utf-8", errors="replace").strip()
-        return None, f"failed to read creation/createtxg/guid for {full_snap}: {err_txt}"
-
-    lines = out_q.decode("utf-8", errors="replace").strip().splitlines()
-    if not lines or len(lines[0].split("\t")) < 4:
-        return None, f"unexpected zfs list output for {full_snap}"
-    parts = lines[0].split("\t")
-    creation = int(parts[1])
-    txg = int(parts[2])
-    guid = parts[3].strip()
-    if creation <= 0 or not guid or guid == "-":
-        return None, f"invalid creation/guid for {full_snap}: creation={creation!r}, guid={parts[3]!r}"
     return {
-        "name": snap_short,
-        "creation": creation,
-        "pve_time": creation,
-        "pve_time_iso": cvc.iso_utc(creation),
-        "createtxg": txg,
-        "guid": guid,
+        "name": snap_name,
+        "creation": item["creation"],
+        "createtxg": item["createtxg"],
+        "guid": item["guid"],
         "run_id": run_id,
+        "complete": complete,
+        "held": False,
     }, None
+
+
+def complete_pending_holds(
+    zfs_bin: str,
+    dataset: str,
+    state: dict[str, Any],
+    state_path: str,
+    live_snaps: list[dict[str, Any]],
+) -> list[str]:
+    """Ruling #7: Retry zfs hold on any recorded snapshot with held=False at round start."""
+    errs: list[str] = []
+    recorded = state.get("snapshots", {})
+    if not isinstance(recorded, dict):
+        return errs
+    live_names = {s["name"] for s in live_snaps}
+    changed = False
+    for short_name, rec in list(recorded.items()):
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("held") is False:
+            if short_name not in live_names:
+                errs.append(f"recorded unheld snapshot {short_name} missing from ZFS")
+                continue
+            h_err = add_hold_and_verify(zfs_bin, f"{dataset}@{short_name}", cvc.VAULT_HOLD_TAG)
+            if h_err:
+                errs.append(f"retry hold failed for {short_name}: {h_err}")
+            else:
+                rec["held"] = True
+                changed = True
+    if changed:
+        cvc.atomic_write_json(state_path, state, mode=0o600)
+    return errs
 
 
 def select_snapshots_to_keep(
@@ -702,12 +921,7 @@ def select_snapshots_to_keep(
     effective_keep_all_days: int,
     effective_daily_days: int,
 ) -> set[str]:
-    """B1: Conservative strict retention using ZFS `creation` and `createtxg` + hardcoded floors.
-
-    A snapshot leaves the keep_all window ONLY when `(now_sec - creation) > keep_all_days * 86400`
-    (strictly greater, full elapsed seconds), and leaves the daily window ONLY when
-    `(now_sec - creation) > daily_days * 86400`.
-    """
+    """B1 + Ruling #5: Conservative strict retention preferring latest `complete=True` snapshot per calendar day."""
     if not ordered:
         return set()
 
@@ -720,7 +934,8 @@ def select_snapshots_to_keep(
     now_sec = math.floor(now_ts)
     keep_all_span = eff_all * 86400
     daily_span = eff_daily * 86400
-    day_latest: dict[datetime.date, str] = {}
+    day_latest_complete: dict[datetime.date, str] = {}
+    day_latest_any: dict[datetime.date, str] = {}
 
     for item in ordered:
         cr = item["creation"]
@@ -729,9 +944,13 @@ def select_snapshots_to_keep(
             keep_set.add(item["name"])
         if age_sec <= daily_span:
             day_key = datetime.datetime.fromtimestamp(cr).date()
-            day_latest[day_key] = item["name"]
+            day_latest_any[day_key] = item["name"]
+            if item.get("complete") is True:
+                day_latest_complete[day_key] = item["name"]
 
-    keep_set.update(day_latest.values())
+    for day_key, fallback_name in day_latest_any.items():
+        keep_set.add(day_latest_complete.get(day_key, fallback_name))
+
     return keep_set
 
 
@@ -746,7 +965,7 @@ def cleanup_code_snapshots(
     effective_keep_all_days: int,
     effective_daily_days: int,
 ) -> list[str]:
-    """B1: Cross-check ZFS creation/createtxg/guid against state; disable cleanup on ANY mismatch or time anomaly."""
+    """B1 + Ruling #5/#7: Cross-check ZFS attrs & state (all registered & held=True); prune with complete-first daily selection."""
     actual_snaps, list_err = list_code_snapshots(zfs_bin, dataset)
     if list_err:
         return [list_err]
@@ -758,7 +977,7 @@ def cleanup_code_snapshots(
     if not isinstance(recorded, dict):
         return ["host snapshot state is invalid; automatic snapshot deletion disabled"]
 
-    actual_map = {name: (creation, txg, guid) for name, creation, txg, guid in actual_snaps}
+    actual_map = {s["name"]: s for s in actual_snaps}
     if set(actual_map.keys()) != set(recorded.keys()):
         missing_in_state = sorted(set(actual_map.keys()) - set(recorded.keys()))
         missing_in_zfs = sorted(set(recorded.keys()) - set(actual_map.keys()))
@@ -770,7 +989,13 @@ def cleanup_code_snapshots(
 
     now_sec = math.floor(now_ts)
     ordered: list[dict[str, Any]] = []
-    for short_name, actual_creation, actual_txg, actual_guid in actual_snaps:
+    for s in actual_snaps:
+        short_name = s["name"]
+        actual_creation = s["creation"]
+        actual_txg = s["createtxg"]
+        actual_guid = s["guid"]
+        actual_complete = s["complete"]
+
         if actual_creation <= 0:
             return [
                 f"invalid ZFS creation timestamp for {short_name} ({actual_creation}); "
@@ -781,13 +1006,21 @@ def cleanup_code_snapshots(
                 f"host clock rollback or future ZFS creation detected for {short_name} "
                 f"(creation={actual_creation} > now={now_sec}); automatic snapshot deletion disabled"
             ]
+        if actual_complete is None:
+            return [
+                f"snapshot {short_name} missing {cvc.ZFS_PROP_COMPLETE} property; "
+                "automatic snapshot deletion disabled"
+            ]
 
         rec = recorded.get(short_name)
         if not isinstance(rec, dict):
             return [f"corrupt host state entry for {short_name}; automatic snapshot deletion disabled"]
+        if rec.get("held") is not True:
+            return [f"snapshot {short_name} is not confirmed held in host state; automatic snapshot deletion disabled"]
         rec_name = rec.get("name")
         rec_txg = rec.get("createtxg")
         rec_guid = rec.get("guid")
+        rec_comp = rec.get("complete")
         if (
             rec_name != short_name
             or isinstance(rec_txg, bool)
@@ -795,13 +1028,15 @@ def cleanup_code_snapshots(
             or rec_txg != actual_txg
             or not isinstance(rec_guid, str)
             or rec_guid != actual_guid
+            or not isinstance(rec_comp, bool)
+            or rec_comp != actual_complete
         ):
             return [
                 f"state mismatch for {short_name} (state_txg={rec_txg}, actual_txg={actual_txg}, "
-                f"state_guid={rec_guid!r}, actual_guid={actual_guid!r}); automatic snapshot deletion disabled"
+                f"state_guid={rec_guid!r}, actual_guid={actual_guid!r}, state_complete={rec_comp!r}, "
+                f"actual_complete={actual_complete!r}); automatic snapshot deletion disabled"
             ]
 
-        # B1: Cross-check recorded creation / pve_time against authoritative ZFS creation!
         for tkey in ("creation", "pve_time"):
             if tkey in rec and rec[tkey] is not None:
                 rt = rec[tkey]
@@ -822,6 +1057,7 @@ def cleanup_code_snapshots(
                 "creation": actual_creation,
                 "createtxg": actual_txg,
                 "guid": actual_guid,
+                "complete": actual_complete,
             }
         )
 
@@ -867,29 +1103,30 @@ def cleanup_code_snapshots(
     return []
 
 
-def build_snapshot_report_list(
+def build_snapshot_report_summary(
     zfs_bin: str, dataset: str
-) -> tuple[list[dict[str, Any]], bool, str | None]:
-    """Query live ZFS snapshots (authoritative creation, createtxg, guid); returns (items, truncated, err)."""
+) -> tuple[list[dict[str, Any]], str | None, str | None, bool, str | None]:
+    """Query live ZFS snapshots; returns (newest_first_items, last_success_iso, last_snapshot_iso, truncated, err)."""
     actual_snaps, err = list_code_snapshots(zfs_bin, dataset)
     if err:
-        return [], False, f"final snapshot list query failed: {err}"
+        return [], None, None, False, f"final snapshot list query failed: {err}"
+
+    last_snapshot_iso: str | None = cvc.iso_utc(actual_snaps[-1]["creation"]) if actual_snaps else None
+    complete_snaps = [s for s in actual_snaps if s["complete"] is True]
+    last_success_iso: str | None = cvc.iso_utc(complete_snaps[-1]["creation"]) if complete_snaps else None
 
     truncated = len(actual_snaps) > cvc.MAX_REPORT_SNAPSHOTS
-    selected = actual_snaps[-cvc.MAX_REPORT_SNAPSHOTS :]
-    items: list[dict[str, Any]] = []
-    for short_name, creation, txg, guid in selected:
-        items.append(
-            {
-                "name": short_name,
-                "creation": creation,
-                "createtxg": txg,
-                "guid": guid,
-                "pve_time": creation,
-                "pve_time_iso": cvc.iso_utc(creation),
-            }
-        )
-    return items, truncated, None
+    # vault-contract-r9.md: snapshots[] ordered NEWEST-TO-OLDEST, max 200 entries!
+    newest_first = list(reversed(actual_snaps[-cvc.MAX_REPORT_SNAPSHOTS :]))
+    items: list[dict[str, Any]] = [
+        {
+            "name": s["name"],
+            "creation": cvc.iso_utc(s["creation"]),
+            "complete": s["complete"] is True,
+        }
+        for s in newest_first
+    ]
+    return items, last_success_iso, last_snapshot_iso, truncated, None
 
 
 def run_container_sync(
@@ -899,10 +1136,7 @@ def run_container_sync(
     src_cfg: dict[str, Any],
     run_id: str,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    """Invoke `pct exec <ctid> -- runuser -u vs-<name> -- code-vault-sync sync` and strictly validate stdout JSON.
-
-    Returns (validated_sync_result, host_detail_err, client_safe_err).
-    """
+    """Invoke `pct exec <ctid> -- runuser -u vs-<name> -- code-vault-sync sync` and strictly enforce rc==0 & schema."""
     name = src_cfg["name"]
     cmd = [
         pct_bin,
@@ -926,30 +1160,38 @@ def run_container_sync(
         max_stdout_bytes=cvc.MAX_SYNC_RESULT_BYTES,
         timeout=cfg["sync_timeout_seconds"],
     )
-    stderr_txt = err_b.decode("utf-8", errors="replace").strip()
+    err_txt = err_b.decode("utf-8", errors="replace").strip()
 
     if bound_err:
         if "timed out" in bound_err.lower():
             return None, f"container sync timed out for {name}: {bound_err}", "container sync timed out"
-        if "exceeded" in bound_err.lower():
+        if "stdout exceeded" in bound_err.lower():
             return (
                 None,
-                f"container sync output exceeded limit for {name}: {bound_err}",
-                f"container sync output exceeded {cvc.MAX_SYNC_RESULT_BYTES} bytes limit",
+                f"container sync stdout exceeded {cvc.MAX_SYNC_RESULT_BYTES} bytes for {name}",
+                "container sync output exceeded size limit",
             )
-        return None, f"container sync failed for {name}: {bound_err}", "container sync process failed"
+        return None, f"container sync process error for {name}: {bound_err}", "container sync process error"
+
+    # Ruling #4: Non-zero pct exit code is ALWAYS treated as failed, regardless of stdout content!
+    if rc != 0:
+        return (
+            None,
+            f"container sync exited with non-zero rc={rc} for {name}: {err_txt or '<no stderr>'}",
+            f"container sync failed (exit code {rc})",
+        )
 
     if not out_b:
         return (
             None,
-            f"container sync produced empty stdout for {name} (rc={rc}): {stderr_txt}",
-            f"container sync failed without result (rc={rc})",
+            f"container sync produced empty stdout for {name} (rc={rc}): {err_txt}",
+            "container sync returned empty result",
         )
     if len(out_b) > cvc.MAX_SYNC_RESULT_BYTES:
         return (
             None,
-            f"container sync stdout exceeds {cvc.MAX_SYNC_RESULT_BYTES} bytes ({len(out_b)}) for {name}",
-            f"container sync output exceeded {cvc.MAX_SYNC_RESULT_BYTES} bytes limit",
+            f"container sync stdout exceeded {cvc.MAX_SYNC_RESULT_BYTES} bytes for {name}",
+            "container sync output exceeded size limit",
         )
 
     try:
@@ -967,8 +1209,7 @@ def run_container_sync(
         expected_run_id=run_id,
     )
     if val_err or validated is None:
-        # B5: Detailed validation failure (e.g. forged source name) stays ONLY in host logs!
-        if val_err and "source mismatch" in val_err:
+        if val_err and "source" in val_err and "mismatch" in val_err:
             client_err = "sync result failed source identity verification"
         elif val_err and "run_id mismatch" in val_err:
             client_err = "sync result run_id did not match host request"
@@ -1021,47 +1262,41 @@ def _build_bounded_client_report(
     *,
     source_name: str,
     run_id: str,
-    started_at: str,
-    dataset: str,
-    pool_name: str,
+    host_time: str,
+    last_success: str | None,
+    last_snapshot: str | None,
+    unreachable_counter: dict[str, Any],
+    host_floor_all: int,
+    host_floor_daily: int,
 ) -> tuple[dict[str, Any], bytes, bool]:
-    """B8: Hard-bound report JSON <= 256KB; never emit oversized or false-success payload."""
+    """B8 + vault-contract-r9.md: Hard-bound compact v2 report <= 256KB; fallback is tiny valid v2 failed report."""
 
     def _fallback(actual_size: int) -> dict[str, Any]:
         return {
+            "schema_version": cvc.REPORT_SCHEMA_VERSION,
             "source": source_name,
             "run_id": run_id,
+            "host_time": host_time,
             "status": "failed",
             "ok": False,
-            "started_at": started_at,
-            "finished_at": cvc.iso_utc(cvc.get_now()),
-            "dataset": dataset,
-            "dataset_used": None,
-            "dataset_quota": None,
-            "pool": pool_name,
-            "pool_percent": None,
-            "thinpool": None,
-            "thinpool_data_percent": None,
-            "thinpool_metadata_percent": None,
-            "dirs": {},
+            "triggered_by_nonce": None,
+            "last_success": last_success,
+            "last_snapshot": last_snapshot,
+            "unreachable_since_last_report": dict(unreachable_counter),
             "snapshots": [],
             "anomalies": [],
-            "stale_subtrees": [],
-            "triggered_by_nonce": None,
-            "unreachable": None,
-            "host": {
-                "last_run": cvc.iso_utc(cvc.get_now()),
-                "last_run_id": run_id,
-                "ok": False,
-                "errors": [
-                    f"report payload exceeded {cvc.MAX_REPORT_BYTES} bytes hard limit ({actual_size} bytes)"
-                ],
-            },
-            "effective_config": None,
-            "warnings": [],
             "errors": [
-                f"report payload exceeded {cvc.MAX_REPORT_BYTES} bytes hard limit ({actual_size} bytes)"
+                f"vault report exceeded {cvc.MAX_REPORT_BYTES} bytes hard limit ({actual_size} bytes)"
             ],
+            "effective_config": {
+                "keep_all_days": host_floor_all,
+                "keep_daily_days": host_floor_daily,
+                "keep_all_days_floor": host_floor_all,
+                "keep_daily_days_floor": host_floor_daily,
+                "every_minutes": None,
+                "dirs": [],
+                "using_fallback_config": False,
+            },
             "truncated": True,
             "truncated_fields": ["payload"],
         }
@@ -1070,29 +1305,72 @@ def _build_bounded_client_report(
         report_obj,
         max_bytes=cvc.MAX_REPORT_BYTES,
         fallback_factory=_fallback,
+        compact_only=True,
     )
+
+
+def _flush_pending_report(
+    *,
+    pct_bin: str,
+    cfg: dict[str, Any],
+    src_cfg: dict[str, Any],
+    state: dict[str, Any],
+    state_path: str,
+    state_corrupt: bool,
+    host_warnings: list[str],
+) -> None:
+    pending = state.get("pending_report")
+    if state_corrupt or not isinstance(pending, dict):
+        return
+    rep_run_id = pending.get("run_id")
+    if not isinstance(rep_run_id, str) or not cvc.RUN_ID_RE.fullmatch(rep_run_id):
+        state["pending_report"] = None
+        cvc.atomic_write_json(state_path, state, mode=0o600)
+        return
+    try:
+        payload = (
+            json.dumps(pending, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8", errors="strict")
+    except (TypeError, ValueError):
+        state["pending_report"] = None
+        cvc.atomic_write_json(state_path, state, mode=0o600)
+        return
+    deliv_err = send_report_via_container(
+        pct_bin=pct_bin,
+        cfg=cfg,
+        src_cfg=src_cfg,
+        run_id=rep_run_id,
+        payload_bytes=payload,
+    )
+    if deliv_err is None:
+        state["pending_report"] = None
+        state["unreachable_since_last_report"] = _empty_unreachable_counter()
+        cvc.atomic_write_json(state_path, state, mode=0o600)
+    else:
+        host_warnings.append(deliv_err)
 
 
 def _process_one_source(
     *,
     cfg: dict[str, Any],
     src_cfg: dict[str, Any],
+    all_source_cfgs: dict[str, dict[str, Any]],
     lxc_mounts: dict[str, tuple[str, str]],
-    lxc_mount_err: str | None,
+    allowed_uid_ranges: list[tuple[int, int]],
+    host_passwd_uids: set[int],
     global_errors: list[str],
-    thinpool_info: dict[str, Any],
-    other_names: set[str],
-    other_tokens: set[str],
     pct_bin: str,
     zfs_bin: str,
     zpool_bin: str,
     findmnt_bin: str,
     logger_bin: str,
+    proc_root: str,
 ) -> bool:
-    """Process one registered source end-to-end with complete isolation; returns True iff no host/sync errors."""
+    """Process one registered source sequentially; returns True if no host/sync failure occurred."""
     source_name = src_cfg["name"]
     dataset = src_cfg["dataset"]
     mountpoint = src_cfg["mountpoint"]
+    host_uid = src_cfg["host_uid"]
     pool_name = dataset.split("/", 1)[0]
     state_path = os.path.join(cfg["host_state_dir"], f"{source_name}.json")
 
@@ -1102,121 +1380,178 @@ def _process_one_source(
 
     host_warnings: list[str] = []
     host_errors: list[str] = list(global_errors)
-    client_warnings: list[str] = []
     client_errors: list[str] = list(global_errors)
 
     state: dict[str, Any] = {}
     state_corrupt = False
-    pool_percent: int | None = None
-    ds_used: int | None = None
-    ds_quota: int | None = None
     snapshot_taken = False
-    snapshot_confirmed_run_id: str | None = None
-    sync_res: dict[str, Any] | None = None
+    snapshot_held = False
+    sync_attempted = False
     report_status = "failed"
-    should_send_report = False
+    sync_res: dict[str, Any] | None = None
     enriched_anomalies: list[dict[str, Any]] = []
-    dirs_out: dict[str, dict[str, int]] = {}
-    stale_out: list[str] = []
     triggered_nonce: str | None = None
-    unreachable_out: dict[str, Any] | None = None
-    eff_cfg_out: dict[str, Any] | None = None
     truncated_fields: list[str] = []
     was_truncated = False
 
-    # Effective floors always obey hardcoded host minimums (B1).
     host_floor_all = max(cvc.HOST_FLOOR_KEEP_ALL_DAYS, cfg["keep_all_days"])
     host_floor_daily = max(cvc.HOST_FLOOR_KEEP_DAILY_DAYS, cfg["keep_daily_days_floor"], host_floor_all)
     effective_keep_all = host_floor_all
     effective_keep_daily = host_floor_daily
+    eff_every_minutes: int | None = None
+    eff_dirs: list[str] = []
+    eff_using_fallback = False
+
+    other_names = {n for n in all_source_cfgs if n != source_name}
+    other_tokens: set[str] = set()
+    for n, sc in all_source_cfgs.items():
+        if n != source_name:
+            other_tokens.add(sc["dataset"])
+            other_tokens.add(sc["mountpoint"])
+            other_tokens.add(sc["container_user"])
 
     try:
         state, state_corrupt, state_err = load_host_state(state_path)
         if state_err:
             host_errors.append(state_err)
-            client_errors.append("host snapshot state file is corrupt")
+            client_errors.append("host backup state file is corrupt")
 
-        # 1) B4 isolation checks (LXC mp + host_uid + 0700) and dataset mount/quota/space checks.
-        if lxc_mount_err:
-            host_errors.append(lxc_mount_err)
-            client_errors.append("host LXC mount configuration verification failed")
-        else:
-            iso_errs = verify_source_isolation(src_cfg, lxc_mounts)
-            if iso_errs:
-                host_errors.extend(iso_errs)
-                client_errors.append("host isolation verification failed for source mirror")
+        # 1) Host-side isolation, dataset mount, and capacity pre-checks (B4, P0-2).
+        iso_errs = verify_source_isolation(src_cfg, lxc_mounts, allowed_uid_ranges, host_passwd_uids)
+        if iso_errs:
+            host_errors.extend(iso_errs)
+            client_errors.append("host container isolation check failed")
 
-        _q, mount_errs = verify_source_dataset_mount(dataset, mountpoint, zfs_bin, findmnt_bin)
+        _quota_val, mount_errs = verify_source_dataset_mount(dataset, mountpoint, zfs_bin, findmnt_bin)
         if mount_errs:
             host_errors.extend(mount_errs)
-            client_errors.extend(mount_errs)
+            client_errors.append("host vault dataset mount check failed")
 
         pool_percent, pool_err = get_pool_capacity(zpool_bin, pool_name)
         if pool_err:
             host_errors.append(pool_err)
-            client_errors.append(pool_err)
+            client_errors.append("host vault pool capacity check failed")
         elif pool_percent is not None and pool_percent >= cfg["pool_stop_percent"]:
             msg = (
                 f"pool {pool_name} usage {pool_percent}% >= pool_stop_percent "
                 f"{cfg['pool_stop_percent']}%; stopping without deleting snapshots"
             )
             host_errors.append(msg)
-            client_errors.append(msg)
+            client_errors.append("vault pool capacity exceeded threshold")
 
         ds_used, ds_quota, space_err = get_dataset_space(zfs_bin, dataset)
         if space_err:
             host_errors.append(space_err)
-            client_errors.append(space_err)
+            client_errors.append("host vault dataset space check failed")
         elif ds_used is not None and ds_quota is not None:
             if ds_quota <= 0:
-                msg = f"dataset {dataset} quota must be non-zero (got {ds_quota})"
-                host_errors.append(msg)
-                client_errors.append(msg)
+                host_errors.append(f"dataset {dataset} quota must be non-zero (got {ds_quota})")
+                client_errors.append("vault dataset quota is not configured")
             else:
                 quota_pct = (ds_used * 100.0) / ds_quota
                 if quota_pct >= src_cfg["quota_stop_percent"]:
-                    msg = (
+                    host_errors.append(
                         f"dataset {dataset} usage {ds_used}/{ds_quota} ({quota_pct:.1f}%) >= "
                         f"{src_cfg['quota_stop_percent']}%; stopping without deleting snapshots"
                     )
-                    host_errors.append(msg)
-                    client_errors.append(msg)
+                    client_errors.append("vault dataset quota usage exceeded threshold")
 
         pre_snaps, pre_list_err = list_code_snapshots(zfs_bin, dataset)
         if pre_list_err:
             host_errors.append(pre_list_err)
             client_errors.append("failed to query vault snapshots on host")
-        pre_latest_snap: tuple[str, int, int, str] | None = pre_snaps[-1] if pre_snaps else None
 
-        # 2) Drive container sync sequentially ONLY if host pre-checks passed!
-        #    (If host pre-checks failed, do NOT write into an unverified mountpoint/uid!)
+        # 2) Ruling #7: Retry any unfinished `held=false` holds from prior runs.
+        if not state_corrupt and not pre_list_err:
+            hold_retry_errs = complete_pending_holds(zfs_bin, dataset, state, state_path, pre_snaps)
+            if hold_retry_errs:
+                host_errors.extend(hold_retry_errs)
+                client_errors.append("failed to lock prior vault snapshot on host")
+
         pre_check_errors = bool(host_errors)
+
+        # 3) Ruling #3: Ensure zero residual host_uid writer processes BEFORE sync!
+        pre_writers_ok = True
         if not pre_check_errors:
+            pre_writers_ok, stuck_pre = ensure_no_writer_processes(host_uid, proc_root=proc_root)
+            if not pre_writers_ok:
+                sync_attempted = True
+                host_errors.append(
+                    f"residual writer processes for {source_name} (uid={host_uid}) survived SIGKILL before sync: {stuck_pre}"
+                )
+                client_errors.append("同步进程未能结束")
+                report_status = "failed"
+
+        # 4) Ruling #1: Pre-sync `min_interval_minutes` throttling & clock rollback check!
+        throttled = False
+        clock_rollback = False
+        if not pre_check_errors and pre_writers_ok:
+            last_snap_cr: int | None = None
+            if pre_snaps:
+                last_snap_cr = pre_snaps[-1]["creation"]
+            elif not state_corrupt and isinstance(state.get("last_snapshot_creation"), int):
+                last_snap_cr = state["last_snapshot_creation"]
+
+            if last_snap_cr is not None:
+                elapsed = math.floor(run_start_ts) - last_snap_cr
+                if elapsed < 0:
+                    clock_rollback = True
+                    host_errors.append(
+                        f"host clock rollback detected (now={math.floor(run_start_ts)} < "
+                        f"last_snapshot_creation={last_snap_cr}); skipping sync and cleanup"
+                    )
+                elif elapsed < cfg["min_interval_minutes"] * 60:
+                    throttled = True
+                    if not state_corrupt:
+                        state["last_throttled_at"] = started_at
+                        cvc.atomic_write_json(state_path, state, mode=0o600)
+                    host_warnings.append(
+                        f"throttled by min_interval_minutes (elapsed={elapsed}s < {cfg['min_interval_minutes']}m); skipping sync"
+                    )
+                    _flush_pending_report(
+                        pct_bin=pct_bin,
+                        cfg=cfg,
+                        src_cfg=src_cfg,
+                        state=state,
+                        state_path=state_path,
+                        state_corrupt=state_corrupt,
+                        host_warnings=host_warnings,
+                    )
+
+        # 5) Invoke container `code-vault-sync sync` and immediately ensure zero residual writers!
+        post_writers_ok = True
+        if not pre_check_errors and pre_writers_ok and not throttled and not clock_rollback:
+            if not state_corrupt:
+                state["last_attempt_ts"] = math.floor(run_start_ts)
+                cvc.atomic_write_json(state_path, state, mode=0o600)
             sync_res, detail_err, safe_err = run_container_sync(
                 pct_bin=pct_bin,
                 cfg=cfg,
                 src_cfg=src_cfg,
                 run_id=run_id,
             )
-            if detail_err:
+
+            # Ruling #3: ALWAYS scan & terminate residual host_uid processes right after sync returns!
+            post_writers_ok, stuck_post = ensure_no_writer_processes(host_uid, proc_root=proc_root)
+            if not post_writers_ok:
+                sync_attempted = True
+                host_errors.append(
+                    f"residual writer processes for {source_name} (uid={host_uid}) survived SIGKILL after sync: {stuck_post}"
+                )
+                client_errors.append("同步进程未能结束")
+                report_status = "failed"
+            elif detail_err:
+                sync_attempted = True
                 host_errors.append(detail_err)
                 client_errors.append(safe_err or "container sync failed")
+                report_status = "failed"
 
-        # 3) Interpret container sync result + awaiting_snapshot state machine (B2, B3, B6).
-        awaiting_prev = state.get("awaiting_snapshot") if not state_corrupt else None
-        pending_rep_prev = state.get("pending_report") if not state_corrupt else None
-
+        # 6) Interpret validated sync result (Rulings #1, #2, #4, #5).
         want_snapshot = False
-        allow_cleanup = False
-        snap_target_run_id = run_id
-        from_awaiting_followup = False
-
-        if sync_res is not None:
+        snap_complete = False
+        if sync_res is not None and post_writers_ok:
             outcome = sync_res["outcome"]
-            dirs_out = dict(sync_res["dirs"])
-            stale_out = list(sync_res["stale_subtrees"])
             triggered_nonce = sync_res["triggered_by_nonce"]
-            unreachable_out = sync_res["unreachable"]
             if sync_res.get("truncated"):
                 was_truncated = True
                 for tf in sync_res.get("truncated_fields", []):
@@ -1224,11 +1559,6 @@ def _process_one_source(
                         truncated_fields.append(tf)
 
             host_warnings.extend(sync_res["warnings"])
-            client_warnings.extend(sync_res["warnings"])
-            if sync_res["errors"]:
-                host_errors.extend(sync_res["errors"])
-                client_errors.extend(sync_res["errors"])
-
             if sync_res["keep_all_days"] is not None:
                 effective_keep_all = max(host_floor_all, sync_res["keep_all_days"])
             if sync_res["keep_daily_days"] is not None:
@@ -1236,156 +1566,117 @@ def _process_one_source(
             else:
                 effective_keep_daily = max(host_floor_daily, effective_keep_all)
 
-            if sync_res["effective_config"] is not None:
-                eff_cfg_out = dict(sync_res["effective_config"])
-                eff_cfg_out["keep_all_days"] = effective_keep_all
-                eff_cfg_out["keep_daily_days"] = effective_keep_daily
-                eff_cfg_out["keep_all_days_floor"] = host_floor_all
-                eff_cfg_out["keep_daily_days_floor"] = host_floor_daily
-
-            # Enrich anomalies using guaranteed host floor keep_all_days + authoritative ZFS creation!
-            if sync_res["anomalies"]:
-                prev_snap_name = pre_latest_snap[0] if pre_latest_snap else None
-                rec_until = (
-                    cvc.iso_utc(pre_latest_snap[1] + host_floor_all * 86400)
-                    if pre_latest_snap is not None
-                    else None
-                )
-                for a in sync_res["anomalies"]:
-                    enriched_anomalies.append(
-                        {
-                            "dir": a["dir"],
-                            "reason": a["reason"],
-                            "last_snapshot_before": prev_snap_name,
-                            "recoverable_until": rec_until,
-                        }
-                    )
+            eff_raw = sync_res.get("effective_config")
+            if isinstance(eff_raw, dict):
+                eff_every_minutes = eff_raw.get("every_minutes")
+                eff_dirs = list(eff_raw.get("dirs", []))
+                eff_using_fallback = bool(eff_raw.get("using_fallback_config", False))
 
             if outcome == "unreachable":
-                report_status = "unreachable"
-                should_send_report = False
+                # Record unreachable counter on host ONLY; do NOT emit a report (vault-contract-r9.md)!
+                if not state_corrupt:
+                    uc = state.get("unreachable_since_last_report")
+                    if not isinstance(uc, dict):
+                        uc = _empty_unreachable_counter()
+                    uc["count"] = int(uc.get("count", 0)) + 1
+                    if uc.get("first") is None:
+                        uc["first"] = started_at
+                    uc["last"] = started_at
+                    state["unreachable_since_last_report"] = uc
+                    cvc.atomic_write_json(state_path, state, mode=0o600)
+                sync_attempted = False
             elif outcome == "skipped_not_due":
-                if isinstance(awaiting_prev, dict):
-                    # Follow-up for previous round stuck in synced_awaiting_snapshot!
-                    from_awaiting_followup = True
-                    want_snapshot = True
-                    allow_cleanup = bool(awaiting_prev.get("clean_eligible", False))
-                    snap_target_run_id = str(awaiting_prev.get("run_id") or run_id)
-                    if isinstance(awaiting_prev.get("dirs"), dict):
-                        dirs_out = dict(awaiting_prev["dirs"])
-                    if isinstance(awaiting_prev.get("effective_config"), dict) and eff_cfg_out is None:
-                        eff_cfg_out = dict(awaiting_prev["effective_config"])
-                    if isinstance(awaiting_prev.get("keep_all_days"), int):
-                        effective_keep_all = max(host_floor_all, awaiting_prev["keep_all_days"])
-                    if isinstance(awaiting_prev.get("keep_daily_days"), int):
-                        effective_keep_daily = max(
-                            host_floor_daily, awaiting_prev["keep_daily_days"], effective_keep_all
-                        )
-                    should_send_report = True
-                elif isinstance(pending_rep_prev, dict):
-                    # Retry delivering previously undelivered report!
-                    retry_payload = (
-                        json.dumps(pending_rep_prev, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-                        + "\n"
-                    ).encode("utf-8", errors="strict")
-                    deliv_err = send_report_via_container(
-                        pct_bin=pct_bin,
-                        cfg=cfg,
-                        src_cfg=src_cfg,
-                        run_id=str(pending_rep_prev.get("run_id") or run_id),
-                        payload_bytes=retry_payload,
+                # Flush any undelivered pending_report (same run_id), otherwise emit nothing!
+                _flush_pending_report(
+                    pct_bin=pct_bin,
+                    cfg=cfg,
+                    src_cfg=src_cfg,
+                    state=state,
+                    state_path=state_path,
+                    state_corrupt=state_corrupt,
+                    host_warnings=host_warnings,
+                )
+                sync_attempted = False
+            elif outcome in ("synced", "partial"):
+                sync_attempted = True
+                if sync_res["errors"]:
+                    host_errors.extend(sync_res["errors"])
+                    client_errors.extend(sync_res["errors"])
+                # Also surface any per-dir error for partial runs!
+                if outcome == "partial":
+                    for d_key, d_res in sync_res["dirs"].items():
+                        d_err = d_res.get("error")
+                        if d_err and d_err not in client_errors:
+                            client_errors.append(d_err)
+
+                if sync_res["anomalies"]:
+                    # Prefer previous complete snapshot creation for last_snapshot_before; fallback to latest prior snap.
+                    prev_complete = [s for s in pre_snaps if s["complete"] is True]
+                    ref_snap = prev_complete[-1] if prev_complete else (pre_snaps[-1] if pre_snaps else None)
+                    prev_iso = cvc.iso_utc(ref_snap["creation"]) if ref_snap is not None else None
+                    rec_until = (
+                        cvc.iso_utc(ref_snap["creation"] + host_floor_all * 86400)
+                        if ref_snap is not None
+                        else None
                     )
-                    if deliv_err is None and not state_corrupt:
-                        state["pending_report"] = None
-                        cvc.atomic_write_json(state_path, state, mode=0o600)
-                    elif deliv_err:
-                        host_warnings.append(deliv_err)
-                    report_status = "skipped_not_due"
-                    should_send_report = False
-                else:
-                    report_status = "skipped_not_due"
-                    should_send_report = False
-            elif outcome == "synced":
+                    for a in sync_res["anomalies"]:
+                        enriched_anomalies.append(
+                            {
+                                "dir": a["dir"],
+                                "reason": a["reason"],
+                                "last_snapshot_before": prev_iso,
+                                "recoverable_until": rec_until,
+                            }
+                        )
+
                 want_snapshot = True
-                allow_cleanup = True
-                should_send_report = True
-            elif outcome == "synced_partial":
-                # B2: Preserve partial sync via snapshot, NEVER prune, report `failed`!
-                want_snapshot = True
-                allow_cleanup = False
-                should_send_report = True
+                snap_complete = outcome == "synced"
             else:
                 # outcome == "failed"
+                sync_attempted = True
+                if sync_res["errors"]:
+                    host_errors.extend(sync_res["errors"])
+                    client_errors.extend(sync_res["errors"])
                 report_status = "failed"
-                should_send_report = True
-        else:
-            # Host pre-check failed or container sync failed/timed out/rejected -> report failed!
-            report_status = "failed"
-            should_send_report = not pre_check_errors  # Only attempt container report if container/mount isolation ok.
 
-        # 4) Execute snapshot + hold + confirm, and ONLY if confirmed on clean run, run retention cleanup!
+        # 7) Re-verify zero writers right before snapshot, then Snapshot -> State(held=False) -> Hold -> State(held=True) -> Cleanup!
         if want_snapshot and not state_corrupt:
-            # Rate-limit / clock-rollback check against authoritative ZFS creation (B1).
-            last_snap_cr: int | None = None
-            if pre_latest_snap is not None:
-                last_snap_cr = pre_latest_snap[1]
-            elif isinstance(state.get("last_snapshot_creation"), int):
-                last_snap_cr = state["last_snapshot_creation"]
-
-            can_snap_now = True
-            rate_limited = False
-            if last_snap_cr is not None:
-                elapsed = math.floor(run_start_ts) - last_snap_cr
-                if elapsed < 0:
-                    msg = (
-                        f"host clock rollback detected (now={math.floor(run_start_ts)} < "
-                        f"last_snapshot_creation={last_snap_cr}); skipping snapshot and cleanup"
-                    )
-                    host_errors.append(msg)
-                    client_errors.append("host clock rollback detected; snapshot skipped")
-                    can_snap_now = False
-                elif elapsed < cfg["min_interval_minutes"] * 60:
-                    warn = (
-                        f"snapshot deferred by min_interval_minutes "
-                        f"(elapsed={elapsed}s < {cfg['min_interval_minutes']}m); awaiting next window"
-                    )
-                    host_warnings.append(warn)
-                    client_warnings.append(warn)
-                    can_snap_now = False
-                    rate_limited = True
-
-            if can_snap_now:
-                snap_rec, snap_err = create_snapshot_and_hold(
-                    zfs_bin, dataset, cvc.get_now(), snap_target_run_id
+            snap_writers_ok, stuck_snap = ensure_no_writer_processes(host_uid, proc_root=proc_root)
+            if not snap_writers_ok:
+                host_errors.append(
+                    f"residual writer processes for {source_name} (uid={host_uid}) before snapshot: {stuck_snap}"
+                )
+                client_errors.append("同步进程未能结束")
+                report_status = "failed"
+            else:
+                snap_rec, snap_err = create_snapshot_only(
+                    zfs_bin, dataset, cvc.get_now(), run_id, complete=snap_complete
                 )
                 if snap_err or snap_rec is None:
-                    err_txt = snap_err or "failed to create ZFS snapshot"
-                    host_errors.append(err_txt)
-                    client_errors.append("failed to create or lock backup snapshot on host")
-                    # Persist awaiting_snapshot so next tick retries and sends follow-up conclusion (B6)!
-                    state["awaiting_snapshot"] = {
-                        "run_id": snap_target_run_id,
-                        "synced_at": started_at,
-                        "clean_eligible": allow_cleanup,
-                        "keep_all_days": effective_keep_all,
-                        "keep_daily_days": effective_keep_daily,
-                        "dirs": dirs_out,
-                        "effective_config": eff_cfg_out,
-                    }
-                    cvc.atomic_write_json(state_path, state, mode=0o600)
-                    report_status = "synced_awaiting_snapshot" if allow_cleanup else "failed"
+                    host_errors.append(snap_err or "failed to create ZFS snapshot")
+                    client_errors.append("failed to create backup snapshot on host")
+                    report_status = "failed"
                 else:
                     snapshot_taken = True
-                    snapshot_confirmed_run_id = snap_target_run_id
+                    # Ruling #7: Persist snapshot in state with held=False BEFORE calling zfs hold!
                     state.setdefault("snapshots", {})[snap_rec["name"]] = snap_rec
-                    state["last_run_id"] = snap_target_run_id
+                    state["last_run_id"] = run_id
                     state["last_snapshot_creation"] = snap_rec["creation"]
-                    state["awaiting_snapshot"] = None
                     cvc.atomic_write_json(state_path, state, mode=0o600)
 
-                    # Cleanup runs ONLY after confirmed snapshot+hold AND clean_eligible AND zero errors/anomalies!
-                    if allow_cleanup and not host_errors and not enriched_anomalies:
-                        clean_errs = cleanup_code_snapshots(
+                    h_err = add_hold_and_verify(zfs_bin, f"{dataset}@{snap_rec['name']}", cvc.VAULT_HOLD_TAG)
+                    if h_err:
+                        host_errors.append(h_err)
+                        client_errors.append("failed to lock backup snapshot on host")
+                        report_status = "failed"
+                    else:
+                        snapshot_held = True
+                        state["snapshots"][snap_rec["name"]]["held"] = True
+                        cvc.atomic_write_json(state_path, state, mode=0o600)
+
+                        # Ruling #5: Cleanup runs after ANY new confirmed snapshot (complete OR partial),
+                        # as long as hold & state checks have no host-level errors!
+                        cleanup_errs = cleanup_code_snapshots(
                             zfs_bin=zfs_bin,
                             logger_bin=logger_bin,
                             dataset=dataset,
@@ -1396,127 +1687,103 @@ def _process_one_source(
                             effective_keep_all_days=effective_keep_all,
                             effective_daily_days=effective_keep_daily,
                         )
-                        if clean_errs:
-                            host_errors.extend(clean_errs)
+                        if cleanup_errs:
+                            host_errors.extend(cleanup_errs)
                             client_errors.append("snapshot retention check encountered an error on host")
+                            report_status = "failed"
+                        elif snap_complete and not host_errors and not enriched_anomalies:
+                            report_status = "backed_up"
+                        elif not snap_complete and not cleanup_errs:
+                            report_status = "partial"
+                        else:
+                            report_status = "failed"
 
-                    if allow_cleanup and not host_errors and not enriched_anomalies:
-                        report_status = "backed_up"
-                    else:
-                        report_status = "failed"
-            elif rate_limited:
-                state["awaiting_snapshot"] = {
-                    "run_id": snap_target_run_id,
-                    "synced_at": started_at,
-                    "clean_eligible": allow_cleanup,
+        # 8) Build and deliver v2 contract report ONLY on sync-attempt rounds (vault-contract-r9.md)!
+        if sync_attempted:
+            report_snapshots, last_success_iso, last_snapshot_iso, snaps_trunc, snap_list_err = (
+                build_snapshot_report_summary(zfs_bin, dataset)
+            )
+            if snaps_trunc and "snapshots" not in truncated_fields:
+                truncated_fields.append("snapshots")
+                was_truncated = True
+            if snap_list_err:
+                host_errors.append(snap_list_err)
+                client_errors.append("failed to query final snapshot list on host")
+                report_status = "failed"
+
+            if report_status == "backed_up" and (not snapshot_taken or not snapshot_held or host_errors or enriched_anomalies):
+                report_status = "failed"
+            elif report_status == "partial" and (not snapshot_taken or not snapshot_held):
+                report_status = "failed"
+
+            host_time_iso = cvc.iso_utc(cvc.get_now())
+            sanitized_errors = cvc.sanitize_client_messages(
+                client_errors,
+                own_name=source_name,
+                other_names=other_names,
+                other_tokens=other_tokens,
+            )
+
+            unreach_cnt = _empty_unreachable_counter()
+            if not state_corrupt and isinstance(state.get("unreachable_since_last_report"), dict):
+                raw_uc = state["unreachable_since_last_report"]
+                cnt_val = raw_uc.get("count", 0)
+                if isinstance(cnt_val, int) and cnt_val > 0 and raw_uc.get("first") and raw_uc.get("last"):
+                    unreach_cnt = {
+                        "count": cnt_val,
+                        "first": raw_uc["first"],
+                        "last": raw_uc["last"],
+                    }
+
+            raw_report: dict[str, Any] = {
+                "schema_version": cvc.REPORT_SCHEMA_VERSION,
+                "source": source_name,
+                "run_id": run_id,
+                "host_time": host_time_iso,
+                "status": report_status,
+                "ok": report_status == "backed_up",
+                "triggered_by_nonce": triggered_nonce,
+                "last_success": last_success_iso,
+                "last_snapshot": last_snapshot_iso,
+                "unreachable_since_last_report": unreach_cnt,
+                "snapshots": report_snapshots,
+                "anomalies": enriched_anomalies,
+                "errors": sanitized_errors,
+                "effective_config": {
                     "keep_all_days": effective_keep_all,
                     "keep_daily_days": effective_keep_daily,
-                    "dirs": dirs_out,
-                    "effective_config": eff_cfg_out,
-                }
-                cvc.atomic_write_json(state_path, state, mode=0o600)
-                report_status = "synced_awaiting_snapshot" if allow_cleanup else "failed"
-            else:
-                report_status = "failed"
+                    "keep_all_days_floor": host_floor_all,
+                    "keep_daily_days_floor": host_floor_daily,
+                    "every_minutes": eff_every_minutes,
+                    "dirs": eff_dirs,
+                    "using_fallback_config": eff_using_fallback,
+                },
+                "truncated": was_truncated,
+                "truncated_fields": list(truncated_fields),
+            }
 
-        # 5) Refresh live space & authoritative ZFS snapshot list (NEVER silently cached).
-        p_pct, p_err = get_pool_capacity(zpool_bin, pool_name)
-        if not p_err and p_pct is not None:
-            pool_percent = p_pct
-        u_val, q_val, s_err = get_dataset_space(zfs_bin, dataset)
-        if not s_err:
-            ds_used, ds_quota = u_val, q_val
-
-        report_snapshots, snaps_trunc, snap_report_err = build_snapshot_report_list(zfs_bin, dataset)
-        if snaps_trunc and "snapshots" not in truncated_fields:
-            truncated_fields.append("snapshots")
-            was_truncated = True
-        if snap_report_err:
-            host_errors.append(snap_report_err)
-            client_errors.append("failed to query final snapshot list on host")
-            if report_status == "backed_up":
-                report_status = "failed"
-
-        # 6) Build sanitized, hard-bounded report and deliver via container (B5, B6, B8).
-        finished_at = cvc.iso_utc(cvc.get_now())
-        sanitized_errors = cvc.sanitize_client_messages(
-            client_errors,
-            own_name=source_name,
-            other_names=other_names,
-            other_tokens=other_tokens,
-        )
-        sanitized_warnings = cvc.sanitize_client_messages(
-            client_warnings,
-            own_name=source_name,
-            other_names=other_names,
-            other_tokens=other_tokens,
-        )
-
-        # B6: `ok` is True ONLY when report_status == "backed_up" (or idle skipped_not_due/unreachable with 0 errors)!
-        if report_status == "backed_up":
-            if sanitized_errors or enriched_anomalies or not snapshot_taken or snapshot_confirmed_run_id is None:
-                report_status = "failed"
-                report_ok = False
-            else:
-                report_ok = True
-        elif report_status in ("skipped_not_due", "unreachable"):
-            report_ok = len(sanitized_errors) == 0
-        else:
-            report_ok = False
-
-        raw_report: dict[str, Any] = {
-            "source": source_name,
-            "run_id": snap_target_run_id if from_awaiting_followup else run_id,
-            "status": report_status,
-            "ok": report_ok,
-            "started_at": started_at,
-            "finished_at": finished_at,
-            "dataset": dataset,
-            "dataset_used": ds_used,
-            "dataset_quota": ds_quota,
-            "pool": pool_name,
-            "pool_percent": pool_percent,
-            "thinpool": cfg["thinpool"],
-            "thinpool_data_percent": thinpool_info.get("thinpool_data_percent"),
-            "thinpool_metadata_percent": thinpool_info.get("thinpool_metadata_percent"),
-            "dirs": dirs_out,
-            "snapshots": report_snapshots,
-            "anomalies": enriched_anomalies,
-            "stale_subtrees": stale_out,
-            "triggered_by_nonce": triggered_nonce,
-            "unreachable": unreachable_out,
-            "host": {
-                "last_run": finished_at,
-                "last_run_id": snapshot_confirmed_run_id or state.get("last_run_id"),
-                "snapshot_taken": snapshot_taken,
-                "ok": len(host_errors) == 0,
-                "errors": sanitized_errors,
-            },
-            "effective_config": eff_cfg_out,
-            "warnings": sanitized_warnings,
-            "errors": sanitized_errors,
-            "truncated": was_truncated,
-            "truncated_fields": list(truncated_fields),
-        }
-
-        if should_send_report:
             final_rep, rep_bytes, rep_used_fb = _build_bounded_client_report(
                 raw_report,
                 source_name=source_name,
-                run_id=raw_report["run_id"],
-                started_at=started_at,
-                dataset=dataset,
-                pool_name=pool_name,
+                run_id=run_id,
+                host_time=host_time_iso,
+                last_success=last_success_iso,
+                last_snapshot=last_snapshot_iso,
+                unreachable_counter=unreach_cnt,
+                host_floor_all=host_floor_all,
+                host_floor_daily=host_floor_daily,
             )
             if rep_used_fb:
                 host_errors.append(
                     f"client report for {source_name} exceeded {cvc.MAX_REPORT_BYTES} bytes; sent minimal failure report"
                 )
+                report_status = "failed"
+
             deliv_err = send_report_via_container(
                 pct_bin=pct_bin,
                 cfg=cfg,
                 src_cfg=src_cfg,
-                run_id=raw_report["run_id"],
+                run_id=final_rep["run_id"],
                 payload_bytes=rep_bytes,
             )
             if deliv_err:
@@ -1525,13 +1792,15 @@ def _process_one_source(
                     state["pending_report"] = final_rep
                     cvc.atomic_write_json(state_path, state, mode=0o600)
             else:
-                if not state_corrupt and state.get("pending_report") is not None:
+                if not state_corrupt:
                     state["pending_report"] = None
+                    state["unreachable_since_last_report"] = _empty_unreachable_counter()
                     cvc.atomic_write_json(state_path, state, mode=0o600)
 
     except Exception as exc:
-        # B7: Per-source exception boundary — log & mark failed without aborting remaining sources!
+        # B7: Per-source exception boundary — never abort remaining sources!
         host_errors.append(f"unexpected exception processing {source_name}: {type(exc).__name__}: {exc}")
+        report_status = "failed"
 
     for w in host_warnings:
         print(f"WARNING: [{source_name}] {w}", file=sys.stderr)
@@ -1540,17 +1809,35 @@ def _process_one_source(
         print(f"ERROR: [{source_name}] {e}", file=sys.stderr)
         cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: [{source_name}] {e}")
 
-    return len(host_errors) == 0 and report_status != "failed"
+    if sync_attempted:
+        return len(host_errors) == 0 and report_status == "backed_up"
+    return len(host_errors) == 0
+
+
+def _order_sources_lru(cfg: dict[str, Any]) -> list[str]:
+    """Ruling #10: Order sources least-recently-attempted first (None -> earliest, tie-break by name)."""
+    ranked: list[tuple[int, str]] = []
+    for name in cfg["sources"]:
+        state_path = os.path.join(cfg["host_state_dir"], f"{name}.json")
+        st, corrupt, _ = load_host_state(state_path)
+        last_att = st.get("last_attempt_ts") if not corrupt else None
+        key_ts = last_att if (isinstance(last_att, int) and not isinstance(last_att, bool)) else -1
+        ranked.append((key_ts, name))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [name for _ts, name in ranked]
 
 
 def main() -> int:
     pct_bin = cvc.find_bin("PCT_BIN", "pct", ("/usr/sbin/pct", "/sbin/pct", "/usr/bin/pct"))
-    zfs_bin = cvc.find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/usr/bin/zfs", "/sbin/zfs"))
-    zpool_bin = cvc.find_bin("ZPOOL_BIN", "zpool", ("/usr/sbin/zpool", "/usr/bin/zpool", "/sbin/zpool"))
+    zfs_bin = cvc.find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/sbin/zfs", "/usr/bin/zfs"))
+    zpool_bin = cvc.find_bin("ZPOOL_BIN", "zpool", ("/usr/sbin/zpool", "/sbin/zpool", "/usr/bin/zpool"))
     findmnt_bin = cvc.find_bin("FINDMNT_BIN", "findmnt", ("/usr/bin/findmnt", "/bin/findmnt"))
     lvs_bin = cvc.find_bin("LVS_BIN", "lvs", ("/usr/sbin/lvs", "/sbin/lvs", "/usr/bin/lvs"))
     logger_bin = cvc.find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
     admin_snap_param = os.environ.get("ZFS_ADMIN_SNAPSHOT_PARAM_PATH", DEFAULT_ZFS_ADMIN_SNAPSHOT_PARAM)
+    subuid_path = os.environ.get("HOST_SUBUID_PATH", DEFAULT_HOST_SUBUID_PATH)
+    passwd_path = os.environ.get("HOST_PASSWD_PATH", DEFAULT_HOST_PASSWD_PATH)
+    proc_root = os.environ.get("CODE_VAULT_PROC_ROOT", DEFAULT_PROC_ROOT)
 
     config_path = os.environ.get("CODE_VAULT_SNAP_CONFIG", DEFAULT_CONFIG_PATH)
     cfg, cfg_err = load_snap_config(config_path)
@@ -1561,87 +1848,79 @@ def main() -> int:
         return 1
 
     lock_override = os.environ.get("CODE_VAULT_SNAP_LOCK")
-    if lock_override:
-        lock_path = lock_override
-    elif os.environ.get("CODE_VAULT_SNAP_CONFIG"):
-        lock_path = os.path.join(cfg["host_state_dir"], ".code-vault-snap.lock")
-    else:
-        lock_path = DEFAULT_LOCK_PATH
-
+    lock_path = lock_override if lock_override else os.path.join(cfg["host_state_dir"], ".code-vault-snap.lock")
     os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    os.makedirs(cfg["host_state_dir"], mode=0o700, exist_ok=True)
+
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            msg = f"another code-vault-snap instance is already running (lock: {lock_path})"
-            print(f"ERROR: {msg}", file=sys.stderr)
-            cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
-            return 1
+            # Ruling #10: Skip overlapping run cleanly when previous instance is still running!
+            msg = "code-vault-snap is already running; skipping overlapping run"
+            print(f"INFO: {msg}", file=sys.stderr)
+            cvc.log_msg(logger_bin, "code-vault-snap", f"INFO: {msg}")
+            return 0
 
-        # Global host-wide invariants checked once per run.
         global_errors: list[str] = []
-        param_err = check_zfs_admin_snapshot_disabled(admin_snap_param)
-        if param_err:
-            global_errors.append(param_err)
 
-        thinpool_info, tp_errs = check_thinpool(
-            cfg["thinpool"], cfg["thinpool_stop_percent"], lvs_bin
-        )
+        admin_snap_err = check_zfs_admin_snapshot_disabled(admin_snap_param)
+        if admin_snap_err:
+            global_errors.append(admin_snap_err)
+
+        _thinpool_info, tp_errs = check_thinpool(cfg["thinpool"], cfg["thinpool_stop_percent"], lvs_bin)
         global_errors.extend(tp_errs)
 
-        parent_ds = cfg.get("parent_dataset")
-        if parent_ds is not None:
-            p_used, p_quota, p_err = get_dataset_space(zfs_bin, parent_ds)
+        unpriv, lxc_mounts, lxc_idmaps, lxc_err = parse_lxc_config(cfg["pct_config_path"])
+        if lxc_err:
+            global_errors.append(lxc_err)
+
+        allowed_uid_ranges: list[tuple[int, int]] = []
+        if not lxc_err:
+            allowed_uid_ranges, uid_range_err = resolve_container_nonroot_uid_ranges(
+                unpriv, lxc_idmaps, subuid_path
+            )
+            if uid_range_err:
+                global_errors.append(uid_range_err)
+
+        host_passwd_uids, pw_err = load_host_passwd_uids(passwd_path)
+        if pw_err:
+            global_errors.append(pw_err)
+
+        if cfg["parent_dataset"] is not None:
+            p_used, p_quota, p_err = get_dataset_space(zfs_bin, cfg["parent_dataset"])
             if p_err:
-                global_errors.append(f"parent dataset {parent_ds} space check failed: {p_err}")
+                global_errors.append(f"parent dataset check failed: {p_err}")
             elif p_used is not None and p_quota is not None:
                 if p_quota <= 0:
                     global_errors.append(
-                        f"parent dataset {parent_ds} quota must be non-zero (got {p_quota})"
+                        f"parent dataset {cfg['parent_dataset']} quota must be non-zero (got {p_quota})"
                     )
                 else:
                     p_pct = (p_used * 100.0) / p_quota
                     if p_pct >= cfg["quota_stop_percent"]:
                         global_errors.append(
-                            f"parent dataset {parent_ds} usage {p_used}/{p_quota} ({p_pct:.1f}%) >= "
-                            f"{cfg['quota_stop_percent']}%; stopping without deleting snapshots"
+                            f"parent dataset {cfg['parent_dataset']} usage {p_used}/{p_quota} ({p_pct:.1f}%) "
+                            f">= {cfg['quota_stop_percent']}%; stopping without deleting snapshots"
                         )
 
-        lxc_mounts, lxc_mount_err = parse_lxc_mp_mounts(cfg["pct_config_path"])
-
-        all_sources = cfg["sources"]
-        all_names = set(all_sources.keys())
-        all_ok = len(global_errors) == 0
-
-        for src_name in sorted(all_names):
-            other_names = all_names - {src_name}
-            other_tokens: set[str] = set()
-            for on in other_names:
-                other_tokens.add(all_sources[on]["dataset"])
-                other_tokens.add(all_sources[on]["mountpoint"])
-                other_tokens.add(all_sources[on]["container_user"])
-            try:
-                src_ok = _process_one_source(
-                    cfg=cfg,
-                    src_cfg=all_sources[src_name],
-                    lxc_mounts=lxc_mounts,
-                    lxc_mount_err=lxc_mount_err,
-                    global_errors=global_errors,
-                    thinpool_info=thinpool_info,
-                    other_names=other_names,
-                    other_tokens=other_tokens,
-                    pct_bin=pct_bin,
-                    zfs_bin=zfs_bin,
-                    zpool_bin=zpool_bin,
-                    findmnt_bin=findmnt_bin,
-                    logger_bin=logger_bin,
-                )
-            except Exception as exc:
-                # Outer B7 safety net: never let one source abort subsequent sources.
-                msg = f"fatal exception processing source {src_name}: {type(exc).__name__}: {exc}"
-                print(f"ERROR: {msg}", file=sys.stderr)
-                cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
-                src_ok = False
+        all_ok = True
+        for name in _order_sources_lru(cfg):
+            src_ok = _process_one_source(
+                cfg=cfg,
+                src_cfg=cfg["sources"][name],
+                all_source_cfgs=cfg["sources"],
+                lxc_mounts=lxc_mounts,
+                allowed_uid_ranges=allowed_uid_ranges,
+                host_passwd_uids=host_passwd_uids,
+                global_errors=global_errors,
+                pct_bin=pct_bin,
+                zfs_bin=zfs_bin,
+                zpool_bin=zpool_bin,
+                findmnt_bin=findmnt_bin,
+                logger_bin=logger_bin,
+                proc_root=proc_root,
+            )
             if not src_ok:
                 all_ok = False
 

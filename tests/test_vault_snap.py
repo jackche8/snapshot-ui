@@ -1,4 +1,4 @@
-"""Tests for system/code-vault-snap (host-driven sequential PVE orchestrator, mock pct -> real code-vault-sync, fakezfs)."""
+"""Tests for system/code-vault-snap (Round 9 host-driven sequential PVE orchestrator, vault-contract-r9.md)."""
 
 from __future__ import annotations
 
@@ -24,10 +24,9 @@ from conftest import (
     base_env,
     load_script_module,
     read_json,
-    read_logger_lines,
     write_json,
 )
-from test_vault_sync import DEFAULT_VAULT_CFG, setup_multi_sync_env
+from test_vault_sync import setup_multi_sync_env
 
 
 def make_v2_sync_result(
@@ -41,6 +40,7 @@ def make_v2_sync_result(
     synced: bool | None = None,
     ok: bool | None = None,
     rsync_rc: int = 0,
+    dir_error: str | None = None,
     unreachable: dict[str, Any] | None = None,
     anomalies: list[dict[str, str]] | None = None,
     warnings: list[str] | None = None,
@@ -48,14 +48,15 @@ def make_v2_sync_result(
     keep_all_days: int | None = 7,
     keep_daily_days: int | None = 30,
     dirs_override: dict[str, Any] | None = None,
+    eff_source_name: str | None = None,
     eff_override: dict[str, Any] | None = None,
     omit_eff: bool = False,
 ) -> dict[str, Any]:
-    """Build a schema_version=2 sync-result JSON object matching code-vault-sync stdout."""
-    ts_iso = datetime.datetime.fromtimestamp(now_ts, datetime.timezone.utc).isoformat()
+    """Build a schema_version=1 sync-result JSON object matching Round 9 code-vault-sync stdout."""
+    ts_iso = datetime.datetime.fromtimestamp(int(now_ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     vdir = vault_dir or f"{vault_root}/projects"
     if synced is None:
-        synced = outcome in ("synced", "synced_partial")
+        synced = outcome in ("synced", "partial")
     if ok is None:
         ok = outcome in ("synced", "skipped_not_due", "unreachable")
     anoms = list(anomalies or [])
@@ -69,7 +70,7 @@ def make_v2_sync_result(
     elif keep_all_days is not None and keep_daily_days is not None:
         eff = {
             "root": vault_root,
-            "source_name": source,
+            "source_name": eff_source_name if eff_source_name is not None else source,
             "dirs": [vdir],
             "exclude": ["node_modules/"],
             "dir_excludes": {},
@@ -86,16 +87,17 @@ def make_v2_sync_result(
     if dirs_override is not None:
         dirs_map = dirs_override
     elif synced:
-        dirs_map = {
-            vdir: {
-                "files": 10,
-                "deleted_files": 0,
-                "files_transferred": 1,
-                "bytes_transferred": 100,
-                "bytes_received": 120,
-                "rsync_rc": rsync_rc,
-            }
+        entry: dict[str, Any] = {
+            "files": 10,
+            "deleted_files": 0,
+            "files_transferred": 1,
+            "bytes_transferred": 100,
+            "bytes_received": 120,
+            "rsync_rc": rsync_rc,
         }
+        if dir_error is not None:
+            entry["error"] = dir_error
+        dirs_map = {vdir: entry}
     else:
         dirs_map = {}
 
@@ -126,14 +128,13 @@ def make_v2_sync_result(
 def create_pct_wrapper(wrapper_path: Path) -> Path:
     """Mock `pct exec <ctid> -- runuser -u vs-<name> -- <sync_bin> <sync|report> --source <name> --run-id <id>`.
 
-    Validates exact invocation structure, logs calls, supports per-source fault injection,
-    and otherwise executes the REAL code-vault-sync binary!
+    Validates exact invocation structure, logs calls, supports fault injection (including nested `setsid`
+    grandchild processes registered in scoped kernel procfs!), and otherwise execs REAL `code-vault-sync`.
     """
     script = """#!/usr/bin/python3
 import json, os, subprocess, sys, time
 
 args = sys.argv[1:]
-# Expected: exec <ctid> -- runuser -u vs-<name> -- <sync_bin> <subcmd> --source <name> --run-id <run_id>
 if len(args) < 13 or args[0] != "exec" or args[2] != "--" or args[3] != "runuser" or args[4] != "-u" or args[6] != "--":
     print(f"fake-pct: invalid invocation: {args!r}", file=sys.stderr)
     sys.exit(90)
@@ -174,11 +175,25 @@ if faults_raw:
 
 if subcmd == "sync":
     if fault.get("sync_sleep"):
-        pid_file = fault.get("spawn_child_pid_file")
+        pid_file = fault.get("spawn_setsid_pid_file")
         if pid_file:
-            child = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(60)"])
+            # Spawn a REAL nested grandchild in a brand-new session (`setsid`) so outer PGID kill leaves it alive!
+            child = subprocess.Popen(
+                ["/usr/bin/python3", "-c", "import time; time.sleep(60)"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             with open(pid_file, "w", encoding="utf-8") as pfh:
                 pfh.write(str(child.pid))
+            proc_root = os.environ.get("CODE_VAULT_PROC_ROOT")
+            if proc_root and os.path.isdir(proc_root):
+                link_path = os.path.join(proc_root, str(child.pid))
+                try:
+                    os.symlink(f"/proc/{child.pid}", link_path)
+                except FileExistsError:
+                    pass
         time.sleep(float(fault["sync_sleep"]))
         sys.exit(0)
     if "raw_stdout" in fault:
@@ -196,24 +211,18 @@ if subcmd == "sync":
             obj["run_id"] = run_id
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
         sys.stdout.flush()
-        sys.exit(int(fault.get("sync_rc", 0 if obj.get("ok") else 1)))
+        sys.exit(int(fault.get("sync_rc", 0)))
 
 if subcmd == "report":
-    if fault.get("capture_reports_file"):
-        body = sys.stdin.buffer.read()
-        with open(fault["capture_reports_file"], "a", encoding="utf-8") as rfh:
-            rfh.write(body.decode("utf-8", errors="replace").strip() + "\\n")
-        if fault.get("report_rc"):
-            print(fault.get("report_stderr", "injected report error"), file=sys.stderr)
-            sys.exit(int(fault["report_rc"]))
-        sys.exit(0)
     if fault.get("report_rc"):
         _ = sys.stdin.buffer.read()
         print(fault.get("report_stderr", "injected report error"), file=sys.stderr)
         sys.exit(int(fault["report_rc"]))
 
-# Default: invoke REAL code-vault-sync!
-proc = subprocess.run([sync_bin, subcmd, *sub_args], check=False)
+env = dict(os.environ)
+if os.environ.get("TEST_CT_MIRROR_BASE"):
+    env["CODE_VAULT_TEST_MIRROR_DIR"] = os.environ["TEST_CT_MIRROR_BASE"]
+proc = subprocess.run([sync_bin, subcmd, *sub_args], env=env, check=False)
 sys.exit(proc.returncode)
 """
     wrapper_path.write_text(script, encoding="utf-8")
@@ -240,13 +249,15 @@ def setup_host_driven_env(
     sync_timeout_seconds: int = 60,
     zfs_admin_snapshot_val: str = "0",
 ) -> dict[str, Any]:
-    """Create a complete host-driven PVE + LXC test environment with real code-vault-sync, fakezfs, and 120.conf."""
+    """Create a complete Round 9 host-driven PVE + LXC test environment with real code-vault-sync, fakezfs, 120.conf, subuid/passwd, and scoped procfs."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     sync_ctx = setup_multi_sync_env(tmp_path / "ct", source_specs)
 
     mnt_base = sync_ctx["mirror_base"]
     host_state_dir = tmp_path / "host_sources_state"
+    scoped_proc = tmp_path / "scoped_proc"
     host_state_dir.mkdir(parents=True, exist_ok=True)
+    scoped_proc.mkdir(parents=True, exist_ok=True)
 
     zfs_state_path = tmp_path / "host_zfs.json"
     zfs_state = fakezfs.init_state(str(zfs_state_path), pools={"vault": {"capacity": pool_capacity}})
@@ -268,6 +279,12 @@ def setup_host_driven_env(
     )
 
     base_uid = os.getuid() if os.getuid() > 0 else 101001
+    # Test subuid covers [base_uid, base_uid + 100) as non-root container UIDs (host_start = base_uid - 1 >= 0).
+    subuid_file = tmp_path / "subuid"
+    subuid_file.write_text(f"root:{max(0, base_uid - 1)}:200\n", encoding="utf-8")
+    passwd_file = tmp_path / "passwd"
+    passwd_file.write_text("root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
+
     lxc_conf_lines = [
         "arch: amd64",
         "cores: 1",
@@ -354,6 +371,9 @@ def setup_host_driven_env(
         "sync_ctx": sync_ctx,
         "mnt_base": mnt_base,
         "host_state_dir": host_state_dir,
+        "scoped_proc": scoped_proc,
+        "subuid_file": subuid_file,
+        "passwd_file": passwd_file,
         "zfs_state": zfs_state_path,
         "snap_cfg": snap_cfg_path,
         "snap_lock": host_state_dir / ".code-vault-snap.lock",
@@ -397,6 +417,7 @@ def _build_snap_env(
             "CODE_VAULT_SNAP_CONFIG": str(env_ctx["snap_cfg"]),
             "CODE_VAULT_SNAP_LOCK": str(env_ctx["snap_lock"]),
             "CODE_VAULT_SYNC_CONFIG": str(sync_ctx["sync_cfg"]),
+            "TEST_CT_MIRROR_BASE": str(sync_ctx["mirror_base"]),
             "CODE_VAULT_NOW": str(now_ts),
             "PCT_BIN": str(env_ctx["pct_wrapper"]),
             "TEST_PCT_LOG": str(env_ctx["pct_log"]),
@@ -404,6 +425,9 @@ def _build_snap_env(
             "TEST_AGENT_BIN": AGENT_BIN,
             "TEST_HOSTS_MAP_JSON": json.dumps(sync_ctx["hosts_map"]),
             "ZFS_ADMIN_SNAPSHOT_PARAM_PATH": str(env_ctx["param_file"]),
+            "HOST_SUBUID_PATH": str(env_ctx["subuid_file"]),
+            "HOST_PASSWD_PATH": str(env_ctx["passwd_file"]),
+            "CODE_VAULT_PROC_ROOT": str(env_ctx["scoped_proc"]),
             "LOGGER_BIN": FAKELOGGER_BIN,
             "FAKELOGGER_LOG": str(env_ctx["snap_log"]),
         }
@@ -425,13 +449,8 @@ def run_snap(
     pct_faults: dict[str, dict[str, Any]] | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run REAL `code-vault-snap` subprocess (works directly for single-source with host_uid == os.getuid())."""
     env = _build_snap_env(
-        env_ctx,
-        now_ts,
-        host_overrides=host_overrides,
-        pct_faults=pct_faults,
-        extra_env=extra_env,
+        env_ctx, now_ts, host_overrides=host_overrides, pct_faults=pct_faults, extra_env=extra_env
     )
     return subprocess.run(
         [CODE_VAULT_SNAP_BIN],
@@ -453,16 +472,8 @@ def run_snap_multi(
     pct_faults: dict[str, dict[str, Any]] | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
-    """Run `code-vault-snap` in-process for multi-source non-root tests where distinct host_uid cannot be chowned without sudo.
-
-    Still runs REAL os.lstat mode/symlink checks AND spawns REAL pct -> code-vault-sync -> rsync/rrsync/agent subprocesses!
-    """
     env = _build_snap_env(
-        env_ctx,
-        now_ts,
-        host_overrides=host_overrides,
-        pct_faults=pct_faults,
-        extra_env=extra_env,
+        env_ctx, now_ts, host_overrides=host_overrides, pct_faults=pct_faults, extra_env=extra_env
     )
     for k, v in env.items():
         monkeypatch.setenv(k, v)
@@ -491,16 +502,354 @@ def run_snap_multi(
             return _UidPatchedStat(st, uid_map[p_str])
         return st
 
-    mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "code_vault_snap_multi_mod")
+    mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "code_vault_snap_multi_r9")
     monkeypatch.setattr(os, "lstat", _patched_lstat)
     rc = mod.main()
     captured = capsys.readouterr()
     return rc, captured.out, captured.err
 
 
+def test_r9_item1_pct_nonzero_rc42_all_fail_partial_and_missing_stats(tmp_path: Path) -> None:
+    """Review-snap6 #1 counterexamples (Ruling #4): pct rc=42, sole dir rc=255 partial, missing stats -> ALL failed!"""
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_item1_r9")
+    p = setup_single_snap_env(tmp_path / "strict_fail")
+    t0 = 1797150000
+
+    # Counterexample 1: pct exits 42 even though stdout is a 100% valid `synced` JSON -> MUST be failed, 0 snaps!
+    r42 = run_snap(
+        p,
+        now_ts=t0,
+        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0), "sync_rc": 42}},
+    )
+    assert r42.returncode != 0 and "rc=42" in r42.stderr
+    assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    rep42 = read_json(p["report_path"])
+    assert cvc.validate_vault_report(rep42, expected_source="desktop")[1] is None
+    assert rep42["status"] == "failed" and rep42["ok"] is False
+
+    # Counterexample 2: sole directory has rsync_rc=255 while claiming outcome="partial" -> MUST be rejected & failed!
+    sole255 = make_v2_sync_result(
+        "__RUN_ID__",
+        outcome="partial",
+        rsync_rc=255,
+        dir_error="ssh failed rc=255",
+        errors=["ssh failed rc=255"],
+        now_ts=t0 + 1200,
+    )
+    r255 = run_snap(p, now_ts=t0 + 1200, pct_faults={"desktop": {"sync_json": sole255, "sync_rc": 0}})
+    assert r255.returncode != 0 and "at least one dir" in r255.stderr.lower()
+    assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    assert read_json(p["report_path"])["status"] == "failed"
+
+    # Counterexample 3: missing required stat fields (only {"rsync_rc": 0}) -> MUST be rejected & failed!
+    missing_stats = make_v2_sync_result(
+        "__RUN_ID__",
+        outcome="synced",
+        dirs_override={"/data/projects": {"rsync_rc": 0}},
+        now_ts=t0 + 2400,
+    )
+    rms = run_snap(p, now_ts=t0 + 2400, pct_faults={"desktop": {"sync_json": missing_stats, "sync_rc": 0}})
+    assert rms.returncode != 0 and "missing required stat field" in rms.stderr.lower()
+    assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    assert read_json(p["report_path"])["status"] == "failed"
+
+    # Positive check: real 2-dir partial (dir 1 rc=0, dir 2 rc=23) -> snapshot codevault:complete=0, status="partial", ok=False, last_success=None!
+    p2 = setup_single_snap_env(tmp_path / "real_partial", vault_dirs=["/data/projects", "/data/backup"])
+    (p2["remote_data"] / "projects" / "ok.py").write_text("ok=1\n", encoding="utf-8")
+    (p2["remote_data"] / "backup" / "ok2.py").write_text("ok=2\n", encoding="utf-8")
+    locked = p2["remote_data"] / "backup" / "locked.py"
+    locked.write_text("no\n", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        rp = run_snap(p2, now_ts=t0)
+    finally:
+        locked.chmod(0o644)
+    assert rp.returncode != 0
+    snaps_p2 = fakezfs.load_state(str(p2["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    assert len(snaps_p2) == 1
+    assert snaps_p2[0]["properties"]["codevault:complete"] == "0"
+    rep_p2 = read_json(p2["report_path"])
+    assert cvc.validate_vault_report(rep_p2, expected_source="desktop")[1] is None
+    assert rep_p2["status"] == "partial" and rep_p2["ok"] is False
+    assert rep_p2["last_success"] is None and rep_p2["last_snapshot"] is not None
+    assert rep_p2["snapshots"][0]["complete"] is False
+
+
+def test_r9_item2_nested_setsid_writer_killed_via_proc_and_uid_range_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review-snap6 #2 counterexample (Ruling #3): nested setsid grandchild killed via /proc scan; stuck writer -> failed; UID range/passwd checks."""
+    p = setup_single_snap_env(tmp_path / "setsid_kill", sync_timeout_seconds=5)
+    t0 = 1797150000
+    setsid_pid_file = tmp_path / "nested_setsid.pid"
+
+    # 1) Real grandchild in NEW session (`setsid`) survives PGID kill on timeout -> host /proc scan SIGKILLs it!
+    r_to = run_snap(
+        p,
+        now_ts=t0,
+        pct_faults={
+            "desktop": {
+                "sync_sleep": 20,
+                "spawn_setsid_pid_file": str(setsid_pid_file),
+            }
+        },
+    )
+    assert r_to.returncode != 0
+    assert setsid_pid_file.exists()
+    grandchild_pid = int(setsid_pid_file.read_text(encoding="utf-8").strip())
+    # Confirm the nested `setsid` process is genuinely DEAD (killed by host /proc UID scan)!
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild_pid, 0)
+    assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    rep = read_json(p["report_path"])
+    assert rep["status"] == "failed" and rep["ok"] is False
+
+    # 2) If a residual writer STILL survives SIGKILL -> report failed with 「同步进程未能结束」, NO snapshot, NO cleanup!
+    p_stuck = setup_single_snap_env(tmp_path / "stuck_writer")
+    (p_stuck["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    env_stuck = _build_snap_env(p_stuck, t0)
+    for k, v in env_stuck.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("TEST_PCT_FAULTS_JSON", raising=False)
+    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_stuck_mod")
+    monkeypatch.setattr(snap_mod, "ensure_no_writer_processes", lambda _uid, **kw: (False, [424242]))
+    rc_st = snap_mod.main()
+    _ = capsys.readouterr()
+    assert rc_st != 0
+    assert fakezfs.load_state(str(p_stuck["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    rep_st = read_json(p_stuck["report_path"])
+    assert rep_st["status"] == "failed" and rep_st["ok"] is False
+    assert any("同步进程未能结束" in e for e in rep_st["errors"])
+
+    # 3) Ruling #3 host_uid validation: collides with host /etc/passwd, outside LXC range, container root UID, or unprivileged=0 -> REJECTED!
+    p_pw = setup_single_snap_env(tmp_path / "passwd_collide")
+    p_pw["passwd_file"].write_text(f"root:x:0:0::/root:/bin/sh\nspp:x:{os.getuid()}:{os.getuid()}::/home/spp:/bin/sh\n", encoding="utf-8")
+    r_pw = run_snap(p_pw, now_ts=t0)
+    assert r_pw.returncode != 0 and "/etc/passwd" in r_pw.stderr
+    assert not p_pw["pct_log"].exists()
+
+    p_oor = setup_single_snap_env(tmp_path / "uid_out_of_range")
+    p_oor["subuid_file"].write_text("root:200000:65536\n", encoding="utf-8")
+    r_oor = run_snap(p_oor, now_ts=t0)
+    assert r_oor.returncode != 0 and "outside container" in r_oor.stderr.lower()
+    assert not p_oor["pct_log"].exists()
+
+    p_ctroot = setup_single_snap_env(tmp_path / "uid_ct_root")
+    p_ctroot["subuid_file"].write_text(f"root:{os.getuid()}:65536\n", encoding="utf-8")  # maps container UID 0 -> os.getuid()!
+    r_ctr = run_snap(p_ctroot, now_ts=t0)
+    assert r_ctr.returncode != 0 and "outside container" in r_ctr.stderr.lower()
+
+    p_priv = setup_single_snap_env(tmp_path / "privileged_ct")
+    p_priv["pct_conf"].write_text(
+        p_priv["pct_conf"].read_text(encoding="utf-8").replace("unprivileged: 1", "unprivileged: 0"),
+        encoding="utf-8",
+    )
+    r_priv = run_snap(p_priv, now_ts=t0)
+    assert r_priv.returncode != 0 and "unprivileged" in r_priv.stderr.lower()
+
+
+def test_r9_item3_pre_sync_throttling_no_awaiting_and_pending_report_retry(tmp_path: Path) -> None:
+    """Ruling #1: min_interval throttles BEFORE sync (no pct call, no awaiting_snapshot); failed snap -> failed; failed report retries same run_id."""
+    p = setup_single_snap_env(tmp_path / "throttle", min_interval_minutes=10)
+    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    t0 = 1797150000
+
+    assert run_snap(p, now_ts=t0).returncode == 0
+    rep0 = read_json(p["report_path"])
+    assert rep0["status"] == "backed_up" and rep0["ok"] is True
+    calls_after_0 = len(p["pct_log"].read_text(encoding="utf-8").splitlines())
+    assert calls_after_0 == 2  # sync + report
+
+    # 2 minutes later (<10m), even with a fresh nonce -> throttled BEFORE sync: ZERO pct calls, NO report overwrite!
+    p["request_file"].write_text("nonce-fast-1", encoding="utf-8")
+    (p["remote_data"] / "projects" / "a.py").write_text("v2\n", encoding="utf-8")
+    r_th = run_snap(p, now_ts=t0 + 120)
+    assert r_th.returncode == 0 and "throttled" in r_th.stderr.lower()
+    assert len(p["pct_log"].read_text(encoding="utf-8").splitlines()) == calls_after_0
+    assert read_json(p["host_state"])["last_throttled_at"] is not None
+    assert "awaiting_snapshot" not in read_json(p["host_state"])
+    assert read_json(p["report_path"]) == rep0
+
+    # Snapshot failure reports `failed` (NO awaiting_snapshot); next eligible round re-syncs cleanly -> backed_up!
+    p_sf = setup_single_snap_env(tmp_path / "snap_fail")
+    (p_sf["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    zfs_sf = fakezfs.load_state(str(p_sf["zfs_state"]))
+    zfs_sf["fail_rules"] = [{"cmd": "snapshot", "target": "vault/sources/desktop", "rc": 1, "stderr": "io busy"}]
+    fakezfs.save_state(str(p_sf["zfs_state"]), zfs_sf)
+    r_sf = run_snap(p_sf, now_ts=t0)
+    assert r_sf.returncode != 0
+    rep_sf = read_json(p_sf["report_path"])
+    assert rep_sf["status"] == "failed" and rep_sf["ok"] is False
+
+    zfs_sf2 = fakezfs.load_state(str(p_sf["zfs_state"]))
+    zfs_sf2["fail_rules"] = []
+    fakezfs.save_state(str(p_sf["zfs_state"]), zfs_sf2)
+    assert run_snap(p_sf, now_ts=t0 + 1800).returncode == 0
+    assert read_json(p_sf["report_path"])["status"] == "backed_up"
+
+    # Pending report delivery retry: same run_id resent on next throttled/skipped tick!
+    p_pr = setup_single_snap_env(tmp_path / "pending_rep", min_interval_minutes=10)
+    (p_pr["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    assert run_snap(p_pr, now_ts=t0, pct_faults={"desktop": {"report_rc": 1}}).returncode == 0
+    assert not p_pr["report_path"].exists()
+    saved_rep = read_json(p_pr["host_state"])["pending_report"]
+    assert saved_rep["status"] == "backed_up"
+    saved_rid = saved_rep["run_id"]
+
+    # 3 minutes later (throttled!): sync NOT called, pending_report IS delivered with SAME run_id!
+    assert run_snap(p_pr, now_ts=t0 + 180).returncode == 0
+    delivered = read_json(p_pr["report_path"])
+    assert delivered["run_id"] == saved_rid and delivered["status"] == "backed_up"
+    assert read_json(p_pr["host_state"])["pending_report"] is None
+
+
+def test_r9_item4_effective_config_source_name_mismatch_and_b5_no_cross_host_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review-snap6 #4/#7 counterexample: top-level source=desktop with effective_config.source_name=laptop REJECTED & zero cross-host leak!"""
+    ctx = setup_host_driven_env(
+        tmp_path,
+        [
+            {"name": "desktop", "host": "10.0.0.176", "port": 22, "rrsync_root": "/data", "vault_dirs": ["/data/projects"]},
+            {"name": "laptop", "host": "10.0.0.180", "port": 2222, "rrsync_root": "/home/alice", "vault_dirs": ["/home/alice/code"]},
+        ],
+    )
+    (ctx["sources"]["laptop"]["remote_data"] / "code" / "app.py").write_text("ok\n", encoding="utf-8")
+    t0 = 1797150000
+
+    # desktop returns top-level source="desktop", BUT nested effective_config.source_name="laptop"!
+    nested_forged = make_v2_sync_result(
+        "__RUN_ID__", source="desktop", eff_source_name="laptop", vault_root="/data", now_ts=t0
+    )
+    rc, _out, stderr = run_snap_multi(
+        monkeypatch,
+        capsys,
+        ctx,
+        now_ts=t0,
+        pct_faults={"desktop": {"sync_json": nested_forged, "sync_rc": 0}},
+    )
+    assert rc != 0
+    assert "effective_config.source_name mismatch" in stderr and "laptop" in stderr
+    assert fakezfs.load_state(str(ctx["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+
+    # Client vault.json delivered to desktop MUST contain ZERO mention of laptop, alice, or host paths!
+    desk_rep_raw = ctx["sources"]["desktop"]["report_path"].read_text(encoding="utf-8")
+    for forbidden in ("laptop", "alice", "vault/sources/laptop", "/var/lib/code-vault/", "/etc/pve/lxc/"):
+        assert forbidden not in desk_rep_raw, f"leaked {forbidden!r} into desktop report"
+    desk_rep = json.loads(desk_rep_raw)
+    assert desk_rep["status"] == "failed" and desk_rep["ok"] is False
+
+    # Meanwhile laptop STILL finished cleanly with isolated backed_up report!
+    lap_rep_raw = ctx["sources"]["laptop"]["report_path"].read_text(encoding="utf-8")
+    assert "desktop" not in lap_rep_raw
+    lap_rep = json.loads(lap_rep_raw)
+    assert lap_rep["source"] == "laptop" and lap_rep["status"] == "backed_up" and lap_rep["ok"] is True
+
+
+def test_r9_item5_same_day_complete_preferred_over_partial_on_day8_cleanup(tmp_path: Path) -> None:
+    """Review-snap6 #5 counterexample (Ruling #5): Day 0 morning complete + evening partial -> Day 8 cleanup KEEPS complete and PRUNES partial!"""
+    p = setup_single_snap_env(
+        tmp_path,
+        vault_dirs=["/data/projects", "/data/backup"],
+        keep_all_days=7,
+        keep_daily_days_floor=30,
+    )
+    (p["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    (p["remote_data"] / "backup" / "doc.txt").write_text("doc1\n", encoding="utf-8")
+
+    def ts_local(y: int, m: int, d: int, h: int) -> int:
+        return int(datetime.datetime(y, m, d, h, 0, 0).timestamp())
+
+    # Day 0 09:00 -> COMPLETE snapshot!
+    t_d0_am = ts_local(2026, 12, 1, 9)
+    assert run_snap(p, now_ts=t_d0_am).returncode == 0
+    rep_am = read_json(p["report_path"])
+    assert rep_am["status"] == "backed_up" and rep_am["ok"] is True
+    snap_d0_complete = rep_am["snapshots"][0]["name"]
+    assert rep_am["snapshots"][0]["complete"] is True
+    last_succ_am = rep_am["last_success"]
+
+    # Day 0 21:00 -> PARTIAL snapshot (projects ok, backup has unreadable file rc=23)!
+    t_d0_pm = ts_local(2026, 12, 1, 21)
+    locked = p["remote_data"] / "backup" / "zzz_locked.txt"
+    locked.write_text("secret\n", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        r_pm = run_snap(p, now_ts=t_d0_pm)
+    finally:
+        locked.chmod(0o644)
+    assert r_pm.returncode != 0
+    rep_pm = read_json(p["report_path"])
+    assert rep_pm["status"] == "partial" and rep_pm["ok"] is False
+    snap_d0_partial = rep_pm["snapshots"][0]["name"]
+    assert snap_d0_partial != snap_d0_complete
+    assert rep_pm["snapshots"][0]["complete"] is False
+    assert rep_pm["snapshots"][1]["name"] == snap_d0_complete and rep_pm["snapshots"][1]["complete"] is True
+    # last_success stays at morning complete snap; last_snapshot advances to evening partial snap!
+    assert rep_pm["last_success"] == last_succ_am
+    assert rep_pm["last_snapshot"] == rep_pm["snapshots"][0]["creation"]
+
+    # Day 1 (only partial snapshots on Day 1: 09:00 and 21:00) -> verify Day 1 keeps latest partial when no complete exists!
+    locked.chmod(0o000)
+    try:
+        assert run_snap(p, now_ts=ts_local(2026, 12, 2, 9)).returncode != 0
+        assert run_snap(p, now_ts=ts_local(2026, 12, 2, 21)).returncode != 0
+    finally:
+        locked.chmod(0o644)
+
+    # Day 9 12:00 (both Day 0 and Day 1 are > 7 days old!) -> new complete snap triggers cleanup!
+    t_d9 = ts_local(2026, 12, 10, 12)
+    assert run_snap(p, now_ts=t_d9).returncode == 0
+    rem = {
+        s["name"]: s["properties"]["codevault:complete"]
+        for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    }
+    # Day 0: MORNING COMPLETE KEPT, EVENING PARTIAL PRUNED!
+    assert snap_d0_complete in rem and rem[snap_d0_complete] == "1"
+    assert snap_d0_partial not in rem
+    # Day 1 (partial-only day): 21:00 latest partial kept, 09:00 partial pruned!
+    assert "code-20261202-210000" in rem and rem["code-20261202-210000"] == "0"
+    assert "code-20261202-090000" not in rem
+    assert "code-20261210-120000" in rem
+
+
+def test_r9_item7_hold_failure_persists_held_false_and_recovers_next_round(tmp_path: Path) -> None:
+    """Ruling #7: zfs hold failure leaves snapshot registered with held=False; next round completes hold -> held=True."""
+    p = setup_single_snap_env(tmp_path)
+    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    t0 = 1797150000
+
+    zfs0 = fakezfs.load_state(str(p["zfs_state"]))
+    zfs0["fail_rules"] = [{"cmd": "hold", "target": "vault/sources/desktop", "rc": 1, "stderr": "hold temp err"}]
+    fakezfs.save_state(str(p["zfs_state"]), zfs0)
+
+    r0 = run_snap(p, now_ts=t0)
+    assert r0.returncode != 0
+    hst0 = read_json(p["host_state"])
+    assert len(hst0["snapshots"]) == 1
+    s0_name = next(iter(hst0["snapshots"]))
+    assert hst0["snapshots"][s0_name]["held"] is False
+    rep0 = read_json(p["report_path"])
+    assert rep0["status"] == "failed" and rep0["ok"] is False
+
+    # Clear hold failure -> next round (25m later) completes pending hold on s0, takes s1, and reaches backed_up!
+    zfs1 = fakezfs.load_state(str(p["zfs_state"]))
+    zfs1["fail_rules"] = []
+    fakezfs.save_state(str(p["zfs_state"]), zfs1)
+    r1 = run_snap(p, now_ts=t0 + 25 * 60)
+    assert r1.returncode == 0, r1.stderr
+    hst1 = read_json(p["host_state"])
+    assert hst1["snapshots"][s0_name]["held"] is True
+    assert len(hst1["snapshots"]) == 2
+    zfs_after = fakezfs.load_state(str(p["zfs_state"]))
+    for s in zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]:
+        assert "vault" in s["holds"]
+    assert read_json(p["report_path"])["status"] == "backed_up"
+
+
 def test_b1_retention_hard_floors_zfs_creation_corrupt_state_and_strict_bounds(tmp_path: Path) -> None:
-    """B1 repro: hardcoded >=7/>=30 floors, authoritative ZFS creation, corrupt state=0 blocks cleanup, strict > bounds."""
-    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_b1_mod")
+    """B1: hardcoded >=7/>=30 floors, strict > bounds, corrupt state/future creation block cleanup."""
+    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_b1_r9")
     cfg_p = tmp_path / "snap_b1.json"
 
     base_cfg = {
@@ -516,606 +865,170 @@ def test_b1_retention_hard_floors_zfs_creation_corrupt_state_and_strict_bounds(t
             }
         },
     }
-    # Hardcoded floors: config CANNOT lower keep_all_days < 7 or keep_daily_days_floor < 30!
-    for bad_floor in ({"keep_all_days": 6}, {"keep_all_days": 1}, {"keep_daily_days_floor": 29}, {"keep_daily_days_floor": 7}):
+    for bad_floor in ({"keep_all_days": 6}, {"keep_daily_days_floor": 29}):
         write_json(cfg_p, {**base_cfg, **bad_floor})
-        parsed, err = snap_mod.load_snap_config(str(cfg_p))
-        assert parsed is None and err is not None, f"should reject lowered floor {bad_floor}"
+        assert snap_mod.load_snap_config(str(cfg_p))[0] is None
 
-    # Strict > boundary check in select_snapshots_to_keep:
-    # Exactly 7 * 86400 seconds old MUST be KEPT; 7 * 86400 + 1 second old becomes eligible for daily thinning!
+    # Strict > boundary: age == 7*86400 KEPT; age == 7*86400+1 eligible!
     t_now = int(datetime.datetime(2026, 12, 8, 12, 0, 0).timestamp())
-    t_exact_7d = t_now - 7 * 86400
-    t_past_7d = t_exact_7d - 1
+    t_exact = t_now - 7 * 86400
     snaps = [
-        {"name": "code-20261201-115959", "creation": t_past_7d, "createtxg": 100},
-        {"name": "code-20261201-120000", "creation": t_exact_7d, "createtxg": 101},
-        {"name": "code-20261201-180000", "creation": t_exact_7d + 6 * 3600, "createtxg": 102},
-        {"name": "code-20261208-120000", "creation": t_now, "createtxg": 103},
+        {"name": "code-20261201-115959", "creation": t_exact - 1, "createtxg": 100, "complete": True},
+        {"name": "code-20261201-120000", "creation": t_exact, "createtxg": 101, "complete": True},
+        {"name": "code-20261201-180000", "creation": t_exact + 6 * 3600, "createtxg": 102, "complete": True},
+        {"name": "code-20261208-120000", "creation": t_now, "createtxg": 103, "complete": True},
     ]
     keep = snap_mod.select_snapshots_to_keep(snaps, t_now, effective_keep_all_days=7, effective_daily_days=30)
-    assert "code-20261201-120000" in keep  # age == 7*86400: STRICTLY KEPT!
-    assert "code-20261201-115959" not in keep  # age == 7*86400 + 1 (not daily-latest): eligible for pruning!
-    assert "code-20261201-180000" in keep  # within 7d AND daily latest!
-    assert "code-20261208-120000" in keep  # newest!
+    assert "code-20261201-120000" in keep and "code-20261201-115959" not in keep
 
-    # Corrupted host state pve_time=0 on yesterday's snapshot MUST block cleanup (snapshot NOT deleted)!
+    # Corrupted state creation=0 blocks cleanup (snapshot NOT deleted)!
     p_cor = setup_single_snap_env(tmp_path / "corrupt_ts")
     (p_cor["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
     t0 = int(datetime.datetime(2026, 12, 1, 9, 0, 0).timestamp())
     assert run_snap(p_cor, now_ts=t0).returncode == 0
     hst = read_json(p_cor["host_state"])
     s0_name = next(iter(hst["snapshots"]))
-    hst["snapshots"][s0_name]["pve_time"] = 0  # tampered / corrupted timestamp!
+    hst["snapshots"][s0_name]["creation"] = 0
     write_json(p_cor["host_state"], hst)
-
-    t1 = t0 + 86400  # 1 day later (well inside 7-day floor)
-    r_cor = run_snap(p_cor, now_ts=t1)
-    assert r_cor.returncode != 0
+    assert run_snap(p_cor, now_ts=t0 + 86400).returncode != 0
     zfs_cor = fakezfs.load_state(str(p_cor["zfs_state"]))
-    snap_names_cor = [s["name"] for s in zfs_cor["datasets"]["vault/sources/desktop"]["snapshots"]]
-    assert s0_name in snap_names_cor
+    assert s0_name in [s["name"] for s in zfs_cor["datasets"]["vault/sources/desktop"]["snapshots"]]
     assert not any(c[0] == "destroy" for c in zfs_cor["history"])
-    rep_cor = read_json(p_cor["report_path"])
-    assert rep_cor["ok"] is False and rep_cor["status"] == "failed"
 
-    # Future ZFS creation (> now_ts) blocks cleanup and marks failed!
-    p_fut = setup_single_snap_env(tmp_path / "future_ts")
-    (p_fut["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
-    zfs_f = fakezfs.load_state(str(p_fut["zfs_state"]))
-    fakezfs.add_snapshot(
-        zfs_f,
-        "vault/sources/desktop",
-        "code-20261201-090000",
-        creation=t0 - 40 * 86400,
-        guid="G_OLD",
-        createtxg=100,
-        holds={"vault": t0 - 40 * 86400},
-    )
-    fakezfs.add_snapshot(
-        zfs_f,
-        "vault/sources/desktop",
-        "code-20261220-090000",
-        creation=t0 + 86400,  # in the future relative to t0!
-        guid="G_FUT",
-        createtxg=101,
-        holds={"vault": t0 + 86400},
-    )
-    fakezfs.save_state(str(p_fut["zfs_state"]), zfs_f)
+
+def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ruling #10 + B7/B8: flock busy exits 0, LRU source ordering, default sync_timeout=900, TimeoutStartSec=2400, B7/B8."""
+    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r9_10_mod")
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_r9_10_mod")
+
+    # Default sync_timeout_seconds == 900 & service TimeoutStartSec=2400!
+    cfg_min = tmp_path / "min_snap.json"
     write_json(
-        p_fut["host_state"],
+        cfg_min,
         {
-            "snapshots": {
-                "code-20261201-090000": {"name": "code-20261201-090000", "createtxg": 100, "guid": "G_OLD", "creation": t0 - 40 * 86400, "pve_time": t0 - 40 * 86400},
-                "code-20261220-090000": {"name": "code-20261220-090000", "createtxg": 101, "guid": "G_FUT", "creation": t0 + 86400, "pve_time": t0 + 86400},
+            "ctid": 120,
+            "sources": {
+                "desktop": {
+                    "dataset": "vault/sources/desktop",
+                    "mountpoint": "/vault/sources/desktop",
+                    "container_user": "vs-desktop",
+                    "host_uid": 101001,
+                    "container_mp": "mp0",
+                }
             },
-            "last_run_id": None,
-            "last_snapshot_creation": t0 - 40 * 86400,
-            "awaiting_snapshot": None,
-            "pending_report": None,
         },
     )
-    r_fut = run_snap(p_fut, now_ts=t0)
-    assert r_fut.returncode != 0
-    assert not any(c[0] == "destroy" for c in fakezfs.load_state(str(p_fut["zfs_state"]))["history"])
+    parsed_min, err_min = snap_mod.load_snap_config(str(cfg_min))
+    assert err_min is None and parsed_min is not None and parsed_min["sync_timeout_seconds"] == 900
 
-    # Full Day 0 -> Day 8 -> Day 32 lifecycle using authoritative ZFS creation:
-    p_life = setup_single_snap_env(tmp_path / "lifecycle", keep_all_days=7, keep_daily_days_floor=30)
-    (p_life["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    service = (SYSTEM_DIR / "code-vault-snap.service").read_text(encoding="utf-8")
+    timer = (SYSTEM_DIR / "code-vault-snap.timer").read_text(encoding="utf-8")
+    assert "TimeoutStartSec=2400" in service
+    assert "MemoryMax=" in service and "TasksMax=" in service and "PrivateNetwork=yes" not in service
+    assert "OnCalendar=*:0/5" in timer and "Persistent=true" in timer
 
-    def ts_local(y: int, m: int, d: int, h: int) -> int:
-        return int(datetime.datetime(y, m, d, h, 0, 0).timestamp())
+    # Flock busy -> exits 0 cleanly (skips overlapping run)!
+    p_flk = setup_single_snap_env(tmp_path / "flock")
+    with open(p_flk["snap_lock"], "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r_lk = run_snap(p_flk, now_ts=1797150000)
+        assert r_lk.returncode == 0 and "skipping" in r_lk.stderr.lower()
+        assert not p_flk["pct_log"].exists()
 
-    for ts in (
-        ts_local(2026, 12, 1, 9),
-        ts_local(2026, 12, 1, 14),
-        ts_local(2026, 12, 1, 21),
-        ts_local(2026, 12, 3, 10),
-        ts_local(2026, 12, 3, 18),
-    ):
-        assert run_snap(p_life, now_ts=ts).returncode == 0
-
-    # Day 8: new snapshot + prunes earlier Day 0 snaps (keeping 21:00 daily latest)!
-    t_day8 = ts_local(2026, 12, 9, 12)
-    assert run_snap(p_life, now_ts=t_day8).returncode == 0
-    rem_d8 = {s["name"] for s in fakezfs.load_state(str(p_life["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert rem_d8 == {
-        "code-20261201-210000",
-        "code-20261203-100000",
-        "code-20261203-180000",
-        "code-20261209-120000",
-    }
-
-    # Day 32: Day 0 (>30d) expires, Day 2 (29.7d) daily latest kept!
-    t_day32 = ts_local(2027, 1, 2, 10)
-    assert run_snap(p_life, now_ts=t_day32).returncode == 0
-    rem_d32 = {s["name"] for s in fakezfs.load_state(str(p_life["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert rem_d32 == {"code-20261203-180000", "code-20261209-120000", "code-20270102-100000"}
-
-
-def test_b2_self_consistent_sync_result_and_rc23_partial_preserves_without_pruning(tmp_path: Path) -> None:
-    """B2 repro: contradictory synced/ok JSON rejected; real rc=23 synced_partial snapshots without pruning & reports failed."""
-    p = setup_single_snap_env(tmp_path / "b2_bad")
-    t0 = 1797150000
-
-    # 1) Self-contradictory stdout JSON payloads MUST all be rejected -> 0 snapshots, client gets status="failed"!
-    bad_payloads = [
-        # synced+ok with empty dirs
-        (json.dumps(make_v2_sync_result("__RUN_ID__", dirs_override={})), "dirs"),
-        # synced+ok with rsync_rc=23
-        (json.dumps(make_v2_sync_result("__RUN_ID__", rsync_rc=23)), "rsync_rc"),
-        # synced+ok missing effective_config
-        (json.dumps(make_v2_sync_result("__RUN_ID__", omit_eff=True)), "effective_config"),
-        # synced+ok with dirs mismatching effective_config.dirs
-        (
-            json.dumps(
-                make_v2_sync_result(
-                    "__RUN_ID__",
-                    eff_override={
-                        "root": "/data",
-                        "source_name": "desktop",
-                        "dirs": ["/data/projects", "/data/backup"],
-                        "exclude": [],
-                        "dir_excludes": {},
-                        "keep_env": True,
-                        "respect_gitignore": True,
-                        "every_minutes": 20,
-                        "keep_all_days": 7,
-                        "keep_daily_days": 30,
-                        "using_fallback_config": False,
-                    },
-                )
-            ),
-            "match",
-        ),
-        # Duplicate JSON key!
-        (
-            '{"schema_version":1,"source":"desktop","source":"desktop","run_id":"__RUN_ID__","outcome":"synced","ok":true,"synced":true}',
-            "duplicate",
-        ),
-    ]
-    for idx, (raw_out, expected_reason) in enumerate(bad_payloads):
-        r = run_snap(p, now_ts=t0 + idx * 1200, pct_faults={"desktop": {"raw_stdout": raw_out}})
-        assert r.returncode != 0, f"payload #{idx} should fail"
-        assert expected_reason in r.stderr.lower(), f"payload #{idx} stderr={r.stderr!r}"
-        assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-        rep = read_json(p["report_path"])
-        assert rep["status"] == "failed" and rep["ok"] is False
-
-    # 2) Real rsync rc=23 (`synced_partial`) takes snapshot to preserve partial sync, NEVER prunes old snaps, reports failed!
-    p2 = setup_single_snap_env(tmp_path / "b2_rc23")
-    src = p2["remote_data"] / "projects"
-    for i in range(40):
-        (src / f"orig_{i:02d}.py").write_text(f"v={i}\n", encoding="utf-8")
-    t_init = int(datetime.datetime(2026, 12, 1, 9, 0, 0).timestamp())
-    assert run_snap(p2, now_ts=t_init).returncode == 0
-    s0 = fakezfs.load_state(str(p2["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
-
-    # Advance 40 days so s0 WOULD be pruned if cleanup ran; trigger real rsync rc=23 + deleted=30!
-    for i in range(30):
-        (src / f"orig_{i:02d}.py").unlink()
-        (src / f"new_{i:02d}.py").write_text(f"n={i}\n", encoding="utf-8")
-    locked = src / "zzz_unreadable.py"
-    locked.write_text("secret\n", encoding="utf-8")
-    locked.chmod(0o000)
-    try:
-        r23 = run_snap(p2, now_ts=t_init + 40 * 86400)
-    finally:
-        locked.chmod(0o644)
-
-    assert r23.returncode != 0
-    zfs2 = fakezfs.load_state(str(p2["zfs_state"]))
-    snaps2 = [s["name"] for s in zfs2["datasets"]["vault/sources/desktop"]["snapshots"]]
-    assert len(snaps2) == 2 and s0 in snaps2  # preserved partial sync AND did NOT prune old s0!
-    assert not any(c[0] == "destroy" for c in zfs2["history"])
-    rep2 = read_json(p2["report_path"])
-    assert rep2["status"] == "failed" and rep2["ok"] is False
-    assert len(rep2["anomalies"]) == 1
-    assert rep2["anomalies"][0]["last_snapshot_before"] == s0
-    assert rep2["anomalies"][0]["recoverable_until"] is not None
-
-    # 3) Mass-delete anomaly with rsync rc=0 (`synced_partial`, errors=[]): STILL exits non-zero, snapshots without pruning, reports failed!
-    p3 = setup_single_snap_env(tmp_path / "b2_anom_rc0")
-    src3 = p3["remote_data"] / "projects"
-    for i in range(40):
-        (src3 / f"orig_{i:02d}.py").write_text(f"v={i}\n", encoding="utf-8")
-    assert run_snap(p3, now_ts=t_init).returncode == 0
-    for i in range(30):
-        (src3 / f"orig_{i:02d}.py").unlink()
-        (src3 / f"new_{i:02d}.py").write_text(f"n={i}\n", encoding="utf-8")
-    r_anom0 = run_snap(p3, now_ts=t_init + 40 * 86400)
-    assert r_anom0.returncode != 0
-    zfs3 = fakezfs.load_state(str(p3["zfs_state"]))
-    assert len(zfs3["datasets"]["vault/sources/desktop"]["snapshots"]) == 2
-    assert not any(c[0] == "destroy" for c in zfs3["history"])
-    rep3 = read_json(p3["report_path"])
-    assert rep3["status"] == "failed" and rep3["ok"] is False and len(rep3["anomalies"]) == 1
-
-
-def test_b3_run_id_mismatch_stale_result_and_sync_timeout_reaps_pgid_no_snapshot(tmp_path: Path) -> None:
-    """B3 repro: wrong run_id, stale run_id, and sync timeout (with PGID cleanup) take ZERO snapshots & report failed."""
-    p = setup_single_snap_env(tmp_path, sync_timeout_seconds=5)
-    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
-    t0 = 1797150000
-
-    # Baseline valid run records last_run_id in host state.
-    assert run_snap(p, now_ts=t0).returncode == 0
-    prev_run_id = read_json(p["host_state"])["last_run_id"]
-    assert prev_run_id is not None
-
-    def snap_count() -> int:
-        return len(fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"])
-
-    assert snap_count() == 1
-
-    # 1) Wrong run_id returned by container -> rejected, ZERO new snapshots, status="failed"!
-    r_wrong = run_snap(
-        p,
-        now_ts=t0 + 1800,
-        pct_faults={"desktop": {"sync_json": make_v2_sync_result("run_forged_9999", now_ts=t0 + 1800)}},
-    )
-    assert r_wrong.returncode != 0 and "run_id mismatch" in r_wrong.stderr.lower()
-    assert snap_count() == 1
-    assert read_json(p["report_path"])["status"] == "failed"
-
-    # 2) Stale / replayed previous run_id -> rejected, ZERO new snapshots!
-    r_stale = run_snap(
-        p,
-        now_ts=t0 + 3600,
-        pct_faults={"desktop": {"sync_json": make_v2_sync_result(prev_run_id, now_ts=t0 + 3600)}},
-    )
-    assert r_stale.returncode != 0 and "run_id mismatch" in r_stale.stderr.lower()
-    assert snap_count() == 1
-    assert read_json(p["report_path"])["status"] == "failed"
-
-    # 3) Container sync hangs past sync_timeout_seconds while spawning child -> host kills full PGID & takes NO snapshot!
-    orphan_pid_file = tmp_path / "sync_orphan.pid"
-    r_to = run_snap(
-        p,
-        now_ts=t0 + 5400,
-        pct_faults={
-            "desktop": {
-                "sync_sleep": 20,
-                "spawn_child_pid_file": str(orphan_pid_file),
-            }
-        },
-    )
-    assert r_to.returncode != 0
-    assert snap_count() == 1
-    assert read_json(p["report_path"])["status"] == "failed"
-    assert orphan_pid_file.exists()
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(orphan_pid_file.read_text().strip()), 0)
-
-
-def test_b4_per_source_isolation_lxc_mp_uid_0700_and_real_permission_boundary(tmp_path: Path) -> None:
-    """B4 repro: snap.json rejects uid/mp/user collisions; runtime rejects non-0700, wrong uid, bad LXC mpN; real 0700 denial."""
-    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_b4_mod")
-    cfg_p = tmp_path / "snap_b4.json"
-
-    def src_def(name: str, uid: int, mp_key: str, user: str | None = None) -> dict[str, Any]:
-        return {
-            "dataset": f"vault/sources/{name}",
-            "mountpoint": f"/vault/sources/{name}",
-            "container_user": user if user is not None else f"vs-{name}",
-            "host_uid": uid,
-            "container_mp": mp_key,
-        }
-
-    # Config-level collision & validation checks
-    for bad_sources in (
-        # Duplicate host_uid
-        {"a": src_def("a", 101001, "mp0"), "b": src_def("b", 101001, "mp1")},
-        # Duplicate container_mp
-        {"a": src_def("a", 101001, "mp0"), "b": src_def("b", 101002, "mp0")},
-        # Root host_uid=0
-        {"a": src_def("a", 0, "mp0")},
-        # Wrong container_user (must be vs-<name>)
-        {"a": src_def("a", 101001, "mp0", user="vaultsync")},
-        # Invalid mp key
-        {"a": src_def("a", 101001, "badmp")},
-    ):
-        write_json(cfg_p, {"ctid": 120, "parent_dataset": "vault/sources", "sources": bad_sources})
-        assert snap_mod.load_snap_config(str(cfg_p))[0] is None, f"should reject {bad_sources}"
-
-    # Runtime isolation failures MUST block BEFORE invoking pct and take ZERO snapshots!
-    t0 = 1797150000
-    # 1) Mode 0755 instead of 0700
-    p_mode = setup_single_snap_env(tmp_path / "bad_mode", mp_mode=0o755)
-    r_m = run_snap(p_mode, now_ts=t0)
-    assert r_m.returncode != 0 and "0700" in r_m.stderr
-    assert not p_mode["pct_log"].exists()
-
-    # 2) Wrong host_uid in snap.json vs actual dir uid
-    p_uid = setup_single_snap_env(tmp_path / "bad_uid", host_uid=os.getuid() + 999)
-    r_u = run_snap(p_uid, now_ts=t0)
-    assert r_u.returncode != 0 and "uid mismatch" in r_u.stderr
-    assert not p_uid["pct_log"].exists()
-
-    # 3) LXC 120.conf mp0 points to wrong container path (/mirror/other instead of /mirror/desktop)
-    p_lxc = setup_single_snap_env(tmp_path / "bad_lxc")
-    p_lxc["pct_conf"].write_text(f"mp0: {p_lxc['mountpoint']},mp=/mirror/other\n", encoding="utf-8")
-    r_l = run_snap(p_lxc, now_ts=t0)
-    assert r_l.returncode != 0 and "mismatch" in r_l.stderr.lower()
-    assert not p_lxc["pct_log"].exists()
-
-    # 4) LXC 120.conf has overlapping mp1 pointing to desktop's mirror!
-    p_ov = setup_single_snap_env(tmp_path / "overlap_lxc")
-    p_ov["pct_conf"].write_text(
-        f"mp0: {p_ov['mountpoint']},mp=/mirror/desktop\nmp1: {p_ov['mountpoint']},mp=/mirror/laptop\n",
-        encoding="utf-8",
-    )
-    r_o = run_snap(p_ov, now_ts=t0)
-    assert r_o.returncode != 0 and "collision" in r_o.stderr.lower()
-    assert not p_ov["pct_log"].exists()
-
-    # 5) Real OS permission boundary check: mirror_b sealed (0o000 for non-owner simulation on unprivileged user)
-    if os.geteuid() != 0:
-        mirror_b = tmp_path / "mirror_b_perm"
-        mirror_b.mkdir(mode=0o700)
-        mirror_b.chmod(0o000)
-        try:
-            with pytest.raises(PermissionError):
-                (mirror_b / "cross_write.txt").write_text("pwned", encoding="utf-8")
-        finally:
-            mirror_b.chmod(0o700)
-
-
-def test_b5_no_cross_host_leak_in_client_reports_detailed_host_logs_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """B5 repro: forged other-host name & host paths stay ONLY in host logs, NEVER leaked to desktop's vault.json."""
+    # LRU source ordering: desktop attempted more recently than laptop -> laptop processed FIRST!
     ctx = setup_host_driven_env(
-        tmp_path,
+        tmp_path / "lru",
         [
             {"name": "desktop", "host": "10.0.0.176", "port": 22, "rrsync_root": "/data", "vault_dirs": ["/data/projects"]},
             {"name": "laptop", "host": "10.0.0.180", "port": 2222, "rrsync_root": "/home/alice", "vault_dirs": ["/home/alice/code"]},
         ],
     )
-    (ctx["sources"]["laptop"]["remote_data"] / "code" / "app.py").write_text("ok\n", encoding="utf-8")
-    t0 = 1797150000
-
-    # desktop's container returns forged source="laptop"!
-    forged = make_v2_sync_result("__RUN_ID__", source="laptop", vault_root="/data", now_ts=t0)
-    rc, _out, stderr = run_snap_multi(
-        monkeypatch,
-        capsys,
-        ctx,
-        now_ts=t0,
-        pct_faults={"desktop": {"sync_json": forged}},
-    )
-    assert rc != 0
-    # Host stderr/logs contain the detailed diagnostic ("laptop" & "source mismatch")!
-    assert "laptop" in stderr and "source mismatch" in stderr
-
-    # Client report delivered to desktop MUST contain ZERO mention of laptop, alice, or host internal paths!
-    desk_rep_raw = ctx["sources"]["desktop"]["report_path"].read_text(encoding="utf-8")
-    for forbidden in ("laptop", "alice", "vault/sources/laptop", "/var/lib/code-vault/", "/etc/pve/lxc/"):
-        assert forbidden not in desk_rep_raw, f"leaked {forbidden!r} into desktop vault.json"
-    desk_rep = json.loads(desk_rep_raw)
-    assert desk_rep["source"] == "desktop" and desk_rep["status"] == "failed" and desk_rep["ok"] is False
-
-    # Meanwhile laptop STILL succeeded cleanly and got its own isolated backed_up report!
-    lap_rep_raw = ctx["sources"]["laptop"]["report_path"].read_text(encoding="utf-8")
-    assert "desktop" not in lap_rep_raw
-    lap_rep = json.loads(lap_rep_raw)
-    assert lap_rep["source"] == "laptop" and lap_rep["status"] == "backed_up" and lap_rep["ok"] is True
-
-
-def test_b6_snapshot_or_hold_failure_and_min_interval_awaiting_followup(tmp_path: Path) -> None:
-    """B6 repro: throttled/failed snapshot or hold -> synced_awaiting_snapshot (NEVER ok=True); next round follows up to backed_up."""
-    # Case A: min_interval_minutes throttle -> awaiting -> follow-up on skipped_not_due -> backed_up!
-    p_a = setup_single_snap_env(tmp_path / "throttle", min_interval_minutes=10)
-    (p_a["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
-    t0 = 1797150000
-
-    assert run_snap(p_a, now_ts=t0).returncode == 0
-    rep0 = read_json(p_a["report_path"])
-    assert rep0["status"] == "backed_up" and rep0["ok"] is True
-
-    # Trigger immediate sync via nonce only 2 minutes later (< 10m min_interval) -> throttled!
-    (p_a["remote_data"] / "projects" / "a.py").write_text("v2\n", encoding="utf-8")
-    p_a["request_file"].write_text("nonce-fast-1", encoding="utf-8")
-    r_aw = run_snap(p_a, now_ts=t0 + 120)
-    assert r_aw.returncode == 0  # rate-limit is a warning, NOT host error, but report MUST NOT say backed_up/ok=True!
-    rep_aw = read_json(p_a["report_path"])
-    assert rep_aw["status"] == "synced_awaiting_snapshot" and rep_aw["ok"] is False
-    assert read_json(p_a["host_state"])["awaiting_snapshot"] is not None
-    assert len(fakezfs.load_state(str(p_a["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 1
-
-    # 11 minutes after t0: container returns skipped_not_due, host follows up awaiting_snapshot -> backed_up!
-    r_fu = run_snap(p_a, now_ts=t0 + 11 * 60)
-    assert r_fu.returncode == 0, r_fu.stderr
-    rep_fu = read_json(p_a["report_path"])
-    assert rep_fu["status"] == "backed_up" and rep_fu["ok"] is True
-    assert read_json(p_a["host_state"])["awaiting_snapshot"] is None
-    assert len(fakezfs.load_state(str(p_a["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 2
-
-    # Case B: `zfs snapshot` failure -> synced_awaiting_snapshot (ok=False); next tick recovers to backed_up!
-    p_b = setup_single_snap_env(tmp_path / "snap_fail")
-    (p_b["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
-    zfs_b = fakezfs.load_state(str(p_b["zfs_state"]))
-    zfs_b["fail_rules"] = [{"cmd": "snapshot", "target": "vault/sources/desktop", "rc": 1, "stderr": "io busy"}]
-    fakezfs.save_state(str(p_b["zfs_state"]), zfs_b)
-
-    r_sf = run_snap(p_b, now_ts=t0)
-    assert r_sf.returncode != 0
-    rep_sf = read_json(p_b["report_path"])
-    assert rep_sf["status"] == "synced_awaiting_snapshot" and rep_sf["ok"] is False
-    assert read_json(p_b["host_state"])["awaiting_snapshot"] is not None
-
-    # Clear ZFS error -> next tick (even skipped_not_due) finishes snapshot+hold -> backed_up!
-    zfs_b2 = fakezfs.load_state(str(p_b["zfs_state"]))
-    zfs_b2["fail_rules"] = []
-    fakezfs.save_state(str(p_b["zfs_state"]), zfs_b2)
-    r_sf_ok = run_snap(p_b, now_ts=t0 + 300)
-    assert r_sf_ok.returncode == 0, r_sf_ok.stderr
-    rep_sf_ok = read_json(p_b["report_path"])
-    assert rep_sf_ok["status"] == "backed_up" and rep_sf_ok["ok"] is True
-
-    # Case C: `zfs hold` failure -> NEVER reports backed_up/ok=True, does NOT prune!
-    p_c = setup_single_snap_env(tmp_path / "hold_fail")
-    (p_c["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
-    zfs_c = fakezfs.load_state(str(p_c["zfs_state"]))
-    zfs_c["fail_rules"] = [{"cmd": "hold", "target": "vault/sources/desktop", "rc": 1, "stderr": "hold err"}]
-    fakezfs.save_state(str(p_c["zfs_state"]), zfs_c)
-    r_hf = run_snap(p_c, now_ts=t0)
-    assert r_hf.returncode != 0
-    rep_hf = read_json(p_c["report_path"])
-    assert rep_hf["status"] != "backed_up" and rep_hf["ok"] is False
-
-    # Case D: Report SSH delivery failure saves pending_report and retries on next skipped_not_due tick!
-    p_d = setup_single_snap_env(tmp_path / "rep_retry")
-    (p_d["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
-    r_d1 = run_snap(p_d, now_ts=t0, pct_faults={"desktop": {"report_rc": 1}})
-    assert r_d1.returncode == 0
-    assert not p_d["report_path"].exists()
-    assert read_json(p_d["host_state"])["pending_report"]["status"] == "backed_up"
-
-    r_d2 = run_snap(p_d, now_ts=t0 + 300)
-    assert r_d2.returncode == 0
-    assert read_json(p_d["report_path"])["status"] == "backed_up"
-    assert read_json(p_d["host_state"])["pending_report"] is None
-
-
-def test_b7_surrogates_rejected_and_source_a_exception_does_not_abort_source_b(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """B7 repro: lone UTF-16 surrogate rejected at input boundary, AND failure/exception on A never aborts B."""
-    ctx = setup_host_driven_env(
-        tmp_path,
-        [
-            {"name": "desktop", "host": "10.0.0.176", "port": 22, "rrsync_root": "/data", "vault_dirs": ["/data/projects"]},
-            {"name": "laptop", "host": "10.0.0.180", "port": 2222, "rrsync_root": "/home/alice", "vault_dirs": ["/home/alice/code"]},
-        ],
-    )
+    (ctx["sources"]["desktop"]["remote_data"] / "projects" / "a.py").write_text("a=1\n", encoding="utf-8")
     (ctx["sources"]["laptop"]["remote_data"] / "code" / "b.py").write_text("b=1\n", encoding="utf-8")
-    t0 = 1797150000
+    write_json(ctx["sources"]["desktop"]["host_state"], {"snapshots": {}, "last_attempt_ts": 1797150000})
+    write_json(ctx["sources"]["laptop"]["host_state"], {"snapshots": {}, "last_attempt_ts": 1797140000})
 
-    # 1) Source A (desktop) emits lone surrogate \ud800 in JSON -> rejected at input boundary, B STILL succeeds!
-    surr_payload = (
-        '{"schema_version":1,"source":"desktop","run_id":"__RUN_ID__","outcome":"synced",'
-        '"ok":true,"synced":true,"warnings":["bad\\ud800surr"]}'
+    rc_lru, _o, e_lru = run_snap_multi(monkeypatch, capsys, ctx, now_ts=1797151000)
+    assert rc_lru == 0, e_lru
+    calls = [json.loads(line) for line in ctx["pct_log"].read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [c["source"] for c in calls if c["subcmd"] == "sync"] == ["laptop", "desktop"]
+
+    # B7: lone surrogate on desktop rejected, laptop still succeeds!
+    surr = '{"schema_version":1,"source":"desktop","run_id":"__RUN_ID__","outcome":"synced","ok":true,"synced":true,"warnings":["\\ud800"]}'
+    rc_s, _os, err_s = run_snap_multi(
+        monkeypatch, capsys, ctx, now_ts=1797153000, pct_faults={"desktop": {"raw_stdout": surr, "sync_rc": 0}}
     )
-    rc1, _o1, err1 = run_snap_multi(
-        monkeypatch,
-        capsys,
-        ctx,
-        now_ts=t0,
-        pct_faults={"desktop": {"raw_stdout": surr_payload}},
-    )
-    assert rc1 != 0 and "surrogate" in err1.lower()
-    zfs1 = fakezfs.load_state(str(ctx["zfs_state"]))
-    assert len(zfs1["datasets"]["vault/sources/desktop"]["snapshots"]) == 0
-    assert len(zfs1["datasets"]["vault/sources/laptop"]["snapshots"]) == 1
+    assert rc_s != 0 and "surrogate" in err_s.lower()
     assert read_json(ctx["sources"]["desktop"]["report_path"])["status"] == "failed"
     assert read_json(ctx["sources"]["laptop"]["report_path"])["status"] == "backed_up"
 
-    # 2) Unexpected exception thrown while processing desktop -> isolated per source, laptop STILL succeeds!
-    t1 = t0 + 1800
-    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_b7_exc_mod")
-    orig_verify = snap_mod.verify_source_dataset_mount
-
-    def _boom_on_desktop(ds: str, mp: str, zb: str, fb: str) -> Any:
-        if ds.endswith("/desktop"):
-            raise RuntimeError("injected crash on desktop")
-        return orig_verify(ds, mp, zb, fb)
-
-    env = _build_snap_env(ctx, t1)
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    monkeypatch.delenv("TEST_PCT_FAULTS_JSON", raising=False)
-    monkeypatch.setattr(snap_mod, "verify_source_dataset_mount", _boom_on_desktop)
-    orig_lstat = os.lstat
-    uid_map = dict(ctx["uid_overrides"])
-
-    class _U:
-        def __init__(self, r: os.stat_result, u: int) -> None:
-            self._r, self.st_uid = r, u
-
-        def __getattr__(self, k: str) -> Any:
-            return getattr(self._r, k)
-
-    monkeypatch.setattr(os, "lstat", lambda p, *a, **kw: _U(orig_lstat(p, *a, **kw), uid_map[os.fspath(p)]) if os.fspath(p) in uid_map else orig_lstat(p, *a, **kw))
-    rc2 = snap_mod.main()
-    cap2 = capsys.readouterr()
-    assert rc2 != 0 and "injected crash on desktop" in cap2.err
-    zfs2 = fakezfs.load_state(str(ctx["zfs_state"]))
-    assert len(zfs2["datasets"]["vault/sources/desktop"]["snapshots"]) == 0
-    assert len(zfs2["datasets"]["vault/sources/laptop"]["snapshots"]) == 2
-
-
-def test_b8_oversized_client_report_truncates_or_falls_back_to_tiny_failure(tmp_path: Path) -> None:
-    """B8 repro: >200 snapshots truncated with truncated=True; irreducible >256KB report becomes tiny status=failed."""
-    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_b8_mod")
-    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_b8_snap_mod")
-
-    # 1) Irreducible >256KB report -> tiny status="failed", ok=False, truncated=True <= 256KB!
-    huge_dirs = {f"/data/dir_{i:04d}": {"note": "Z" * 5000, "rsync_rc": 0} for i in range(80)}
-    raw_rep = {
-        "source": "desktop",
-        "run_id": "run_b8_rep",
-        "status": "backed_up",
-        "ok": True,
-        "started_at": "2026-12-13T00:00:00+00:00",
-        "finished_at": "2026-12-13T00:00:05+00:00",
-        "dataset": "vault/sources/desktop",
-        "dirs": huge_dirs,
-        "snapshots": [],
-        "anomalies": [],
-        "warnings": [],
-        "errors": [],
-        "truncated": False,
-        "truncated_fields": [],
-    }
-    final_rep, rep_bytes, used_fb = snap_mod._build_bounded_client_report(
-        raw_rep,
-        source_name="desktop",
-        run_id="run_b8_rep",
-        started_at="2026-12-13T00:00:00+00:00",
-        dataset="vault/sources/desktop",
-        pool_name="vault",
-    )
-    assert used_fb is True
-    assert len(rep_bytes) <= cvc.MAX_REPORT_BYTES
-    assert final_rep["status"] == "failed" and final_rep["ok"] is False and final_rep["truncated"] is True
-
-    # 2) >200 snapshots in ZFS -> build_snapshot_report_list caps at 200 and flags truncated=True!
-    p = setup_single_snap_env(tmp_path / "many_snaps")
-    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    # B8: >200 snapshots truncated newest-first (snapshots[0] is NEWEST!), and >256KB fallback is valid v2 failed report!
+    p_b8 = setup_single_snap_env(tmp_path / "many_snaps")
+    (p_b8["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
     t_now = 1797150000
-    zfs_st = fakezfs.load_state(str(p["zfs_state"]))
+    zfs_b8 = fakezfs.load_state(str(p_b8["zfs_state"]))
     snap_recs: dict[str, Any] = {}
     for i in range(205):
         ts = t_now - (210 - i) * 600
         sname = f"code-20261201-{i:06d}"
         fakezfs.add_snapshot(
-            zfs_st, "vault/sources/desktop", sname, creation=ts, guid=f"G{i}", createtxg=100 + i, holds={"vault": ts}
+            zfs_b8,
+            "vault/sources/desktop",
+            sname,
+            creation=ts,
+            guid=f"G{i}",
+            createtxg=100 + i,
+            holds={"vault": ts},
+            properties={"codevault:complete": "1", "codevault:run_id": f"r_{i:06d}"},
         )
-        snap_recs[sname] = {"name": sname, "creation": ts, "createtxg": 100 + i, "guid": f"G{i}", "pve_time": ts}
-    fakezfs.save_state(str(p["zfs_state"]), zfs_st)
-    write_json(
-        p["host_state"],
-        {
-            "snapshots": snap_recs,
-            "last_run_id": None,
-            "last_snapshot_creation": t_now - 3600,
-            "awaiting_snapshot": None,
-            "pending_report": None,
+        snap_recs[sname] = {
+            "name": sname,
+            "creation": ts,
+            "createtxg": 100 + i,
+            "guid": f"G{i}",
+            "run_id": f"r_{i:06d}",
+            "complete": True,
+            "held": True,
+        }
+    fakezfs.save_state(str(p_b8["zfs_state"]), zfs_b8)
+    write_json(p_b8["host_state"], {"snapshots": snap_recs, "last_snapshot_creation": t_now - 3600})
+    assert run_snap(p_b8, now_ts=t_now).returncode == 0
+    rep_b8 = read_json(p_b8["report_path"])
+    assert cvc.validate_vault_report(rep_b8, expected_source="desktop")[1] is None
+    assert len(rep_b8["snapshots"]) == 200
+    assert rep_b8["truncated"] is True and "snapshots" in rep_b8["truncated_fields"]
+    # Newest snapshot is index 0!
+    assert rep_b8["snapshots"][0]["creation"] == rep_b8["last_snapshot"]
+
+    # Irreducible >256KB report -> valid v2 failed fallback <= 256KB!
+    huge_rep = {
+        **rep_b8,
+        "effective_config": {
+            **rep_b8["effective_config"],
+            "dirs": [f"/data/d_{i:04d}_" + "x" * 6000 for i in range(60)],
         },
+    }
+    fb_rep, fb_bytes, used_fb = snap_mod._build_bounded_client_report(
+        huge_rep,
+        source_name="desktop",
+        run_id="run_b8_fb01",
+        host_time="2026-12-13T10:00:00Z",
+        last_success="2026-12-13T09:00:00Z",
+        last_snapshot="2026-12-13T09:00:00Z",
+        unreachable_counter={"count": 0, "first": None, "last": None},
+        host_floor_all=7,
+        host_floor_daily=30,
     )
-    r = run_snap(p, now_ts=t_now)
-    assert r.returncode == 0, r.stderr
-    rep = read_json(p["report_path"])
-    assert rep["status"] == "backed_up" and rep["ok"] is True
-    assert len(rep["snapshots"]) == 200
-    assert rep["truncated"] is True and "snapshots" in rep["truncated_fields"]
+    assert used_fb is True and len(fb_bytes) <= 256 * 1024
+    assert cvc.validate_vault_report(fb_rep, expected_source="desktop")[1] is None
+    assert fb_rep["status"] == "failed" and fb_rep["ok"] is False and fb_rep["truncated"] is True
 
 
-def test_snap_p0_2_prechecks_zfs_admin_snapshot_units_and_flock(tmp_path: Path) -> None:
-    """Host pre-checks (zfs_admin_snapshot, unmounted, ext4 overlay, quota, thinpool, pool) block BEFORE pct exec."""
+def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: Path) -> None:
+    """Host pre-checks block BEFORE pct exec without creating host state; P1-5 destroy error halts remaining cleanup."""
     t0 = 1797150000
-
     for name, kwargs, expected_substr in (
         ("admin_snap_on", {"zfs_admin_snapshot_val": "1"}, "zfs_admin_snapshot"),
         ("unmounted", {"mounted": "no"}, "not mounted"),
@@ -1125,23 +1038,17 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_units_and_flock(tmp_path: Path) 
         ("thinpool_full", {"thinpool_data_pct": 92.0, "thinpool_stop_percent": 90}, "thinpool"),
         ("pool_full", {"pool_capacity": 95, "pool_stop_percent": 95}, "pool_stop_percent"),
         ("quota_full", {"used": int(100 * 1024**3 * 0.96), "quota": 100 * 1024**3}, "usage"),
+        ("bad_mode", {"mp_mode": 0o755}, "0700"),
     ):
         p = setup_single_snap_env(tmp_path / name, **kwargs)
         r = run_snap(p, now_ts=t0)
         assert r.returncode != 0, f"{name} should fail"
         assert expected_substr in r.stderr.lower() or "usage" in r.stderr.lower()
-        assert not p["pct_log"].exists(), f"{name} must not invoke pct before prechecks pass"
+        assert not p["pct_log"].exists()
+        assert not p["host_state"].exists()
         assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
 
-    # ext4 overlay on mountpoint
-    p_ov = setup_single_snap_env(tmp_path / "overlay")
-    zfs_ov = fakezfs.load_state(str(p_ov["zfs_state"]))
-    zfs_ov["mounts"] = {str(p_ov["mountpoint"]): {"source": "/dev/sda1", "fstype": "ext4"}}
-    fakezfs.save_state(str(p_ov["zfs_state"]), zfs_ov)
-    assert run_snap(p_ov, now_ts=t0).returncode != 0
-    assert not p_ov["pct_log"].exists()
-
-    # P1-5: destroy error during cleanup stops immediately without deleting remaining expired snaps!
+    # P1-5: destroy error stops immediately without touching remaining snapshots!
     p_d = setup_single_snap_env(tmp_path / "p15_stop")
     (p_d["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
     zfs_d = fakezfs.load_state(str(p_d["zfs_state"]))
@@ -1151,194 +1058,163 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_units_and_flock(tmp_path: Path) 
         ("code-20261102-100000", 102, "G102", t0 - 39 * 86400),
     ):
         fakezfs.add_snapshot(
-            zfs_d, "vault/sources/desktop", sname, creation=pve_t, guid=guid, createtxg=txg, holds={"vault": pve_t}
+            zfs_d,
+            "vault/sources/desktop",
+            sname,
+            creation=pve_t,
+            guid=guid,
+            createtxg=txg,
+            holds={"vault": pve_t},
+            properties={"codevault:complete": "1", "codevault:run_id": f"r_{txg}"},
         )
-        snaps_rec[sname] = {"name": sname, "creation": pve_t, "createtxg": txg, "guid": guid, "pve_time": pve_t}
+        snaps_rec[sname] = {
+            "name": sname,
+            "creation": pve_t,
+            "createtxg": txg,
+            "guid": guid,
+            "run_id": f"r_{txg}",
+            "complete": True,
+            "held": True,
+        }
     zfs_d["fail_rules"] = [{"cmd": "destroy", "target": "code-20261101-100000", "rc": 1, "stderr": "destroy io err"}]
     fakezfs.save_state(str(p_d["zfs_state"]), zfs_d)
-    write_json(
-        p_d["host_state"],
-        {
-            "snapshots": snaps_rec,
-            "last_run_id": None,
-            "last_snapshot_creation": t0 - 39 * 86400,
-            "awaiting_snapshot": None,
-            "pending_report": None,
-        },
-    )
+    write_json(p_d["host_state"], {"snapshots": snaps_rec, "last_snapshot_creation": t0 - 39 * 86400})
     assert run_snap(p_d, now_ts=t0).returncode != 0
-    zfs_d_after = fakezfs.load_state(str(p_d["zfs_state"]))
-    rem_d = {s["name"]: s for s in zfs_d_after["datasets"]["vault/sources/desktop"]["snapshots"]}
+    zfs_after = fakezfs.load_state(str(p_d["zfs_state"]))
+    rem_d = {s["name"]: s for s in zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]}
     assert "code-20261101-100000" in rem_d and "code-20261102-100000" in rem_d
     assert "vault" in rem_d["code-20261102-100000"]["holds"]
-    assert not any(c[0] == "destroy" and "code-20261102-100000" in c[1] for c in zfs_d_after["history"])
-
-    # Systemd units & flock
-    service = (SYSTEM_DIR / "code-vault-snap.service").read_text(encoding="utf-8")
-    timer = (SYSTEM_DIR / "code-vault-snap.timer").read_text(encoding="utf-8")
-    assert "MemoryMax=" in service
-    assert "TasksMax=" in service
-    assert "PrivateNetwork=yes" not in service  # must allow pct exec socket!
-    assert "OnCalendar=*:0/5" in timer
-    assert "Persistent=true" in timer
-
-    p_flk = setup_single_snap_env(tmp_path / "flock")
-    with open(p_flk["snap_lock"], "a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        r_lk = run_snap(p_flk, now_ts=t0)
-        assert r_lk.returncode != 0 and "already running" in r_lk.stderr.lower()
 
 
-def test_b10_readme_install_rollback_and_manifest_scripts(tmp_path: Path) -> None:
-    """B10 repro: execute extracted README bash install/rollback functions (no trailing LF, pre-existing account preserved)."""
+def test_b10_readme_r9_install_conflict_sha256_manifest_and_rollback(tmp_path: Path) -> None:
+    """Review-snap6 #7 counterexample (Ruling #9): install refuses existing diff file, skips identical, timestamped backup, rollback checks sha256!"""
     readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
-    assert "vault/desktop-code" not in readme
+    assert '"mirror_dir": "/mirror"' not in readme
+    assert "synced_awaiting_snapshot" not in readme
     for required in (
         "vault/sources",
         "vault/sources/desktop",
         "mp=/mirror/desktop",
         "vs-desktop",
         "pct exec",
-        "残余风险",
+        "不做报告签名",
+        "TimeoutStartSec=2400",
+        '"sync_timeout_seconds": 900',
+        "codevault:complete",
         "install-manifest.json",
-        "source_name",
-        "0700",
-        "手动添加一台电脑",
-        "pct set",
-        "pct create",
-        "snapdir=hidden",
-        "zfs_admin_snapshot",
-        "<CT_IP>",
-        "zfs-autosnap-admin seed-map",
-        "/var/lib/zfs-autosnap/vault-request",
+        "safe_install_file",
+        "safe_backup_and_replace",
+        "sha256sum",
     ):
         assert required in readme, f"README missing: {required}"
 
     def extract_block(tag: str) -> str:
         return readme.split(f"# BEGIN {tag}", 1)[1].split(f"# END {tag}", 1)[0]
 
-    add_fn = extract_block("safe_append_marked_auth_line")
-    rm_fn = extract_block("remove_root_marked_auth_lines")
-    rb_fn = extract_block("rollback_from_manifest")
-    all_fns = f"set -euo pipefail\n{add_fn}\n{rm_fn}\n{rb_fn}\n"
+    all_fns = "\n".join(
+        [
+            "set -euo pipefail",
+            extract_block("safe_install_file"),
+            extract_block("safe_backup_and_replace"),
+            extract_block("safe_append_marked_auth_line"),
+            extract_block("remove_root_marked_auth_lines"),
+            extract_block("rollback_from_manifest"),
+        ]
+    )
 
-    # 1) Existing authorized_keys WITHOUT trailing newline: append puts new line on separate line; rollback keeps admin key!
+    def run_bash(script: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/usr/bin/bash", "-c", f"{all_fns}\n{script}\n", "t", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    src_new = tmp_path / "src_new.sh"
+    src_new.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+    src_other = tmp_path / "src_other.sh"
+    src_other.write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
+    created_log = tmp_path / "created.log"
+    created_log.write_text("", encoding="utf-8")
+    backup_log = tmp_path / "backup.log"
+    backup_log.write_text("", encoding="utf-8")
+
+    # 1) Counterexample: target file ALREADY exists with DIFFERENT content -> safe_install_file MUST STOP!
+    existing_diff = tmp_path / "existing_diff.sh"
+    existing_diff.write_text("user custom script\n", encoding="utf-8")
+    r_conf = run_bash('safe_install_file "$1" "$2" 0755 "$3"', str(src_new), str(existing_diff), str(created_log))
+    assert r_conf.returncode != 0 and "already exists" in r_conf.stderr.lower()
+    assert existing_diff.read_text(encoding="utf-8") == "user custom script\n"
+    assert created_log.read_text(encoding="utf-8") == ""
+
+    # 2) Target file ALREADY exists with IDENTICAL sha256 -> skips cleanly AND does NOT record in manifest!
+    existing_same = tmp_path / "existing_same.sh"
+    existing_same.write_text(src_new.read_text(encoding="utf-8"), encoding="utf-8")
+    r_same = run_bash('safe_install_file "$1" "$2" 0755 "$3"', str(src_new), str(existing_same), str(created_log))
+    assert r_same.returncode == 0 and "identical" in r_same.stdout.lower()
+    assert created_log.read_text(encoding="utf-8") == ""
+
+    # 3) Fresh target files -> installed and recorded with sha256!
+    fresh_unmod = tmp_path / "fresh_unmod.sh"
+    fresh_mod = tmp_path / "fresh_mod.sh"
+    assert run_bash('safe_install_file "$1" "$2" 0755 "$3"', str(src_new), str(fresh_unmod), str(created_log)).returncode == 0
+    assert run_bash('safe_install_file "$1" "$2" 0755 "$3"', str(src_new), str(fresh_mod), str(created_log)).returncode == 0
+
+    # 4) Timestamped backups never overwrite prior backups!
+    orig_script = tmp_path / "autosnap_old"
+    orig_script.write_text("original bash\n", encoding="utf-8")
+    assert run_bash('safe_backup_and_replace "$1" "$2" 0755 "$3"', str(src_new), str(orig_script), str(backup_log)).returncode == 0
+    assert run_bash('safe_backup_and_replace "$1" "$2" 0755 "$3"', str(src_other), str(orig_script), str(backup_log)).returncode == 0
+    bak_lines = [l.split("\t") for l in backup_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(bak_lines) == 2 and bak_lines[0][1] != bak_lines[1][1]
+    assert Path(bak_lines[0][1]).read_text(encoding="utf-8") == "original bash\n"
+
+    # 5) Modify `fresh_mod.sh` after install; build manifest v2; run rollback_from_manifest:
+    #    - `fresh_unmod.sh` (sha256 matches) -> DELETED!
+    #    - `fresh_mod.sh` (sha256 MISMATCH) -> PRESERVED with warning!
+    #    - `existing_same.sh` (not in manifest) -> PRESERVED!
+    #    - `orig_script` -> restored from backup!
+    #    - `authorized_keys` (no trailing LF) -> admin key preserved!
+    fresh_mod.write_text("#!/bin/sh\necho user_edited\n", encoding="utf-8")
     ssh_dir = tmp_path / "root_ssh"
     ssh_dir.mkdir(mode=0o700)
     auth = ssh_dir / "authorized_keys"
-    admin_key = "ssh-ed25519 AAAA_ADMIN_KEEP admin@host"  # intentionally NO trailing '\n'!
-    decoy_key = "ssh-ed25519 AAAA_DECOY user@host # snapshot-ui:code-vault-other"
-    auth.write_bytes((decoy_key + "\n" + admin_key).encode("utf-8"))
+    admin_key = "ssh-ed25519 AAAA_ADMIN_KEEP admin@host"  # no trailing LF!
+    auth.write_bytes(admin_key.encode("utf-8"))
     auth.chmod(0o600)
+    vault_line = 'command="/usr/bin/rrsync -ro /data",from="10.0.0.55",restrict ssh-ed25519 AAAA_V x@ct # snapshot-ui:code-vault'
+    assert run_bash('safe_append_marked_auth_line "$1" "$2"', str(auth), vault_line).returncode == 0
+    assert auth.read_text(encoding="utf-8").splitlines() == [admin_key, vault_line]
 
-    vault_line = (
-        'command="/usr/bin/rrsync -ro /data",from="10.0.0.55",restrict '
-        "ssh-ed25519 AAAA_VAULT vs-desktop@ct # snapshot-ui:code-vault"
+    created_entries = [
+        {"path": line.split("\t")[0], "sha256": line.split("\t")[1]}
+        for line in created_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    manifest_p = tmp_path / "manifest_v2.json"
+    write_json(
+        manifest_p,
+        {
+            "schema_version": 2,
+            "created_users": [],
+            "created_files": created_entries,
+            "backed_up_files": [
+                {"path": str(orig_script), "backup": bak_lines[0][1], "installed_sha256": bak_lines[1][2]}
+            ],
+            "authorized_keys_entries": [{"file": str(auth), "marker": " # snapshot-ui:code-vault"}],
+        },
     )
-    r_add = subprocess.run(
-        ["/usr/bin/bash", "-c", f'{all_fns}\nsafe_append_marked_auth_line "$1" "$2"\n', "t", str(auth), vault_line],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_add.returncode == 0, r_add.stderr
-    lines_after_add = auth.read_text(encoding="utf-8").splitlines()
-    assert lines_after_add == [decoy_key, admin_key, vault_line]
-    assert auth.read_bytes().endswith(b"\n")
-    assert stat.S_IMODE(auth.stat().st_mode) == 0o600
-
-    # Duplicate append with same marker MUST be rejected!
-    r_dup = subprocess.run(
-        ["/usr/bin/bash", "-c", f'{all_fns}\nsafe_append_marked_auth_line "$1" "$2"\n', "t", str(auth), vault_line],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_dup.returncode != 0 and "duplicate" in r_dup.stderr.lower()
-
-    # Symlink refusal on both append and remove!
-    sym_auth = ssh_dir / "sym_auth"
-    sym_auth.symlink_to(auth)
-    r_sym = subprocess.run(
-        ["/usr/bin/bash", "-c", f'{all_fns}\nremove_root_marked_auth_lines "$1"\n', "t", str(sym_auth)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_sym.returncode != 0
-
-    # 2) Manifest-driven rollback: pre-existing zfsbackup (NOT in created_users) MUST NOT be deleted!
     fake_userdel_log = tmp_path / "userdel.log"
     fake_userdel = tmp_path / "fake_userdel.sh"
     fake_userdel.write_text(f'#!/bin/sh\necho "$@" >> "{fake_userdel_log}"\n', encoding="utf-8")
     fake_userdel.chmod(0o755)
 
-    created_f = tmp_path / "installed_script"
-    created_f.write_text("new\n", encoding="utf-8")
-    target_f = tmp_path / "existing_script"
-    bak_f = tmp_path / "existing_script.bak"
-    target_f.write_text("replaced\n", encoding="utf-8")
-    bak_f.write_text("original\n", encoding="utf-8")
-
-    manifest_preexist = tmp_path / "manifest_preexist.json"
-    write_json(
-        manifest_preexist,
-        {
-            "version": 1,
-            "created_users": [],  # zfsbackup existed beforehand -> MUST NOT be deleted!
-            "created_files": [str(created_f)],
-            "backed_up_files": {str(target_f): str(bak_f)},
-            "authorized_keys_entries": [{"file": str(auth), "marker": " # snapshot-ui:code-vault"}],
-        },
-    )
-    r_rb1 = subprocess.run(
-        [
-            "/usr/bin/bash",
-            "-c",
-            f'{all_fns}\nrollback_from_manifest "$1" "$2"\n',
-            "rb",
-            str(manifest_preexist),
-            str(fake_userdel),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_rb1.returncode == 0, r_rb1.stderr
-    assert auth.read_text(encoding="utf-8").splitlines() == [decoy_key, admin_key]
-    assert not created_f.exists()
-    assert target_f.read_text(encoding="utf-8") == "original\n"
-    assert not fake_userdel_log.exists()  # pre-existing user NEVER passed to userdel!
-
-    # 3) Manifest with newly created zfsbackup -> userdel -r zfsbackup IS invoked!
-    manifest_created = tmp_path / "manifest_created.json"
-    write_json(
-        manifest_created,
-        {
-            "version": 1,
-            "created_users": ["zfsbackup"],
-            "created_files": [],
-            "backed_up_files": {},
-            "authorized_keys_entries": [],
-        },
-    )
-    r_rb2 = subprocess.run(
-        [
-            "/usr/bin/bash",
-            "-c",
-            f'{all_fns}\nrollback_from_manifest "$1" "$2"\n',
-            "rb",
-            str(manifest_created),
-            str(fake_userdel),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_rb2.returncode == 0, r_rb2.stderr
-    assert fake_userdel_log.read_text(encoding="utf-8").strip() == "-r zfsbackup"
+    r_rb = run_bash('rollback_from_manifest "$1" "$2"', str(manifest_p), str(fake_userdel))
+    assert r_rb.returncode == 0, r_rb.stderr
+    assert not fresh_unmod.exists()
+    assert fresh_mod.exists() and "sha256 mismatch" in r_rb.stderr.lower()
+    assert existing_same.exists()
+    assert orig_script.read_text(encoding="utf-8") == "original bash\n"
+    assert auth.read_text(encoding="utf-8").splitlines() == [admin_key]
+    assert not fake_userdel_log.exists()

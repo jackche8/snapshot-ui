@@ -32,7 +32,7 @@ if _SCRIPT_DIR not in sys.path:
 import code_vault_common as cvc  # noqa: E402
 
 DEFAULT_CONFIG_PATH = "/etc/code-vault/sync.json"
-DEFAULT_MIRROR_DIR = "/mirror"
+MIRROR_BASE_DIR = "/mirror"
 DEFAULT_STATE_DIR = "/var/lib/code-vault-sync"
 DEFAULT_PULL_USER = "root"
 DEFAULT_REPORT_USER = "zfsbackup"
@@ -40,7 +40,6 @@ MAX_WALK_ENTRIES = 1_000_000
 
 ALLOWED_SYNC_CONFIG_KEYS = frozenset(
     {
-        "mirror_dir",
         "state_dir",
         "pull_user",
         "report_user",
@@ -163,14 +162,10 @@ def load_sync_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
         return None, f"invalid sync config: unknown keys {unknown_top}"
 
     cfg: dict[str, Any] = {}
-    for key, default_val in (
-        ("mirror_dir", DEFAULT_MIRROR_DIR),
-        ("state_dir", DEFAULT_STATE_DIR),
-    ):
-        norm_p, p_err = _validate_non_root_abs_path(raw.get(key, default_val), key)
-        if p_err or norm_p is None:
-            return None, p_err
-        cfg[key] = norm_p
+    norm_sd, sd_err = _validate_non_root_abs_path(raw.get("state_dir", DEFAULT_STATE_DIR), "state_dir")
+    if sd_err or norm_sd is None:
+        return None, sd_err
+    cfg["state_dir"] = norm_sd
 
     default_pull_user, pu_err = _validate_ssh_token(raw.get("pull_user", DEFAULT_PULL_USER), "pull_user")
     if pu_err or default_pull_user is None:
@@ -439,17 +434,27 @@ def fetch_remote_vault_config(
     if not isinstance(parsed, dict):
         return None, None, "invalid_config", "remote config must be a JSON object"
 
+    # Ruling #6 (B4): Check remote source_name BEFORE fallback — mismatch/missing aborts immediately without cache!
+    raw_sn = parsed.get("source_name")
+    if raw_sn != src["name"]:
+        return (
+            None,
+            None,
+            "identity_mismatch",
+            f"remote config source_name mismatch (expected {src['name']!r}, got {raw_sn!r})",
+        )
+
     request_nonce = cvc.validate_request_nonce(parsed.get("request_nonce"))
     vault_only = {k: v for k, v in parsed.items() if k != "request_nonce"}
     validated, val_err = cvc.validate_vault_config(vault_only, expected_root=src["rrsync_root"])
     if val_err or validated is None:
         return None, request_nonce, "invalid_config", val_err or "invalid remote vault config"
-    if validated.get("source_name") and validated["source_name"] != src["name"]:
+    if validated.get("source_name") != src["name"]:
         return (
             None,
-            request_nonce,
-            "invalid_config",
-            "remote config source_name does not match expected source identity",
+            None,
+            "identity_mismatch",
+            f"remote config source_name mismatch (expected {src['name']!r})",
         )
     return validated, request_nonce, "ok", None
 
@@ -599,7 +604,7 @@ def sync_directory(
     stderr_lower = stderr_text.lower()
     stats = parse_rsync_stats(stdout_text)
 
-    result: dict[str, int] = {
+    result: dict[str, Any] = {
         "files": stats["files"],
         "deleted_files": stats["deleted_files"],
         "files_transferred": stats["files_transferred"],
@@ -610,14 +615,18 @@ def sync_directory(
 
     if bound_err:
         timed_out = "timed out" in bound_err.lower()
+        err_msg = f"rsync {src_dir} failed: {bound_err}"
+        result["error"] = err_msg[:500]
         if classify_ssh_failure(rc, stderr_text, timed_out=timed_out) == "unreachable":
             return result, [], [], f"host unreachable during rsync {src_dir}: {bound_err}", True
-        return result, [], [], f"rsync {src_dir} failed: {bound_err}", False
+        return result, [], [], err_msg, False
 
     if rc not in (0, 23, 24, 25):
         kind = classify_ssh_failure(rc, stderr_text, timed_out=False)
         if kind == "unreachable":
-            return result, [], [], f"host unreachable during rsync {src_dir} (rc={rc}): {stderr_text}", True
+            err_msg = f"host unreachable during rsync {src_dir} (rc={rc}): {stderr_text}"
+            result["error"] = err_msg[:500]
+            return result, [], [], err_msg, True
 
     dir_warnings: list[str] = []
     anomalies: list[str] = []
@@ -656,10 +665,13 @@ def sync_directory(
     if rc in (0, 24, 25) and stats["files"] == 0:
         anomalies.append("source directory is empty")
 
-    # B2: Only rc in (0, 24) counts as non-error completion; rc=23, rc=25, and others are NOT clean success.
+    # Ruling #4: Only rc in (0, 24) counts as dir success; EVERY non-(0, 24) dir carries explicit `error`!
     hard_err: str | None = None
-    if rc not in (0, 24, 25):
-        hard_err = f"rsync {src_dir} failed (rc={rc}): {stderr_text}"
+    if rc == 25:
+        result["error"] = f"rsync {src_dir} hit --max-delete={max_delete} (rc=25)"
+    elif rc not in (0, 24):
+        hard_err = f"rsync {src_dir} failed (rc={rc}): {stderr_text or 'transfer error'}"
+        result["error"] = hard_err[:500]
 
     return result, dir_warnings, anomalies, hard_err, False
 
@@ -759,7 +771,17 @@ def cmd_sync(
         print(f"ERROR: unknown source in sync.json: {source_name}", file=sys.stderr)
         return 2
 
-    src_mirror_dir = os.path.join(cfg["mirror_dir"], source_name)
+    # Ruling #6: Fixed container mirror path `/mirror/<name>` (NOT configurable via sync.json; test override via env only).
+    test_mirror_override = os.environ.get("CODE_VAULT_TEST_MIRROR_DIR")
+    if test_mirror_override:
+        mirror_base, mb_err = _validate_non_root_abs_path(test_mirror_override, "CODE_VAULT_TEST_MIRROR_DIR")
+        if mb_err or mirror_base is None:
+            print(f"ERROR: {mb_err}", file=sys.stderr)
+            return 2
+    else:
+        mirror_base = MIRROR_BASE_DIR
+
+    src_mirror_dir = os.path.join(mirror_base, source_name)
     src_state_dir = os.path.join(cfg["state_dir"], source_name)
     sync_state_path = os.path.join(src_state_dir, "sync-state.json")
     lock_path = os.path.join(src_state_dir, ".sync.lock")
@@ -834,6 +856,9 @@ def cmd_sync(
                 if cached_raw is not None
                 else (None, "no cached config")
             )
+            if cached_valid is not None and cached_valid.get("source_name") != source_name:
+                cached_valid = None
+                cached_err = "cached config source_name does not match source identity"
 
             # Step 1: Fetch remote vault config + optional request_nonce via SSH.
             remote_vault, request_nonce, fetch_kind, remote_err = fetch_remote_vault_config(
@@ -884,7 +909,10 @@ def cmd_sync(
                 )
                 return 1 if used_fb else 0
 
-            if fetch_kind == "auth_or_protocol":
+            if fetch_kind == "identity_mismatch":
+                # Ruling #6: Remote source_name mismatch aborts immediately WITHOUT falling back to cached config!
+                errors.append(remote_err or "remote source_name mismatch")
+            elif fetch_kind == "auth_or_protocol":
                 errors.append(remote_err or "SSH authentication or protocol failure")
             elif fetch_kind == "ok" and remote_vault is not None:
                 active_vault = remote_vault
@@ -1018,14 +1046,17 @@ def cmd_sync(
                             state["unreachable"] = None
 
                         all_dirs_present = set(dirs_report.keys()) == set(active_vault["dirs"])
-                        all_rcs_clean = all(
-                            r["rsync_rc"] in (0, 24) for r in dirs_report.values()
+                        ok_dir_count = sum(
+                            1 for r in dirs_report.values() if r["rsync_rc"] in (0, 24)
                         )
-                        any_partial_data = any(
-                            r["rsync_rc"] in (0, 23, 24, 25) for r in dirs_report.values()
+                        all_rcs_clean = all_dirs_present and ok_dir_count == len(dirs_report)
+                        non_ok_have_error = all(
+                            bool(r.get("error"))
+                            for r in dirs_report.values()
+                            if r["rsync_rc"] not in (0, 24)
                         )
 
-                        if all_dirs_present and all_rcs_clean and not hard_errors and not anomalies and not errors:
+                        if all_rcs_clean and not hard_errors and not anomalies and not errors:
                             outcome = "synced"
                             synced = True
                             sync_ok = True
@@ -1043,9 +1074,9 @@ def cmd_sync(
                                 for d, cnt in new_dir_counts.items():
                                     dfc[d] = cnt
                                 cvc.atomic_write_json(sync_state_path, state, mode=0o600)
-                        elif any_partial_data and dirs_report:
-                            # B2: rc=23, rc=25, or mass-deletion anomaly -> synced_partial (host may snapshot to preserve partial data, NEVER prunes, reports failed).
-                            outcome = "synced_partial"
+                        elif all_dirs_present and ok_dir_count >= 1 and non_ok_have_error:
+                            # Ruling #4: partial requires >=1 dir with rc in (0, 24) and all other dirs carrying explicit rc + error!
+                            outcome = "partial"
                             synced = True
                             sync_ok = False
                             if not errors and not anomalies:
@@ -1055,13 +1086,15 @@ def cmd_sync(
                                 if len(merged_known) > cvc.MAX_KNOWN_DIRS:
                                     merged_known = merged_known[-cvc.MAX_KNOWN_DIRS :]
                                 state["known_dirs"] = merged_known
+                                if triggered_by_nonce is not None:
+                                    state["last_request_nonce"] = triggered_by_nonce
                                 cvc.atomic_write_json(sync_state_path, state, mode=0o600)
                         else:
                             outcome = "failed"
                             synced = False
                             sync_ok = False
                             if not errors and not anomalies:
-                                errors.append("sync failed before completing any directory")
+                                errors.append("sync failed: no configured directory succeeded cleanly")
                             if not state_corrupt:
                                 cvc.atomic_write_json(sync_state_path, state, mode=0o600)
 
@@ -1117,7 +1150,9 @@ def cmd_sync(
 
         if used_fb:
             return 1
-        return 0 if emitted["ok"] else 1
+        # Ruling #4: Exit 0 for valid structured non-failed outcomes (synced, partial, skipped_not_due, unreachable);
+        # exit 1 for failed so host treats any non-zero pct exit code unconditionally as failed!
+        return 0 if emitted["outcome"] in ("synced", "partial", "skipped_not_due", "unreachable") else 1
 
 
 def cmd_report(
@@ -1147,17 +1182,12 @@ def cmd_report(
         print(f"ERROR: invalid report JSON on stdin: {exc}", file=sys.stderr)
         return 2
 
-    if not isinstance(parsed, dict):
-        print("ERROR: report payload must be a JSON object", file=sys.stderr)
+    validated, val_err = cvc.validate_vault_report(parsed, expected_source=source_name)
+    if val_err or validated is None:
+        print(f"ERROR: invalid report payload: {val_err}", file=sys.stderr)
         return 2
-    if parsed.get("source") != source_name:
-        print("ERROR: report source does not match --source", file=sys.stderr)
-        return 2
-    if "run_id" in parsed and parsed.get("run_id") != run_id:
+    if validated.get("run_id") != run_id:
         print("ERROR: report run_id does not match --run-id", file=sys.stderr)
-        return 2
-    if parsed.get("status") not in cvc.REPORT_STATUSES:
-        print(f"ERROR: invalid report status: {parsed.get('status')!r}", file=sys.stderr)
         return 2
 
     cmd = _build_ssh_base_args(

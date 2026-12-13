@@ -23,6 +23,9 @@ from typing import Any, Callable
 
 VAULT_HOLD_TAG = "vault"
 SNAP_PREFIX = "code-"
+ZFS_PROP_COMPLETE = "codevault:complete"
+ZFS_PROP_RUN_ID = "codevault:run_id"
+REPORT_SCHEMA_VERSION = 2
 
 DEFAULT_VAULT_ROOT = "/data"
 VAULT_ROOT_PREFIX = "/data/"
@@ -70,7 +73,7 @@ ALLOWED_VAULT_KEYS = frozenset(
 SYNC_OUTCOMES = frozenset(
     {
         "synced",
-        "synced_partial",
+        "partial",
         "skipped_not_due",
         "unreachable",
         "failed",
@@ -78,11 +81,40 @@ SYNC_OUTCOMES = frozenset(
 )
 REPORT_STATUSES = frozenset(
     {
-        "skipped_not_due",
-        "unreachable",
-        "synced_awaiting_snapshot",
         "backed_up",
+        "partial",
         "failed",
+    }
+)
+ALLOWED_REPORT_KEYS = frozenset(
+    {
+        "schema_version",
+        "source",
+        "run_id",
+        "host_time",
+        "status",
+        "ok",
+        "triggered_by_nonce",
+        "last_success",
+        "last_snapshot",
+        "unreachable_since_last_report",
+        "snapshots",
+        "anomalies",
+        "errors",
+        "effective_config",
+        "truncated",
+        "truncated_fields",
+    }
+)
+ALLOWED_REPORT_EFFECTIVE_CONFIG_KEYS = frozenset(
+    {
+        "keep_all_days",
+        "keep_daily_days",
+        "keep_all_days_floor",
+        "keep_daily_days_floor",
+        "every_minutes",
+        "dirs",
+        "using_fallback_config",
     }
 )
 
@@ -110,6 +142,13 @@ ALLOWED_SYNC_RESULT_KEYS = frozenset(
         "truncated_fields",
     }
 )
+REQUIRED_DIR_STAT_KEYS = (
+    "files",
+    "deleted_files",
+    "files_transferred",
+    "bytes_transferred",
+    "bytes_received",
+)
 ALLOWED_DIR_RESULT_KEYS = frozenset(
     {
         "files",
@@ -118,6 +157,7 @@ ALLOWED_DIR_RESULT_KEYS = frozenset(
         "bytes_transferred",
         "bytes_received",
         "rsync_rc",
+        "error",
     }
 )
 
@@ -150,7 +190,20 @@ def get_now(env_var: str = "CODE_VAULT_NOW") -> float:
 
 
 def iso_utc(ts: float) -> str:
-    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+    return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc(raw: Any) -> datetime.datetime | None:
+    if not isinstance(raw, str) or not raw or len(raw) > 64:
+        return None
+    text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(datetime.timezone.utc)
 
 
 def log_msg(logger_bin: str, tag: str, message: str) -> None:
@@ -858,7 +911,7 @@ def validate_sync_result(
     raw_dirs = raw.get("dirs")
     if not isinstance(raw_dirs, dict) or len(raw_dirs) > VAULT_MAX_DIRS:
         return None, f"sync-result dirs must be an object with at most {VAULT_MAX_DIRS} entries"
-    dirs: dict[str, dict[str, int]] = {}
+    dirs: dict[str, dict[str, Any]] = {}
     for d_key, d_val in raw_dirs.items():
         norm_d, d_err = validate_vault_dir(d_key, vault_root=expected_root)
         if d_err or norm_d is None:
@@ -868,16 +921,25 @@ def validate_sync_result(
         extra_dk = set(d_val.keys()) - ALLOWED_DIR_RESULT_KEYS
         if extra_dk:
             return None, f"sync-result unknown dir fields for {d_key}: {sorted(extra_dk)}"
-        clean_dv: dict[str, int] = {}
-        for rk in ("files", "deleted_files", "files_transferred", "bytes_transferred", "bytes_received"):
-            v = d_val.get(rk, 0)
+        clean_dv: dict[str, Any] = {}
+        for rk in REQUIRED_DIR_STAT_KEYS:
+            if rk not in d_val:
+                return None, f"sync-result missing required stat field {rk!r} for {d_key}"
+            v = d_val[rk]
             if not _is_strict_int(v) or v < 0:
                 return None, f"sync-result invalid {rk} for {d_key}: {v!r}"
             clean_dv[rk] = v
-        rc_val = d_val.get("rsync_rc")
+        if "rsync_rc" not in d_val:
+            return None, f"sync-result missing required rsync_rc for {d_key}"
+        rc_val = d_val["rsync_rc"]
         if not _is_strict_int(rc_val) or rc_val < -1 or rc_val > 255:
             return None, f"sync-result invalid rsync_rc for {d_key}: {rc_val!r}"
         clean_dv["rsync_rc"] = rc_val
+        if "error" in d_val and d_val["error"] is not None:
+            err_s = d_val["error"]
+            if not isinstance(err_s, str) or not err_s.strip() or len(err_s) > 500:
+                return None, f"sync-result invalid dir error string for {d_key}"
+            clean_dv["error"] = err_s
         dirs[norm_d] = clean_dv
 
     raw_anoms = raw.get("anomalies")
@@ -947,6 +1009,13 @@ def validate_sync_result(
         val_eff, eff_err = validate_vault_config(vault_part, expected_root=expected_root)
         if eff_err or val_eff is None:
             return None, f"sync-result invalid effective_config: {eff_err}"
+        # Ruling #6 (B4/B5): ALL structured source fields MUST match current source!
+        eff_sn = val_eff.get("source_name")
+        if eff_sn != source_name:
+            return (
+                None,
+                f"sync-result effective_config.source_name mismatch: expected {source_name!r}, got {eff_sn!r}",
+            )
         effective_config = dict(val_eff)
         effective_config["using_fallback_config"] = using_fb
 
@@ -996,25 +1065,51 @@ def validate_sync_result(
                     None,
                     f"sync-result inconsistent: outcome='synced' requires rsync_rc in (0, 24) for {d_key}, got {d_res['rsync_rc']}",
                 )
-    elif outcome == "synced_partial":
+            if d_res.get("error"):
+                return (
+                    None,
+                    f"sync-result inconsistent: outcome='synced' cannot carry dir error for {d_key}",
+                )
+    elif outcome == "partial":
         if not (synced is True and ok is False):
-            return None, "sync-result inconsistent: outcome='synced_partial' requires synced=true and ok=false"
+            return None, "sync-result inconsistent: outcome='partial' requires synced=true and ok=false"
         if unreachable is not None:
-            return None, "sync-result inconsistent: outcome='synced_partial' cannot have unreachable"
+            return None, "sync-result inconsistent: outcome='partial' cannot have unreachable"
         if effective_config is None:
-            return None, "sync-result inconsistent: outcome='synced_partial' requires effective_config"
+            return None, "sync-result inconsistent: outcome='partial' requires effective_config"
         if (
             keep_all_days != effective_config["keep_all_days"]
             or keep_daily_days != effective_config["keep_daily_days"]
         ):
             return None, "sync-result inconsistent: keep days do not match effective_config"
-        if not dirs:
-            return None, "sync-result inconsistent: outcome='synced_partial' requires non-empty dirs"
         cfg_dirs = set(effective_config["dirs"])
-        if not set(dirs.keys()).issubset(cfg_dirs):
-            return None, "sync-result inconsistent: dirs contains directory not in effective_config.dirs"
-        if not errors_out and not anomalies:
-            return None, "sync-result inconsistent: outcome='synced_partial' requires non-empty errors or anomalies"
+        if not dirs or set(dirs.keys()) != cfg_dirs:
+            return (
+                None,
+                f"sync-result inconsistent: outcome='partial' dirs ({sorted(dirs.keys())}) must match effective_config.dirs ({sorted(cfg_dirs)})",
+            )
+        ok_dirs = 0
+        failed_dirs = 0
+        for d_key, d_res in dirs.items():
+            if d_res["rsync_rc"] in (0, 24):
+                ok_dirs += 1
+            else:
+                failed_dirs += 1
+                if not d_res.get("error"):
+                    return (
+                        None,
+                        f"sync-result inconsistent: outcome='partial' non-ok dir {d_key} (rc={d_res['rsync_rc']}) missing explicit error",
+                    )
+        if ok_dirs < 1:
+            return (
+                None,
+                "sync-result inconsistent: outcome='partial' requires at least one dir with rsync_rc in (0, 24)",
+            )
+        if failed_dirs == 0 and not errors_out and not anomalies:
+            return (
+                None,
+                "sync-result inconsistent: outcome='partial' requires at least one failed dir, error, or anomaly",
+            )
     elif outcome == "skipped_not_due":
         if not (synced is False and ok is True):
             return None, "sync-result inconsistent: outcome='skipped_not_due' requires synced=false and ok=true"
@@ -1059,15 +1154,144 @@ def validate_sync_result(
     }, None
 
 
+def validate_vault_report(
+    raw: Any,
+    *,
+    expected_source: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate `/var/lib/zfs-autosnap/vault/vault.json` strictly per vault-contract-r9.md (schema_version=2)."""
+    if not isinstance(raw, dict):
+        return None, "report payload must be a JSON object"
+    if not check_json_depth(raw):
+        return None, "report payload exceeds max JSON depth"
+    surr_err = has_surrogate_or_unencodable(raw)
+    if surr_err:
+        return None, f"report invalid unicode: {surr_err}"
+
+    unknown = sorted(set(raw.keys()) - ALLOWED_REPORT_KEYS)
+    if unknown:
+        return None, f"report contains unknown keys: {unknown}"
+    missing = sorted(ALLOWED_REPORT_KEYS - set(raw.keys()))
+    if missing:
+        return None, f"report missing required keys: {missing}"
+
+    sv = raw.get("schema_version")
+    if isinstance(sv, bool) or sv != REPORT_SCHEMA_VERSION:
+        return None, f"report unsupported schema_version: {sv!r} (expected {REPORT_SCHEMA_VERSION})"
+
+    src_name, src_err = validate_source_name(raw.get("source"))
+    if src_err or src_name is None:
+        return None, f"report invalid source: {src_err}"
+    if expected_source is not None and src_name != expected_source:
+        return None, f"report source mismatch: expected {expected_source!r}, got {src_name!r}"
+
+    run_id = raw.get("run_id")
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+        return None, f"report invalid run_id: {run_id!r}"
+
+    host_time = raw.get("host_time")
+    if parse_iso_utc(host_time) is None:
+        return None, f"report invalid host_time: {host_time!r}"
+
+    status = raw.get("status")
+    if not isinstance(status, str) or status not in REPORT_STATUSES:
+        return None, f"report invalid status: {status!r}"
+
+    ok = raw.get("ok")
+    if not isinstance(ok, bool):
+        return None, "report ok must be a boolean"
+    expected_ok = status == "backed_up"
+    if ok is not expected_ok:
+        return None, f"report inconsistent ok={ok!r} for status={status!r} (must be {expected_ok!r})"
+
+    raw_nonce = raw.get("triggered_by_nonce")
+    if raw_nonce is not None and validate_request_nonce(raw_nonce) is None:
+        return None, f"report invalid triggered_by_nonce: {raw_nonce!r}"
+
+    for ts_field in ("last_success", "last_snapshot"):
+        val = raw.get(ts_field)
+        if val is not None and parse_iso_utc(val) is None:
+            return None, f"report invalid {ts_field}: {val!r}"
+
+    unreach = raw.get("unreachable_since_last_report")
+    if not isinstance(unreach, dict) or set(unreach.keys()) != {"count", "first", "last"}:
+        return None, "report invalid unreachable_since_last_report object"
+    u_cnt = unreach["count"]
+    if not _is_strict_int(u_cnt) or u_cnt < 0 or u_cnt > 10_000_000:
+        return None, f"report invalid unreachable_since_last_report.count: {u_cnt!r}"
+    for uf in ("first", "last"):
+        if unreach[uf] is not None and parse_iso_utc(unreach[uf]) is None:
+            return None, f"report invalid unreachable_since_last_report.{uf}: {unreach[uf]!r}"
+    if u_cnt == 0 and (unreach["first"] is not None or unreach["last"] is not None):
+        return None, "report unreachable_since_last_report count=0 must have first=null and last=null"
+    if u_cnt > 0 and (unreach["first"] is None or unreach["last"] is None):
+        return None, "report unreachable_since_last_report count>0 must have first and last timestamps"
+
+    snaps = raw.get("snapshots")
+    if not isinstance(snaps, list) or len(snaps) > MAX_REPORT_SNAPSHOTS:
+        return None, f"report snapshots must be a list of at most {MAX_REPORT_SNAPSHOTS} entries"
+    for item in snaps:
+        if not isinstance(item, dict) or set(item.keys()) != {"name", "creation", "complete"}:
+            return None, "report snapshot entry must have exact keys {'name', 'creation', 'complete'}"
+        if not isinstance(item["name"], str) or not item["name"] or len(item["name"]) > 128:
+            return None, "report snapshot entry has invalid name"
+        if parse_iso_utc(item["creation"]) is None:
+            return None, f"report snapshot entry has invalid creation: {item['creation']!r}"
+        if not isinstance(item["complete"], bool):
+            return None, "report snapshot entry complete must be a boolean"
+
+    anoms = raw.get("anomalies")
+    if not isinstance(anoms, list) or len(anoms) > 100:
+        return None, "report anomalies must be a list of at most 100 entries"
+    for a in anoms:
+        if not isinstance(a, dict) or set(a.keys()) != {"dir", "reason", "last_snapshot_before", "recoverable_until"}:
+            return None, "report anomaly entry must have exact keys {'dir', 'reason', 'last_snapshot_before', 'recoverable_until'}"
+        if not isinstance(a["dir"], str) or not a["dir"] or len(a["dir"]) > 512:
+            return None, "report anomaly has invalid dir"
+        if not isinstance(a["reason"], str) or not a["reason"] or len(a["reason"]) > 500:
+            return None, "report anomaly has invalid reason"
+        for af in ("last_snapshot_before", "recoverable_until"):
+            if a[af] is not None and parse_iso_utc(a[af]) is None:
+                return None, f"report anomaly has invalid {af}: {a[af]!r}"
+
+    errs = raw.get("errors")
+    if not isinstance(errs, list) or len(errs) > 100 or not all(isinstance(e, str) and len(e) <= 500 for e in errs):
+        return None, "report errors must be a list of at most 100 strings"
+
+    eff = raw.get("effective_config")
+    if not isinstance(eff, dict) or set(eff.keys()) != ALLOWED_REPORT_EFFECTIVE_CONFIG_KEYS:
+        return None, "report effective_config must have exact contract keys"
+    for ik in ("keep_all_days", "keep_daily_days", "keep_all_days_floor", "keep_daily_days_floor"):
+        if not _is_strict_int(eff[ik]) or eff[ik] < MIN_KEEP_ALL_DAYS or eff[ik] > MAX_KEEP_DAYS:
+            return None, f"report effective_config.{ik} out of range: {eff[ik]!r}"
+    if eff["every_minutes"] is not None:
+        if not _is_strict_int(eff["every_minutes"]) or eff["every_minutes"] < 10 or eff["every_minutes"] > 1440:
+            return None, f"report effective_config.every_minutes out of range: {eff['every_minutes']!r}"
+    if not isinstance(eff["dirs"], list) or len(eff["dirs"]) > VAULT_MAX_DIRS or not all(isinstance(d, str) and d.startswith("/") for d in eff["dirs"]):
+        return None, "report effective_config.dirs invalid"
+    if not isinstance(eff["using_fallback_config"], bool):
+        return None, "report effective_config.using_fallback_config must be boolean"
+
+    if not isinstance(raw.get("truncated"), bool):
+        return None, "report truncated must be a boolean"
+    tf = raw.get("truncated_fields")
+    if not isinstance(tf, list) or len(tf) > 20 or not all(isinstance(x, str) and len(x) <= 64 for x in tf):
+        return None, "report truncated_fields must be a list of short strings"
+
+    return raw, None
+
+
 def serialize_bounded_json(
     payload_obj: dict[str, Any],
     *,
     max_bytes: int,
     fallback_factory: Callable[[int], dict[str, Any]],
+    compact_only: bool = False,
 ) -> tuple[dict[str, Any], bytes, bool]:
     """B8: Hard-bound actual serialized UTF-8 byte size <= max_bytes.
 
     Truncates bounded list fields with `truncated=True` + `truncated_fields`.
+    `snapshots` is ordered newest-to-oldest, so truncation preserves the newest prefix `[:cap]`.
     If even compact serialization exceeds max_bytes, NEVER emits an oversized or false-success object;
     instead emits a tiny deterministic failure object built by `fallback_factory(actual_bytes)`.
     Returns (final_dict, utf8_bytes, used_fallback_bool).
@@ -1089,7 +1313,7 @@ def serialize_bounded_json(
     )
     for field, cap in caps:
         if isinstance(obj.get(field), list) and len(obj[field]) > cap:
-            obj[field] = list(obj[field])[-cap:] if field == "snapshots" else list(obj[field])[:cap]
+            obj[field] = list(obj[field])[:cap]
             _mark(field)
 
     if isinstance(obj.get("warnings"), list):
@@ -1110,7 +1334,7 @@ def serialize_bounded_json(
     obj["truncated_fields"] = trunc_fields
 
     def _encode(d: dict[str, Any], *, compact: bool = False) -> bytes:
-        if compact:
+        if compact or compact_only:
             return (json.dumps(d, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode(
                 "utf-8", errors="strict"
             )
@@ -1118,11 +1342,11 @@ def serialize_bounded_json(
             "utf-8", errors="strict"
         )
 
-    raw = _encode(obj, compact=False)
+    raw = _encode(obj, compact=compact_only)
     if len(raw) <= max_bytes:
         return obj, raw, False
 
-    # Progressive truncation of variable-length history/message lists.
+    # Progressive truncation of variable-length history/message lists (snapshots keeps newest prefix).
     for field, target_len in (
         ("snapshots", 50),
         ("stale_subtrees", 50),
@@ -1137,11 +1361,7 @@ def serialize_bounded_json(
         ("snapshots", 1),
     ):
         if isinstance(obj.get(field), list) and len(obj[field]) > target_len:
-            obj[field] = (
-                obj[field][-target_len:]
-                if (field == "snapshots" and target_len > 0)
-                else obj[field][:target_len]
-            )
+            obj[field] = obj[field][:target_len]
             _mark(field)
             obj["truncated"] = True
             obj["truncated_fields"] = list(trunc_fields)

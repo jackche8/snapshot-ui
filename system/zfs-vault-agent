@@ -10,6 +10,7 @@ Any other command or invalid input exits with code 2 and logs via logger.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import posixpath
@@ -27,8 +28,43 @@ DEFAULT_REQUEST_PATH = "/var/lib/zfs-autosnap/vault-request/request"
 
 MAX_CONFIG_OUT_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 256 * 1024
+MAX_REPORT_SNAPSHOTS = 200
 MAX_REQUEST_NONCE_BYTES = 64
 MAX_JSON_DEPTH = 20
+
+REPORT_SCHEMA_VERSION = 2
+REPORT_STATUSES = frozenset({"backed_up", "partial", "failed"})
+ALLOWED_REPORT_KEYS = frozenset(
+    {
+        "schema_version",
+        "source",
+        "run_id",
+        "host_time",
+        "status",
+        "ok",
+        "triggered_by_nonce",
+        "last_success",
+        "last_snapshot",
+        "unreachable_since_last_report",
+        "snapshots",
+        "anomalies",
+        "errors",
+        "effective_config",
+        "truncated",
+        "truncated_fields",
+    }
+)
+ALLOWED_REPORT_EFFECTIVE_CONFIG_KEYS = frozenset(
+    {
+        "keep_all_days",
+        "keep_daily_days",
+        "keep_all_days_floor",
+        "keep_daily_days_floor",
+        "every_minutes",
+        "dirs",
+        "using_fallback_config",
+    }
+)
 
 DEFAULT_VAULT_ROOT = "/data"
 VAULT_ROOT_PREFIX = "/data/"
@@ -58,6 +94,7 @@ ALLOWED_VAULT_KEYS = frozenset(
 GLOB_CHARS = set("*?[]{}")
 SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 REQUEST_NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 
 
 def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
@@ -159,13 +196,24 @@ def load_json_strict(raw_text: str) -> Any:
     return parsed
 
 
-def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
-    surr_err = has_surrogate_or_unencodable(data)
-    if surr_err:
-        raise ValueError(f"unencodable JSON: {surr_err}")
-    raw_bytes = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
-        "utf-8", errors="strict"
-    )
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def parse_iso_utc(raw: Any) -> datetime.datetime | None:
+    if not isinstance(raw, str) or not raw or len(raw) > 64:
+        return None
+    text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def atomic_write_bytes(path: str, raw_bytes: bytes, mode: int = 0o644) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(
@@ -186,6 +234,146 @@ def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> Non
         except OSError:
             pass
         raise
+
+
+def validate_vault_report(
+    raw: Any, *, expected_source: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate report strictly per vault-contract-r9.md (schema_version=2)."""
+    if not isinstance(raw, dict):
+        return None, "report payload must be a JSON object"
+    if not check_json_depth(raw):
+        return None, "report payload exceeds max JSON depth"
+    surr_err = has_surrogate_or_unencodable(raw)
+    if surr_err:
+        return None, f"report invalid unicode: {surr_err}"
+
+    unknown = sorted(set(raw.keys()) - ALLOWED_REPORT_KEYS)
+    if unknown:
+        return None, f"report contains unknown keys: {unknown}"
+    missing = sorted(ALLOWED_REPORT_KEYS - set(raw.keys()))
+    if missing:
+        return None, f"report missing required keys: {missing}"
+
+    sv = raw.get("schema_version")
+    if isinstance(sv, bool) or sv != REPORT_SCHEMA_VERSION:
+        return None, f"report unsupported schema_version: {sv!r}"
+
+    rep_source = raw.get("source")
+    if not isinstance(rep_source, str) or rep_source != expected_source:
+        return None, f"report source mismatch for local host {expected_source}"
+
+    run_id = raw.get("run_id")
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+        return None, f"report invalid run_id: {run_id!r}"
+
+    if parse_iso_utc(raw.get("host_time")) is None:
+        return None, f"report invalid host_time: {raw.get('host_time')!r}"
+
+    status = raw.get("status")
+    if not isinstance(status, str) or status not in REPORT_STATUSES:
+        return None, f"report invalid status: {status!r}"
+
+    ok = raw.get("ok")
+    if not isinstance(ok, bool):
+        return None, "report ok must be a boolean"
+    expected_ok = status == "backed_up"
+    if ok is not expected_ok:
+        return None, f"report ok={ok!r} inconsistent with status={status!r}"
+
+    raw_nonce = raw.get("triggered_by_nonce")
+    if raw_nonce is not None and validate_request_nonce(raw_nonce) is None:
+        return None, f"report invalid triggered_by_nonce: {raw_nonce!r}"
+
+    for ts_field in ("last_success", "last_snapshot"):
+        val = raw.get(ts_field)
+        if val is not None and parse_iso_utc(val) is None:
+            return None, f"report invalid {ts_field}: {val!r}"
+
+    unreach = raw.get("unreachable_since_last_report")
+    if not isinstance(unreach, dict) or set(unreach.keys()) != {"count", "first", "last"}:
+        return None, "report invalid unreachable_since_last_report object"
+    u_cnt = unreach["count"]
+    if not _is_strict_int(u_cnt) or u_cnt < 0 or u_cnt > 10_000_000:
+        return None, f"report invalid unreachable_since_last_report.count: {u_cnt!r}"
+    for uf in ("first", "last"):
+        if unreach[uf] is not None and parse_iso_utc(unreach[uf]) is None:
+            return None, f"report invalid unreachable_since_last_report.{uf}: {unreach[uf]!r}"
+    if u_cnt == 0 and (unreach["first"] is not None or unreach["last"] is not None):
+        return None, "report unreachable_since_last_report count=0 must have first=null and last=null"
+    if u_cnt > 0 and (unreach["first"] is None or unreach["last"] is None):
+        return None, "report unreachable_since_last_report count>0 must have first and last timestamps"
+
+    snaps = raw.get("snapshots")
+    if not isinstance(snaps, list) or len(snaps) > MAX_REPORT_SNAPSHOTS:
+        return None, f"report snapshots must be a list of at most {MAX_REPORT_SNAPSHOTS} entries"
+    for item in snaps:
+        if not isinstance(item, dict) or set(item.keys()) != {"name", "creation", "complete"}:
+            return None, "report snapshot entry must have exact keys {'name', 'creation', 'complete'}"
+        if not isinstance(item["name"], str) or not item["name"] or len(item["name"]) > 128:
+            return None, "report snapshot entry has invalid name"
+        if parse_iso_utc(item["creation"]) is None:
+            return None, f"report snapshot entry has invalid creation: {item['creation']!r}"
+        if not isinstance(item["complete"], bool):
+            return None, "report snapshot entry complete must be a boolean"
+
+    anoms = raw.get("anomalies")
+    if not isinstance(anoms, list) or len(anoms) > 100:
+        return None, "report anomalies must be a list of at most 100 entries"
+    for a in anoms:
+        if not isinstance(a, dict) or set(a.keys()) != {"dir", "reason", "last_snapshot_before", "recoverable_until"}:
+            return None, "report anomaly entry must have exact keys {'dir', 'reason', 'last_snapshot_before', 'recoverable_until'}"
+        if not isinstance(a["dir"], str) or not a["dir"] or len(a["dir"]) > 512:
+            return None, "report anomaly has invalid dir"
+        if not isinstance(a["reason"], str) or not a["reason"] or len(a["reason"]) > 500:
+            return None, "report anomaly has invalid reason"
+        for af in ("last_snapshot_before", "recoverable_until"):
+            if a[af] is not None and parse_iso_utc(a[af]) is None:
+                return None, f"report anomaly has invalid {af}: {a[af]!r}"
+
+    errs = raw.get("errors")
+    if not isinstance(errs, list) or len(errs) > 100 or not all(isinstance(e, str) and len(e) <= 500 for e in errs):
+        return None, "report errors must be a list of at most 100 strings"
+
+    eff = raw.get("effective_config")
+    if not isinstance(eff, dict) or set(eff.keys()) != ALLOWED_REPORT_EFFECTIVE_CONFIG_KEYS:
+        return None, "report effective_config must have exact contract keys"
+    for ik in ("keep_all_days", "keep_daily_days", "keep_all_days_floor", "keep_daily_days_floor"):
+        if not _is_strict_int(eff[ik]) or eff[ik] < 7 or eff[ik] > 3650:
+            return None, f"report effective_config.{ik} out of range: {eff[ik]!r}"
+    if eff["every_minutes"] is not None:
+        if not _is_strict_int(eff["every_minutes"]) or eff["every_minutes"] < 10 or eff["every_minutes"] > 1440:
+            return None, f"report effective_config.every_minutes out of range: {eff['every_minutes']!r}"
+    if not isinstance(eff["dirs"], list) or len(eff["dirs"]) > VAULT_MAX_DIRS or not all(isinstance(d, str) and d.startswith("/") for d in eff["dirs"]):
+        return None, "report effective_config.dirs invalid"
+    if not isinstance(eff["using_fallback_config"], bool):
+        return None, "report effective_config.using_fallback_config must be boolean"
+
+    if not isinstance(raw.get("truncated"), bool):
+        return None, "report truncated must be a boolean"
+    tf = raw.get("truncated_fields")
+    if not isinstance(tf, list) or len(tf) > 20 or not all(isinstance(x, str) and len(x) <= 64 for x in tf):
+        return None, "report truncated_fields must be a list of short strings"
+
+    return raw, None
+
+
+def _read_prev_report_meta(report_path: str) -> tuple[datetime.datetime | None, str | None]:
+    if not os.path.exists(report_path) or os.path.islink(report_path):
+        return None, None
+    try:
+        with open(report_path, "rb") as fh:
+            raw = fh.read(MAX_REPORT_BYTES + 1)
+        if not raw or len(raw) > MAX_REPORT_BYTES:
+            return None, None
+        prev = load_json_strict(raw.decode("utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None, None
+    if not isinstance(prev, dict):
+        return None, None
+    prev_dt = parse_iso_utc(prev.get("host_time"))
+    prev_rid = prev.get("run_id") if isinstance(prev.get("run_id"), str) else None
+    return prev_dt, prev_rid
 
 
 def validate_source_name(raw_name: Any) -> tuple[str | None, str | None]:
@@ -501,7 +689,7 @@ def cmd_config(config_path: str, request_path: str) -> int:
 
 
 def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
-    # B4: Report receiver MUST verify expected local source_name before accepting any report!
+    # B4 + vault-contract-r9.md: verify source_name, status/ok consistency, monotonic host_time, and compact size <= 256KB!
     expected_source, src_err = _resolve_local_source_name(config_path)
     if src_err or expected_source is None:
         log_reject(logger_bin, f"local source identity check failed: {src_err}")
@@ -522,17 +710,41 @@ def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
         log_reject(logger_bin, f"invalid JSON payload: {exc}")
         return 2
 
-    if not isinstance(parsed, dict):
-        log_reject(logger_bin, "report payload must be a JSON object")
+    validated, val_err = validate_vault_report(parsed, expected_source=expected_source)
+    if val_err or validated is None:
+        log_reject(logger_bin, val_err or "invalid report payload")
         return 2
 
-    rep_source = parsed.get("source")
-    if not isinstance(rep_source, str) or rep_source != expected_source:
-        log_reject(logger_bin, f"report source mismatch for local host {expected_source}")
+    new_dt = parse_iso_utc(validated["host_time"])
+    assert new_dt is not None
+    prev_dt, prev_rid = _read_prev_report_meta(report_path)
+    if prev_dt is not None:
+        if new_dt < prev_dt:
+            log_reject(
+                logger_bin,
+                f"report host_time regression ({validated['host_time']} < previous report)",
+            )
+            return 2
+        if new_dt == prev_dt and validated["run_id"] != prev_rid:
+            log_reject(
+                logger_bin,
+                f"report host_time equals previous report with different run_id ({validated['run_id']})",
+            )
+            return 2
+
+    # Write compact JSON and verify final on-disk size <= MAX_REPORT_BYTES!
+    compact_bytes = (
+        json.dumps(validated, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+    ).encode("utf-8", errors="strict")
+    if len(compact_bytes) > MAX_REPORT_BYTES:
+        log_reject(
+            logger_bin,
+            f"serialized compact report exceeds {MAX_REPORT_BYTES} bytes ({len(compact_bytes)})",
+        )
         return 2
 
     try:
-        atomic_write_json(report_path, parsed, mode=0o644)
+        atomic_write_bytes(report_path, compact_bytes, mode=0o644)
     except (OSError, ValueError) as exc:
         print(f"ERROR: failed to write report {report_path}: {exc}", file=sys.stderr)
         return 1

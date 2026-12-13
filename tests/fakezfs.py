@@ -102,6 +102,7 @@ def add_snapshot(
     guid: str | None = None,
     createtxg: int | None = None,
     holds: dict[str, int] | None = None,
+    properties: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     ds = state["datasets"][ds_name]
     if guid is None:
@@ -119,6 +120,7 @@ def add_snapshot(
         "creation": int(creation),
         "createtxg": createtxg,
         "holds": dict(holds) if holds else {},
+        "properties": dict(properties) if properties else {},
     }
     ds["snapshots"].append(snap)
     return snap
@@ -213,15 +215,15 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                     print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
                     return 1
                 if "snapshot" in types or "all" in types:
-                    rows.append(
-                        {
-                            "name": tgt,
-                            "guid": str(snap["guid"]),
-                            "creation": int(snap["creation"]),
-                            "createtxg": int(snap.get("createtxg", 100)),
-                            "type": "snapshot",
-                        }
-                    )
+                    row = {
+                        "name": tgt,
+                        "guid": str(snap["guid"]),
+                        "creation": int(snap["creation"]),
+                        "createtxg": int(snap.get("createtxg", 100)),
+                        "type": "snapshot",
+                    }
+                    row.update(snap.get("properties", {}))
+                    rows.append(row)
                 continue
 
             if tgt not in datasets:
@@ -252,15 +254,15 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                     depth is None or rel_depth < depth
                 ):
                     for snap in ds.get("snapshots", []):
-                        rows.append(
-                            {
-                                "name": f"{ds_name}@{snap['name']}",
-                                "guid": str(snap["guid"]),
-                                "creation": int(snap["creation"]),
-                                "createtxg": int(snap.get("createtxg", 100)),
-                                "type": "snapshot",
-                            }
-                        )
+                        row = {
+                            "name": f"{ds_name}@{snap['name']}",
+                            "guid": str(snap["guid"]),
+                            "creation": int(snap["creation"]),
+                            "createtxg": int(snap.get("createtxg", 100)),
+                            "type": "snapshot",
+                        }
+                        row.update(snap.get("properties", {}))
+                        rows.append(row)
     else:
         for ds_name, ds in sorted(datasets.items()):
             if "filesystem" in types or "all" in types:
@@ -278,15 +280,15 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                 )
             if "snapshot" in types or "all" in types:
                 for snap in ds.get("snapshots", []):
-                    rows.append(
-                        {
-                            "name": f"{ds_name}@{snap['name']}",
-                            "guid": str(snap["guid"]),
-                            "creation": int(snap["creation"]),
-                            "createtxg": int(snap.get("createtxg", 100)),
-                            "type": "snapshot",
-                        }
-                    )
+                    row = {
+                        "name": f"{ds_name}@{snap['name']}",
+                        "guid": str(snap["guid"]),
+                        "creation": int(snap["creation"]),
+                        "createtxg": int(snap.get("createtxg", 100)),
+                        "type": "snapshot",
+                    }
+                    row.update(snap.get("properties", {}))
+                    rows.append(row)
 
     if sort_prop in ("creation", "createtxg", "used", "quota"):
         rows.sort(key=lambda r: (int(r.get(sort_prop, 0)), r["name"]))
@@ -299,10 +301,29 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
 
 
 def _cmd_snapshot(state: dict[str, Any], args: list[str]) -> int:
-    if len(args) != 1 or args[0].startswith("-") or "@" not in args[0]:
+    props: dict[str, str] = {}
+    targets: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "-o" and i + 1 < len(args):
+            kv = args[i + 1]
+            if "=" not in kv:
+                print(f"invalid -o property: {kv}", file=sys.stderr)
+                return 2
+            k, v = kv.split("=", 1)
+            props[k] = v
+            i += 2
+        elif tok.startswith("-"):
+            print(f"invalid snapshot option: {tok}", file=sys.stderr)
+            return 2
+        else:
+            targets.append(tok)
+            i += 1
+    if len(targets) != 1 or "@" not in targets[0]:
         print(f"invalid snapshot arguments: {args}", file=sys.stderr)
         return 2
-    full_snap = args[0]
+    full_snap = targets[0]
     ds_name, snap_name = full_snap.split("@", 1)
     ds = state.get("datasets", {}).get(ds_name)
     if ds is None:
@@ -315,7 +336,7 @@ def _cmd_snapshot(state: dict[str, Any], args: list[str]) -> int:
                 file=sys.stderr,
             )
             return 1
-    add_snapshot(state, ds_name, snap_name, creation=_now_int())
+    add_snapshot(state, ds_name, snap_name, creation=_now_int(), properties=props)
     return 0
 
 
