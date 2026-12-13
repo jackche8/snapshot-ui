@@ -11,9 +11,12 @@ import os
 import posixpath
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 LABELS = ("frequent", "hourly", "daily", "weekly")
@@ -1207,30 +1210,456 @@ def cmd_vault_set(config_path: str, logger_bin: str, key: str, raw_val: str) -> 
     return 0
 
 
+def cmd_vault_check_dir(config_path: str, raw_path: str) -> int:
+    """Unprivileged read-only check whether DIR can be added via vault-add-dir."""
+    p_err = validate_strict_existing_dir(raw_path, require_under_data=True)
+    if p_err:
+        emit_json({"ok": False, "error": p_err, "overlaps": []})
+        return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config", "overlaps": []})
+        return 1
+
+    vault_dirs: list[str] = config["vault"]["dirs"]
+    overlaps = [existing for existing in vault_dirs if paths_overlap(raw_path, existing)]
+    if overlaps:
+        emit_json(
+            {
+                "ok": False,
+                "error": f"vault directory overlaps with existing directory: {raw_path} vs {overlaps[0]}",
+                "overlaps": overlaps,
+            }
+        )
+        return 1
+
+    if len(vault_dirs) >= VAULT_MAX_DIRS:
+        emit_json(
+            {
+                "ok": False,
+                "error": f"maximum {VAULT_MAX_DIRS} vault directories allowed",
+                "overlaps": [],
+            }
+        )
+        return 1
+
+    emit_json({"ok": True, "error": None, "overlaps": []})
+    return 0
+
+
+PREVIEW_HIDING_RE = re.compile(r"^\[sender\] hiding (directory|file) (.+?) because of pattern (.+)$")
+
+
+def _monotonic_now() -> float:
+    return time.monotonic()
+
+
+def parse_vault_preview_args(
+    rest: list[str],
+) -> tuple[str | None, int, float, list[str], str | None]:
+    if not rest:
+        return None, 2, 8.0, [], "directory path is required"
+    raw_dir = rest[0]
+    depth = 2
+    timeout = 8.0
+    excludes: list[str] = []
+    i = 1
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--depth":
+            if i + 1 >= len(rest) or not INT_RE.fullmatch(rest[i + 1]):
+                return None, depth, timeout, excludes, "--depth requires an integer in [0, 5]"
+            depth = int(rest[i + 1])
+            if depth < 0 or depth > 5:
+                return None, depth, timeout, excludes, "--depth must be in [0, 5]"
+            i += 2
+        elif tok.startswith("--depth="):
+            val_s = tok[len("--depth=") :]
+            if not INT_RE.fullmatch(val_s):
+                return None, depth, timeout, excludes, "--depth requires an integer in [0, 5]"
+            depth = int(val_s)
+            if depth < 0 or depth > 5:
+                return None, depth, timeout, excludes, "--depth must be in [0, 5]"
+            i += 1
+        elif tok == "--timeout":
+            if i + 1 >= len(rest):
+                return None, depth, timeout, excludes, "--timeout requires a positive number"
+            try:
+                timeout = float(rest[i + 1])
+            except ValueError:
+                return None, depth, timeout, excludes, f"invalid --timeout value: {rest[i + 1]}"
+            if timeout <= 0 or timeout > 60:
+                return None, depth, timeout, excludes, "--timeout must be in (0, 60]"
+            i += 2
+        elif tok.startswith("--timeout="):
+            val_s = tok[len("--timeout=") :]
+            try:
+                timeout = float(val_s)
+            except ValueError:
+                return None, depth, timeout, excludes, f"invalid --timeout value: {val_s}"
+            if timeout <= 0 or timeout > 60:
+                return None, depth, timeout, excludes, "--timeout must be in (0, 60]"
+            i += 1
+        elif tok == "--exclude":
+            if i + 1 >= len(rest):
+                return None, depth, timeout, excludes, "--exclude requires a pattern argument"
+            excludes.append(rest[i + 1])
+            i += 2
+        elif tok.startswith("--exclude="):
+            excludes.append(tok[len("--exclude=") :])
+            i += 1
+        else:
+            return None, depth, timeout, excludes, f"unexpected argument for vault-preview: {tok}"
+    return raw_dir, depth, timeout, excludes, None
+
+
+def _format_preview_rule(
+    raw_pat: str,
+    dir_excludes: list[str],
+    global_excludes: list[str],
+) -> str:
+    if "[per-dir .gitignore]" in raw_pat:
+        return ".gitignore"
+    pat = raw_pat.strip()
+    if pat in dir_excludes:
+        return f"本目录 {pat}"
+    if pat in global_excludes:
+        return f"全局 {pat}"
+    return pat
+
+
+def _walk_subtree_total_bytes(root_path: str, deadline: float) -> int | None:
+    """Sum regular file sizes under root_path without following symlinks; returns None on timeout."""
+    if _monotonic_now() >= deadline:
+        return None
+    total = 0
+    stack = [root_path]
+    seen_ops = 0
+    while stack:
+        cur = stack.pop()
+        if _monotonic_now() >= deadline:
+            return None
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    seen_ops += 1
+                    if (seen_ops & 31) == 0 and _monotonic_now() >= deadline:
+                        return None
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    mode = st.st_mode
+                    if stat.S_ISLNK(mode):
+                        continue
+                    if stat.S_ISREG(mode):
+                        total += st.st_size
+                    elif stat.S_ISDIR(mode):
+                        stack.append(entry.path)
+        except OSError:
+            continue
+    return total
+
+
+def _build_preview_node(
+    dir_path: str,
+    rel_key: str,
+    name: str,
+    cur_depth: int,
+    max_depth: int,
+    included_by_dir: dict[str, int],
+    hidden_dirs: dict[str, str],
+    root_excluded_by: str | None,
+    deadline: float,
+) -> dict[str, Any]:
+    excluded_by = root_excluded_by if rel_key == "" else hidden_dirs.get(rel_key)
+    inc_bytes = 0 if excluded_by is not None else included_by_dir.get(rel_key, 0)
+
+    if excluded_by is not None or cur_depth >= max_depth:
+        tot = _walk_subtree_total_bytes(dir_path, deadline)
+        return {
+            "name": name,
+            "included_bytes": inc_bytes,
+            "total_bytes": tot,
+            "excluded_by": excluded_by,
+            "children": [],
+        }
+
+    # Non-excluded node with remaining depth: list immediate subdirs and sum direct regular files once.
+    children: list[dict[str, Any]] = []
+    direct_files_bytes: int | None = 0 if _monotonic_now() < deadline else None
+    subdirs: list[tuple[str, str]] = []
+    try:
+        with os.scandir(dir_path) as it:
+            entries = sorted(it, key=lambda e: e.name)
+            for entry in entries:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    subdirs.append((entry.name, entry.path))
+                elif stat.S_ISREG(st.st_mode) and direct_files_bytes is not None:
+                    if _monotonic_now() >= deadline:
+                        direct_files_bytes = None
+                    else:
+                        direct_files_bytes += st.st_size
+    except OSError:
+        pass
+
+    tot_accum: int | None = direct_files_bytes
+    for child_name, child_path in subdirs:
+        child_rel = f"{rel_key}/{child_name}" if rel_key else child_name
+        child_node = _build_preview_node(
+            dir_path=child_path,
+            rel_key=child_rel,
+            name=child_name,
+            cur_depth=cur_depth + 1,
+            max_depth=max_depth,
+            included_by_dir=included_by_dir,
+            hidden_dirs=hidden_dirs,
+            root_excluded_by=None,
+            deadline=deadline,
+        )
+        children.append(child_node)
+        if tot_accum is not None:
+            if child_node["total_bytes"] is None:
+                tot_accum = None
+            else:
+                tot_accum += child_node["total_bytes"]
+
+    return {
+        "name": name,
+        "included_bytes": inc_bytes,
+        "total_bytes": tot_accum,
+        "excluded_by": None,
+        "children": children,
+    }
+
+
+def cmd_vault_preview(config_path: str, rsync_bin: str, rest: list[str]) -> int:
+    """Unprivileged authoritative `rsync --dry-run -vv` preview for drag-and-drop directory inspection."""
+    raw_dir, max_depth, timeout, extra_excludes, parse_err = parse_vault_preview_args(rest)
+    if parse_err or raw_dir is None:
+        emit_json({"ok": False, "error": parse_err or "invalid arguments for vault-preview"})
+        return 2
+
+    p_err = validate_strict_existing_dir(raw_dir, require_under_data=True)
+    if p_err:
+        emit_json({"ok": False, "error": p_err})
+        return 1
+
+    for pat in extra_excludes:
+        e_err = validate_exclude_pattern(pat)
+        if e_err:
+            emit_json({"ok": False, "error": e_err})
+            return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config"})
+        return 1
+
+    vault: dict[str, Any] = config["vault"]
+    parent: str | None = None
+    for vdir in vault["dirs"]:
+        if raw_dir == vdir or raw_dir.startswith(vdir + "/"):
+            parent = vdir
+            break
+
+    if parent is not None:
+        effective_dir_excludes = list(vault.get("dir_excludes", {}).get(parent, []))
+        for pat in extra_excludes:
+            if pat not in effective_dir_excludes:
+                effective_dir_excludes.append(pat)
+        rsync_root = parent
+        rel_from_parent = "" if raw_dir == parent else raw_dir[len(parent) + 1 :]
+    else:
+        effective_dir_excludes = list(extra_excludes)
+        rsync_root = raw_dir
+        rel_from_parent = ""
+
+    global_excludes: list[str] = list(vault["exclude"])
+
+    filters: list[str] = []
+    if vault["keep_env"]:
+        filters.append("--filter=+ .env")
+        filters.append("--filter=+ .env.*")
+    for pat in effective_dir_excludes:
+        filters.append(f"--filter=- {pat}")
+    for pat in global_excludes:
+        filters.append(f"--filter=- {pat}")
+    if vault["respect_gitignore"]:
+        filters.append("--filter=:- .gitignore")
+
+    if rel_from_parent:
+        parts = rel_from_parent.split("/")
+        for idx in range(len(parts)):
+            prefix = "/".join(parts[: idx + 1])
+            filters.append(f"--filter=+ /{prefix}/")
+        filters.append(f"--filter=+ /{rel_from_parent}/***")
+        for idx in range(len(parts) - 1, 0, -1):
+            prefix = "/".join(parts[:idx])
+            filters.append(f"--filter=- /{prefix}/*")
+        filters.append("--filter=- /*")
+
+    start_ts = _monotonic_now()
+    deadline = start_ts + timeout
+
+    with tempfile.TemporaryDirectory(prefix="vault-preview-") as empty_dst:
+        rsync_cmd = [
+            rsync_bin,
+            "-rlptD",
+            "--dry-run",
+            "-vv",
+            "--out-format=INC\t%i\t%l\t%n",
+            *filters,
+            f"{rsync_root}/",
+            f"{empty_dst}/",
+        ]
+        proc = subprocess.Popen(
+            rsync_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout_txt, stderr_txt = proc.communicate(timeout=max(timeout, 0.5))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.communicate()
+            emit_json({"ok": False, "error": f"rsync preview timed out after {timeout}s"})
+            return 1
+
+    if proc.returncode not in (0, 23, 24):
+        emit_json(
+            {
+                "ok": False,
+                "error": f"rsync preview failed (rc={proc.returncode}): {stderr_txt.strip()}",
+            }
+        )
+        return 1
+
+    included_by_dir: dict[str, int] = {"": 0}
+    hidden_dirs: dict[str, str] = {}
+    root_excluded_by: str | None = None
+    rel_prefix = f"{rel_from_parent}/" if rel_from_parent else ""
+
+    for line in stdout_txt.splitlines():
+        if line.startswith("INC\t"):
+            parts = line.split("\t", 3)
+            if len(parts) < 4:
+                continue
+            itemized, size_str, raw_name = parts[1], parts[2], parts[3]
+            if len(itemized) < 2 or itemized[1] != "f":
+                continue
+            clean_name = raw_name.rstrip("/")
+            if not clean_name or clean_name == ".":
+                continue
+            if rel_from_parent:
+                if not clean_name.startswith(rel_prefix):
+                    continue
+                local_rel = clean_name[len(rel_prefix) :]
+            else:
+                local_rel = clean_name
+            try:
+                fsize = int(size_str)
+            except ValueError:
+                continue
+            included_by_dir[""] = included_by_dir.get("", 0) + fsize
+            segs = local_rel.split("/")
+            for idx in range(len(segs) - 1):
+                d_key = "/".join(segs[: idx + 1])
+                included_by_dir[d_key] = included_by_dir.get(d_key, 0) + fsize
+            continue
+
+        m = PREVIEW_HIDING_RE.match(line)
+        if not m:
+            continue
+        kind, raw_rel, pat_raw = m.group(1), m.group(2).rstrip("/"), m.group(3)
+        rule_label = _format_preview_rule(pat_raw, effective_dir_excludes, global_excludes)
+        if rel_from_parent:
+            if raw_rel == rel_from_parent:
+                root_excluded_by = rule_label
+                continue
+            if not raw_rel.startswith(rel_prefix):
+                continue
+            local_rel = raw_rel[len(rel_prefix) :]
+        else:
+            local_rel = raw_rel
+        if kind == "directory" and local_rel and local_rel not in hidden_dirs:
+            hidden_dirs[local_rel] = rule_label
+
+    root_name = os.path.basename(raw_dir) or raw_dir
+    tree = _build_preview_node(
+        dir_path=raw_dir,
+        rel_key="",
+        name=root_name,
+        cur_depth=0,
+        max_depth=max_depth,
+        included_by_dir=included_by_dir,
+        hidden_dirs=hidden_dirs,
+        root_excluded_by=root_excluded_by,
+        deadline=deadline,
+    )
+
+    emit_json(
+        {
+            "ok": True,
+            "action": "vault-preview",
+            "path": raw_dir,
+            "parent": parent,
+            "name": tree["name"],
+            "included_bytes": tree["included_bytes"],
+            "total_bytes": tree["total_bytes"],
+            "excluded_by": tree["excluded_by"],
+            "children": tree["children"],
+        }
+    )
+    return 0
+
+
 USAGE_MSG = (
     "usage: zfs-autosnap-admin "
     "show | seed-map [--force] | add-dir PATH | remove-dir PATH | replace-dir OLD NEW | "
-    "set-keep LABEL N | vault-add-dir DIR [--exclude P ...] | vault-remove-dir DIR | "
+    "set-keep LABEL N | vault-check-dir DIR | vault-preview DIR [--depth 2] [--timeout 8] [--exclude P ...] | "
+    "vault-add-dir DIR [--exclude P ...] | vault-remove-dir DIR | "
     "vault-replace-dir OLD NEW | vault-set-dir-excludes DIR [P ...] | "
     "vault-add-exclude PATTERN | vault-remove-exclude PATTERN | vault-set KEY VALUE"
 )
 
 
 def main(argv: list[str] | None = None) -> int:
-    if os.geteuid() != 0:
-        emit_json({"ok": False, "error": "root privileges required"})
-        return 1
-
     args = sys.argv[1:] if argv is None else argv
     if not args:
         emit_json({"ok": False, "error": USAGE_MSG})
         return 2
 
+    config_path = os.environ.get("ZFS_AUTOSNAP_CONFIG", DEFAULT_CONFIG_PATH)
+    subcmd = args[0]
+
+    # Unprivileged read-only subcommands (no root, no pkexec required).
+    if subcmd == "vault-check-dir" and len(args) == 2:
+        return cmd_vault_check_dir(config_path, args[1])
+    if subcmd == "vault-preview" and len(args) >= 2:
+        rsync_bin = find_bin("RSYNC_BIN", "rsync", ("/usr/bin/rsync", "/bin/rsync"))
+        return cmd_vault_preview(config_path, rsync_bin, args[1:])
+
+    if os.geteuid() != 0:
+        emit_json({"ok": False, "error": "root privileges required"})
+        return 1
+
     zfs_bin = find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/usr/bin/zfs", "/sbin/zfs"))
     logger_bin = find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
-    config_path = os.environ.get("ZFS_AUTOSNAP_CONFIG", DEFAULT_CONFIG_PATH)
 
-    subcmd = args[0]
     if subcmd == "show" and len(args) == 1:
         return cmd_show(config_path)
 

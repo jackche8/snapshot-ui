@@ -1,0 +1,985 @@
+#!/usr/bin/python3 -I
+"""Unprivileged LXC code-vault sync agent: pulls /data dirs via rrsync, writes sync-result.json, reports to desktop.
+
+Runs as `vaultsync` inside LXC container `code-vault-sync` with ZERO ZFS tools or privileges.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import posixpath
+import re
+import shlex
+import stat
+import sys
+import uuid
+from typing import Any
+
+sys.dont_write_bytecode = True
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import code_vault_common as cvc  # noqa: E402
+
+DEFAULT_CONFIG_PATH = "/etc/code-vault/sync.json"
+DEFAULT_MIRROR_DIR = "/mirror"
+DEFAULT_STATE_DIR = "/state"
+DEFAULT_HOSTSTATUS_DIR = "/hoststatus"
+MAX_WALK_ENTRIES = 1_000_000
+
+STATS_FILES_RE = re.compile(r"^Number of files:\s*([0-9,]+)", re.MULTILINE)
+STATS_DELETED_RE = re.compile(r"^Number of deleted files:\s*([0-9,]+)", re.MULTILINE)
+STATS_XFER_FILES_RE = re.compile(
+    r"^Number of (?:regular )?files transferred:\s*([0-9,]+)", re.MULTILINE
+)
+STATS_XFER_BYTES_RE = re.compile(r"^Total transferred file size:\s*([0-9,]+)", re.MULTILINE)
+STATS_RECV_BYTES_RE = re.compile(r"^Total bytes received:\s*([0-9,]+)", re.MULTILINE)
+
+AUTH_OR_PROTO_PATTERNS = (
+    "permission denied",
+    "authentication failed",
+    "publickey",
+    "host key verification failed",
+    "remote host identification has changed",
+    "too many authentication failures",
+    "bad configuration option",
+    "no such identity",
+    "identity file",
+    "protocol version mismatch",
+    "protocol error",
+    "disallowed ssh_original_command",
+)
+
+UNREACHABLE_PATTERNS = (
+    "connection timed out",
+    "operation timed out",
+    "connection refused",
+    "no route to host",
+    "network is unreachable",
+    "host is unreachable",
+    "host is down",
+    "could not resolve hostname",
+    "temporary failure in name resolution",
+)
+
+
+def classify_ssh_failure(rc: int, stderr_text: str, timed_out: bool = False) -> str:
+    """Classify SSH/rsync transport failure as 'unreachable', 'auth_or_protocol', or 'other'."""
+    low = stderr_text.lower()
+    if any(p in low for p in AUTH_OR_PROTO_PATTERNS):
+        return "auth_or_protocol"
+    if rc == 2:
+        return "auth_or_protocol"
+    if timed_out:
+        return "unreachable"
+    if rc in (255, 10, 12, 30, 35) and any(p in low for p in UNREACHABLE_PATTERNS):
+        return "unreachable"
+    return "other"
+
+
+def load_sync_config(config_path: str) -> tuple[dict[str, Any] | None, str | None]:
+    if not os.path.exists(config_path):
+        return None, f"sync config file not found: {config_path}"
+    try:
+        with open(config_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"failed to read sync config {config_path}: {exc}"
+
+    if not isinstance(raw, dict):
+        return None, f"invalid sync config {config_path}: root must be JSON object"
+
+    cfg: dict[str, Any] = {}
+    for key in ("source", "pull_key", "report_target", "report_key"):
+        val = raw.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return None, f"invalid sync config: {key} must be a non-empty string"
+        cfg[key] = val.strip()
+
+    for key, default_val in (
+        ("mirror_dir", DEFAULT_MIRROR_DIR),
+        ("state_dir", DEFAULT_STATE_DIR),
+        ("hoststatus_dir", DEFAULT_HOSTSTATUS_DIR),
+    ):
+        val = raw.get(key, default_val)
+        if not isinstance(val, str) or not os.path.isabs(val) or posixpath.normpath(val) == "/":
+            return None, f"invalid sync config: {key} must be a non-root absolute path"
+        cfg[key] = posixpath.normpath(val)
+
+    delete_alert_min = raw.get("delete_alert_min", 20)
+    delete_alert_ratio = raw.get("delete_alert_ratio", 0.10)
+    rsync_timeout = raw.get("rsync_timeout", 300)
+    max_delete_ratio = raw.get("max_delete_ratio", 0.2)
+    ssh_connect_timeout = raw.get("ssh_connect_timeout", 15)
+
+    for name, val, min_v, max_v in (
+        ("delete_alert_min", delete_alert_min, 1, 1_000_000),
+        ("rsync_timeout", rsync_timeout, 5, 86400),
+        ("ssh_connect_timeout", ssh_connect_timeout, 2, 300),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < min_v or val > max_v:
+            return None, f"invalid sync config: {name} must be an integer in [{min_v}, {max_v}]"
+
+    for name, val in (
+        ("max_delete_ratio", max_delete_ratio),
+        ("delete_alert_ratio", delete_alert_ratio),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0 or val > 1.0:
+            return None, f"invalid sync config: {name} must be in (0, 1.0]"
+
+    cfg["delete_alert_min"] = delete_alert_min
+    cfg["delete_alert_ratio"] = float(delete_alert_ratio)
+    cfg["rsync_timeout"] = rsync_timeout
+    cfg["max_delete_ratio"] = float(max_delete_ratio)
+    cfg["ssh_connect_timeout"] = ssh_connect_timeout
+    return cfg, None
+
+
+def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
+    if not os.path.exists(state_path):
+        return {
+            "last_success": None,
+            "last_success_start": None,
+            "last_valid_vault_config": None,
+            "last_request_nonce": None,
+            "dir_file_counts": {},
+            "known_dirs": [],
+            "unreachable": None,
+        }, False, None
+    try:
+        with open(state_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {}, True, f"corrupt sync state file {state_path}: root is not JSON object"
+        data.setdefault("last_request_nonce", None)
+        data.setdefault("dir_file_counts", {})
+        data.setdefault("known_dirs", [])
+        data.setdefault("unreachable", None)
+        if (
+            not isinstance(data["dir_file_counts"], dict)
+            or not isinstance(data["known_dirs"], list)
+            or (data["last_request_nonce"] is not None and not isinstance(data["last_request_nonce"], str))
+            or (data["unreachable"] is not None and not isinstance(data["unreachable"], dict))
+        ):
+            return {}, True, f"corrupt sync state file {state_path}: invalid field types"
+        return data, False, None
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, True, f"corrupt sync state file {state_path}: {exc}"
+
+
+def build_pull_ssh_e(ssh_bin: str, pull_key: str, connect_timeout: int) -> str:
+    return shlex.join(
+        [
+            ssh_bin,
+            "-i",
+            pull_key,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            f"ConnectTimeout={connect_timeout}",
+        ]
+    )
+
+
+def fetch_remote_vault_config(
+    cfg: dict[str, Any],
+    ssh_bin: str,
+) -> tuple[dict[str, Any] | None, str | None, str, str | None]:
+    """Fetch vault config + request_nonce via `zfs-vault-agent config`.
+
+    Returns (validated_vault_or_none, request_nonce_or_none, status_kind, err_or_none)
+    where status_kind is 'ok' | 'unreachable' | 'auth_or_protocol' | 'invalid_config'.
+    """
+    cmd = [
+        ssh_bin,
+        "-i",
+        cfg["report_key"],
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={cfg['ssh_connect_timeout']}",
+        cfg["report_target"],
+        "config",
+    ]
+    rc, out_b, err_b, bound_err = cvc.run_bounded(
+        cmd, max_bytes=cvc.MAX_REMOTE_CONFIG_BYTES + 1, timeout=max(cfg["ssh_connect_timeout"] + 30, 60)
+    )
+    err_txt = err_b.decode("utf-8", errors="replace").strip()
+    if bound_err:
+        timed_out = "timed out" in bound_err.lower()
+        kind = classify_ssh_failure(rc, err_txt, timed_out=timed_out)
+        if kind == "unreachable":
+            return None, None, "unreachable", f"desktop unreachable during config fetch: {bound_err}"
+        return None, None, "auth_or_protocol", f"remote config fetch failed: {bound_err}"
+
+    if rc != 0:
+        kind = classify_ssh_failure(rc, err_txt, timed_out=False)
+        if kind == "unreachable":
+            return None, None, "unreachable", f"desktop unreachable (rc={rc}): {err_txt}"
+        if kind == "auth_or_protocol":
+            return None, None, "auth_or_protocol", f"SSH authentication/protocol failure (rc={rc}): {err_txt}"
+        return None, None, "invalid_config", f"zfs-vault-agent config failed (rc={rc}): {err_txt}"
+
+    if not out_b:
+        return None, None, "invalid_config", "zfs-vault-agent config returned empty output"
+    if len(out_b) > cvc.MAX_REMOTE_CONFIG_BYTES:
+        return None, None, "invalid_config", f"remote config exceeds {cvc.MAX_REMOTE_CONFIG_BYTES} bytes"
+
+    try:
+        parsed = json.loads(out_b.decode("utf-8", errors="strict"), parse_constant=cvc._reject_non_finite)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return None, None, "invalid_config", f"remote config is not valid JSON: {exc}"
+
+    if not cvc.check_json_depth(parsed):
+        return None, None, "invalid_config", "remote config exceeds max JSON depth"
+    if not isinstance(parsed, dict):
+        return None, None, "invalid_config", "remote config must be a JSON object"
+
+    request_nonce = cvc.validate_request_nonce(parsed.get("request_nonce"))
+    vault_only = {k: v for k, v in parsed.items() if k != "request_nonce"}
+    validated, val_err = cvc.validate_vault_config(vault_only)
+    if val_err or validated is None:
+        return None, request_nonce, "invalid_config", val_err or "invalid remote vault config"
+    return validated, request_nonce, "ok", None
+
+
+def _safe_components(path_str: str) -> list[str]:
+    rel = path_str.lstrip("/")
+    parts = [p for p in rel.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"invalid relative path: {path_str}")
+    return parts
+
+
+def _ensure_no_symlink_and_mkdir(base: str, parts: list[str], create: bool) -> str | None:
+    cur = base
+    st_base = os.lstat(cur)
+    if stat.S_ISLNK(st_base.st_mode) or not stat.S_ISDIR(st_base.st_mode):
+        raise OSError(f"mirror_dir is not a real directory: {cur}")
+    for part in parts:
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if not create:
+                return None
+            os.mkdir(cur, 0o755)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"symlink component not allowed in mirror tree: {cur}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"non-directory component in mirror tree: {cur}")
+    return cur
+
+
+def _count_entries(path: str) -> int:
+    total = 0
+    for _root, dirs, files in os.walk(path, followlinks=False):
+        total += len(dirs) + len(files)
+        if total >= MAX_WALK_ENTRIES:
+            return MAX_WALK_ENTRIES
+    return total
+
+
+def prep_mirror_dirs(
+    mirror_dir: str,
+    active_dirs: list[str],
+    stale_candidates: list[str],
+) -> tuple[dict[str, int], list[str], str | None]:
+    counts: dict[str, int] = {}
+    stale_subtrees: list[str] = []
+    try:
+        for d in active_dirs:
+            parts = _safe_components(d)
+            dst = _ensure_no_symlink_and_mkdir(mirror_dir, parts, create=True)
+            assert dst is not None
+            counts[d] = _count_entries(dst)
+        for s in stale_candidates:
+            parts = _safe_components(s)
+            try:
+                found = _ensure_no_symlink_and_mkdir(mirror_dir, parts, create=False)
+            except OSError:
+                found = None
+            if found is not None:
+                stale_subtrees.append(s)
+    except (OSError, ValueError) as exc:
+        return {}, [], f"mirror directory preparation failed: {exc}"
+    return counts, stale_subtrees, None
+
+
+def parse_rsync_stats(stdout_text: str) -> dict[str, int]:
+    def _extract(pattern: re.Pattern[str]) -> int:
+        m = pattern.search(stdout_text)
+        if not m:
+            return 0
+        return int(m.group(1).replace(",", ""))
+
+    files_raw = _extract(STATS_FILES_RE)
+    return {
+        "files_raw": files_raw,
+        "files": max(0, files_raw - 1) if files_raw > 0 else 0,
+        "deleted_files": _extract(STATS_DELETED_RE),
+        "files_transferred": _extract(STATS_XFER_FILES_RE),
+        "bytes_transferred": _extract(STATS_XFER_BYTES_RE),
+        "bytes_received": _extract(STATS_RECV_BYTES_RE),
+    }
+
+
+def rrsync_remote_spec(source: str, src_dir: str) -> str:
+    assert src_dir.startswith(cvc.VAULT_ROOT_PREFIX)
+    rel_under_data = src_dir[len(cvc.VAULT_ROOT_PREFIX) :]
+    return f"{source}:/{rel_under_data}/"
+
+
+def sync_directory(
+    cfg: dict[str, Any],
+    vault_cfg: dict[str, Any],
+    src_dir: str,
+    existing_count: int,
+    prev_files: int | None,
+    rsync_bin: str,
+    ssh_bin: str,
+) -> tuple[dict[str, int], list[str], str | None, bool]:
+    """Sync one directory into mirror_dir.
+
+    Returns (dir_result, anomaly_reasons, hard_error_or_none, is_unreachable).
+    """
+    rel = src_dir.lstrip("/")
+    dst_dir = os.path.join(cfg["mirror_dir"], rel)
+
+    max_delete = max(cvc.MAX_DELETE_FLOOR, int(existing_count * cfg["max_delete_ratio"]))
+    filter_args = cvc.build_rsync_filter_args(vault_cfg, src_dir)
+    ssh_e = build_pull_ssh_e(ssh_bin, cfg["pull_key"], cfg["ssh_connect_timeout"])
+    remote_spec = rrsync_remote_spec(cfg["source"], src_dir)
+
+    # NEVER pass -L, --copy-links, or --copy-unsafe-links.
+    # Pass --no-protect-args because /usr/bin/rrsync disables -s.
+    rsync_cmd = [
+        rsync_bin,
+        "-rlptD",
+        "--delete",
+        "--no-owner",
+        "--no-group",
+        "--no-protect-args",
+        f"--timeout={cfg['rsync_timeout']}",
+        f"--max-delete={max_delete}",
+        "--stats",
+        *filter_args,
+        "-e",
+        ssh_e,
+        remote_spec,
+        f"{dst_dir}/",
+    ]
+
+    rc, out_b, err_b, bound_err = cvc.run_bounded(
+        rsync_cmd, timeout=max(cfg["rsync_timeout"] * 6, 1800)
+    )
+    stdout_text = out_b.decode("utf-8", errors="replace")
+    stderr_text = err_b.decode("utf-8", errors="replace").strip()
+    stderr_lower = stderr_text.lower()
+    stats = parse_rsync_stats(stdout_text)
+
+    result: dict[str, int] = {
+        "files": stats["files"],
+        "deleted_files": stats["deleted_files"],
+        "files_transferred": stats["files_transferred"],
+        "bytes_transferred": stats["bytes_transferred"],
+        "bytes_received": stats["bytes_received"],
+        "rsync_rc": rc,
+    }
+
+    if bound_err:
+        timed_out = "timed out" in bound_err.lower()
+        if classify_ssh_failure(rc, stderr_text, timed_out=timed_out) == "unreachable":
+            return result, [], f"desktop unreachable during rsync {src_dir}: {bound_err}", True
+        return result, [], f"rsync {src_dir} failed: {bound_err}", False
+
+    if rc != 0 and rc not in (23, 24, 25):
+        kind = classify_ssh_failure(rc, stderr_text, timed_out=False)
+        if kind == "unreachable":
+            return result, [], f"desktop unreachable during rsync {src_dir} (rc={rc}): {stderr_text}", True
+
+    anomalies: list[str] = []
+    base_count = prev_files if prev_files is not None else existing_count
+    alert_threshold = max(cfg["delete_alert_min"], int(base_count * cfg["delete_alert_ratio"]))
+
+    missing_dir = rc in (12, 23) and (
+        "no such file or directory" in stderr_lower
+        or "link_stat" in stderr_lower
+        or "change_dir" in stderr_lower
+    )
+
+    if rc == 25:
+        anomalies.append(f"rsync hit --max-delete={max_delete} (rc=25)")
+    if missing_dir:
+        anomalies.append(f"source directory does not exist (rc={rc})")
+    elif rc in (23, 24):
+        anomalies.append(f"rsync returned rc={rc}; partial transfer, cannot confirm complete deletion state")
+
+    if stats["deleted_files"] > alert_threshold:
+        anomalies.append(
+            f"deleted_files={stats['deleted_files']} > alert_threshold={alert_threshold}"
+        )
+    if (
+        prev_files is not None
+        and stats["files_raw"] > 0
+        and (prev_files - stats["files"]) > alert_threshold
+    ):
+        anomalies.append(
+            f"file count dropped from {prev_files} to {stats['files']} "
+            f"(drop={prev_files - stats['files']} > alert_threshold={alert_threshold})"
+        )
+    if rc in (0, 25) and stats["files"] == 0:
+        anomalies.append("source directory is empty")
+
+    hard_err: str | None = None
+    if rc not in (0, 25):
+        hard_err = f"rsync {src_dir} failed (rc={rc}): {stderr_text}"
+
+    return result, anomalies, hard_err, False
+
+
+def build_bounded_sync_result(raw: dict[str, Any]) -> dict[str, Any]:
+    """Trim variable-length lists so serialized sync-result.json strictly fits <= 256KB."""
+    res = dict(raw)
+    res["warnings"] = [str(w)[:500] for w in res.get("warnings", [])[:100]]
+    res["errors"] = [str(e)[:500] for e in res.get("errors", [])[:100]]
+    res["anomalies"] = [
+        {"dir": str(a["dir"]), "reason": str(a["reason"])[:500]}
+        for a in res.get("anomalies", [])[:100]
+    ]
+    res["stale_subtrees"] = list(res.get("stale_subtrees", []))[:200]
+    payload = (json.dumps(res, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    if len(payload) > cvc.MAX_SYNC_RESULT_BYTES:
+        res["warnings"] = res["warnings"][:20]
+        res["errors"] = res["errors"][:20]
+        res["stale_subtrees"] = res["stale_subtrees"][:50]
+    return res
+
+
+def read_host_status(host_status_path: str) -> tuple[dict[str, Any] | None, str | None]:
+    parsed, missing, err = cvc.safe_read_bounded_json(
+        host_status_path, max_bytes=cvc.MAX_HOST_STATUS_BYTES
+    )
+    if missing:
+        return None, None
+    if err or parsed is None:
+        return None, err or "failed to read host-status.json"
+    return cvc.validate_host_status(parsed)
+
+
+def merge_vault_report(
+    sync_result: dict[str, Any],
+    host_status: dict[str, Any] | None,
+    host_read_err: str | None,
+) -> dict[str, Any]:
+    """Merge sync-result.json and /hoststatus/host-status.json into desktop vault.json."""
+    host_snaps: list[dict[str, Any]] = []
+    host_errors: list[str] = []
+    host_warnings: list[str] = []
+    host_eff_ret: dict[str, Any] = {}
+    host_summary: dict[str, Any] | None = None
+
+    if host_status is not None:
+        host_snaps = list(host_status.get("snapshots", []))[-cvc.MAX_REPORT_SNAPSHOTS :]
+        host_errors = [str(e) for e in host_status.get("errors", [])]
+        host_warnings = [str(w) for w in host_status.get("warnings", [])]
+        if isinstance(host_status.get("effective_retention"), dict):
+            host_eff_ret = dict(host_status["effective_retention"])
+        host_summary = {
+            "last_run": host_status.get("finished_at"),
+            "last_run_id": host_status.get("last_run_id"),
+            "ok": host_status.get("ok"),
+            "errors": host_errors,
+        }
+    elif host_read_err is not None:
+        host_errors = [f"failed to read host-status.json: {host_read_err}"]
+        host_summary = {
+            "last_run": None,
+            "last_run_id": None,
+            "ok": False,
+            "errors": host_errors,
+        }
+
+    # Build effective_config combining sync config with host retention floors.
+    eff_cfg: dict[str, Any] | None = None
+    if isinstance(sync_result.get("effective_config"), dict):
+        eff_cfg = dict(sync_result["effective_config"])
+        floor_all = host_eff_ret.get("keep_all_days_floor", cvc.MIN_KEEP_ALL_DAYS)
+        floor_daily = host_eff_ret.get("keep_daily_days_floor", 30)
+        eff_all = max(eff_cfg["keep_all_days"], floor_all)
+        eff_daily = max(eff_cfg["keep_daily_days"], floor_daily, eff_all)
+        eff_cfg["keep_all_days"] = eff_all
+        eff_cfg["keep_daily_days"] = eff_daily
+        eff_cfg["keep_all_days_floor"] = floor_all
+        eff_cfg["keep_daily_days_floor"] = floor_daily
+
+    # Enrich anomalies with last_snapshot_before & recoverable_until from host-status.json.
+    anomalies_out: list[dict[str, Any]] = []
+    if (
+        host_status is not None
+        and host_status.get("last_run_id") == sync_result["run_id"]
+        and host_status.get("anomalies")
+    ):
+        anomalies_out = list(host_status["anomalies"])
+    else:
+        last_snap_name: str | None = None
+        recoverable_until: str | None = None
+        eff_keep_all = (
+            eff_cfg["keep_all_days"]
+            if eff_cfg is not None
+            else host_eff_ret.get("keep_all_days", cvc.MIN_KEEP_ALL_DAYS)
+        )
+        if host_snaps:
+            latest = host_snaps[-1]
+            if isinstance(latest, dict) and isinstance(latest.get("name"), str):
+                last_snap_name = latest["name"]
+                pt = latest.get("pve_time")
+                if isinstance(pt, int) and not isinstance(pt, bool):
+                    recoverable_until = cvc.iso_utc(pt + eff_keep_all * 86400)
+        for a in sync_result.get("anomalies", []):
+            anomalies_out.append(
+                {
+                    "dir": a["dir"],
+                    "reason": a["reason"],
+                    "last_snapshot_before": last_snap_name,
+                    "recoverable_until": recoverable_until,
+                }
+            )
+
+    merged_warnings: list[str] = list(sync_result.get("warnings", []))
+    for w in host_warnings:
+        if w not in merged_warnings:
+            merged_warnings.append(w)
+
+    merged_errors: list[str] = list(sync_result.get("errors", []))
+    for e in host_errors:
+        if e not in merged_errors:
+            merged_errors.append(e)
+
+    host_ok = host_status.get("ok", True) if host_status is not None else (host_read_err is None)
+    overall_ok = bool(sync_result["ok"]) and bool(host_ok) and len(merged_errors) == 0 and len(anomalies_out) == 0
+
+    return {
+        "ok": overall_ok,
+        "started_at": sync_result["started_at"],
+        "finished_at": sync_result["finished_at"],
+        "dataset": host_status.get("dataset") if host_status else None,
+        "dataset_used": host_status.get("dataset_used") if host_status else None,
+        "dataset_quota": host_status.get("dataset_quota") if host_status else None,
+        "pool": host_status.get("pool") if host_status else None,
+        "pool_percent": host_status.get("pool_percent") if host_status else None,
+        "thinpool": host_status.get("thinpool") if host_status else None,
+        "thinpool_data_percent": host_status.get("thinpool_data_percent") if host_status else None,
+        "thinpool_metadata_percent": host_status.get("thinpool_metadata_percent") if host_status else None,
+        "dirs": sync_result.get("dirs", {}),
+        "snapshots": host_snaps,
+        "anomalies": anomalies_out,
+        "stale_subtrees": sync_result.get("stale_subtrees", []),
+        "triggered_by_nonce": sync_result.get("triggered_by_nonce"),
+        "unreachable": sync_result.get("unreachable"),
+        "host": host_summary,
+        "effective_config": eff_cfg,
+        "warnings": merged_warnings,
+        "errors": merged_errors,
+    }
+
+
+def serialize_report_bounded(report: dict[str, Any]) -> bytes:
+    rep = dict(report)
+    rep["warnings"] = [str(w)[:500] for w in rep.get("warnings", [])[:100]]
+    rep["errors"] = [str(e)[:500] for e in rep.get("errors", [])[:100]]
+    rep["anomalies"] = list(rep.get("anomalies", []))[:100]
+    rep["stale_subtrees"] = list(rep.get("stale_subtrees", []))[:200]
+    snaps = list(rep.get("snapshots", []))[-cvc.MAX_REPORT_SNAPSHOTS :]
+    rep["snapshots"] = snaps
+
+    payload = (json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    while len(payload) > cvc.MAX_REPORT_BYTES and snaps:
+        snaps = snaps[max(1, len(snaps) // 2) :]
+        rep["snapshots"] = snaps
+        payload = (json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    if len(payload) > cvc.MAX_REPORT_BYTES:
+        rep["warnings"] = rep["warnings"][:20]
+        rep["errors"] = rep["errors"][:20]
+        rep["stale_subtrees"] = rep["stale_subtrees"][:50]
+        payload = (json.dumps(rep, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    return payload
+
+
+def send_report(
+    ssh_bin: str,
+    logger_bin: str,
+    cfg: dict[str, Any],
+    report: dict[str, Any],
+    state_dir: str,
+) -> None:
+    payload = serialize_report_bounded(report)
+
+    try:
+        local_report_path = os.path.join(state_dir, "last-report.json")
+        cvc.atomic_write_json(local_report_path, json.loads(payload.decode("utf-8")), mode=0o644)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    cmd = [
+        ssh_bin,
+        "-i",
+        cfg["report_key"],
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={cfg['ssh_connect_timeout']}",
+        cfg["report_target"],
+        "report",
+    ]
+    rc, _out, err_b, bound_err = cvc.run_bounded(
+        cmd,
+        stdin_data=payload,
+        max_bytes=cvc.MAX_SUBPROCESS_OUTPUT_BYTES,
+        timeout=max(cfg["ssh_connect_timeout"] + 30, 60),
+    )
+    if bound_err or rc != 0:
+        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
+        msg = f"report delivery to {cfg['report_target']} failed (rc={rc}): {err_txt}"
+        print(f"WARNING: {msg}", file=sys.stderr)
+        cvc.log_msg(logger_bin, "code-vault-sync", f"WARNING: {msg}")
+
+
+def _record_unreachable(state: dict[str, Any], started_at: str) -> dict[str, Any]:
+    prev = state.get("unreachable")
+    if isinstance(prev, dict) and isinstance(prev.get("since"), str) and isinstance(prev.get("count"), int):
+        new_u = {
+            "since": prev["since"],
+            "count": prev["count"] + 1,
+            "last_attempt": started_at,
+        }
+    else:
+        new_u = {
+            "since": started_at,
+            "count": 1,
+            "last_attempt": started_at,
+        }
+    state["unreachable"] = new_u
+    return new_u
+
+
+def main() -> int:
+    rsync_bin = cvc.find_bin("RSYNC_BIN", "rsync", ("/usr/bin/rsync", "/bin/rsync"))
+    ssh_bin = cvc.find_bin("SSH_BIN", "ssh", ("/usr/bin/ssh", "/bin/ssh"))
+    logger_bin = cvc.find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
+
+    config_path = os.environ.get("CODE_VAULT_SYNC_CONFIG", DEFAULT_CONFIG_PATH)
+    cfg, cfg_err = load_sync_config(config_path)
+    if cfg_err or cfg is None:
+        msg = cfg_err or "invalid sync config"
+        print(f"ERROR: {msg}", file=sys.stderr)
+        cvc.log_msg(logger_bin, "code-vault-sync", f"ERROR: {msg}")
+        return 1
+
+    state_dir = cfg["state_dir"]
+    sync_state_path = os.environ.get("CODE_VAULT_SYNC_STATE") or os.path.join(state_dir, "sync-state.json")
+    sync_result_path = os.environ.get("CODE_VAULT_SYNC_RESULT") or os.path.join(state_dir, "sync-result.json")
+    host_status_path = os.environ.get("CODE_VAULT_HOST_STATUS") or os.path.join(
+        cfg["hoststatus_dir"], "host-status.json"
+    )
+    lock_path = os.environ.get("CODE_VAULT_SYNC_LOCK") or os.path.join(state_dir, ".code-vault-sync.lock")
+
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            msg = f"another code-vault-sync instance is already running (lock: {lock_path})"
+            print(f"ERROR: {msg}", file=sys.stderr)
+            cvc.log_msg(logger_bin, "code-vault-sync", f"ERROR: {msg}")
+            return 1
+        return _run_locked(
+            cfg=cfg,
+            sync_state_path=sync_state_path,
+            sync_result_path=sync_result_path,
+            host_status_path=host_status_path,
+            rsync_bin=rsync_bin,
+            ssh_bin=ssh_bin,
+            logger_bin=logger_bin,
+        )
+
+
+def _run_locked(
+    *,
+    cfg: dict[str, Any],
+    sync_state_path: str,
+    sync_result_path: str,
+    host_status_path: str,
+    rsync_bin: str,
+    ssh_bin: str,
+    logger_bin: str,
+) -> int:
+    run_start_ts = cvc.get_now()
+    started_at = cvc.iso_utc(run_start_ts)
+    run_id = uuid.uuid4().hex
+    warnings: list[str] = []
+    errors: list[str] = []
+    anomalies: list[dict[str, str]] = []
+    dirs_report: dict[str, dict[str, int]] = {}
+    stale_subtrees: list[str] = []
+
+    state: dict[str, Any] = {}
+    state_corrupt = False
+    active_vault: dict[str, Any] | None = None
+    using_fallback = False
+    triggered_by_nonce: str | None = None
+    synced = False
+    unreachable_info: dict[str, Any] | None = None
+
+    try:
+        state, state_corrupt, state_err = load_sync_state(sync_state_path)
+        if state_err:
+            errors.append(state_err)
+
+        had_unreachable = not state_corrupt and state.get("unreachable") is not None
+        known_from_state = {d for d in state.get("known_dirs", []) if isinstance(d, str)}
+
+        cached_raw = state.get("last_valid_vault_config")
+        cached_valid, cached_err = (
+            cvc.validate_vault_config(cached_raw)
+            if cached_raw is not None
+            else (None, "no cached config")
+        )
+
+        # Step 1: Fetch remote vault config + optional request_nonce via SSH.
+        remote_vault, request_nonce, fetch_kind, remote_err = fetch_remote_vault_config(cfg, ssh_bin)
+
+        if fetch_kind == "unreachable":
+            unreachable_info = _record_unreachable(state, started_at)
+            if not state_corrupt:
+                cvc.atomic_write_json(sync_state_path, state, mode=0o644)
+            eff_out = (
+                {**cached_valid, "using_fallback_config": True}
+                if cached_valid is not None
+                else None
+            )
+            sync_res = build_bounded_sync_result(
+                {
+                    "schema_version": 1,
+                    "run_id": run_id,
+                    "started_at": started_at,
+                    "finished_at": cvc.iso_utc(cvc.get_now()),
+                    "synced": False,
+                    "ok": True,
+                    "unreachable": unreachable_info,
+                    "dirs": {},
+                    "anomalies": [],
+                    "stale_subtrees": [],
+                    "triggered_by_nonce": None,
+                    "keep_all_days": cached_valid["keep_all_days"] if cached_valid else None,
+                    "keep_daily_days": cached_valid["keep_daily_days"] if cached_valid else None,
+                    "effective_config": eff_out,
+                    "warnings": [],
+                    "errors": [],
+                }
+            )
+            validated_res, val_err = cvc.validate_sync_result(sync_res)
+            if val_err or validated_res is None:
+                print(f"ERROR: internal sync-result schema error: {val_err}", file=sys.stderr)
+                return 1
+            cvc.atomic_write_json(sync_result_path, validated_res, mode=0o644)
+            cvc.log_msg(
+                logger_bin,
+                "code-vault-sync",
+                f"INFO: desktop unreachable (count={unreachable_info['count']}, since={unreachable_info['since']})",
+            )
+            return 0
+
+        if fetch_kind == "auth_or_protocol":
+            errors.append(remote_err or "SSH authentication or protocol failure")
+        elif fetch_kind == "ok" and remote_vault is not None:
+            active_vault = remote_vault
+            if not state_corrupt:
+                state["last_valid_vault_config"] = active_vault
+                cvc.atomic_write_json(sync_state_path, state, mode=0o644)
+        elif cached_valid is not None and cached_err is None:
+            active_vault = cached_valid
+            using_fallback = True
+            warnings.append(
+                f"failed to load valid remote config ({remote_err}); using last valid cached config"
+            )
+        else:
+            errors.append(
+                f"both remote config ({remote_err}) and cached config ({cached_err}) are invalid; stopping sync"
+            )
+
+        # Step 2: Schedule gate + immediate backup request_nonce override.
+        force_immediate = (
+            request_nonce is not None
+            and request_nonce != state.get("last_request_nonce")
+        )
+        if active_vault is not None and not errors and not force_immediate and not had_unreachable:
+            last_ref = state.get("last_success_start")
+            if last_ref is None:
+                last_ref = state.get("last_success")
+            if isinstance(last_ref, (int, float)) and not isinstance(last_ref, bool):
+                elapsed = run_start_ts - float(last_ref)
+                if 0 <= elapsed < active_vault["every_minutes"] * 60:
+                    return 0
+
+        if force_immediate and request_nonce is not None:
+            triggered_by_nonce = request_nonce
+            if not state_corrupt:
+                state["last_request_nonce"] = request_nonce
+                cvc.atomic_write_json(sync_state_path, state, mode=0o644)
+
+        # Step 3 & 4: Mirror dir preparation + per-directory rsync.
+        pre_sync_failed = bool(errors)
+        hard_errors: list[str] = []
+        new_dir_counts: dict[str, int] = {}
+        rsync_unreachable = False
+
+        if active_vault is not None and not pre_sync_failed:
+            active_set = set(active_vault["dirs"])
+            stale_candidates = sorted(known_from_state - active_set)
+            existing_counts, found_stale, prep_err = prep_mirror_dirs(
+                cfg["mirror_dir"], active_vault["dirs"], stale_candidates
+            )
+            if prep_err:
+                hard_errors.append(prep_err)
+                errors.append(prep_err)
+            else:
+                stale_subtrees = found_stale
+                dir_file_counts = state.get("dir_file_counts", {})
+                for src_dir in active_vault["dirs"]:
+                    prev_cnt_raw = dir_file_counts.get(src_dir)
+                    prev_cnt = (
+                        prev_cnt_raw
+                        if isinstance(prev_cnt_raw, int) and not isinstance(prev_cnt_raw, bool)
+                        else None
+                    )
+                    dir_res, dir_anoms, hard_err, is_unreach = sync_directory(
+                        cfg=cfg,
+                        vault_cfg=active_vault,
+                        src_dir=src_dir,
+                        existing_count=existing_counts.get(src_dir, 0),
+                        prev_files=prev_cnt,
+                        rsync_bin=rsync_bin,
+                        ssh_bin=ssh_bin,
+                    )
+                    dirs_report[src_dir] = dir_res
+
+                    if is_unreach:
+                        rsync_unreachable = True
+                        break
+
+                    if dir_anoms:
+                        reason_text = "; ".join(dir_anoms)
+                        anomalies.append({"dir": src_dir, "reason": reason_text})
+                        warnings.append(f"异常警告 [{src_dir}]: {reason_text}")
+
+                    if hard_err:
+                        hard_errors.append(hard_err)
+                        errors.append(hard_err)
+                    elif not dir_anoms:
+                        new_dir_counts[src_dir] = dir_res["files"]
+
+                if rsync_unreachable and not hard_errors:
+                    unreachable_info = _record_unreachable(state, started_at)
+                    if not state_corrupt:
+                        cvc.atomic_write_json(sync_state_path, state, mode=0o644)
+                elif not hard_errors:
+                    synced = True
+                    if not state_corrupt:
+                        state["unreachable"] = None
+                        state["known_dirs"] = sorted(known_from_state | set(active_vault["dirs"]))
+                        if not anomalies:
+                            now_done = cvc.get_now()
+                            state["last_success"] = int(now_done)
+                            state["last_success_start"] = int(run_start_ts)
+                            dfc = state.setdefault("dir_file_counts", {})
+                            for d, cnt in new_dir_counts.items():
+                                dfc[d] = cnt
+                        cvc.atomic_write_json(sync_state_path, state, mode=0o644)
+                else:
+                    # Desktop was reachable (non-unreachable hard error); clear stale unreachable flag.
+                    if not state_corrupt and state.get("unreachable") is not None:
+                        state["unreachable"] = None
+                        cvc.atomic_write_json(sync_state_path, state, mode=0o644)
+
+    except Exception as exc:
+        errors.append(f"unexpected exception: {type(exc).__name__}: {exc}")
+
+    finished_at = cvc.iso_utc(cvc.get_now())
+    if unreachable_info is not None:
+        sync_ok = True
+    else:
+        sync_ok = len(errors) == 0 and len(anomalies) == 0
+
+    eff_cfg_out: dict[str, Any] | None = None
+    if active_vault is not None:
+        eff_cfg_out = dict(active_vault)
+        eff_cfg_out["using_fallback_config"] = using_fallback
+
+    raw_sync_result = build_bounded_sync_result(
+        {
+            "schema_version": 1,
+            "run_id": run_id,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "synced": synced,
+            "ok": sync_ok,
+            "unreachable": unreachable_info,
+            "dirs": dirs_report,
+            "anomalies": anomalies,
+            "stale_subtrees": stale_subtrees,
+            "triggered_by_nonce": triggered_by_nonce,
+            "keep_all_days": active_vault["keep_all_days"] if active_vault else None,
+            "keep_daily_days": active_vault["keep_daily_days"] if active_vault else None,
+            "effective_config": eff_cfg_out,
+            "warnings": warnings,
+            "errors": errors,
+        }
+    )
+
+    validated_res, val_err = cvc.validate_sync_result(raw_sync_result)
+    if val_err or validated_res is None:
+        err_msg = f"internal sync-result validation failed: {val_err}"
+        errors.append(err_msg)
+        print(f"ERROR: {err_msg}", file=sys.stderr)
+        cvc.log_msg(logger_bin, "code-vault-sync", f"ERROR: {err_msg}")
+        return 1
+
+    try:
+        cvc.atomic_write_json(sync_result_path, validated_res, mode=0o644)
+    except OSError as exc:
+        err_msg = f"failed to write {sync_result_path}: {exc}"
+        errors.append(err_msg)
+        print(f"ERROR: {err_msg}", file=sys.stderr)
+        cvc.log_msg(logger_bin, "code-vault-sync", f"ERROR: {err_msg}")
+        return 1
+
+    if unreachable_info is not None:
+        cvc.log_msg(
+            logger_bin,
+            "code-vault-sync",
+            f"INFO: desktop unreachable during rsync (count={unreachable_info['count']})",
+        )
+        return 0
+
+    # Step 6: Merge with /hoststatus/host-status.json and send report to desktop.
+    host_status, host_read_err = read_host_status(host_status_path)
+    report = merge_vault_report(validated_res, host_status, host_read_err)
+    send_report(ssh_bin, logger_bin, cfg, report, os.path.dirname(os.path.abspath(sync_state_path)))
+
+    for w in warnings:
+        print(f"WARNING: {w}", file=sys.stderr)
+        cvc.log_msg(logger_bin, "code-vault-sync", f"WARNING: {w}")
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+        cvc.log_msg(logger_bin, "code-vault-sync", f"ERROR: {e}")
+
+    return 0 if sync_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

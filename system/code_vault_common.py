@@ -1,0 +1,768 @@
+"""Shared constants, bounded subprocess runner, atomic I/O, and schema validators for code-vault-sync and code-vault-snap.
+
+Installed identically to `/usr/local/sbin/code_vault_common.py` on both the PVE host and the LXC sync container.
+Pure Python 3.11+ standard library.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import posixpath
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any
+
+VAULT_HOLD_TAG = "vault"
+SNAP_PREFIX = "code-"
+
+VAULT_ROOT_PREFIX = "/data/"
+MAX_REMOTE_CONFIG_BYTES = 64 * 1024
+MAX_REPORT_BYTES = 256 * 1024
+MAX_SYNC_RESULT_BYTES = 256 * 1024
+MAX_HOST_STATUS_BYTES = 256 * 1024
+MAX_REQUEST_NONCE_BYTES = 64
+MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024
+MAX_REPORT_SNAPSHOTS = 200
+MAX_DELETE_FLOOR = 50
+MAX_JSON_DEPTH = 20
+
+MIN_KEEP_ALL_DAYS = 7
+MAX_KEEP_DAYS = 3650
+VAULT_MAX_DIRS = 50
+VAULT_MAX_EXCLUDES = 200
+VAULT_MAX_PATTERN_LEN = 200
+VAULT_INT_BOUNDS = {
+    "every_minutes": (10, 1440),
+    "keep_all_days": (MIN_KEEP_ALL_DAYS, MAX_KEEP_DAYS),
+    "keep_daily_days": (MIN_KEEP_ALL_DAYS, MAX_KEEP_DAYS),
+}
+VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
+ALLOWED_VAULT_KEYS = frozenset(
+    {
+        "dirs",
+        "exclude",
+        "dir_excludes",
+        "keep_env",
+        "respect_gitignore",
+        "every_minutes",
+        "keep_all_days",
+        "keep_daily_days",
+    }
+)
+ALLOWED_SYNC_RESULT_KEYS = frozenset(
+    {
+        "schema_version",
+        "run_id",
+        "started_at",
+        "finished_at",
+        "synced",
+        "ok",
+        "unreachable",
+        "dirs",
+        "anomalies",
+        "stale_subtrees",
+        "triggered_by_nonce",
+        "keep_all_days",
+        "keep_daily_days",
+        "effective_config",
+        "warnings",
+        "errors",
+    }
+)
+ALLOWED_DIR_RESULT_KEYS = frozenset(
+    {
+        "files",
+        "deleted_files",
+        "files_transferred",
+        "bytes_transferred",
+        "bytes_received",
+        "rsync_rc",
+    }
+)
+
+GLOB_CHARS = set("*?[]{}")
+DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
+REQUEST_NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
+
+
+def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
+    override = os.environ.get(env_name)
+    if override:
+        return override
+    found = shutil.which(cmd_name)
+    if found:
+        return found
+    for path in fallbacks:
+        if os.path.exists(path):
+            return path
+    return cmd_name
+
+
+def get_now(env_var: str = "CODE_VAULT_NOW") -> float:
+    override = os.environ.get(env_var)
+    if override:
+        return float(override)
+    return time.time()
+
+
+def iso_utc(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+
+
+def log_msg(logger_bin: str, tag: str, message: str) -> None:
+    clean = message.replace("\n", " ").replace("\r", " ")[:400]
+    try:
+        subprocess.run(
+            [logger_bin, "-t", tag, "--", clean],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if os.path.islink(parent):
+        raise OSError(f"refusing to write into symlink directory: {parent}")
+    os.makedirs(parent, exist_ok=True)
+    if os.path.islink(abs_path):
+        raise OSError(f"refusing to replace symlink target: {abs_path}")
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(abs_path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False, allow_nan=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def check_json_depth(obj: Any, depth: int = 0) -> bool:
+    if depth > MAX_JSON_DEPTH:
+        return False
+    if isinstance(obj, dict):
+        return all(check_json_depth(v, depth + 1) for v in obj.values())
+    if isinstance(obj, list):
+        return all(check_json_depth(v, depth + 1) for v in obj)
+    return True
+
+
+def safe_read_bounded_json(
+    path: str,
+    *,
+    max_bytes: int = MAX_SYNC_RESULT_BYTES,
+) -> tuple[dict[str, Any] | None, bool, str | None]:
+    """Read a JSON object safely: refuse symlinks, require regular file, enforce max_bytes and depth.
+
+    Returns (parsed_dict_or_none, file_missing_bool, error_or_none).
+    """
+    parent = os.path.dirname(os.path.abspath(path))
+    if os.path.islink(parent):
+        return None, False, f"parent directory is a symlink: {parent}"
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, True, None
+    except OSError as exc:
+        return None, False, f"refused or failed to open {path}: {exc}"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, False, f"not a regular file: {path}"
+        if st.st_size > max_bytes:
+            return None, False, f"file exceeds {max_bytes} bytes limit: {path} ({st.st_size} bytes)"
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 16384)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None, False, f"file exceeds {max_bytes} bytes limit while reading: {path}"
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    except OSError as exc:
+        return None, False, f"failed to read {path}: {exc}"
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if not raw:
+        return None, False, f"empty JSON file: {path}"
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="strict"), parse_constant=_reject_non_finite)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return None, False, f"invalid JSON in {path}: {exc}"
+
+    if not isinstance(parsed, dict):
+        return None, False, f"JSON root must be an object in {path}"
+    if not check_json_depth(parsed):
+        return None, False, f"JSON nesting exceeds max depth {MAX_JSON_DEPTH} in {path}"
+    return parsed, False, None
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _ensure_process_group_gone(pgid: int, proc: subprocess.Popen[bytes]) -> bool:
+    """Ensure the entire process group has exited; returns True iff confirmed gone."""
+    proc.poll()
+    if not _pgid_alive(pgid):
+        return True
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.poll()
+        return True
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        proc.poll()
+        if not _pgid_alive(pgid):
+            return True
+        time.sleep(0.05)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        proc.poll()
+        return True
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline:
+        proc.poll()
+        if not _pgid_alive(pgid):
+            return True
+        time.sleep(0.05)
+
+    proc.poll()
+    return not _pgid_alive(pgid)
+
+
+def run_bounded(
+    cmd: list[str],
+    *,
+    stdin_data: bytes | None = None,
+    env: dict[str, str] | None = None,
+    max_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+    timeout: float | None = None,
+) -> tuple[int, bytes, bytes, str | None]:
+    """Run subprocess in new session, bounding combined stdout+stderr to max_bytes and reaping full PGID."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    pgid = proc.pid
+
+    out_buf = bytearray()
+    err_buf = bytearray()
+    total_bytes = [0]
+    count_lock = threading.Lock()
+    exceeded = threading.Event()
+    kill_lock = threading.Lock()
+
+    def _trigger_kill() -> bool:
+        with kill_lock:
+            return _ensure_process_group_gone(pgid, proc)
+
+    def _reader(stream: Any, buf: bytearray) -> None:
+        try:
+            while True:
+                chunk = stream.read(16384)
+                if not chunk:
+                    break
+                with count_lock:
+                    remaining = max_bytes - total_bytes[0]
+                    take = min(len(chunk), max(0, remaining))
+                    if take > 0:
+                        buf.extend(chunk[:take])
+                        total_bytes[0] += take
+                    over = len(chunk) > remaining
+                if over:
+                    exceeded.set()
+                    _trigger_kill()
+                    break
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def _writer(stream: Any, data: bytes) -> None:
+        try:
+            view = memoryview(data)
+            for offset in range(0, len(view), 16384):
+                if exceeded.is_set() or proc.poll() is not None:
+                    break
+                stream.write(view[offset : offset + 16384])
+            stream.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_buf), daemon=True)
+    t_in: threading.Thread | None = None
+    t_out.start()
+    t_err.start()
+    if stdin_data is not None and proc.stdin is not None:
+        t_in = threading.Thread(target=_writer, args=(proc.stdin, stdin_data), daemon=True)
+        t_in.start()
+
+    timed_out = False
+    pgid_gone = False
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _trigger_kill()
+        try:
+            rc = proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            rc = -1
+    finally:
+        pgid_gone = _trigger_kill()
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    if t_in is not None:
+        t_in.join(timeout=2)
+
+    if not pgid_gone:
+        return -1, bytes(out_buf), bytes(err_buf), f"process group {pgid} still alive after forced termination"
+    if exceeded.is_set():
+        return -1, bytes(out_buf), bytes(err_buf), f"subprocess combined output exceeded {max_bytes} bytes limit"
+    if timed_out:
+        return -1, bytes(out_buf), bytes(err_buf), f"subprocess timed out after {timeout}s"
+    return rc, bytes(out_buf), bytes(err_buf), None
+
+
+def is_valid_dataset_name(ds: str) -> bool:
+    if not ds or not DATASET_RE.fullmatch(ds):
+        return False
+    if "//" in ds or ds.endswith("/") or ".." in ds.split("/"):
+        return False
+    return True
+
+
+def paths_overlap(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def validate_exclude_pattern(pattern: Any) -> str | None:
+    if not isinstance(pattern, str) or not pattern:
+        return "exclude pattern must be a non-empty string"
+    if len(pattern) > VAULT_MAX_PATTERN_LEN:
+        return f"exclude pattern length exceeds {VAULT_MAX_PATTERN_LEN}"
+    if "\x00" in pattern or "\n" in pattern or "\r" in pattern:
+        return "exclude pattern must not contain NUL or newline characters"
+    if pattern[0].isspace():
+        return "exclude pattern must not start with whitespace"
+    if pattern[0] in ("+", "-", ":", "!"):
+        return f"exclude pattern must not start with {pattern[0]!r}"
+    if pattern.startswith(".") and len(pattern) >= 2 and pattern[1].isspace():
+        return "exclude pattern must not start with '.' followed by whitespace"
+    if ".." in pattern:
+        return "exclude pattern must not contain '..'"
+    return None
+
+
+def validate_vault_dir(raw_path: Any) -> tuple[str | None, str | None]:
+    if not isinstance(raw_path, str) or not raw_path:
+        return None, "vault directory must be a non-empty string"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        return None, "vault directory must not contain control or NUL characters"
+    if any(ch in GLOB_CHARS for ch in raw_path):
+        return None, f"vault directory must not contain glob characters: {raw_path}"
+    if not raw_path.startswith("/"):
+        return None, f"vault directory must be absolute: {raw_path}"
+    if ".." in raw_path.split("/"):
+        return None, f"vault directory must not contain '..': {raw_path}"
+    norm = posixpath.normpath(raw_path)
+    if norm != raw_path:
+        return None, f"vault directory must be normalized (got {raw_path!r}, expected {norm!r})"
+    if not raw_path.startswith(VAULT_ROOT_PREFIX):
+        return None, f"vault directory must be under {VAULT_ROOT_PREFIX}: {raw_path}"
+    return raw_path, None
+
+
+def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Canonical vault config validator (identical across admin, agent, sync, and snap)."""
+    if not isinstance(raw_vault, dict):
+        return None, "vault section must be a JSON object"
+
+    unknown_keys = sorted(set(raw_vault.keys()) - ALLOWED_VAULT_KEYS)
+    if unknown_keys:
+        return None, f"unknown vault config keys: {unknown_keys}"
+
+    raw_dirs = raw_vault.get("dirs")
+    if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
+        return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
+    dirs: list[str] = []
+    for d in raw_dirs:
+        norm_d, err = validate_vault_dir(d)
+        if err or norm_d is None:
+            return None, err or "invalid vault directory"
+        for existing in dirs:
+            if paths_overlap(norm_d, existing):
+                return None, f"vault directories overlap: {norm_d} and {existing}"
+        dirs.append(norm_d)
+    dir_set = set(dirs)
+
+    raw_excl = raw_vault.get("exclude")
+    if not isinstance(raw_excl, list) or len(raw_excl) > VAULT_MAX_EXCLUDES:
+        return None, f"vault.exclude must be a list of at most {VAULT_MAX_EXCLUDES} patterns"
+    excludes: list[str] = []
+    seen_excl: set[str] = set()
+    for pat in raw_excl:
+        err = validate_exclude_pattern(pat)
+        if err:
+            return None, err
+        if pat in seen_excl:
+            return None, f"duplicate exclude pattern: {pat}"
+        seen_excl.add(pat)
+        excludes.append(pat)
+
+    raw_dir_excl = raw_vault.get("dir_excludes", {})
+    if not isinstance(raw_dir_excl, dict):
+        return None, "vault.dir_excludes must be a JSON object"
+    dir_excludes: dict[str, list[str]] = {}
+    for d_key, pat_list in raw_dir_excl.items():
+        if not isinstance(d_key, str) or d_key not in dir_set:
+            return None, f"vault.dir_excludes key is not a configured directory: {d_key!r}"
+        if not isinstance(pat_list, list) or len(pat_list) > VAULT_MAX_EXCLUDES:
+            return (
+                None,
+                f"vault.dir_excludes[{d_key!r}] must be a list of at most {VAULT_MAX_EXCLUDES} patterns",
+            )
+        seen_dp: set[str] = set()
+        clean_dp: list[str] = []
+        for pat in pat_list:
+            err = validate_exclude_pattern(pat)
+            if err:
+                return None, f"vault.dir_excludes[{d_key!r}]: {err}"
+            if pat in seen_dp:
+                return None, f"duplicate exclude pattern for {d_key}: {pat}"
+            seen_dp.add(pat)
+            clean_dp.append(pat)
+        if clean_dp:
+            dir_excludes[d_key] = clean_dp
+
+    result: dict[str, Any] = {
+        "dirs": dirs,
+        "exclude": excludes,
+        "dir_excludes": dir_excludes,
+    }
+    for bkey in VAULT_BOOL_KEYS:
+        val = raw_vault.get(bkey)
+        if not isinstance(val, bool):
+            return None, f"vault.{bkey} must be a boolean"
+        result[bkey] = val
+
+    for ikey, (lo, hi) in VAULT_INT_BOUNDS.items():
+        val = raw_vault.get(ikey)
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
+            return None, f"vault.{ikey} must be an integer in [{lo}, {hi}]"
+        result[ikey] = val
+
+    if result["keep_daily_days"] < result["keep_all_days"]:
+        return (
+            None,
+            f"vault.keep_daily_days ({result['keep_daily_days']}) must be >= "
+            f"vault.keep_all_days ({result['keep_all_days']})",
+        )
+
+    return result, None
+
+
+def validate_request_nonce(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.rstrip("\r\n")
+    if not cleaned or len(cleaned.encode("utf-8")) > MAX_REQUEST_NONCE_BYTES:
+        return None
+    if not REQUEST_NONCE_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def build_rsync_filter_args(vault_cfg: dict[str, Any], src_dir: str) -> list[str]:
+    """Filter order: keep_env '+' -> per-dir '-' -> global '-' -> ':- .gitignore'."""
+    args: list[str] = []
+    if vault_cfg["keep_env"]:
+        args.append("--filter=+ .env")
+        args.append("--filter=+ .env.*")
+    for pat in vault_cfg.get("dir_excludes", {}).get(src_dir, []):
+        args.append(f"--filter=- {pat}")
+    for pat in vault_cfg["exclude"]:
+        args.append(f"--filter=- {pat}")
+    if vault_cfg["respect_gitignore"]:
+        args.append("--filter=:- .gitignore")
+    return args
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Strict contract validator for /state/sync-result.json shared by code-vault-sync and code-vault-snap."""
+    if not isinstance(raw, dict):
+        return None, "sync-result must be a JSON object"
+    if not check_json_depth(raw):
+        return None, "sync-result exceeds max JSON depth"
+
+    unknown = sorted(set(raw.keys()) - ALLOWED_SYNC_RESULT_KEYS)
+    if unknown:
+        return None, f"sync-result contains unknown keys: {unknown}"
+
+    if raw.get("schema_version") != 1 or isinstance(raw.get("schema_version"), bool):
+        return None, f"sync-result unsupported schema_version: {raw.get('schema_version')!r}"
+
+    run_id = raw.get("run_id")
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+        return None, f"sync-result invalid run_id: {run_id!r}"
+
+    started_at = raw.get("started_at")
+    finished_at = raw.get("finished_at")
+    for k, v in (("started_at", started_at), ("finished_at", finished_at)):
+        if not isinstance(v, str) or not v or len(v) > 64 or any(ord(c) < 32 for c in v):
+            return None, f"sync-result invalid {k}: {v!r}"
+
+    synced = raw.get("synced")
+    ok = raw.get("ok")
+    if not isinstance(synced, bool) or not isinstance(ok, bool):
+        return None, "sync-result synced and ok must be booleans"
+
+    raw_unreach = raw.get("unreachable")
+    unreachable: dict[str, Any] | None = None
+    if raw_unreach is not None:
+        if not isinstance(raw_unreach, dict) or set(raw_unreach.keys()) != {"since", "count", "last_attempt"}:
+            return None, "sync-result invalid unreachable object"
+        u_since = raw_unreach["since"]
+        u_last = raw_unreach["last_attempt"]
+        u_cnt = raw_unreach["count"]
+        if (
+            not isinstance(u_since, str)
+            or not u_since
+            or len(u_since) > 64
+            or not isinstance(u_last, str)
+            or not u_last
+            or len(u_last) > 64
+            or not _is_strict_int(u_cnt)
+            or u_cnt < 1
+            or u_cnt > 10_000_000
+        ):
+            return None, "sync-result invalid unreachable field values"
+        if synced:
+            return None, "sync-result cannot have synced=true while unreachable is set"
+        unreachable = {"since": u_since, "count": u_cnt, "last_attempt": u_last}
+
+    raw_dirs = raw.get("dirs")
+    if not isinstance(raw_dirs, dict) or len(raw_dirs) > VAULT_MAX_DIRS:
+        return None, f"sync-result dirs must be an object with at most {VAULT_MAX_DIRS} entries"
+    dirs: dict[str, dict[str, int]] = {}
+    for d_key, d_val in raw_dirs.items():
+        norm_d, d_err = validate_vault_dir(d_key)
+        if d_err or norm_d is None:
+            return None, f"sync-result invalid dir key {d_key!r}: {d_err}"
+        if not isinstance(d_val, dict):
+            return None, f"sync-result dir result must be object for {d_key}"
+        extra_dk = set(d_val.keys()) - ALLOWED_DIR_RESULT_KEYS
+        if extra_dk:
+            return None, f"sync-result unknown dir fields for {d_key}: {sorted(extra_dk)}"
+        clean_dv: dict[str, int] = {}
+        for rk in ("files", "deleted_files", "files_transferred", "bytes_transferred", "bytes_received"):
+            v = d_val.get(rk, 0)
+            if not _is_strict_int(v) or v < 0:
+                return None, f"sync-result invalid {rk} for {d_key}: {v!r}"
+            clean_dv[rk] = v
+        rc_val = d_val.get("rsync_rc")
+        if not _is_strict_int(rc_val) or rc_val < -1 or rc_val > 255:
+            return None, f"sync-result invalid rsync_rc for {d_key}: {rc_val!r}"
+        clean_dv["rsync_rc"] = rc_val
+        dirs[norm_d] = clean_dv
+
+    raw_anoms = raw.get("anomalies")
+    if not isinstance(raw_anoms, list) or len(raw_anoms) > 100:
+        return None, "sync-result anomalies must be a list of at most 100 items"
+    anomalies: list[dict[str, str]] = []
+    for item in raw_anoms:
+        if not isinstance(item, dict) or set(item.keys()) != {"dir", "reason"}:
+            return None, "sync-result anomaly entry must have exact keys {'dir', 'reason'}"
+        norm_ad, ad_err = validate_vault_dir(item["dir"])
+        if ad_err or norm_ad is None:
+            return None, f"sync-result invalid anomaly dir: {ad_err}"
+        reason = item["reason"]
+        if not isinstance(reason, str) or not reason or len(reason) > 500:
+            return None, "sync-result invalid anomaly reason"
+        anomalies.append({"dir": norm_ad, "reason": reason})
+
+    raw_stale = raw.get("stale_subtrees", [])
+    if not isinstance(raw_stale, list) or len(raw_stale) > 200:
+        return None, "sync-result stale_subtrees must be a list of at most 200 items"
+    stale_subtrees: list[str] = []
+    for s in raw_stale:
+        norm_s, s_err = validate_vault_dir(s)
+        if s_err or norm_s is None:
+            return None, f"sync-result invalid stale_subtree: {s_err}"
+        stale_subtrees.append(norm_s)
+
+    raw_nonce = raw.get("triggered_by_nonce")
+    triggered_by_nonce: str | None = None
+    if raw_nonce is not None:
+        triggered_by_nonce = validate_request_nonce(raw_nonce)
+        if triggered_by_nonce is None:
+            return None, f"sync-result invalid triggered_by_nonce: {raw_nonce!r}"
+
+    keep_all_days = raw.get("keep_all_days")
+    keep_daily_days = raw.get("keep_daily_days")
+    if keep_all_days is None and keep_daily_days is None:
+        if synced:
+            return None, "sync-result keep_all_days and keep_daily_days are required when synced=true"
+    else:
+        if (
+            not _is_strict_int(keep_all_days)
+            or keep_all_days < MIN_KEEP_ALL_DAYS
+            or keep_all_days > MAX_KEEP_DAYS
+        ):
+            return None, f"sync-result keep_all_days out of range [{MIN_KEEP_ALL_DAYS}, {MAX_KEEP_DAYS}]: {keep_all_days!r}"
+        if (
+            not _is_strict_int(keep_daily_days)
+            or keep_daily_days < MIN_KEEP_ALL_DAYS
+            or keep_daily_days > MAX_KEEP_DAYS
+            or keep_daily_days < keep_all_days
+        ):
+            return (
+                None,
+                f"sync-result keep_daily_days invalid ({keep_daily_days!r} < keep_all_days {keep_all_days!r})",
+            )
+
+    raw_eff = raw.get("effective_config")
+    effective_config: dict[str, Any] | None = None
+    if raw_eff is not None:
+        if not isinstance(raw_eff, dict):
+            return None, "sync-result effective_config must be an object or null"
+        using_fb = raw_eff.get("using_fallback_config", False)
+        if not isinstance(using_fb, bool):
+            return None, "sync-result effective_config.using_fallback_config must be boolean"
+        vault_part = {k: v for k, v in raw_eff.items() if k != "using_fallback_config"}
+        val_eff, eff_err = validate_vault_config(vault_part)
+        if eff_err or val_eff is None:
+            return None, f"sync-result invalid effective_config: {eff_err}"
+        effective_config = dict(val_eff)
+        effective_config["using_fallback_config"] = using_fb
+
+    warnings_out: list[str] = []
+    errors_out: list[str] = []
+    for field_name, target_list in (("warnings", warnings_out), ("errors", errors_out)):
+        raw_list = raw.get(field_name)
+        if not isinstance(raw_list, list) or len(raw_list) > 100:
+            return None, f"sync-result {field_name} must be a list of at most 100 strings"
+        for msg in raw_list:
+            if not isinstance(msg, str) or len(msg) > 500:
+                return None, f"sync-result invalid item in {field_name}"
+            target_list.append(msg)
+
+    if ok and unreachable is None and (errors_out or anomalies):
+        return None, "sync-result inconsistent: ok=true with non-empty errors or anomalies"
+
+    return {
+        "schema_version": 1,
+        "run_id": run_id,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "synced": synced,
+        "ok": ok,
+        "unreachable": unreachable,
+        "dirs": dirs,
+        "anomalies": anomalies,
+        "stale_subtrees": stale_subtrees,
+        "triggered_by_nonce": triggered_by_nonce,
+        "keep_all_days": keep_all_days,
+        "keep_daily_days": keep_daily_days,
+        "effective_config": effective_config,
+        "warnings": warnings_out,
+        "errors": errors_out,
+    }, None
+
+
+def validate_host_status(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate /hoststatus/host-status.json written by code-vault-snap and read by code-vault-sync."""
+    if not isinstance(raw, dict):
+        return None, "host-status must be a JSON object"
+    if raw.get("schema_version") != 1 or isinstance(raw.get("schema_version"), bool):
+        return None, f"host-status unsupported schema_version: {raw.get('schema_version')!r}"
+    if not isinstance(raw.get("ok"), bool):
+        return None, "host-status ok must be boolean"
+    if not isinstance(raw.get("finished_at"), str) or not raw["finished_at"]:
+        return None, "host-status finished_at must be a non-empty string"
+    if not isinstance(raw.get("snapshots"), list) or len(raw["snapshots"]) > MAX_REPORT_SNAPSHOTS:
+        return None, "host-status snapshots must be a list of at most 200 entries"
+    if not isinstance(raw.get("anomalies"), list) or len(raw["anomalies"]) > 100:
+        return None, "host-status anomalies must be a list"
+    if not isinstance(raw.get("warnings"), list) or not isinstance(raw.get("errors"), list):
+        return None, "host-status warnings and errors must be lists"
+    return raw, None

@@ -17,7 +17,9 @@ TESTS_DIR = PROJECT_ROOT / "tests"
 AUTOSNAP_BIN = str(SYSTEM_DIR / "zfs-autosnap")
 ADMIN_BIN = str(SYSTEM_DIR / "zfs-autosnap-admin")
 AGENT_BIN = str(SYSTEM_DIR / "zfs-vault-agent")
-CODE_VAULT_PULL_BIN = str(SYSTEM_DIR / "code-vault-pull")
+CODE_VAULT_COMMON_PATH = SYSTEM_DIR / "code_vault_common.py"
+CODE_VAULT_SYNC_BIN = str(SYSTEM_DIR / "code-vault-sync")
+CODE_VAULT_SNAP_BIN = str(SYSTEM_DIR / "code-vault-snap")
 
 FAKEZFS_BIN = str(TESTS_DIR / "fakezfs.py")
 FAKEZPOOL_BIN = str(TESTS_DIR / "fakezpool.py")

@@ -15,7 +15,7 @@ import fakezfs
 from conftest import (
     ADMIN_BIN,
     AGENT_BIN,
-    CODE_VAULT_PULL_BIN,
+    CODE_VAULT_COMMON_PATH,
     FAKEZFS_BIN,
     FAKELOGGER_BIN,
     SYSTEM_DIR,
@@ -1137,11 +1137,11 @@ def test_vault_replace_dir_atomic_success_dir_excludes_migration_and_rejection(
     assert p2["config"]["vault"]["dir_excludes"] == {str(p_proj_sub): ["/build/"]}
 
 
-def test_shared_vault_validator_parity_across_admin_agent_and_pull() -> None:
-    """C.3: admin, agent, and code-vault-pull MUST validate candidate vault configs identically."""
+def test_shared_vault_validator_parity_across_admin_agent_and_common() -> None:
+    """C.3: admin, agent, and code_vault_common (used by sync & snap) MUST validate identically."""
     admin_mod = load_script_module(Path(ADMIN_BIN), "parity_admin")
     agent_mod = load_script_module(Path(AGENT_BIN), "parity_agent")
-    pull_mod = load_script_module(Path(CODE_VAULT_PULL_BIN), "parity_pull")
+    common_mod = load_script_module(CODE_VAULT_COMMON_PATH, "parity_common")
 
     base = {
         "dirs": ["/data/projects"],
@@ -1169,11 +1169,240 @@ def test_shared_vault_validator_parity_across_admin_agent_and_pull() -> None:
     for candidate, expect_ok in cases:
         res_admin, err_admin = admin_mod.validate_vault_config(candidate)
         res_agent, err_agent = agent_mod.validate_vault_config(candidate)
-        res_pull, err_pull = pull_mod.validate_vault_config(candidate)
+        res_common, err_common = common_mod.validate_vault_config(candidate)
         assert (err_admin is None) is expect_ok, (candidate, err_admin)
         assert (err_agent is None) is expect_ok, (candidate, err_agent)
-        assert (err_pull is None) is expect_ok, (candidate, err_pull)
-        assert res_admin == res_agent == res_pull
+        assert (err_common is None) is expect_ok, (candidate, err_common)
+        assert res_admin == res_agent == res_common
+
+
+def test_vault_check_dir_unprivileged_and_overlaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unprivileged read-only `vault-check-dir` works WITHOUT root and reports exact overlaps."""
+    cfg_path = tmp_path / "config.json"
+
+    # 1) Real non-root subprocess check (does NOT require root/pkexec!).
+    if os.geteuid() != 0:
+        write_json(
+            cfg_path,
+            {
+                "dirs": ["/data"],
+                "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+                "vault": {
+                    "dirs": ["/data/projects"],
+                    "exclude": [],
+                    "dir_excludes": {},
+                    "keep_env": True,
+                    "respect_gitignore": True,
+                    "every_minutes": 20,
+                    "keep_all_days": 7,
+                    "keep_daily_days": 30,
+                },
+            },
+        )
+        proc = subprocess.run(
+            [ADMIN_BIN, "vault-check-dir", "/home/spp"],
+            env=base_env({"ZFS_AUTOSNAP_CONFIG": str(cfg_path)}),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        out = json.loads(proc.stdout)
+        assert out["ok"] is False and "root" not in (out["error"] or "").lower()
+        assert out["overlaps"] == []
+
+    # 2) Isolated fake /data root as non-root user: valid dir, overlaps (equal/child/parent), symlink, '..'.
+    fake_data = tmp_path / "data"
+    p_proj = fake_data / "projects"
+    p_sub = p_proj / "app"
+    p_work = fake_data / "work"
+    p_repo = p_work / "repo"
+    p_fresh = fake_data / "fresh"
+    for d in (p_sub, p_repo, p_fresh):
+        d.mkdir(parents=True)
+    p_link = fake_data / "link_fresh"
+    p_link.symlink_to(p_fresh)
+
+    write_json(
+        cfg_path,
+        {
+            "dirs": ["/data"],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "vault": {
+                "dirs": [str(p_proj), str(p_repo)],
+                "exclude": [],
+                "dir_excludes": {},
+                "keep_env": True,
+                "respect_gitignore": True,
+                "every_minutes": 20,
+                "keep_all_days": 7,
+                "keep_daily_days": 30,
+            },
+        },
+    )
+
+    def run_check(target: str) -> tuple[int, dict]:
+        mod = load_script_module(Path(ADMIN_BIN), "admin_check_dir_mod")
+        monkeypatch.setattr(mod, "VAULT_ROOT_PREFIX", f"{fake_data}/")
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)  # explicitly non-root!
+        monkeypatch.setenv("ZFS_AUTOSNAP_CONFIG", str(cfg_path))
+        rc = mod.main(["vault-check-dir", target])
+        return rc, json.loads(capsys.readouterr().out)
+
+    # Fresh valid dir -> ok=True, error=None, overlaps=[]
+    rc, res = run_check(str(p_fresh))
+    assert rc == 0 and res == {"ok": True, "error": None, "overlaps": []}
+
+    # Equal, child of existing, and parent of existing -> ok=False with exact overlaps!
+    rc_eq, res_eq = run_check(str(p_proj))
+    assert rc_eq == 1 and res_eq["ok"] is False and res_eq["overlaps"] == [str(p_proj)]
+
+    rc_ch, res_ch = run_check(str(p_sub))
+    assert rc_ch == 1 and res_ch["ok"] is False and res_ch["overlaps"] == [str(p_proj)]
+
+    rc_pa, res_pa = run_check(str(p_work))
+    assert rc_pa == 1 and res_pa["ok"] is False and res_pa["overlaps"] == [str(p_repo)]
+
+    # Symlink & '..' rejected with empty overlaps!
+    for bad in (str(p_link), f"{p_fresh}/", f"{p_work}/../fresh"):
+        rc_b, res_b = run_check(bad)
+        assert rc_b == 1 and res_b["ok"] is False and res_b["overlaps"] == []
+
+
+def test_vault_preview_unprivileged_real_rsync_rules_parent_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unprivileged `vault-preview` with REAL rsync: anchored/global/.gitignore rules, parent dir, and timeout->null."""
+    fake_data = tmp_path / "data"
+    proj_root = fake_data / "projects"
+    myrepo = proj_root / "myrepo"
+    (proj_root / "data").mkdir(parents=True)
+    (proj_root / "other_big").mkdir(parents=True)
+    (myrepo / ".pp" / "tmp").mkdir(parents=True)
+    (myrepo / "node_modules" / "pkg").mkdir(parents=True)
+    (myrepo / "data").mkdir(parents=True)
+    (myrepo / "dist").mkdir(parents=True)
+    (myrepo / "src").mkdir(parents=True)
+
+    # Parent root files & .gitignore
+    (proj_root / ".gitignore").write_text("dist/\n*.log\n", encoding="utf-8")
+    (proj_root / "data" / "big.bin").write_bytes(b"X" * 1000)
+    (proj_root / "other_big" / "unrelated.bin").write_bytes(b"Z" * 50000)
+
+    # myrepo files (exact known byte sizes!)
+    (myrepo / "app.py").write_bytes(b"A" * 100)
+    (myrepo / "src" / "main.py").write_bytes(b"B" * 250)
+    (myrepo / "data" / "fixture.json").write_bytes(b"C" * 50)
+    (myrepo / "debug.log").write_bytes(b"L" * 400)            # ignored by parent .gitignore
+    (myrepo / "dist" / "out.js").write_bytes(b"D" * 300)      # ignored by parent .gitignore
+    (myrepo / ".pp" / "tmp" / "t.txt").write_bytes(b"T" * 70) # excluded by global .pp/tmp/
+    (myrepo / "node_modules" / "pkg" / "a.js").write_bytes(b"N" * 800)  # excluded by global node_modules/
+
+    # Brand-new dir outside configured vault dirs to test direct preview with candidate --exclude
+    brand_new = fake_data / "newproj"
+    (brand_new / "data").mkdir(parents=True)
+    (brand_new / ".pp" / "tmp").mkdir(parents=True)
+    (brand_new / "ignored").mkdir(parents=True)
+    (brand_new / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+    (brand_new / "keep.py").write_bytes(b"K" * 40)
+    (brand_new / "data" / "x.bin").write_bytes(b"X" * 500)
+    (brand_new / ".pp" / "tmp" / "y.txt").write_bytes(b"Y" * 60)
+    (brand_new / "ignored" / "z.txt").write_bytes(b"Z" * 90)
+
+    cfg_path = tmp_path / "config.json"
+    write_json(
+        cfg_path,
+        {
+            "dirs": ["/data"],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "vault": {
+                "dirs": [str(proj_root)],
+                "exclude": [".pp/tmp/", "node_modules/"],
+                "dir_excludes": {str(proj_root): ["/data/"]},
+                "keep_env": True,
+                "respect_gitignore": True,
+                "every_minutes": 20,
+                "keep_all_days": 7,
+                "keep_daily_days": 30,
+            },
+        },
+    )
+
+    def run_preview(argv: list[str], *, force_total_timeout: bool = False) -> tuple[int, dict]:
+        mod = load_script_module(Path(ADMIN_BIN), "admin_preview_mod")
+        monkeypatch.setattr(mod, "VAULT_ROOT_PREFIX", f"{fake_data}/")
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)  # explicitly non-root!
+        monkeypatch.setenv("ZFS_AUTOSNAP_CONFIG", str(cfg_path))
+        if force_total_timeout:
+            # First call sets start_ts=0.0 (deadline=8.0); subsequent calls return 100.0 so total_bytes times out!
+            calls = [0]
+
+            def fake_mono() -> float:
+                calls[0] += 1
+                return 0.0 if calls[0] == 1 else 100.0
+
+            monkeypatch.setattr(mod, "_monotonic_now", fake_mono)
+        rc = mod.main(["vault-preview", *argv])
+        return rc, json.loads(capsys.readouterr().out)
+
+    # 1) Preview brand-new dir with candidate anchored `--exclude /data/` (parent is None).
+    rc1, p1 = run_preview([str(brand_new), "--depth", "2", "--timeout", "8", "--exclude", "/data/"])
+    assert rc1 == 0 and p1["ok"] is True
+    assert p1["parent"] is None
+    assert p1["name"] == "newproj"
+    assert p1["excluded_by"] is None
+    # Included files: keep.py (40) + .gitignore (9) = 49
+    assert p1["included_bytes"] == 49
+    assert p1["total_bytes"] == 49 + 500 + 60 + 90
+    c1 = {ch["name"]: ch for ch in p1["children"]}
+    assert c1["data"]["excluded_by"] == "本目录 /data/"
+    assert c1["data"]["included_bytes"] == 0 and c1["data"]["total_bytes"] == 500
+    assert c1["ignored"]["excluded_by"] == ".gitignore"
+    assert c1["ignored"]["included_bytes"] == 0 and c1["ignored"]["total_bytes"] == 90
+    assert c1[".pp"]["excluded_by"] is None
+    pp_sub = {ch["name"]: ch for ch in c1[".pp"]["children"]}
+    assert pp_sub["tmp"]["excluded_by"] == "全局 .pp/tmp/"
+    assert pp_sub["tmp"]["total_bytes"] == 60
+
+    # 2) Preview dir ALREADY inside configured parent (`/data/projects/myrepo`):
+    #    - returns `parent == /data/projects`;
+    #    - parent's anchored `/data/` does NOT exclude `myrepo/data/`;
+    #    - parent's `.gitignore` excludes `myrepo/dist/` and `myrepo/debug.log`;
+    #    - global rules exclude `node_modules/` and `.pp/tmp/`.
+    rc2, p2 = run_preview([str(myrepo), "--depth", "2"])
+    assert rc2 == 0 and p2["ok"] is True
+    assert p2["parent"] == str(proj_root)
+    assert p2["excluded_by"] is None
+    # Included files: app.py (100) + src/main.py (250) + data/fixture.json (50) = 400
+    assert p2["included_bytes"] == 400
+    assert p2["total_bytes"] == 400 + 400 + 300 + 70 + 800
+    c2 = {ch["name"]: ch for ch in p2["children"]}
+    assert c2["data"]["excluded_by"] is None and c2["data"]["included_bytes"] == 50
+    assert c2["dist"]["excluded_by"] == ".gitignore" and c2["dist"]["included_bytes"] == 0
+    assert c2["node_modules"]["excluded_by"] == "全局 node_modules/" and c2["node_modules"]["total_bytes"] == 800
+    c2_pp = {ch["name"]: ch for ch in c2[".pp"]["children"]}
+    assert c2_pp["tmp"]["excluded_by"] == "全局 .pp/tmp/"
+
+    # 3) Preview dir directly excluded by parent's anchored `/data/` rule (`/data/projects/data`):
+    rc3, p3 = run_preview([str(proj_root / "data"), "--depth", "2"])
+    assert rc3 == 0 and p3["ok"] is True
+    assert p3["parent"] == str(proj_root)
+    assert p3["excluded_by"] == "本目录 /data/"
+    assert p3["included_bytes"] == 0
+    assert p3["total_bytes"] == 1000
+
+    # 4) Timeout during total_bytes calculation returns ok=True, valid included_bytes & excluded_by, total_bytes=None!
+    rc4, p4 = run_preview([str(myrepo), "--depth", "2", "--timeout", "8"], force_total_timeout=True)
+    assert rc4 == 0 and p4["ok"] is True
+    assert p4["included_bytes"] == 400
+    assert p4["total_bytes"] is None
+    c4 = {ch["name"]: ch for ch in p4["children"]}
+    assert c4["node_modules"]["excluded_by"] == "全局 node_modules/"
+    assert c4["node_modules"]["total_bytes"] is None
+
 
 
 
