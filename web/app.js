@@ -113,6 +113,8 @@ const WHY_TIP = { forbidden: '现在没有权限读取，无法比较，不代�
 const maxItems = () => ST?.limits?.restore_max_items || 500 // 一次最多找回的条目数，与后端一致
 const P_ICON = { hold: 'lock', guard: 'shield', vault: 'hardDrive' }
 const P_STATE = { on: '已启用', partial: '部分启用', off: '未启用', error: '异常' }
+// 异地备份的结论（第九轮契约）：正常时与其他两层一样显示「已启用」
+const V_VERDICT = { ok: '已启用', partial: '部分', failed: '失败', stale: '超时未备份' }
 const staleHint = '应每 15 分钟生成一次。自动快照可能已停止，已有快照仍可正常找回文件。'
 
 let ST = null // /api/status
@@ -204,17 +206,17 @@ function layerRow(p) {
     detail = `<span class="gitems">${p.items.map((i) => `<span class="gitem ${i.state === 'verified' ? 'ok' : i.state === 'configured' ? 'part' : ''}" title="${esc(`${i.label}：${G_TIP[i.state] || ''}${i.note ? `。${i.note}` : ''}\n${i.path}`)}">${icon(G_ICON[i.state] || 'close')}${esc(i.label)}</span>`).join('')}</span>`
     title = `${p.how}${p.reason ? '。' + p.reason : ''}`
   } else if (p.key === 'vault' && p.report) {
-    const r = p.report, warn = r.warnings.length
-    const bits = [`上次成功 ${r.last_success ? when(sec(r.last_success)) : '无'}`, r.used != null ? fmtSize(r.used) : null, `${r.snapshot_count} 个快照`].filter(Boolean)
+    const r = p.report
+    // 「上次成功」只取报告的 last_success，不从快照列表推断
+    const bits = [`上次成功 ${r.last_success ? when(sec(r.last_success)) : '无'}`, `${r.snapshot_count} 个快照`]
     const anomaly = anomalyText(r), offline = offlineText(r)
-    // 上次成功等关键信息不收缩，始终可见；异常原因和提示放在后面，过长时截断，悬停或聚焦看全文
-    detail = `<span class="vb">${esc(bits.join(' · '))}${warn ? ` · <span class="ptone-part">${warn} 条警告</span>` : ''}</span>`
-    if (p.state !== 'on' && p.reason) detail += `<span class="vnote ptone-bad" tabindex="0" title="${esc(p.reason)}">${esc(p.reason)}</span>`
-    else if (p.last_run === 'failed') detail += `<span class="vnote ptone-bad" tabindex="0" title="${esc(p.reason || '最近一次运行失败')}">最近一次运行失败</span>`
+    // 上次成功等关键信息不收缩，始终可见；原因和提示放在后面，过长时截断，悬停或聚焦看全文
+    detail = `<span class="vb">${esc(bits.join(' · '))}</span>`
+    if (p.verdict !== 'ok' && p.reason) detail += `<span class="vnote ${p.verdict === 'partial' ? 'ptone-part' : 'ptone-bad'}" tabindex="0" title="${esc(p.reason)}">${esc(p.reason)}</span>`
     if (anomaly) detail += `<span class="vnote ptone-part anomaly-note" tabindex="0" title="${esc(anomalyFull(r))}">${icon('alertTriangle')}<span class="ellipsis">${esc(anomaly)}</span></span>`
     if (offline) detail += `<span class="vnote offline-note" tabindex="0" title="${esc(offlineTip(r))}">${icon('wifiOff')}<span class="ellipsis">${esc(offline)}</span></span>`
     cls = 'vault-how'
-    title = [p.how, p.reason, anomalyFull(r), offline && offlineTip(r), ...r.warnings].filter(Boolean).join('\n')
+    title = [p.how, p.reason, anomalyFull(r), offline && offlineTip(r)].filter(Boolean).join('\n')
     extra = `${nowMini(p.now)}<button class="text" data-action="openVault" title="查看保险库快照">快照</button>`
   } else {
     detail = esc(p.state === 'on' ? p.reason || p.how : p.reason || p.how)
@@ -224,7 +226,7 @@ function layerRow(p) {
   }
   return `<div class="layer ${p.state === 'on' ? 'on' : 'off'}" data-layer="${p.key}">${icon(P_ICON[p.key])}<span class="nm">${esc(p.name)}</span>
     <span class="how ${cls}" title="${esc(title)}">${detail}</span>
-    <span class="end"><span class="pstate ${p.state}">${P_STATE[p.state] || p.state}</span>${extra}</span></div>`
+    <span class="end"><span class="pstate ${p.state}">${(p.key === 'vault' && V_VERDICT[p.verdict]) || P_STATE[p.state] || p.state}</span>${extra}</span></div>`
 }
 
 /* ======================= 时间线 ======================= */
@@ -688,11 +690,10 @@ function floorText(rep) {
   return `PVE 端保底：${s.keep_all_days_floor || 7} 天内全部保留，每天一份保留 ${s.keep_daily_days_floor || 30} 天，本机无法改短。`
 }
 function vaultDirResult(rep, path, nEx = 0) {
-  const ex = nEx ? `<span class="ex">单独排除 ${nEx} 项</span> · ` : ''
-  const r = rep?.dirs?.find((d) => d.path === path || d.path.replace(/\/$/, '') === path.replace(/\/$/, ''))
-  if (!r) return `<span class="ds">${ex}${rep ? '上次运行没有这个目录的结果' : '等待 PVE 首次拉取'}</span>`
-  const bits = [r.files != null ? `${r.files} 个文件` : null, r.bytes != null ? `传输 ${fmtSize(r.bytes)}` : null, r.rc != null ? `退出码 ${r.rc}` : null].filter(Boolean)
-  return `<span class="ds ${r.ok === false ? 'ptone-bad' : r.warn ? 'ptone-part' : ''}">${ex}上次：${esc(bits.join(' · ') || '无详情')}${r.ok === false ? '（失败）' : r.warn ? '（疑似大规模删除，已暂停镜像删除）' : ''}</span>`
+  const ex = nEx ? `<span class="ex">单独排除 ${nEx} 项</span>` : ''
+  const eff = rep?.settings?.dirs || [], norm = (x) => x.replace(/\/+$/, '')
+  const note = !rep ? '等待 PVE 首次备份' : !eff.length ? '' : eff.some((d) => norm(d) === norm(path)) ? 'PVE 最近一次运行已包含' : 'PVE 最近一次运行还没有包含这个目录'
+  return ex || note ? `<span class="ds">${[ex, esc(note)].filter(Boolean).join(' · ')}</span>` : ''
 }
 function effectiveLine(rep) {
   const s = rep.settings, bits = []
@@ -714,21 +715,25 @@ function keepWarnUpdate() {
 /* ---------- 保险库提示：大规模删除、电脑离线、立即备份 ---------- */
 function anomalyOne(a) {
   if (!a.last_snapshot_before) return '检测到大规模删除'
-  return `检测到大规模删除，${a.last_snapshot_before} 之前的版本可找回到 ${a.recoverable_until ? mdhm(sec(a.recoverable_until)) : '（时间未知）'}`
+  return `检测到大规模删除，删除前的快照（${mdhm(sec(a.last_snapshot_before))}）可找回到 ${a.recoverable_until ? mdhm(sec(a.recoverable_until)) : '（时间未知）'}`
 }
 function anomalyText(r) {
   const a = r?.anomalies || []
   return a.length ? `${anomalyOne(a[0])}${a.length > 1 ? `（${a.length} 个目录）` : ''}` : ''
 }
 const anomalyFull = (r) => (r?.anomalies || []).map((a) => `${anomalyOne(a)}${a.dir || a.reason ? `：${[a.dir, a.reason].filter(Boolean).join(' ')}` : ''}`).join('\n')
-const offlineText = (r) => (r?.unreachable ? `电脑离线期间未备份（${r.unreachable.count} 次）` : '')
-const offlineTip = (r) => `PVE 从 ${when(sec(r.unreachable.since))} 起连不上这台电脑，最近一次尝试 ${when(sec(r.unreachable.last_attempt))}。电脑在线后会自动补上，不算故障。`
-const NOW_TIP = '不用等下次定时，请 PVE 尽快拉取一次（不需要密码）'
+// 离线次数取 unreachable_since_last_report：上一份报告之后电脑连不上的轮次
+const offlineText = (r) => (r?.unreachable_since_last_report?.count ? `电脑离线期间未备份（${r.unreachable_since_last_report.count} 次）` : '')
+function offlineTip(r) {
+  const u = r.unreachable_since_last_report, span = u.first && u.last ? `（${when(sec(u.first))} 到 ${when(sec(u.last))}）` : ''
+  return `上一份报告之后，PVE 有 ${u.count} 轮连不上这台电脑${span}，这些轮次没有备份。电脑在线时会自动继续，不算故障。`
+}
+const NOW_TIP = '不用等下次定时，请 PVE 尽快备份一次，最迟约 10 分钟内开始（不需要密码）'
 const NOW_TEXT = {
-  requested: (n) => `已请求，等待 PVE 拉取 · ${hm(sec(n.requested_at))} 请求，通常 5 分钟内开始`,
-  late: (n) => `${hm(sec(n.requested_at))} 请求后已过 5 分钟仍未开始拉取。PVE 可能离线，请求会保留到下次连上。`,
-  done: (n) => `已完成 · ${hm(sec(n.finished_at))} 按请求拉取成功`,
-  failed: (n) => `已按请求拉取（${hm(sec(n.finished_at))}），但有错误或异常，详见保险库快照`,
+  requested: (n) => `已请求，等待 PVE 备份 · ${hm(sec(n.requested_at))} 请求，最迟约 10 分钟内开始`,
+  late: (n) => `${hm(sec(n.requested_at))} 请求后已过 10 分钟仍未开始。PVE 可能离线，请求会保留到下次连上。`,
+  done: (n) => `已完成 · ${hm(sec(n.finished_at))} 按请求备份成功`,
+  failed: (n) => `已按请求备份（${hm(sec(n.finished_at))}），但${n.status === 'failed' ? '备份失败' : n.status === 'partial' ? '有目录没有同步成功' : '检测到大规模删除'}，详见保险库快照`,
   not_installed: () => '保险库尚未安装，暂时不能立即备份',
 }
 const NOW_ICON = { done: 'checkCircle', failed: 'alert', late: 'alert', not_installed: 'info' }
@@ -750,7 +755,7 @@ async function vaultNow(fromDrawer) {
   let r
   try { r = await api('/api/vault/now', {}) } catch (e) { r = { ok: false, error: e.message } }
   if (!r.ok) { toast(r.error); return }
-  toast(r.repeated ? '已经请求过，正在等待 PVE 拉取' : '已请求立即备份，PVE 通常 5 分钟内开始拉取')
+  toast(r.repeated ? '已经请求过，正在等待 PVE 备份' : '已请求立即备份，最迟约 10 分钟内开始')
   const p = vaultLayer(); if (p) p.now = r.now
   renderOverview(); renderNowSlots()
   if (fromDrawer) $('#vNowBox .vt-now')?.focus()
@@ -778,12 +783,6 @@ const DLG = { resolve: null }
 // 保险库根目录由后端配置（vault.root，默认 /data）；界面只显示，不自己判断
 const vaultRoot = () => (ST.config?.vault?.root || '/data').replace(/\/+$/, '') || '/'
 const vaultDirRule = () => `保险库目录必须在 ${vaultRoot()} 下，且不能与已有目录互相包含。`
-function thinText(rep) {
-  const d = rep.thinpool_data_percent, m = rep.thinpool_metadata_percent
-  if (d == null && m == null) return ''
-  const hi = (d ?? 0) >= 80 || (m ?? 0) >= 80
-  return ` · <span class="${hi ? 'ptone-part' : ''}">精简池 数据 ${d ?? '—'}% / 元数据 ${m ?? '—'}%</span>`
-}
 let checkTimer, checkSeq = 0
 function openDirDlg() {
   $('#dirTitle').textContent = '添加本机快照目录'
@@ -866,7 +865,7 @@ const patOf = (rel) => (rel || V.base ? `/${joinRel(V.base, rel)}/` : null)
 function vReset(patch) {
   vSeq++
   Object.assign(V, { step: 'loading', mode: 'add', path: '', dir: '', base: '', src: '', name: '', cands: null, findErr: null, err: null, overlaps: [],
-    previewFailed: false, tree: null, pats: new Set(), orig: [], open: new Set(), saveErr: null, loadingText: '' }, patch)
+    previewFailed: false, tree: null, complete: null, incomplete: null, pats: new Set(), orig: [], open: new Set(), saveErr: null, loadingText: '' }, patch)
   return vSeq
 }
 function vShow(focusSel) { renderVaultDlg(focusSel); if (!$('#vaultDlg').open) $('#vaultDlg').showModal() }
@@ -889,7 +888,7 @@ async function vaultLoadTree(seq, patch) {
   try { r = await api(`/api/vault/preview?${qs({ path: V.path, depth: 2 })}`) } catch (e) { r = { ok: false, error: e.message } }
   if (seq !== vSeq) return
   if (!r.ok) { Object.assign(V, { step: 'error', err: r.error, previewFailed: true }); renderVaultDlg('[data-vact=retry]'); return }
-  Object.assign(V, { tree: r.tree, step: 'main' })
+  Object.assign(V, { tree: r.tree, complete: r.complete, incomplete: r.incomplete_reason, step: 'main' })
   if (V.base) V.open.add('')
   renderVaultDlg(V.base ? '[data-vex=""]' : null)
   if (V.base) $('#vTree .vt-row')?.scrollIntoView({ block: 'nearest' })
@@ -997,7 +996,9 @@ function vBody() {
       ? `<div class="safe">${icon('info')}<div class="grow">它已经包含在 <b class="mono">${esc(V.dir)}</b> 里，会一起备份，不用再加入。只想少备份一些内容，在下面勾选不需要的部分，保存到 ${esc(V.dir)} 的排除设置。</div></div>`
       : `<small>这里勾选的只对 ${esc(V.dir)} 生效；全局规则对所有目录生效。</small>`
   const others = vOthers()
-  return `${vHead()}${lead}
+  const partial = V.complete === false
+    ? `<div class="alert-box warnish vt-incomplete" role="status">${icon('alert')}<div class="grow"><b>预计不完整</b><small>${esc(V.incomplete || '预演时有内容没能读取，原因未知')}</small><small>仍可保存。实际备份时如果这些内容同样读不到，那一轮会标为「部分」。</small></div></div>` : ''
+  return `${vHead()}${lead}${partial}
     <h4>勾选不需要备份的子目录</h4>
     <small>带「全局」「.gitignore」等标记的已按规则自动排除，不用再勾。</small>
     <div id="vTree">${vTreeHtml()}</div>
@@ -1112,19 +1113,21 @@ mkdir /data/restore/vault-<快照名>
 # 第 4 步（在本机）：从 PVE 复制到这个新目录。--ignore-existing 保证不覆盖任何已有文件，不要加 --delete
 rsync -rlptD --ignore-existing root@<PVE 地址>:/vault/sources/<电脑名>/.zfs/snapshot/<快照名>/<原路径>/ /data/restore/vault-<快照名>/`
 function vaultStepsBox(rep) {
-  const snap = rep?.snapshots?.[0]?.name, dir = ST.config?.vault?.dirs?.[0]
+  // 示例取最新的完整快照；没有完整快照时不给示例
+  const snap = rep?.snapshots?.find((x) => x.complete === true)?.name, dir = ST.config?.vault?.dirs?.[0]
   const eg = (v) => (v ? `，例如 <span class="mono">${esc(v)}</span>` : '')
   return `<h4 style="margin:14px 0 6px">从保险库找回</h4>
     <p class="dnote" style="padding-top:0">需要在 PVE 和本机上手动操作，这一版不做远程找回。命令是固定的，把尖括号里的占位符换成实际值再执行：</p>
     <div class="stepsbox"><pre class="steps">${esc(VAULT_STEPS)}</pre><button class="icon" data-action="copy" data-what="步骤" data-text="${esc(VAULT_STEPS)}" data-icon="copy" aria-label="复制步骤" title="复制步骤"></button></div>
     <dl class="kv ph">
       <dt class="mono">&lt;电脑名&gt;</dt><dd>这台电脑在保险库里的名字${eg(rep?.source)}</dd>
-      <dt class="mono">&lt;快照名&gt;</dt><dd>第 1 步列出的快照名${eg(snap)}</dd>
+      <dt class="mono">&lt;快照名&gt;</dt><dd>第 1 步列出的快照名，优先选完整的快照：下方快照列表里标「部分」的有目录没同步成功，内容可能不全${eg(snap)}</dd>
       <dt class="mono">&lt;原路径&gt;</dt><dd>要找回的目录，去掉开头的 /${eg(dir ? dir.replace(/^\/+|\/+$/g, '') : '')}。含空格时把整段路径放进引号</dd>
       <dt class="mono">&lt;PVE 地址&gt;</dt><dd>PVE 主机的地址</dd>
     </dl>
     <small>落点必须是第 3 步新建的空目录；复制完核对内容，再手动挪回需要的位置。</small>`
 }
+const SNAP_TAG = { false: ['部分', 'part', '拍这个快照时有目录没有同步成功，内容可能不全'], null: ['未确认', '', '报告没有说明这个快照是否完整'] }
 function renderVault() {
   const p = vaultLayer(), rep = p?.report
   const stepsBox = vaultStepsBox(rep)
@@ -1132,30 +1135,30 @@ function renderVault() {
     $('#vaultBody').innerHTML = `<div class="center"><div class="box ${p?.state === 'error' ? 'err' : ''}">${icon(p?.state === 'error' ? 'alertTriangle' : 'hardDrive')}<h3>${p?.state === 'error' ? '保险库报告异常' : '保险库还没有运行'}</h3><p>${esc(p?.reason || '')}</p></div></div>${stepsBox}`
     hydrate($('#vaultBody')); return
   }
-  const quota = rep.quota ? ` / ${fmtSize(rep.quota)}` : ''
-  const st = rep.stale_subtrees
+  const tone = { ok: 'ok', partial: 'part' }[p.verdict] || 'bad'
+  const t = (x) => (x ? when(sec(x)) : '无')
+  const u = rep.unreachable_since_last_report
+  const eff = effectiveLine(rep)
+  const errs = p.reason && rep.errors[0] && p.reason.includes(rep.errors[0]) ? rep.errors.slice(1) : rep.errors // 第一条已在结论里
   $('#vaultBody').innerHTML = `
     <div class="vsum">
-      <div>保护<b class="ptone-${p.state === 'on' ? 'ok' : 'bad'}">${p.state === 'on' ? '有效' : p.state === 'off' ? '未启用' : '失效'}</b></div>
-      <div>最近一次运行<b class="ptone-${p.last_run === 'ok' ? 'ok' : p.last_run === 'unreachable' ? 'part' : 'bad'}">${{ ok: '成功', failed: '失败', unreachable: '电脑离线' }[p.last_run] || '未知'}</b></div>
-      <div>上次成功<b>${rep.last_success ? when(sec(rep.last_success)) : '无'}</b></div>
-      <div>大小<b>${rep.used != null ? fmtSize(rep.used) + quota : '—'}</b></div>
-      <div>快照<b>${rep.snapshot_count} 个</b></div>
+      <div>状态<b class="ptone-${tone}">${p.verdict === 'ok' ? '正常' : V_VERDICT[p.verdict]}</b></div>
+      <div>上次成功<b>${t(rep.last_success)}</b></div>
+      <div>最新快照<b>${t(rep.last_snapshot)}</b></div>
+      <div>最近报告<b>${t(rep.host_time)}</b></div>
+      <div>快照<b>${rep.snapshot_count} 个（完整 ${rep.complete_count}）</b></div>
     </div>
-    ${p.reason && p.state !== 'on' ? `<div class="alert-box">${icon('alert')}<div class="grow">${esc(p.reason)}</div></div>` : ''}
+    ${p.verdict !== 'ok' && p.reason ? `<div class="alert-box ${p.verdict === 'partial' ? 'warnish' : ''}">${icon('alert')}<div class="grow">${esc(p.reason)}</div></div>` : ''}
     ${rep.anomalies.map((a) => `<div class="alert-box warnish">${icon('alertTriangle')}<div class="grow"><b>${esc(anomalyOne(a))}</b>${a.dir || a.reason ? `<small>${esc([a.dir, a.reason].filter(Boolean).join('：'))}</small>` : ''}</div></div>`).join('')}
-    ${rep.unreachable ? `<div class="safe offline">${icon('wifiOff')}<div class="grow">${esc(offlineText(rep))}<small>${esc(offlineTip(rep))}</small></div></div>` : ''}
-    <div class="warnlist">${rep.warnings.map((w) => `<div class="alert-box warnish">${icon('alertTriangle')}<div class="grow">${esc(w)}</div></div>`).join('')}
-      ${rep.errors.map((w) => `<div class="alert-box">${icon('alert')}<div class="grow">${esc(w)}</div></div>`).join('')}
-      ${st.count ? `<small>已停止拉取、保险库镜像里仍保留（仅供参考）：${esc(st.examples.join('、'))}${st.count > st.examples.length ? ` 等 ${st.count} 个` : ''}</small>` : ''}</div>
-    <h4 style="margin:12px 0 4px">最近一次运行 <small>${rep.started ? when(sec(rep.started)) : ''}${rep.finished ? ` → ${hm(sec(rep.finished))}` : ''}${rep.host?.last_run ? ` · PVE 快照 ${when(sec(rep.host.last_run))}` : ''}${rep.pool_percent != null ? ` · PVE 池已用 ${rep.pool_percent}%` : ''}${thinText(rep)}</small></h4>
-    <div class="vtable"><div class="vrow h"><span>目录</span><span class="n">文件数</span><span class="n">传输</span><span class="n">退出码</span></div>
-      ${rep.dirs.map((d) => `<div class="vrow"><span class="path ${d.ok === false ? 'bad' : ''}">${esc(d.path)}</span><span class="n">${d.files ?? '—'}</span><span class="n">${d.bytes != null ? fmtSize(d.bytes) : '—'}</span><span class="n ${d.ok === false ? 'bad' : d.warn ? 'ptone-part' : ''}" title="${d.warn ? '达到删除上限，已暂停镜像删除' : ''}">${d.rc ?? '—'}</span></div>`).join('') || '<small>没有目录结果。</small>'}</div>
+    ${u.count ? `<div class="safe offline">${icon('wifiOff')}<div class="grow">${esc(offlineText(rep))}<small>${esc(offlineTip(rep))}</small></div></div>` : ''}
+    <div class="warnlist">${errs.map((w) => `<div class="alert-box">${icon('alert')}<div class="grow">${esc(w)}</div></div>`).join('')}
+      ${rep.truncated ? `<div class="alert-box warnish">${icon('alert')}<div class="grow">报告内容过多，已截断${rep.truncated_fields.length ? `：${esc(rep.truncated_fields.join('、'))}` : ''}。下面只显示收到的部分。</div></div>` : ''}</div>
+    ${eff ? `<small>${esc(eff)}</small>` : ''}
     ${stepsBox}
-    <h4 style="margin:14px 0 4px">快照列表 <small>${rep.snapshots.length} 个，PVE 时间</small></h4>
+    <h4 class="vsnap-h" style="margin:14px 0 4px">快照列表 <small>${rep.snapshot_count} 个，完整 ${rep.complete_count} 个，PVE 时间</small></h4>
     <div>${rep.snapshots.map((s) => {
-      const bad = s.dirs.filter((d) => d.ok === false).length
-      return `<div class="vsnap"><span class="t">${s.time ? mdhm(sec(s.time)) : '—'}</span><span class="nm"><span class="ellipsis" title="${esc(s.name)}${s.guid ? `\nguid ${esc(s.guid)}` : ''}">${esc(s.name)}</span></span><span class="r ${bad ? 'ptone-bad' : ''}">${s.dirs.length ? (bad ? `${bad} 个目录失败` : `${s.dirs.length} 个目录正常`) : ''}</span></div>`
+      const [tag, cls, tip] = SNAP_TAG[s.complete] || ['', '', '']
+      return `<div class="vsnap"><span class="t">${s.time ? mdhm(sec(s.time)) : '—'}</span><span class="nm"><span class="ellipsis" title="${esc(s.name)}">${esc(s.name)}</span></span><span class="r ${cls}" ${tip ? `title="${esc(tip)}"` : ''}>${tag}</span></div>`
     }).join('') || '<small>报告里没有快照列表。</small>'}</div>`
   hydrate($('#vaultBody'))
 }

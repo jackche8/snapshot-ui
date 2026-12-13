@@ -223,68 +223,73 @@ class Env:
             elif path.exists():
                 path.unlink()
 
-    def write_vault(self, kind: str | None = "fresh", warnings: list[str] | None = None, nonce: str | None = None,
-                    unreachable: int = 0) -> None:
-        """kind: fresh 正常 / stale 超时 / failed 最近一次失败 / anomaly 检测到大规模删除 / garbage 字段全错 / None 删除报告。
-        nonce：报告的 triggered_by_nonce；unreachable：本轮连不上电脑的累计次数（0 表示没有）。"""
+    def write_vault(self, kind: str | None = "backed_up", nonce: str | None = None, offline: int = 0) -> None:
+        """写一份符合第九轮报告契约（schema_version 2）的 vault.json。
+
+        kind：backed_up 正常 / partial 本轮快照已拍但有目录没同步成功 / failed 本轮失败（不拍快照）/
+        stale 结果是 backed_up 但 last_success 已过 5 小时 / only_partial 只有部分快照、从没完整过（last_success 为 null）/
+        anomaly 检测到大规模删除（partial）/ garbage 必需字段正确、其余字段类型全错 / v1 旧格式 / mismatch ok 与 status 不一致 /
+        None 删除报告。nonce：triggered_by_nonce；offline：unreachable_since_last_report.count。"""
         if kind is None:
             if self.vault.exists():
                 self.vault.unlink()
             return
         if kind == "garbage":
-            rep: dict = {"ok": "yes", "finished": 12, "dirs": "x", "snapshots": [1, {"time": "bad"}], "settings": [], "warnings": "注意",
-                         "anomalies": "x", "unreachable": [], "host": 3, "stale_subtrees": {}, "triggered_by_nonce": "含空格 的值"}
+            rep: dict = {
+                "schema_version": 2, "source": "desktop", "status": "backed_up", "ok": True,
+                "run_id": 5, "host_time": "bad", "last_success": 12, "last_snapshot": "x", "triggered_by_nonce": "含空格 的值",
+                "unreachable_since_last_report": [], "snapshots": [1, "code-x", {"creation": "bad"}, {"name": "code-y", "complete": "yes"}],
+                "anomalies": "x", "errors": "注意", "effective_config": [], "truncated": "yes", "truncated_fields": "snapshots",
+            }
+        elif kind == "v1":
+            rep = {"ok": True, "finished_at": iso(self.now - 600), "snapshots": [{"name": "code-old", "pve_time": self.now - 600}]}
         else:
-            # 字段与 system/code-vault-sync 的 build_report 一致
-            end = self.now - (5 * H if kind == "stale" else 10 * 60)
-            newest = end - (20 * 60 if kind == "failed" else 0)  # 失败的那次不拍快照
-            snaps = [
-                {"name": f"code-{datetime.datetime.fromtimestamp(t).strftime('%Y%m%d-%H%M%S')}", "createtxg": 9000 + i,
-                 "guid": str(1234567890123 + i), "pve_time": t, "pve_time_iso": iso(t)}
-                for i, t in enumerate(newest - (29 - j) * 1200 for j in range(30))
-            ]
+            status = {"partial": "partial", "only_partial": "partial", "anomaly": "partial", "failed": "failed"}.get(kind, "backed_up")
+            host = self.now - (5 * H if kind == "stale" else 10 * 60)
+            newest = host - (20 * 60 if kind == "failed" else 0)  # 失败的那轮不拍快照
+            snaps = []
+            for j in range(30):
+                t = newest - j * 1200
+                complete = kind != "only_partial" and not (j == 0 and status == "partial") and j != 7  # 第 8 个是更早的一次部分快照
+                snaps.append({"name": f"code-{datetime.datetime.fromtimestamp(t).strftime('%Y%m%d-%H%M%S')}", "creation": iso(t), "complete": complete})
+            done = [x for x in snaps if x["complete"]]
+            backup = str(self.data / "backup")
+            errors = {
+                "partial": [f"rsync {backup} failed (rc=23): 部分文件无法读取"],
+                "only_partial": [f"rsync {backup} failed (rc=23): 部分文件无法读取"],
+                "failed": ["rsync 连接中断 (rc=12)：connection unexpectedly closed"],
+            }.get(kind, [])
             rep = {
-                "ok": kind not in ("failed", "anomaly"),
-                "started_at": iso(end - 40),
-                "finished_at": iso(end),
-                "dataset": "tank/vault/ppbox",
-                "dataset_used": 1_503_238_553,
-                "dataset_quota": 21_474_836_480,
-                "pool": "tank",
-                "pool_percent": 41,
-                "thinpool": "pve/data",
-                "thinpool_data_percent": 63.2,
-                "thinpool_metadata_percent": 12.0,
-                "dirs": {
-                    str(self.data / "projects"): {"files": 18234, "files_transferred": 12, "bytes_transferred": 5_242_880, "bytes_received": 4096, "rsync_rc": 25 if warnings else 0},
-                    str(self.data / "desktop"): {"files": 412, "files_transferred": 0, "bytes_transferred": 0, "bytes_received": 0, "rsync_rc": 0},
-                    str(self.data / "backup"): {"files": 37, "files_transferred": 1, "bytes_transferred": 1024, "bytes_received": 0, "rsync_rc": 23 if kind == "failed" else 0},
-                },
+                "schema_version": 2,
+                "source": "desktop",
+                "run_id": f"run-{kind}",
+                "host_time": iso(host),
+                "status": status,
+                "ok": status == "backed_up",
+                "triggered_by_nonce": nonce,
+                "last_success": done[0]["creation"] if done else None,
+                "last_snapshot": snaps[0]["creation"],
+                "unreachable_since_last_report": (
+                    {"count": offline, "first": iso(self.now - 3 * H), "last": iso(host - 20 * 60)} if offline else {"count": 0, "first": None, "last": None}
+                ),
                 "snapshots": snaps,
                 "anomalies": [],
-                "stale_subtrees": [str(self.data / "old-notes")],
-                "triggered_by_nonce": nonce,
-                "unreachable": None,
-                "host": {"last_run": iso(end + 60), "last_run_id": "run-1", "ok": True, "errors": []},
+                "errors": errors,
                 "effective_config": {
-                    "dirs": [str(self.data / "projects"), str(self.data / "desktop"), str(self.data / "backup")],
-                    "exclude": [".pp/tmp/", "node_modules/"], "dir_excludes": {}, "keep_env": True, "respect_gitignore": True,
-                    "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30, "keep_all_days_floor": 7, "keep_daily_days_floor": 30,
-                    "using_fallback_config": False,
+                    "keep_all_days": 7, "keep_daily_days": 30, "keep_all_days_floor": 7, "keep_daily_days_floor": 30, "every_minutes": 20,
+                    "dirs": [str(self.data / "projects"), str(self.data / "desktop"), backup], "using_fallback_config": False,
                 },
-                "warnings": warnings or [],
-                "errors": [f"rsync {self.data / 'backup'} failed (rc=23): 部分文件无法读取"] if kind == "failed" else [],
+                "truncated": False,
+                "truncated_fields": [],
             }
             if kind == "anomaly":
-                # 与 code-vault-sync 一致：检测到大规模删除时汇报 ok=false，并给出可找回的上一版本与期限
-                prev = snaps[-1]
+                before = snaps[1]
                 rep["anomalies"] = [{
                     "dir": str(self.data / "projects"), "reason": "rsync hit --max-delete=500 (rc=25)",
-                    "last_snapshot_before": prev["name"], "recoverable_until": iso(prev["pve_time"] + 7 * 86400),
+                    "last_snapshot_before": before["creation"], "recoverable_until": iso(newest - 1200 + 7 * 86400),
                 }]
-                rep["dirs"][str(self.data / "projects")]["rsync_rc"] = 25
-            if unreachable:
-                rep.update(ok=True, dirs={}, unreachable={"since": iso(self.now - 3 * H), "count": unreachable, "last_attempt": iso(end - 40)})
+            if kind == "mismatch":
+                rep["ok"] = False
         self.vault.parent.mkdir(parents=True, exist_ok=True)
         self.vault.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
 
@@ -385,7 +390,7 @@ def main() -> int:
     env = Env(base).build()
     env.set_holds("partial")
     env.set_guard(True, False, True)
-    env.write_vault("fresh", ["疑似大规模删除（/data/projects 少了 62% 的文件），已暂停镜像删除"])
+    env.write_vault("backed_up")
     run_env = {**os.environ, **env.env()}
     return subprocess.call(["/usr/bin/python3", "-I", str(PROJECT_ROOT / "snapshot_ui"), "serve", "--port", port], env=run_env)
 

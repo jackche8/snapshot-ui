@@ -418,15 +418,13 @@ body { height: 100dvh; overflow: hidden; display: grid; grid-template-rows: auto
 .vsum { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; padding: 10px 0; }
 .vsum > div { display: grid; gap: 1px; font-size: 11.5px; color: var(--muted); }
 .vsum b { font-size: 13px; color: var(--ink); font-weight: 600; }
-.vtable { display: grid; border-top: 1px solid var(--line); }
-.vrow { display: grid; grid-template-columns: minmax(0, 1fr) 72px 72px 52px; gap: 8px; align-items: center; min-height: 30px; border-bottom: 1px solid #eff3f1; font-size: 12.5px; }
-.vrow.h { font-size: 11.5px; color: var(--muted); font-weight: 600; min-height: 26px; }
-.vrow .n { font: 11.5px ui-monospace, monospace; color: var(--muted); text-align: right; }
-.vrow .bad { color: var(--red); }
 .vsnap { display: grid; grid-template-columns: 104px minmax(0, 1fr) auto; gap: 8px; align-items: center; min-height: 30px; border-bottom: 1px solid #eff3f1; font-size: 12.5px; }
 .vsnap .t { font: 11.5px ui-monospace, monospace; }
 .vsnap .nm { font: 11.5px ui-monospace, monospace; color: var(--muted); }
 .vsnap .r { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.vsnap .r.part { color: var(--amber); font-weight: 600; }
+.vsnap .r:empty { display: none; }
+.vt-incomplete .grow small + small { margin-top: 2px; }
 .steps { font: 12px/1.6 ui-monospace, monospace; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 .stepsbox { position: relative; }
 .stepsbox > button { position: absolute; top: 4px; right: 4px; }
@@ -441,8 +439,6 @@ body { height: 100dvh; overflow: hidden; display: grid; grid-template-rows: auto
   .keepgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .setgrid { grid-template-columns: 1fr; }
   .vsum { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .vrow { grid-template-columns: minmax(0, 1fr) 60px 52px; }
-  .vrow > :nth-child(3) { display: none; }
   .vsnap { grid-template-columns: 92px minmax(0, 1fr); }
   .vsnap .r { grid-column: 2; }
   .numbox .row button, .addrow button { min-height: 34px; }
@@ -457,7 +453,6 @@ body { height: 100dvh; overflow: hidden; display: grid; grid-template-rows: auto
 .opt .path { min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; overflow-wrap: normal; }
 .dl-row .nm, .dl-row .sz { white-space: nowrap; }
 .steps { padding-right: 38px; }
-.vrow .n.ptone-part { color: var(--amber); }
 .anomaly-note, .offline-note { display: inline-flex; align-items: center; gap: 3px; }
 .anomaly-note { font-weight: 600; }
 .anomaly-note svg, .offline-note svg { width: 12px; height: 12px; flex-shrink: 0; }

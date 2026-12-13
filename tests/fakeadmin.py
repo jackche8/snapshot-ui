@@ -4,7 +4,8 @@
 在临时目录搭的假 /data（SNAPSHOT_UI_VAULT_ROOT）上按与真实 admin 相同的输出形状给结果；规则匹配只覆盖测试用到的写法：
 锚定的 /a/b/、全局的 name/、通配的 .venv*/、带路径的 .pp/tmp/、同目录 .gitignore 里的 name/。
 其余子命令与真实 admin 一样要求 root。
-- FAKE_ADMIN_CTL：控制文件（JSON），可选 {"check_error": "...", "preview_error": "...", "preview_delay": 秒}
+- FAKE_ADMIN_CTL：控制文件（JSON），可选 {"check_error": "...", "preview_error": "...", "preview_delay": 秒,
+  "preview_incomplete": "原因"（与真实 admin 遇到 rsync rc=23/24 时一样返回 complete=false 和 incomplete_reason）}
 - FAKE_ADMIN_LOG：每次调用追加一行 JSON
 """
 
@@ -141,7 +142,9 @@ def preview(rest: list[str]) -> int:
     rel = raw[len(root) + 1:] if raw != root else ""
     ex = rule_for(rel, os.path.basename(raw), os.path.dirname(raw), *rules) if rel else None
     tree = node(raw, rel, 0, depth, rules, ex)
-    return emit({"ok": True, "action": "vault-preview", "path": raw, "parent": parent, **tree}, 0)
+    why = c.get("preview_incomplete")
+    return emit({"ok": True, "complete": not why, "incomplete_reason": why or None, "action": "vault-preview", "path": raw,
+                 "parent": parent, **tree}, 0)
 
 
 def main() -> int:

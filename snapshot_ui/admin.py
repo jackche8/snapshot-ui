@@ -192,7 +192,10 @@ def _node(raw: object, depth: int = 0) -> dict | None:
 
 
 def preview(s: Settings, path: object, depth: object = 2) -> dict:
-    """按真实 rsync 规则预演会备份哪些内容：{ok, path, parent, depth, tree{name, included_bytes, total_bytes, excluded_by, children}}。"""
+    """按真实 rsync 规则预演会备份哪些内容：{ok, path, parent, depth, complete, incomplete_reason,
+    tree{name, included_bytes, total_bytes, excluded_by, children}}。
+    complete=false（rsync rc=23/24，有内容读不到或中途消失）时仍给出预览，原因原样交给界面显示；
+    admin 没给出 complete 时为 None（未知），界面不作判断。"""
     p = _path(path)
     if not p:
         return {"ok": False, "error": "请输入以 / 开头的完整路径"}
@@ -204,5 +207,9 @@ def preview(s: Settings, path: object, depth: object = 2) -> dict:
     if r.get("ok") is not True:
         return {"ok": False, "error": str(r.get("error") or "预览失败")}
     tree = _node({**r, "name": r.get("name") or p.rsplit("/", 1)[-1]})
-    parent = r.get("parent")
-    return {"ok": True, "path": str(r.get("path") or p), "parent": parent if isinstance(parent, str) else None, "depth": d, "tree": tree}
+    parent, complete, why = r.get("parent"), r.get("complete"), r.get("incomplete_reason")
+    return {
+        "ok": True, "path": str(r.get("path") or p), "parent": parent if isinstance(parent, str) else None, "depth": d, "tree": tree,
+        "complete": complete if isinstance(complete, bool) else None,
+        "incomplete_reason": why.strip()[:600] if isinstance(why, str) and why.strip() else None,
+    }

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from snapui_env import NOW, PROJECT_ROOT, Env
+from snapui_env import NOW, PROJECT_ROOT, Env, iso
 
 sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -172,53 +172,103 @@ def test_guard_layer_detected_vs_verified(env: Env) -> None:
 
 
 def test_vault_layer_states(env: Env) -> None:
+    """第九轮契约：status 只有 backed_up / partial / failed；正常 = backed_up 且 last_success 不超过 every_minutes×3+15 分钟。"""
     v = layer(status(env), "vault")
     assert v["state"] == "off" and v["report"] is None
-    env.write_vault("fresh", ["疑似大规模删除，已暂停镜像删除"])
+    env.write_vault("backed_up")
     v = layer(status(env), "vault")
-    assert v["state"] == "on"
+    assert (v["state"], v["verdict"], v["reason"]) == ("on", "ok", "")
+    assert v["max_age"] == (20 * 3 + 15) * 60
     r = v["report"]
-    assert r["snapshot_count"] == 30 and r["used"] == 1_503_238_553
-    # 字段按 system/code-vault-pull 的 report：dirs 以目录为键，rsync_rc=25 是“已暂停镜像删除”的警告
-    assert r["dirs"][0]["bytes"] == 5_242_880 and r["dirs"][0]["rc"] == 25
-    assert r["dirs"][0]["ok"] is True and r["dirs"][0]["warn"] is True
-    assert r["dataset_name"] == "tank/vault/ppbox" and r["quota"] == 21_474_836_480 and r["pool_percent"] == 41
-    assert r["last_success"] == NOW - 600 and r["snapshots"][0]["time"] == NOW - 600
-    assert r["warnings"] == ["疑似大规模删除，已暂停镜像删除"]
+    assert r["status"] == "backed_up" and r["ok"] is True and r["source"] == "desktop" and r["run_id"] == "run-backed_up"
+    assert r["host_time"] == NOW - 600 and r["last_success"] == NOW - 600 and r["last_snapshot"] == NOW - 600
+    assert r["snapshot_count"] == 30 and r["complete_count"] == 29
+    assert r["snapshots"][0] == {"name": r["snapshots"][0]["name"], "time": NOW - 600, "complete": True}
+    assert r["snapshots"][7]["complete"] is False
+    assert r["unreachable_since_last_report"] == {"count": 0, "first": None, "last": None}
+    assert r["errors"] == [] and r["anomalies"] == [] and r["truncated"] is False and r["truncated_fields"] == []
     st = r["settings"]
-    assert (st["keep_all_days"], st["keep_daily_days"], st["keep_all_days_floor"], st["keep_daily_days_floor"]) == (7, 30, 7, 30)
-    assert r["snapshots"][0]["guid"] == "1234567890152" and r["host"]["last_run"] == NOW - 540
-    assert r["stale_subtrees"] == {"count": 1, "examples": [str(env.data / "old-notes")]}
-    assert r["anomalies"] == [] and r["unreachable"] is None and r["triggered_by_nonce"] is None
-    env.write_vault("stale")
+    assert (st["every_minutes"], st["keep_all_days"], st["keep_daily_days"], st["keep_all_days_floor"], st["keep_daily_days_floor"]) == (20, 7, 30, 7, 30)
+    assert st["dirs"] == [str(env.data / d) for d in ("projects", "desktop", "backup")] and st["using_fallback_config"] is False
+    # 旧格式的字段一律不再读取
+    for old in ("finished", "started", "dirs", "used", "quota", "pool_percent", "thinpool_data_percent", "warnings", "host",
+                "stale_subtrees", "unreachable"):
+        assert old not in r
+    assert "last_run" not in v
+
+
+def test_vault_partial_and_failed(env: Env) -> None:
+    env.write_vault("partial")
     v = layer(status(env), "vault")
-    assert v["state"] == "error" and "超过 1 小时" in v["reason"]
-    # 最近一次失败，但上次成功在 30 分钟前：仍算正常，并说明失败原因
+    assert (v["state"], v["verdict"]) == ("partial", "partial")
+    assert v["reason"].startswith("最近一次备份部分完成：rsync") and "rc=23" in v["reason"]
+    r = v["report"]
+    # 上次成功取 last_success（最新的完整快照），不是最新快照
+    assert r["snapshots"][0]["complete"] is False and r["last_snapshot"] == NOW - 600 and r["last_success"] == NOW - 600 - 1200
     env.write_vault("failed")
     v = layer(status(env), "vault")
-    assert v["state"] == "on" and "最近一次运行失败" in v["reason"]
-    assert v["report"]["last_success"] == NOW - 30 * 60  # 取最新保险库快照的时间
-    assert v["report"]["dirs"][2]["ok"] is False
+    assert (v["state"], v["verdict"]) == ("error", "failed") and "最近一次备份失败：rsync 连接中断" in v["reason"]
+    assert v["report"]["ok"] is False and v["report"]["last_success"] == NOW - 1800
 
 
-def test_vault_threshold_scales_with_frequency(env: Env) -> None:
-    env.write_vault("stale")  # 5 小时前
+def test_vault_stale_last_success(env: Env) -> None:
+    env.write_vault("stale")  # backed_up，但 last_success 在 5 小时前
+    v = layer(status(env), "vault")
+    assert (v["state"], v["verdict"]) == ("error", "stale")
+    assert v["reason"] == "上次成功在 5 小时前，超过 75 分钟"  # 20×3+15
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep["effective_config"]["every_minutes"] = 120  # 3 倍 = 6 小时
+    rep["effective_config"]["every_minutes"] = 120  # 120×3+15 = 375 分钟
     env.vault.write_text(json.dumps(rep), encoding="utf-8")
-    assert layer(status(env), "vault")["state"] == "on"
+    assert layer(status(env), "vault")["verdict"] == "ok"
+    # 边界：正好 75 分钟仍正常，再多 1 秒就超时
+    env.write_vault("backed_up")
+    rep = json.loads(env.vault.read_text(encoding="utf-8"))
+    for t, verdict in ((NOW - 75 * 60, "ok"), (NOW - 75 * 60 - 1, "stale")):
+        rep["last_success"] = iso(t)
+        env.vault.write_text(json.dumps(rep), encoding="utf-8")
+        assert layer(status(env), "vault")["verdict"] == verdict
+
+
+def test_vault_only_partial_snapshots_never_count_as_success(env: Env) -> None:
+    env.write_vault("only_partial")
+    v = layer(status(env), "vault")
+    r = v["report"]
+    assert r["last_success"] is None and r["last_snapshot"] == NOW - 600 and r["complete_count"] == 0 and r["snapshot_count"] == 30
+    assert v["verdict"] == "stale" and v["state"] == "error"
+    assert v["reason"].startswith("还没有完整的备份；最近一次备份部分完成：rsync")  # 与结论对应的原因在前
+    # 即使报告说 backed_up，只要 last_success 为空也不算正常：有快照不代表备份成功
+    rep = json.loads(env.vault.read_text(encoding="utf-8"))
+    rep.update(status="backed_up", ok=True, errors=[])
+    env.vault.write_text(json.dumps(rep), encoding="utf-8")
+    v = layer(status(env), "vault")
+    assert v["verdict"] == "stale" and v["reason"] == "还没有完整的备份"
+
+
+def test_vault_report_rejected_when_not_contract(env: Env) -> None:
+    for kind, why in (("v1", "格式版本"), ("mismatch", "ok 与 status 不一致")):
+        env.write_vault(kind)
+        v = layer(status(env), "vault")
+        assert v["state"] == "error" and v["report"] is None and why in v["reason"], (kind, v["reason"])
+    rep = {"schema_version": 2, "status": "skipped_not_due", "ok": False}
+    for bad in ("awaiting", "skipped_not_due", "unreachable", None, 3):
+        env.vault.write_text(json.dumps({**rep, "status": bad}), encoding="utf-8")
+        v = layer(status(env), "vault")
+        assert v["state"] == "error" and "status" in v["reason"]
+    env.vault.write_text("[1, 2]", encoding="utf-8")
+    assert layer(status(env), "vault")["state"] == "error"
 
 
 def test_vault_report_garbage_does_not_crash(env: Env) -> None:
     env.write_vault("garbage")
     v = layer(status(env), "vault")
-    assert v["state"] == "error"
-    assert v["report"]["dirs"] == [] and v["report"]["warnings"] == ["注意"]
-    env.vault.write_text("[1, 2]", encoding="utf-8")
-    assert layer(status(env), "vault")["state"] == "error"
-    assert vault.parse({})["snapshot_count"] == 0
-
-
+    r = v["report"]
+    assert v["state"] == "error" and v["verdict"] == "stale"  # last_success 无效：不能算成功
+    assert r["last_success"] is None and r["host_time"] is None and r["last_snapshot"] is None and r["run_id"] is None
+    assert r["snapshots"] == [{"name": "code-y", "time": None, "complete": None}]
+    assert r["errors"] == [] and r["anomalies"] == [] and r["triggered_by_nonce"] is None
+    assert r["unreachable_since_last_report"] == {"count": 0, "first": None, "last": None}
+    assert r["truncated"] is False and r["truncated_fields"] == []
+    json.dumps(status(env), allow_nan=False)
 # ---------------- 浏览与对比 ----------------
 def ctx_for(env: Env, ds: str, when: int) -> files.Ctx:
     name = max((n for n, t in env.snaps[ds] if t <= when and n.startswith("auto-")), key=lambda n: dict(env.snaps[ds])[n])
@@ -558,51 +608,40 @@ def test_ui_args_accepted_by_real_admin(env: Env, monkeypatch: pytest.MonkeyPatc
         assert cfg["keep"][args[0]] == args[1]
 
 
-# ---------------- 保险库：大规模删除、电脑离线、新字段（df0d85c / 第六轮） ----------------
-def test_vault_anomaly_and_thinpool(env: Env) -> None:
+# ---------------- 保险库：大规模删除、电脑离线、截断（第九轮契约） ----------------
+def test_vault_anomaly(env: Env) -> None:
     env.write_vault("anomaly")
     v = layer(status(env), "vault")
     r = v["report"]
-    newest = r["snapshots"][0]
     assert r["anomalies"] == [{"dir": str(env.data / "projects"), "reason": "rsync hit --max-delete=500 (rc=25)",
-                               "last_snapshot_before": newest["name"], "recoverable_until": newest["time"] + 7 * 86400}]
-    assert r["thinpool_data_percent"] == 63.2 and r["thinpool_metadata_percent"] == 12.0
-    # 本轮 ok=false 但没有错误、仍在 3 倍间隔内：保持启用，异常在提示里单独显示
-    assert r["ok"] is False and v["state"] == "on" and v["reason"] == ""
+                               "last_snapshot_before": r["snapshots"][1]["time"], "recoverable_until": NOW - 600 - 1200 + 7 * 86400}]
+    assert v["verdict"] == "partial" and v["state"] == "partial"
 
 
-def test_vault_unreachable_is_not_a_failure(env: Env) -> None:
-    env.write_vault("fresh", unreachable=4)
+def test_vault_offline_count_since_last_report(env: Env) -> None:
+    env.write_vault("backed_up", offline=4)
+    v = layer(status(env), "vault")
+    assert v["verdict"] == "ok" and v["reason"] == ""  # 离线轮次本身不算故障
+    assert v["report"]["unreachable_since_last_report"] == {"count": 4, "first": NOW - 3 * 3600, "last": NOW - 600 - 1200}
+    for bad in (None, 5, "x", [], {"count": -1}, {"count": "inf"}, {"count": True}):
+        rep = json.loads(env.vault.read_text(encoding="utf-8"))
+        rep["unreachable_since_last_report"] = bad
+        env.vault.write_text(json.dumps(rep), encoding="utf-8")
+        assert layer(status(env), "vault")["report"]["unreachable_since_last_report"]["count"] == 0
+
+
+def test_vault_truncated_and_limits(env: Env) -> None:
+    env.write_vault("backed_up")
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    for snap in rep["snapshots"]:  # 离线期间没有新快照：最新快照在 5 小时前
-        snap["pve_time"] -= 5 * 3600
-        snap["pve_time_iso"] = None
+    rep.update(truncated=True, truncated_fields=["snapshots", "errors", 3], errors=["x" * 2000, 7, None] + [f"e{i}" for i in range(40)],
+               triggered_by_nonce="a" * 65, source="../etc")
+    rep["snapshots"] = rep["snapshots"] * 10
     env.vault.write_text(json.dumps(rep), encoding="utf-8")
-    v = layer(status(env), "vault")
-    assert v["state"] == "on" and v["reason"] == ""
-    assert v["report"]["unreachable"] == {"since": NOW - 3 * 3600, "count": 4, "last_attempt": NOW - 640}
-    assert v["report"]["last_success"] == NOW - 600 - 5 * 3600
-    # 报告本身也旧了：仍按故障处理
-    env.write_vault("stale", unreachable=4)
-    v = layer(status(env), "vault")
-    assert v["state"] == "error" and "最近一次报告" in v["reason"]
-
-
-def test_vault_new_fields_are_tolerated() -> None:
-    base = {"ok": True, "finished_at": "2026-12-13T06:27:00+00:00", "snapshots": [{"name": "code-a", "pve_time": NOW - 60, "guid": 77}]}
-    for bad in (None, 5, "x", [1, None, {}], {"k": 3}):
-        r = vault.parse({**base, "anomalies": bad, "unreachable": bad, "host": bad, "stale_subtrees": bad,
-                         "triggered_by_nonce": bad, "thinpool_data_percent": "x", "thinpool_metadata_percent": True})
-        assert r["thinpool_data_percent"] is None and r["thinpool_metadata_percent"] is None
-        assert isinstance(r["anomalies"], list) and r["triggered_by_nonce"] in (None, "x")  # "x" 本身是合法的 nonce
-        assert r["unreachable"] is None or isinstance(r["unreachable"]["count"], int)
-        assert all(isinstance(a["reason"], str) for a in r["anomalies"])
-    assert vault.parse(base)["snapshots"][0]["guid"] == "77"
-    assert vault.parse({"anomalies": ["整个目录被清空"]})["anomalies"][0] == {
-        "dir": None, "reason": "整个目录被清空", "last_snapshot_before": None, "recoverable_until": None}
-    assert vault.parse({"unreachable": {"count": 0}})["unreachable"] is None
-    assert vault.parse({"triggered_by_nonce": "a" * 65})["triggered_by_nonce"] is None
-    assert vault.parse({"thinpool_data_percent": "71.25%"})["thinpool_data_percent"] == 71.2
+    r = layer(status(env), "vault")["report"]
+    assert r["truncated"] is True and r["truncated_fields"] == ["snapshots", "errors"]
+    assert len(r["errors"]) == vault.MAX_ERRORS and len(r["errors"][0]) == vault.MAX_TEXT
+    assert r["snapshot_count"] == len(r["snapshots"]) == vault.MAX_SNAPSHOTS
+    assert r["triggered_by_nonce"] is None and r["source"] is None
 
 
 # ---------------- 立即备份：写请求文件，状态按报告的 triggered_by_nonce 和时间判断 ----------------
@@ -612,7 +651,7 @@ def now_state(env: Env) -> dict:
 
 def test_vault_request_states(env: Env) -> None:
     s = Settings()
-    env.write_vault("fresh")
+    env.write_vault("backed_up")
     assert now_state(env) == {"state": "idle"}
     r = vault.request_now(s, NOW)
     nonce = env.request_nonce()
@@ -624,27 +663,32 @@ def test_vault_request_states(env: Env) -> None:
     # 已请求、未超时：不重复写
     r = vault.request_now(s, NOW + 30)
     assert r["repeated"] is True and env.request_nonce() == nonce
-    # 超过 5 分钟还没有按它触发的报告
-    env.write_request(nonce, at=NOW - 6 * 60)
+    # 限流时宿主机最多晚 10 分钟执行：9 分钟仍算等待中，超过 10 分钟才算迟迟未开始
+    env.write_request(nonce, at=NOW - 9 * 60)
+    assert now_state(env)["state"] == "requested"
+    env.write_request(nonce, at=NOW - 11 * 60)
     assert now_state(env)["state"] == "late"
-    # 报告回填了这个 nonce：成功 / 有错误或异常
+    # 报告回填了这个 nonce：按 status 判断，完成时间取 host_time
     env.write_request(nonce, at=NOW - 12 * 60)
-    env.write_vault("fresh", nonce=nonce)
-    assert now_state(env) == {"state": "done", "requested_at": NOW - 720, "finished_at": NOW - 600}
-    env.write_vault("anomaly", nonce=nonce)
-    assert now_state(env)["state"] == "failed"
+    env.write_vault("backed_up", nonce=nonce)
+    assert now_state(env) == {"state": "done", "requested_at": NOW - 720, "finished_at": NOW - 600, "status": "backed_up"}
+    for kind in ("partial", "failed", "anomaly"):
+        env.write_vault(kind, nonce=nonce)
+        n = now_state(env)
+        assert n["state"] == "failed" and n["status"] == ("failed" if kind == "failed" else "partial"), kind
     # 完成超过 30 分钟后不再提示
     env.write_request(nonce, at=NOW - 6 * 3600)
     env.write_vault("stale", nonce=nonce)
     assert now_state(env) == {"state": "idle"}
-    # 请求之后 PVE 已开始过新一轮、却没有按它触发：早已处理过，被后来的定时报告覆盖
+    # 请求 10 分钟以后才生成的报告没有带这个 nonce：请求早已处理过，被之后的定时报告覆盖
     env.write_request(nonce, at=NOW - 3600)
-    env.write_vault("fresh")
+    env.write_vault("backed_up")
     assert now_state(env) == {"state": "idle"}
-    # late 时可以再次请求：换一个新的 nonce
-    env.write_request(nonce, at=NOW - 6 * 60)
-    env.write_vault(None)
+    # 报告在等待窗口内生成、没带 nonce：仍在等待（定时轮次与请求互不覆盖）
+    env.write_request(nonce, at=NOW - 11 * 60)
     assert now_state(env)["state"] == "late"
+    # late 时可以再次请求：换一个新的 nonce
+    env.write_vault(None)
     assert vault.request_now(s, NOW)["now"]["state"] == "requested" and env.request_nonce() != nonce
 
 
@@ -863,6 +907,7 @@ def test_http_vault_check_and_preview(server, env: Env) -> None:
     assert get("/api/vault/check", path="relative")["error"] == "请输入以 / 开头的完整路径"
     r = get("/api/vault/preview", path=str(work), depth="2")
     assert r["ok"] is True and r["tree"]["name"] == "cc-relay" and r["depth"] == 2
+    assert r["complete"] is True and r["incomplete_reason"] is None
     kids = {c["name"]: c for c in r["tree"]["children"]}
     assert kids[".venv-linux"]["excluded_by"] == "全局 .venv*/" and kids["logs"]["excluded_by"] == ".gitignore"
     assert kids["data"]["included_bytes"] == 2 * 1024**3 + 460 * 1024**2
@@ -876,6 +921,11 @@ def test_http_vault_check_and_preview(server, env: Env) -> None:
     assert env.pk_calls() == []
     env.set_admin(preview_error="rsync preview timed out after 8.0s")
     assert get("/api/vault/preview", path=str(work)) == {"ok": False, "error": "rsync preview timed out after 8.0s"}
+    # 预演不完整：complete 和原因一路传到界面，仍然返回预览结果
+    env.set_admin(preview_incomplete="部分文件或目录无法读取，预览结果不完整 (rsync rc=23)")
+    r = get("/api/vault/preview", path=str(work))
+    assert r["ok"] is True and r["complete"] is False and r["incomplete_reason"].endswith("(rsync rc=23)") and r["tree"]["children"]
+    env.set_admin()
 
 
 def test_http_vault_candidates_and_now(server, env: Env) -> None:
@@ -939,3 +989,28 @@ def test_b7_wildcard_rule_hits_sibling_with_real_rsync(env: Env, real_data: Path
     assert hit["x*"] and hit["xy"], hit  # 通配符规则误伤了 xy/build：这正是界面要禁止的
     only = builds(["/xy/build/"])
     assert only["xy"] and only["x*"] is None, only
+
+
+@pytest.mark.skipif(not _has_readonly_admin(), reason="真实 admin 还没有只读子命令 vault-preview")
+def test_preview_complete_flag_with_real_admin(env: Env, real_data: Path) -> None:
+    """真实 admin（be2057d）的 vault-preview：rsync rc=23 时 complete=false 并给出原因；界面后端原样传下去。"""
+    from conftest import ADMIN_BIN
+
+    s = Settings()
+    s.admin = ADMIN_BIN
+    proj = real_data / "proj"
+    _vault_config(env, [str(real_data / "other")])
+    r = admin.preview(s, str(proj), 2)
+    assert r["ok"] is True and r["complete"] is True and r["incomplete_reason"] is None
+    locked = proj / "src" / "private"
+    locked.mkdir()
+    (locked / "k.txt").write_text("k", encoding="utf-8")
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK):
+            pytest.skip("以 root 运行时无法制造不可读目录")
+        r = admin.preview(s, str(proj), 2)
+        assert r["ok"] is True and r["complete"] is False, r
+        assert "rc=23" in r["incomplete_reason"] and r["tree"]["name"] == "proj"
+    finally:
+        locked.chmod(0o755)

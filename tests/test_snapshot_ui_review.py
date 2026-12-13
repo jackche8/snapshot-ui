@@ -208,24 +208,26 @@ def test_b5_future_snapshot_is_clock_anomaly(env: Env) -> None:
 
 # ---------------- B6 异常数值 ----------------
 def test_b6_bad_numbers_degrade_to_unknown(env: Env) -> None:
-    env.write_vault("fresh")
+    env.write_vault("backed_up")
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(pool_percent="NaN", thinpool_data_percent="NaN", thinpool_metadata_percent="inf",
-               finished_at=1e308, started_at=10 ** 30, dataset_used="1e999")
-    rep["snapshots"][0]["pve_time"] = 1e300
-    rep["unreachable"] = {"since": -5, "count": "inf", "last_attempt": "9999-99-99"}
+    rep.update(host_time=1e308, last_success="9999-99-99", last_snapshot=10 ** 30)
+    rep["snapshots"][0]["creation"] = 1e300
+    rep["effective_config"]["every_minutes"] = float("nan")
+    rep["unreachable_since_last_report"] = {"count": "inf", "first": -5, "last": "9999-99-99"}
     env.vault.write_text(json.dumps(rep), encoding="utf-8")
     st = state.build_status(Settings())
     text = json.dumps(st, allow_nan=False)  # 严格 JSON：不能出现 NaN / Infinity
-    v = next(p for p in st["protection"] if p["key"] == "vault")["report"]
-    assert v["pool_percent"] is None and v["thinpool_data_percent"] is None and v["thinpool_metadata_percent"] is None
-    assert v["finished"] is None and v["started"] is None
+    v = next(p for p in st["protection"] if p["key"] == "vault")
+    r = v["report"]
+    assert r["host_time"] is None and r["last_success"] is None and r["last_snapshot"] is None and r["snapshots"][-1]["time"] is None  # 无效时间排在最后
+    assert r["settings"]["every_minutes"] is None and r["unreachable_since_last_report"]["count"] == 0
+    assert v["verdict"] == "stale"  # last_success 无效：不能算成功
     assert "NaN" not in text and "Infinity" not in text
 
 
 def test_b6_nan_tokens_in_report_file(env: Env) -> None:
-    env.write_vault("fresh")
-    raw = env.vault.read_text(encoding="utf-8").replace('"pool_percent": 41', '"pool_percent": NaN')
+    env.write_vault("backed_up")
+    raw = env.vault.read_text(encoding="utf-8").replace('"every_minutes": 20', '"every_minutes": NaN')
     env.vault.write_text(raw, encoding="utf-8")
     st = state.build_status(Settings())
     json.dumps(st, allow_nan=False)
@@ -261,9 +263,10 @@ def strict(raw: str):
 
 
 def test_b6_status_endpoint_stays_strict_json(server, env: Env) -> None:
-    env.write_vault("fresh")
+    env.write_vault("backed_up")
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(thinpool_data_percent="NaN", pool_percent=float("inf"), finished_at=float("inf"))
+    rep.update(host_time=float("inf"), last_success=float("nan"))
+    rep["effective_config"]["every_minutes"] = float("inf")
     env.vault.write_text(json.dumps(rep), encoding="utf-8")  # 文件里是 Infinity 记号，Python 默认能读入
     res, raw = get(server, "/api/status")
     assert res.status == 200

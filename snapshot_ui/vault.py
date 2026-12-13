@@ -1,15 +1,16 @@
-"""读取 PVE 汇报的保险库报告 vault.json（格式见 system/code-vault-sync 的 build_report），以及「立即备份」请求。
+"""读取保险库报告 vault.json（第九轮报告契约，schema_version 2），以及「立即备份」请求。
 
-报告字段：ok、started_at、finished_at、dataset、dataset_used、dataset_quota、pool、pool_percent、
-thinpool_data_percent、thinpool_metadata_percent、dirs{目录: {files, bytes_transferred, rsync_rc, ...}}、
-snapshots[{name, createtxg, guid, pve_time, pve_time_iso}]、
-anomalies[{dir, reason, last_snapshot_before, recoverable_until}]、stale_subtrees[]、triggered_by_nonce、
-unreachable{since, count, last_attempt}、host{last_run, errors, ...}、
-effective_config{every_minutes, keep_all_days, keep_daily_days, keep_all_days_floor, keep_daily_days_floor, dir_excludes, ...}、
-warnings、errors。全部容错：缺字段、类型不对都按“未知”处理，不报错。
+报告由宿主机给出结论、经容器发回本机，zfs-vault-agent 校验后写入。宿主机只在真正尝试过同步的轮次发报告，
+status 只有 backed_up / partial / failed；ok 当且仅当 status == backed_up。
+字段：schema_version、source、run_id、host_time、status、ok、triggered_by_nonce、last_success、last_snapshot、
+unreachable_since_last_report{count, first, last}、snapshots[{name, creation, complete}]、
+anomalies[{dir, reason, last_snapshot_before, recoverable_until}]、errors[]、effective_config{...}、truncated、truncated_fields[]。
 
-立即备份：以本机用户身份把随机 nonce 原子写入请求目录下的 request 文件；PVE 下次（每 5 分钟）取配置时
-看到新的 nonce 就立即拉取，并在报告的 triggered_by_nonce 里回填。请求目录由安装步骤创建，不存在即未安装。
+版本、status 或 ok 不符合契约时整份报告按“无法读取”处理；其余字段缺失或类型不对时降为“未知”，不报错。
+「上次成功」只取 last_success（最新一个 complete 快照的创建时间），不从快照列表推断。
+
+立即备份：以本机用户身份把随机 nonce 原子写入请求目录下的 request 文件；宿主机看到新的 nonce 后安排一轮同步
+（限流时最多晚 10 分钟），并在那一轮报告的 triggered_by_nonce 里回填。请求目录由安装步骤创建，不存在即未安装。
 """
 
 from __future__ import annotations
@@ -26,11 +27,16 @@ from typing import Any
 
 from .settings import Settings
 
+SCHEMA_VERSION = 2
+STATUSES = ("backed_up", "partial", "failed")
 MAX_SNAPSHOTS = 200
 MAX_ANOMALIES = 20
+MAX_ERRORS = 20
+MAX_TEXT = 500
 REQUEST_FILE = "request"
 NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-REQUEST_START_WINDOW = 5 * 60  # PVE 每 5 分钟检查一次请求
+SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+REQUEST_START_WINDOW = 10 * 60  # 限流时宿主机最多晚 10 分钟才执行请求
 REQUEST_DONE_SHOW = 30 * 60  # 完成后保留提示的时长
 CLOCK_MARGIN = 60  # PVE 与本机时钟的容差
 
@@ -72,15 +78,6 @@ def ts(raw: Any) -> int | None:
     return int(v)
 
 
-def _first(d: Any, *keys: str) -> Any:
-    if not isinstance(d, dict):
-        return None
-    for k in keys:
-        if k in d and d[k] is not None:
-            return d[k]
-    return None
-
-
 def _int(raw: Any, lo: int = -INT_MAX, hi: int = INT_MAX) -> int | None:
     """整数或整数字符串（可带 %）；非有限值、超出 [lo, hi] 时为 None。"""
     if isinstance(raw, bool):
@@ -100,182 +97,105 @@ def _int(raw: Any, lo: int = -INT_MAX, hi: int = INT_MAX) -> int | None:
     return raw
 
 
-def _pct(raw: Any) -> int | None:
-    return _int(raw, 0, 100)
-
-
 def _size(raw: Any) -> int | None:
     return _int(raw, 0)
 
 
-def _str(raw: Any) -> str | None:
-    return raw if isinstance(raw, str) and raw else None
+def _str(raw: Any, limit: int = MAX_TEXT) -> str | None:
+    return raw[:limit] if isinstance(raw, str) and raw else None
 
 
-def _strs(raw: Any) -> list[str]:
-    if isinstance(raw, list):
-        out = []
-        for x in raw:
-            if isinstance(x, str):
-                out.append(x)
-            elif isinstance(x, dict):
-                out.append(str(_first(x, "message", "msg", "text", "path", "name") or json.dumps(x, ensure_ascii=False)))
-            elif x is not None:
-                out.append(str(x))
-        return out
-    if isinstance(raw, str) and raw:
-        return [raw]
-    return []
-
-
-def _dir_results(raw: Any) -> list[dict]:
-    rows: list[tuple[str | None, Any]] = []
-    if isinstance(raw, dict):
-        rows = [(k, v) for k, v in raw.items()]
-    elif isinstance(raw, list):
-        rows = [(None, v) for v in raw]
-    out = []
-    for key, v in rows:
-        if not isinstance(v, dict):
-            continue
-        path = _first(v, "path", "dir", "source", "name") or key
-        rc = _int(_first(v, "rsync_rc", "rc", "exit_code", "returncode"), -255, 255)
-        ok = _first(v, "ok")
-        out.append({
-            "path": str(path) if path else "（未命名目录）",
-            "files": _size(_first(v, "files", "file_count", "num_files", "files_total")),
-            "bytes": _size(_first(v, "bytes_transferred", "bytes", "transferred_bytes")),
-            "rc": rc,
-            # 0 成功；24 源文件在拉取中消失（无害）；25 达到删除上限，已暂停镜像删除（警告，不算失败）
-            "ok": bool(ok) if isinstance(ok, bool) else (rc in (0, 24, 25) if rc is not None else None),
-            "warn": rc == 25,
-        })
-    return out
+def _errors(raw: Any) -> list[str]:
+    """errors 是字符串列表（宿主机已脱敏）；其他类型的条目丢弃，每条最多 MAX_TEXT 个字符。"""
+    if not isinstance(raw, list):
+        return []
+    return [x[:MAX_TEXT] for x in raw if isinstance(x, str) and x][:MAX_ERRORS]
 
 
 def _snapshots(raw: Any) -> list[dict]:
+    """[{name, time, complete}]，从新到旧。complete 只认 true / false，其他值为 None（未确认），不当作完整。"""
     out = []
     for v in raw if isinstance(raw, list) else []:
-        if isinstance(v, str):
-            out.append({"name": v, "time": None, "guid": None, "dirs": []})
-        elif isinstance(v, dict):
-            name = _first(v, "name", "snapshot")
-            if not name:
-                continue
-            guid = _first(v, "guid")
-            out.append({
-                "name": str(name),
-                "time": ts(_first(v, "pve_time", "pve_time_iso", "time", "creation")),
-                "guid": str(guid) if isinstance(guid, (str, int)) and not isinstance(guid, bool) else None,
-                "dirs": _dir_results(_first(v, "dirs", "results")),
-            })
+        if not isinstance(v, dict) or not _str(v.get("name"), 255):
+            continue
+        c = v.get("complete")
+        out.append({"name": v["name"][:255], "time": ts(v.get("creation")), "complete": c if isinstance(c, bool) else None})
     out.sort(key=lambda x: (x["time"] or 0, x["name"]), reverse=True)
     return out[:MAX_SNAPSHOTS]
 
 
-def _num(raw: Any) -> float | None:
-    """百分比（可带小数）：只接受 0–100 的有限值。"""
-    if isinstance(raw, str):
-        try:
-            raw = float(raw.strip().rstrip("%"))
-        except ValueError:
-            return None
-    v = _finite(raw)
-    return round(v, 1) if v is not None and 0 <= v <= 100 else None
-
-
 def _anomalies(raw: Any) -> list[dict]:
-    """检测到大规模删除：PVE 本轮不覆盖上一版本，last_snapshot_before 之前的版本可找回到 recoverable_until。"""
+    """检测到大规模删除：宿主机本轮不覆盖上一版本；last_snapshot_before 时的快照可找回到 recoverable_until。"""
     out = []
     for v in raw if isinstance(raw, list) else []:
-        if isinstance(v, str) and v:
-            v = {"reason": v}
         if not isinstance(v, dict):
             continue
         out.append({
             "dir": _str(v.get("dir")),
             "reason": _str(v.get("reason")) or "",
-            "last_snapshot_before": _str(v.get("last_snapshot_before")),
+            "last_snapshot_before": ts(v.get("last_snapshot_before")),
             "recoverable_until": ts(v.get("recoverable_until")),
         })
     return out[:MAX_ANOMALIES]
 
 
-def _unreachable(raw: Any) -> dict | None:
-    if not isinstance(raw, dict):
-        return None
-    count = _int(raw.get("count"), 0, 10 ** 9)
-    if not count:
-        return None
-    return {"since": ts(raw.get("since")), "count": count, "last_attempt": ts(raw.get("last_attempt"))}
+def _offline(raw: Any) -> dict:
+    """unreachable_since_last_report：上一份报告之后电脑连不上的轮次。"""
+    raw = raw if isinstance(raw, dict) else {}
+    count = _int(raw.get("count"), 0, 10 ** 9) or 0
+    return {"count": count, "first": ts(raw.get("first")) if count else None, "last": ts(raw.get("last")) if count else None}
 
 
-def _host(raw: Any) -> dict | None:
-    if not isinstance(raw, dict):
-        return None
-    ok = raw.get("ok")
-    return {"last_run": ts(raw.get("last_run")), "ok": ok if isinstance(ok, bool) else None, "errors": _strs(raw.get("errors"))[:5]}
+def _settings(raw: Any) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    dirs = raw.get("dirs")
+    return {
+        "every_minutes": _int(raw.get("every_minutes"), 1, 10 ** 6),
+        "keep_all_days": _int(raw.get("keep_all_days"), 0, 10 ** 6),
+        "keep_daily_days": _int(raw.get("keep_daily_days"), 0, 10 ** 6),
+        "keep_all_days_floor": _int(raw.get("keep_all_days_floor"), 0, 10 ** 6),
+        "keep_daily_days_floor": _int(raw.get("keep_daily_days_floor"), 0, 10 ** 6),
+        "dirs": [x for x in dirs if isinstance(x, str) and x.startswith("/")][:200] if isinstance(dirs, list) else [],
+        "using_fallback_config": raw.get("using_fallback_config") is True,
+    }
 
 
-def _dir_excludes(raw: Any) -> dict[str, list[str]]:
-    if not isinstance(raw, dict):
-        return {}
-    return {k: [x for x in v if isinstance(x, str)] for k, v in raw.items() if isinstance(k, str) and isinstance(v, list)}
+def invalid(rep: dict) -> str | None:
+    """契约的硬性要求（与 zfs-vault-agent 的拒收条件一致）；不满足时整份报告不可信。"""
+    ver = rep.get("schema_version")
+    if type(ver) is not int or ver != SCHEMA_VERSION:
+        return f"报告格式版本不符（schema_version={json.dumps(ver, ensure_ascii=False)[:20]}，需要 {SCHEMA_VERSION}），PVE 端可能还没升级"
+    st = rep.get("status")
+    if st not in STATUSES:
+        return f"报告的 status 无法识别：{json.dumps(st, ensure_ascii=False)[:40]}"
+    if rep.get("ok") is not (st == "backed_up"):
+        return "报告的 ok 与 status 不一致"
+    return None
 
 
 def parse(rep: dict) -> dict:
-    ds = _first(rep, "dataset")
-    ds = ds if isinstance(ds, dict) else {}
-    pool = _first(rep, "pool")
-    pool = pool if isinstance(pool, dict) else {}
-    settings = _first(rep, "effective_config", "settings")
-    settings = settings if isinstance(settings, dict) else {}
-    started = ts(_first(rep, "started_at", "started"))
-    finished = ts(_first(rep, "finished_at", "finished", "timestamp"))
-    ok = rep.get("ok") is True
-    unreachable = _unreachable(rep.get("unreachable"))
-    snaps = _snapshots(_first(rep, "snapshots"))
-    # 报告里没有单独的“上次成功”：本次成功（且确实拉取了）取结束时间；否则取最新保险库快照的时间（只有拉取成功才会拍快照）
-    candidates = [ts(rep.get("last_success")), finished if ok and not unreachable else None, snaps[0]["time"] if snaps else None]
-    last_success = max((c for c in candidates if c), default=None)
-    stale = _strs(rep.get("stale_subtrees"))
-    nonce = rep.get("triggered_by_nonce")
-    source = rep.get("source")
+    """解析已通过 invalid() 检查的报告。"""
+    snaps = _snapshots(rep.get("snapshots"))
+    nonce, source = rep.get("triggered_by_nonce"), rep.get("source")
+    fields = rep.get("truncated_fields")
     return {
-        "ok": ok,
-        "source": source if isinstance(source, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", source) else None,
-        "started": started,
-        "finished": finished,
-        "last_success": last_success,
-        "dirs": _dir_results(_first(rep, "dirs", "results", "dir_results")),
-        "dataset_name": _first(ds, "name") or (rep.get("dataset") if isinstance(rep.get("dataset"), str) else None),
-        "mountpoint": _first(ds, "mountpoint") or _first(rep, "mountpoint", "target_root"),
-        "used": _size(_first(ds, "used") if ds else _first(rep, "dataset_used", "used")),
-        "quota": _size(_first(ds, "quota") if ds else _first(rep, "dataset_quota", "quota")),
-        "pool_percent": _pct(_first(pool, "percent", "capacity", "used_percent") if pool else _first(rep, "pool_percent")),
-        "thinpool": rep.get("thinpool") if isinstance(rep.get("thinpool"), str) else None,
-        "thinpool_data_percent": _num(rep.get("thinpool_data_percent")),
-        "thinpool_metadata_percent": _num(rep.get("thinpool_metadata_percent")),
-        "snapshots": snaps,
-        "snapshot_count": _int(_first(rep, "snapshot_count"), 0, 10 ** 7) or len(snaps),
-        "anomalies": _anomalies(rep.get("anomalies")),
-        "stale_subtrees": {"count": len(stale), "examples": stale[:5]},
+        "status": rep["status"],
+        "ok": rep["status"] == "backed_up",
+        "source": source if isinstance(source, str) and SOURCE_RE.fullmatch(source) else None,
+        "run_id": _str(rep.get("run_id"), 64),
+        "host_time": ts(rep.get("host_time")),
         "triggered_by_nonce": nonce if isinstance(nonce, str) and NONCE_RE.fullmatch(nonce) else None,
-        "unreachable": unreachable,
-        "host": _host(rep.get("host")),
-        "settings": {
-            "every_minutes": _int(settings.get("every_minutes"), 1, 10 ** 6),
-            "keep_all_days": _int(settings.get("keep_all_days"), 0, 10 ** 6),
-            "keep_daily_days": _int(settings.get("keep_daily_days"), 0, 10 ** 6),
-            "keep_all_days_floor": _int(settings.get("keep_all_days_floor"), 0, 10 ** 6),
-            "keep_daily_days_floor": _int(settings.get("keep_daily_days_floor"), 0, 10 ** 6),
-            "keep_env": settings.get("keep_env") if isinstance(settings.get("keep_env"), bool) else None,
-            "respect_gitignore": settings.get("respect_gitignore") if isinstance(settings.get("respect_gitignore"), bool) else None,
-            "using_fallback_config": settings.get("using_fallback_config") is True,
-            "dir_excludes": _dir_excludes(settings.get("dir_excludes")),
-        },
-        "warnings": _strs(_first(rep, "warnings")),
-        "errors": _strs(_first(rep, "errors")),
+        "last_success": ts(rep.get("last_success")),
+        "last_snapshot": ts(rep.get("last_snapshot")),
+        "unreachable_since_last_report": _offline(rep.get("unreachable_since_last_report")),
+        "snapshots": snaps,
+        "snapshot_count": len(snaps),
+        "complete_count": sum(1 for x in snaps if x["complete"] is True),
+        "anomalies": _anomalies(rep.get("anomalies")),
+        "errors": _errors(rep.get("errors")),
+        "settings": _settings(rep.get("effective_config")),
+        "truncated": rep.get("truncated") is True,
+        "truncated_fields": [x[:40] for x in fields if isinstance(x, str) and x][:10] if isinstance(fields, list) else [],
     }
 
 
@@ -299,6 +219,9 @@ def read_report(s: Settings) -> tuple[dict | None, str | None]:
             raise ValueError("根节点不是对象")
     except (OSError, ValueError) as exc:
         return None, f"保险库报告无法读取：{exc}"
+    why = invalid(raw)
+    if why:
+        return None, f"保险库报告无法使用：{why}"
     return parse(raw), None
 
 
@@ -330,8 +253,9 @@ def _read_request(s: Settings) -> tuple[str, float] | None:
 
 
 def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
-    """state: not_installed 请求目录不存在 / idle / requested 已请求未满 5 分钟 / late 超过 5 分钟仍未拉取 /
-    done 已按这次请求拉取成功（保留 30 分钟） / failed 已按这次请求拉取但有错误或异常（保留 30 分钟）。"""
+    """state: not_installed 请求目录不存在 / idle / requested 已请求未满 10 分钟 / late 超过 10 分钟仍没有按它同步 /
+    done 按这次请求同步且 status 为 backed_up、没有异常（保留 30 分钟）/ failed 按这次请求同步但 partial、failed 或有异常。
+    是否按这次请求同步，只看报告的 triggered_by_nonce。"""
     if not _request_dir_ok(s.vault_request_dir):
         return {"state": "not_installed"}
     req = _read_request(s)
@@ -340,13 +264,13 @@ def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
     nonce, at = req
     out: dict[str, Any] = {"requested_at": int(at)}
     if rep and rep["triggered_by_nonce"] == nonce:
-        fin = rep["finished"] or rep["started"] or at
+        fin = rep["host_time"] or at
         if now - fin > REQUEST_DONE_SHOW:
             return {"state": "idle"}
-        ok = rep["ok"] and not rep["anomalies"]
-        return {**out, "state": "done" if ok else "failed", "finished_at": fin}
-    # 请求之后 PVE 已经开始过新一轮却没有按它触发：说明这个请求早已处理（之后又被定时运行的报告覆盖）
-    if rep and rep["started"] and rep["started"] > at + CLOCK_MARGIN:
+        ok = rep["status"] == "backed_up" and not rep["anomalies"]
+        return {**out, "state": "done" if ok else "failed", "finished_at": fin, "status": rep["status"]}
+    # 宿主机最迟 10 分钟内会执行请求；在那之后才生成的报告却没带这个 nonce，说明请求早已处理过、报告又被之后的定时轮次覆盖
+    if rep and rep["host_time"] and rep["host_time"] > at + REQUEST_START_WINDOW + CLOCK_MARGIN:
         return {"state": "idle"}
     return {**out, "state": "requested" if now - at <= REQUEST_START_WINDOW else "late"}
 
@@ -377,28 +301,36 @@ def request_now(s: Settings, now: float) -> dict[str, Any]:
 
 
 # ---------- 防删保护中的「异地备份」一行 ----------
+def max_age(every_minutes: int) -> int:
+    """契约：last_success 距现在不超过 every_minutes × 3 + 15 分钟。"""
+    return (every_minutes * 3 + 15) * 60
+
+
+def _limit_text(sec: int) -> str:
+    return f"{sec // 60} 分钟" if sec % 3600 else dur(sec)
+
+
 def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
-    base = {"key": "vault", "name": "异地备份", "how": "PVE 定时拉取代码目录并加锁，本机无法删除那边的历史"}
+    """verdict：ok 正常（backed_up 且 last_success 未超时）/ partial 部分 / failed 失败 / stale 超时未备份
+    （last_success 为空或太旧）。同时满足时按 failed、stale、partial 的顺序取最严重的，原因全部列出。
+    state 供防删保护汇总：ok → on，partial → partial，failed / stale → error。"""
+    base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
     rep, err = read_report(s)
     req = request_state(s, now, rep)
     if err:
-        return {**base, "state": "error", "reason": err, "report": None, "now": req}
+        return {**base, "state": "error", "verdict": None, "reason": err, "report": None, "now": req}
     if rep is None:
-        return {**base, "state": "off", "reason": "还没有保险库报告，PVE 端尚未运行", "report": None, "now": req}
-    every = rep["settings"]["every_minutes"] or _int(cfg_vault.get("every_minutes")) or 20
-    limit = max(3 * every * 60, 3600)
-    # 「保护是否有效」（state）与「最近一次运行是否成功」（last_run）分开给出
-    last_run = "unreachable" if rep["unreachable"] else "ok" if rep["ok"] else "failed"
-    out = {**base, "report": rep, "max_age": limit, "now": req, "last_run": last_run}
-    # 电脑离线期间 PVE 拉不到，不算故障：以报告本身是否新鲜为准
-    ref = rep["finished"] if rep["unreachable"] and rep["finished"] else rep["last_success"]
-    if ref is None:
-        first = rep["errors"][0] if rep["errors"] else "原因未知"
-        return {**out, "state": "error", "reason": f"还没有成功的拉取：{first}"}
-    age = now - ref
-    if age > limit:
-        what = "最近一次报告" if rep["unreachable"] else "最近一次成功"
-        return {**out, "state": "error", "reason": f"{what}在 {dur(age)}前，超过 {dur(limit)}"}
-    if not rep["ok"] and rep["errors"]:
-        return {**out, "state": "on", "reason": f"最近一次运行失败：{rep['errors'][0]}"}
-    return {**out, "state": "on", "reason": ""}
+        return {**base, "state": "off", "verdict": None, "reason": "还没有保险库报告，PVE 端尚未运行", "report": None, "now": req}
+    every = rep["settings"]["every_minutes"] or _int(cfg_vault.get("every_minutes"), 1, 10 ** 6) or 20
+    limit = max_age(every)
+    last = rep["last_success"]
+    stale = last is None or now - last > limit
+    first_err = rep["errors"][0] if rep["errors"] else None
+    run = {"failed": f"最近一次备份失败：{first_err or '原因未知'}",
+           "partial": f"最近一次备份部分完成：{first_err or '有目录没有同步成功'}"}.get(rep["status"])
+    late = None if not stale else "还没有完整的备份" if last is None else f"上次成功在 {dur(now - last)}前，超过 {_limit_text(limit)}"
+    verdict = "failed" if rep["status"] == "failed" else "stale" if stale else "partial" if rep["status"] == "partial" else "ok"
+    # 与结论对应的原因放在最前面：界面上原因过长时会截断
+    reasons = [late, run] if verdict == "stale" else [run, late]
+    state = {"ok": "on", "partial": "partial"}.get(verdict, "error")
+    return {**base, "state": state, "verdict": verdict, "reason": "；".join(x for x in reasons if x), "report": rep, "max_age": limit, "now": req}
