@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>模板二：时间轴</title>
+<style>
+:root{--ink:#1e2929;--mute:#5d6b6a;--line:#dfe6e4;--paper:#f7f9f8;--card:#fff;--teal:#106c5a;--teal-bg:#e4f1ed;
+  --ok:#168360;--red:#ab392d;--red-bg:#fbecea;--amber:#8a5100;--amber-bg:#fdf1dc}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:13px/1.5 Inter,system-ui,"Noto Sans CJK SC","WenQuanYi Zen Hei",sans-serif;color:var(--ink);background:var(--paper)}
+button,.btn{font:inherit;color:inherit;cursor:pointer}
+.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;vertical-align:-4px}
+.i-w{color:#fff}.i-ok{color:var(--ok)}.i-red{color:var(--red)}.i-amber{color:var(--amber)}.i-mute{color:var(--mute)}.i-teal{color:var(--teal)}
+.btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);white-space:nowrap}
+.btn.pri{background:var(--teal);border-color:var(--teal);color:#fff}
+.btn.ico{width:32px;padding:0;justify-content:center}
+.btn.danger{color:var(--red)}
+.chip{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:11px;font-size:12px;white-space:nowrap}
+.chip.ok{background:var(--teal-bg);color:var(--ok)}.chip.bad{background:var(--red-bg);color:var(--red)}.chip.late{background:var(--amber-bg);color:var(--amber)}
+.chip .i{width:14px;height:14px;vertical-align:-2px}
+
+/* 骨架：顶栏（电脑）+ 目录标签 + 时间轴 + 整宽文件表 + 右侧预览抽屉 */
+.app{display:flex;flex-direction:column;height:100vh}
+.top{display:flex;align-items:center;gap:10px;height:48px;padding:0 12px;background:var(--card);border-bottom:1px solid var(--line);flex:none}
+.top h1{font-size:15px;margin:0 8px 0 0;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.logo{width:26px;height:26px;border-radius:7px;background:var(--teal);display:inline-flex;align-items:center;justify-content:center}
+.pcs{display:flex;gap:6px;flex:1;overflow:hidden}
+.pcs .btn.on{border-color:var(--teal);background:var(--teal-bg)}
+.tabs{display:flex;align-items:center;gap:6px;padding:10px 14px 0;overflow:hidden;flex:none}
+.tab{display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 10px;border:1px solid var(--line);border-bottom:0;border-radius:8px 8px 0 0;background:var(--paper);color:var(--mute);white-space:nowrap}
+.tab.on{background:var(--card);color:var(--ink);font-weight:600}
+.tab.add{border-style:dashed;color:var(--teal)}
+.sheet{flex:1;display:flex;flex-direction:column;margin:0 14px 14px;background:var(--card);border:1px solid var(--line);border-radius:0 10px 10px 10px;min-height:0;overflow:hidden}
+.acts{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.acts .sp{flex:1}
+.strip{display:flex;align-items:center;gap:6px;padding:10px 12px;border-bottom:1px solid var(--line);overflow:hidden}
+.day{font-size:12px;color:var(--mute);padding:0 4px;white-space:nowrap}
+.pt{display:inline-flex;align-items:center;height:28px;padding:0 9px;border:1px solid var(--line);border-radius:14px;white-space:nowrap}
+.pt.on{background:var(--teal);border-color:var(--teal);color:#fff}
+.split{flex:1;display:flex;min-height:0}
+.list{flex:1;min-width:0;overflow:auto}
+.crumbs{display:flex;align-items:center;gap:4px;padding:8px 12px;color:var(--mute)}
+.row{display:flex;align-items:center;gap:8px;height:36px;padding:0 12px;border-top:1px solid var(--paper)}
+.row.on{background:var(--teal-bg)}
+.row .grow{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row small{color:var(--mute);width:120px;text-align:right;white-space:nowrap}
+.row .ops{display:flex;gap:2px;color:var(--mute)}
+.row .ops .btn{border:0;background:none;width:28px;height:28px}
+.drawer{width:420px;border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.pv-head{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line)}
+.pv-head b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+pre.code{margin:0;padding:10px 12px;font:12px/1.6 ui-monospace,"DejaVu Sans Mono",monospace;overflow:auto;flex:1;counter-reset:n}
+pre.code span{display:block;counter-increment:n}
+pre.code span:before{content:counter(n);display:inline-block;width:26px;margin-right:12px;text-align:right;color:#a3aead}
+.vers{border-top:1px solid var(--line);padding:8px 10px}
+.vers .row{border:0;padding:0;height:28px}
+.vers .row small{width:auto}
+
+/* 空状态、错误状态 */
+.blank{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:24px;color:var(--mute)}
+.blank .big{width:44px;height:44px;stroke-width:1.4}
+.blank b{font-size:15px;color:var(--ink)}
+.banner{display:flex;align-items:center;gap:8px;margin:0 14px 10px;padding:8px 10px;border-radius:8px;background:var(--red-bg);color:var(--red)}
+.banner .grow{flex:1}
+
+/* 添加电脑：单个弹窗里的分步清单 */
+.shade{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(20,30,30,.45);display:flex;align-items:center;justify-content:center;padding:12px}
+.dlg{width:520px;max-width:100%;background:var(--card);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}
+.dlg header{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--line);font-weight:600;font-size:15px}
+.dlg header .grow{flex:1}
+.steps{list-style:none;margin:0;padding:6px 14px 12px}
+.steps li{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid var(--paper)}
+.steps li:last-child{border:0}
+.steps .n{width:22px;height:22px;border-radius:11px;flex:none;display:flex;align-items:center;justify-content:center;font-size:12px;background:var(--paper);color:var(--mute)}
+.steps .done .n{background:var(--ok);color:#fff}.steps .now .n{background:var(--teal);color:#fff}
+.steps .body{flex:1;min-width:0}
+.steps .wait{color:var(--mute)}
+.cmd{display:flex;gap:6px;margin-top:6px}
+.cmd code{flex:1;min-width:0;padding:7px 9px;border-radius:8px;background:#1e2929;color:#d9f2e8;font:12px/1.5 ui-monospace,"DejaVu Sans Mono",monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.checks{margin:6px 0 0;padding:0;list-style:none;color:var(--mute)}
+.checks li{display:flex;gap:6px;padding:2px 0;border:0}
+.fp{font:12px ui-monospace,"DejaVu Sans Mono",monospace;background:var(--paper);padding:4px 8px;border-radius:6px;display:inline-block;margin:4px 0}
+
+/* 状态切换（演示用）：只显示当前状态对应的块 */
+[data-show]{display:none !important}
+body[data-state=normal] [data-show~=normal],body[data-state=empty] [data-show~=empty],
+body[data-state=error] [data-show~=error],body[data-state=wizard] [data-show~=wizard]{display:flex !important}
+body[data-state=normal] .work[data-show],body[data-state=error] .work[data-show],body[data-state=wizard] .work[data-show]{display:grid !important}
+.demo{position:fixed;right:10px;bottom:10px;display:flex;gap:4px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:4px;font-size:12px}
+.demo a{padding:3px 8px;border-radius:6px;color:var(--mute);text-decoration:none}
+
+/* 手机 */
+@media (max-width:760px){
+  .hide-m{display:none}
+  .tabs{padding:8px 10px 0}
+  .sheet{margin:0 10px 10px}
+  .row{height:44px}
+  .row .ops{display:none}
+  .drawer{position:fixed;left:0;right:0;bottom:0;top:120px;width:auto;background:var(--card);border:1px solid var(--line);border-radius:12px 12px 0 0;box-shadow:0 -8px 30px rgba(0,0,0,.2);z-index:5}
+  body[data-view=list] .drawer{display:none}
+  .shade{padding:0;align-items:flex-end}
+  .dlg{width:100%;border-radius:12px 12px 0 0}
+  .demo{display:none}
+}
+</style>
+</head>
+<body data-state="normal" data-view="detail">
+<svg style="display:none" aria-hidden="true">
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></symbol>
+  <symbol id="i-pc" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M4 17l5-4 4 3 3-2 4 3"/></symbol>
+  <symbol id="i-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></symbol>
+  <symbol id="i-bad" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/></symbol>
+  <symbol id="i-late" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.5-5.8L4 8.5M4 4.5v4h4"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5h16l-6 7v6l-4 2v-8z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-dl" viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 4l9 5-9 5-9-5zM3 14l9 5 9-5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+</svg>
+
+<div class="app">
+  <header class="top">
+    <h1><span class="logo"><svg class="i i-w"><use href="#i-shield"/></svg></span><span class="hide-m">备份与找回</span></h1>
+    <div class="pcs">
+      <button class="btn on"><svg class="i i-teal"><use href="#i-pc"/></svg>desktop<svg class="i i-ok"><use href="#i-ok"/></svg></button>
+      <button class="btn"><svg class="i i-mute"><use href="#i-pc"/></svg>laptop<svg class="i i-ok"><use href="#i-ok"/></svg></button>
+    </div>
+    <button class="btn pri" data-set="wizard"><svg class="i i-w"><use href="#i-plus"/></svg><span class="hide-m">添加电脑</span></button>
+  </header>
+  <nav class="tabs" aria-label="备份目录">
+    <span data-show="normal error wizard" style="gap:6px">
+      <span class="tab on" data-go="list"><svg class="i i-teal"><use href="#i-folder"/></svg>/data/projects<svg class="i i-ok"><use href="#i-ok"/></svg></span>
+      <span class="tab" data-go="list"><svg class="i i-mute"><use href="#i-folder"/></svg>/data/notes<svg class="i i-red"><use href="#i-bad"/></svg></span>
+      <span class="tab" data-go="list"><svg class="i i-mute"><use href="#i-folder"/></svg>/data/photos<svg class="i i-amber"><use href="#i-late"/></svg></span>
+    </span>
+    <span class="tab" data-go="list"><svg class="i i-mute"><use href="#i-folder"/></svg>/data（本机）<svg class="i i-ok"><use href="#i-ok"/></svg></span>
+    <span class="tab add"><svg class="i i-teal"><use href="#i-plus"/></svg>加入保险库</span>
+  </nav>
+  <main class="sheet">
+    <div class="acts" data-show="normal error wizard">
+      <span class="chip ok" data-show="normal wizard"><svg class="i i-ok"><use href="#i-ok"/></svg>正常</span>
+      <span class="chip bad" data-show="error"><svg class="i i-red"><use href="#i-bad"/></svg>失败</span>
+      <span class="hide-m" style="color:var(--mute)">12 个时间点，PVE 至少保留 30 天</span>
+      <span class="sp"></span>
+      <button class="btn"><svg class="i i-teal"><use href="#i-play"/></svg><span class="hide-m">立即备份</span></button>
+      <button class="btn"><svg class="i"><use href="#i-filter"/></svg><span class="hide-m">排除规则</span></button>
+      <button class="btn danger"><svg class="i i-red"><use href="#i-trash"/></svg><span class="hide-m">移出保险库</span></button>
+    </div>
+    <div class="banner" style="margin:10px 12px 0" data-show="error"><svg class="i i-red"><use href="#i-bad"/></svg><span class="grow">上次备份失败：连不上这台电脑。已有的 12 个时间点不受影响。</span><button class="btn">重试</button></div>
+
+    <div class="strip" data-show="normal error wizard">
+      <button class="btn ico" aria-label="更早"><svg class="i"><use href="#i-left"/></svg></button>
+      <span class="day">12 月 9 日</span><span class="pt">21:05</span>
+      <span class="day">12 月 12 日</span><span class="pt">09:20</span><span class="pt">17:40</span>
+      <span class="day">12 月 13 日</span><span class="pt">08:00</span><span class="pt">12:20</span><span class="pt on">18:40</span>
+      <button class="btn ico" aria-label="更晚"><svg class="i"><use href="#i-right"/></svg></button>
+    </div>
+    <div class="split" data-show="normal error wizard">
+      <section class="list">
+        <div class="crumbs"><svg class="i i-mute"><use href="#i-folder"/></svg>projects <svg class="i i-mute"><use href="#i-right"/></svg> app</div>
+        <div class="row" data-go="detail"><svg class="i i-teal"><use href="#i-folder"/></svg><span class="grow">src</span><small class="hide-m">12 月 13 日 18:22</small><small>4 项</small></div>
+        <div class="row on" data-go="detail"><svg class="i i-mute"><use href="#i-file"/></svg><span class="grow">app.py</span><small class="hide-m">12 月 13 日 18:31</small><small>2.1 KB</small><span class="ops"><button class="btn ico" title="下载"><svg class="i i-mute"><use href="#i-dl"/></svg></button><button class="btn ico" title="找回命令"><svg class="i i-mute"><use href="#i-term"/></svg></button><button class="btn ico" title="其他版本"><svg class="i i-mute"><use href="#i-layers"/></svg></button></span></div>
+        <div class="row" data-go="detail"><svg class="i i-mute"><use href="#i-file"/></svg><span class="grow">README.md</span><small class="hide-m">12 月 9 日 20:10</small><small>840 B</small><span class="ops"><button class="btn ico" title="下载"><svg class="i i-mute"><use href="#i-dl"/></svg></button><button class="btn ico" title="找回命令"><svg class="i i-mute"><use href="#i-term"/></svg></button><button class="btn ico" title="其他版本"><svg class="i i-mute"><use href="#i-layers"/></svg></button></span></div>
+        <div class="row" data-go="detail"><svg class="i i-mute"><use href="#i-image"/></svg><span class="grow">logo.png</span><small class="hide-m">12 月 2 日 11:00</small><small>18 KB</small><span class="ops"><button class="btn ico" title="下载"><svg class="i i-mute"><use href="#i-dl"/></svg></button><button class="btn ico" title="找回命令"><svg class="i i-mute"><use href="#i-term"/></svg></button><button class="btn ico" title="其他版本"><svg class="i i-mute"><use href="#i-layers"/></svg></button></span></div>
+      </section>
+      <aside class="drawer">
+        <div class="pv-head">
+          <b>app.py</b>
+          <button class="btn"><svg class="i"><use href="#i-dl"/></svg>下载</button>
+          <button class="btn pri"><svg class="i i-w"><use href="#i-term"/></svg>找回命令</button>
+        </div>
+<pre class="code"><span>import json</span><span>from pathlib import Path</span><span></span><span>def load(path: Path) -&gt; dict:</span><span>    """读取配置。"""</span><span>    return json.loads(path.read_text())</span><span></span><span>if __name__ == "__main__":</span><span>    print(load(Path("config.json")))</span></pre>
+        <div class="vers">
+          <div class="row"><svg class="i i-mute"><use href="#i-layers"/></svg><span class="grow"><b>这个文件的其他版本</b></span><small>3 个</small></div>
+          <div class="row"><svg class="i i-teal"><use href="#i-clock"/></svg><span class="grow">12 月 13 日 18:40（当前）</span><small>2.1 KB</small></div>
+          <div class="row"><svg class="i i-mute"><use href="#i-clock"/></svg><span class="grow">12 月 12 日 09:20</span><small>1.9 KB</small></div>
+          <div class="row"><svg class="i i-mute"><use href="#i-clock"/></svg><span class="grow">12 月 9 日 21:05</span><small>1.2 KB</small></div>
+        </div>
+      </aside>
+    </div>
+    <div class="blank" data-show="empty">
+      <svg class="i i-mute big"><use href="#i-folder"/></svg>
+      <b>保险库为空，拖入文件夹开始备份</b>
+      <span>也可以直接填写这台电脑上的文件夹路径。</span>
+      <button class="btn pri"><svg class="i i-w"><use href="#i-plus"/></svg>加入保险库</button>
+    </div>
+  </main>
+</div>
+<!-- 添加电脑 -->
+<div class="shade" data-show="wizard">
+  <div class="dlg" role="dialog" aria-modal="true" aria-label="添加电脑">
+    <header><svg class="i i-teal"><use href="#i-pc"/></svg><span class="grow">添加电脑</span><button class="btn ico" data-set="normal" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button></header>
+    <ol class="steps">
+      <li class="done"><span class="n"><svg class="i i-w" style="width:14px;height:14px"><use href="#i-check"/></svg></span><div class="body"><b>填写电脑信息</b><div class="wait">laptop · 192.168.1.23 · 备份 /home/alice 之下的文件夹</div></div></li>
+      <li class="now"><span class="n">2</span><div class="body"><b>在这台电脑的终端里运行一次</b>
+        <div class="cmd"><code>curl -fsS http://pve-vault.lan/j/K7Q2-M9XD | sudo bash</code><button class="btn ico" aria-label="复制"><svg class="i"><use href="#i-copy"/></svg></button></div>
+        <div class="wait">加入码 24 小时内有效，只能用一次。命令可以重复运行。</div>
+        <ul class="checks">
+          <li><svg class="i i-ok"><use href="#i-ok"/></svg>检测到 ZFS，已安装本机快照</li>
+          <li><svg class="i i-ok"><use href="#i-ok"/></svg>已安装只读代理</li>
+          <li><svg class="i i-mute"><use href="#i-late"/></svg>等待核对指纹后写入只读拉取授权</li>
+        </ul></div></li>
+      <li><span class="n">3</span><div class="body"><b>核对主机指纹</b><div><span class="fp">SHA256:u1F0…k9Qe3w</span></div><div class="wait">和终端里显示的一样再点确认。</div>
+        <div class="cmd"><button class="btn pri"><svg class="i i-w"><use href="#i-check"/></svg>一致，继续</button><button class="btn">不一致</button></div></div></li>
+      <li><span class="n">4</span><div class="body wait"><b>选择要备份的文件夹</b></div></li>
+    </ol>
+  </div>
+</div>
+
+<div class="demo">
+  <a href="#normal" data-set="normal">正常</a><a href="#empty" data-set="empty">空</a><a href="#error" data-set="error">失败</a><a href="#wizard" data-set="wizard">添加电脑</a>
+</div>
+<script>
+// 演示用：切换状态和手机上的两屏。
+const set = (s) => { if (['normal','empty','error','wizard'].includes(s)) document.body.dataset.state = s }
+set(location.hash.slice(1))
+document.addEventListener('click', (e) => {
+  const s = e.target.closest('[data-set]'), g = e.target.closest('[data-go]')
+  if (s) { e.preventDefault(); set(s.dataset.set); history.replaceState(null, '', '#' + s.dataset.set) }
+  if (g) document.body.dataset.view = g.dataset.go
+})
+</script>
+</body>
+</html>
