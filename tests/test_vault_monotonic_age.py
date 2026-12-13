@@ -566,7 +566,10 @@ def test_r17_s7_missing_invalid_or_future_age_clock_never_deleted(tmp_path: Path
             "held": True,
         }
         if "codevault:age_lo" in props:
+            # A record that carries age_lo is a new-format record: age_clock and stamp_pending are mandatory.
             rec_item["age_lo"] = int(props["codevault:age_lo"])
+            rec_item["age_clock"] = int(props["codevault:age_clock"])
+            rec_item["stamp_pending"] = False
         recs[sname] = rec_item
     fakezfs.save_state(str(p["zfs_state"]), z)
 
@@ -746,6 +749,7 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
                     "complete": True,
                     "age_lo": 0,
                     "age_clock": 0,
+                    "stamp_pending": False,
                     "held": True,
                 }
             },

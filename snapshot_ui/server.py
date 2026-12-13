@@ -257,7 +257,8 @@ class Handler(BaseHTTPRequestHandler):
                 root = app.s.vault_root or state.load_config(app.s)["vault"].get("root") or "/data"
                 self._json(200, locate.find(app.s, root, body.get("name"), body.get("children")))
             elif url.path == "/api/vault/now":
-                self._json(200, vault.request_now(app.s, state.now_ts(app.s), state.load_config(app.s)["vault"].get("source_name")))
+                vcfg = state.load_config(app.s)["vault"]
+                self._json(200, vault.request_now(app.s, state.now_ts(app.s), vcfg.get("source_name"), dirs_empty=not vcfg["dirs"]))
             elif url.path == "/api/config":
                 result = admin.call(app.s, str(body.get("action") or ""), body.get("args") or [])
                 app.roots(fresh=True)

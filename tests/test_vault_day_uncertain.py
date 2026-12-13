@@ -48,8 +48,15 @@ def _zfs_snaps(p: dict[str, Any]) -> list[dict[str, Any]]:
 class _Rig:
     """Runs real `code-vault-snap.main([])` rounds against fakezfs with a file-backed CLOCK_BOOTTIME."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-        self.p = setup_single_snap_env(tmp_path / "env", min_interval_minutes=1)
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        *,
+        min_interval_minutes: int = 1,
+    ) -> None:
+        self.p = setup_single_snap_env(tmp_path / "env", min_interval_minutes=min_interval_minutes)
         self.rsync = _make_clock_advancing_rsync(tmp_path / "fake_rsync")
         self.bt_file = tmp_path / "boottime.txt"
         self.act_file = tmp_path / "rsync_action.txt"
@@ -71,11 +78,13 @@ class _Rig:
         snapshot_seconds: float = 0,
         boot_id_fail_calls: tuple[int, ...] = (),
         power_loss_after_pending: bool = False,
+        age_clock_readback_fail: bool = False,
     ) -> int | None:
         """One round. Returns the exit code, or None when the simulated power loss cut the round short.
 
         `boot_id_fail_calls` numbers the boot_id reads of the round: 1 = round start, 2 = right before
-        `zfs snapshot`, 3 = right after it.
+        `zfs snapshot`, 3 = right after it. `age_clock_readback_fail`: after this round's `zfs snapshot`,
+        the first `zfs get codevault:age_clock` (the read-back that verifies the stamp) fails once.
         """
         self.round_no += 1
         if boottime is not None:
@@ -113,11 +122,18 @@ class _Rig:
             mp.setattr(snap_mod, "read_host_boot_id", _boot_id)
 
             orig_rb = snap_mod.cvc.run_bounded
+            readback = {"armed": False}
 
             def _run_bounded(cmd: list[str], *a: Any, **kw: Any) -> Any:
+                is_zfs = len(cmd) >= 2 and "fakezfs" in cmd[0]
+                if readback["armed"] and is_zfs and cmd[1] == "get" and "codevault:age_clock" in cmd:
+                    readback["armed"] = False
+                    return 1, b"", b"injected read-back failure", None
                 res = orig_rb(cmd, *a, **kw)
-                if snapshot_seconds and len(cmd) >= 2 and "fakezfs" in cmd[0] and cmd[1] == "snapshot":
-                    _bump_clock(bt_file, snapshot_seconds)
+                if is_zfs and cmd[1] == "snapshot":
+                    if snapshot_seconds:
+                        _bump_clock(bt_file, snapshot_seconds)
+                    readback["armed"] = age_clock_readback_fail
                 return res
 
             mp.setattr(snap_mod.cvc, "run_bounded", _run_bounded)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from . import zfs
+from . import vault, zfs
 from .contract import KEEP_MAX, VAULT_BOOL_KEYS, VAULT_INT_BOUNDS, VAULT_MAX_EXCLUDES, VAULT_MAX_PATTERN_LEN
 from .settings import Settings
 
@@ -141,7 +141,7 @@ def call(s: Settings, action: str, args: list) -> dict:
     if payload is None:
         return {"ok": False, "error": _no_result(proc)}
     if not payload.get("ok"):
-        return {"ok": False, "error": str(payload.get("error") or "管理命令执行失败")}
+        return {"ok": False, "error": vault.zh(str(payload.get("error") or "")) or "管理命令执行失败"}
     return {
         "ok": True, "action": payload.get("action", action), "dataset": payload.get("dataset"),
         "retired_dataset": payload.get("retired_dataset"),
@@ -171,7 +171,7 @@ def check_dir(s: Settings, path: object) -> dict:
     parent = next((x for x in overlaps if p.startswith(x.rstrip("/") + "/")), None)
     ok = r.get("ok") is True
     return {
-        "ok": ok, "error": None if ok else str(r.get("error") or "检查失败"),
+        "ok": ok, "error": None if ok else vault.zh(str(r.get("error") or "")) or "检查失败",
         "path": p, "overlaps": overlaps, "contained_in": parent, "same": p in overlaps,
     }
 
@@ -204,7 +204,7 @@ def preview(s: Settings, path: object, depth: object = 2) -> dict:
         d = 2
     r = _readonly(s, ["vault-preview", p, "--depth", str(d), "--timeout", str(PREVIEW_TIMEOUT)], PREVIEW_TIMEOUT + 22)
     if r.get("ok") is not True:
-        return {"ok": False, "error": str(r.get("error") or "预览失败")}
+        return {"ok": False, "error": vault.zh(str(r.get("error") or "")) or "预览失败"}
     tree = _node({**r, "name": r.get("name") or p.rsplit("/", 1)[-1]})
     parent, complete, why = r.get("parent"), r.get("complete"), r.get("incomplete_reason")
     return {

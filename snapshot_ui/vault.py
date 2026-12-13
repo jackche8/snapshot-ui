@@ -1,7 +1,7 @@
 """读取保险库报告 vault.json（第九轮报告契约，schema_version 2），以及「立即备份」请求。
 
 报告由宿主机给出结论、经容器发回本机，zfs-vault-agent 校验后写入。宿主机只在真正尝试过同步的轮次发报告，
-status 只有 backed_up / partial / failed；ok 当且仅当 status == backed_up。
+status 为 backed_up / partial / failed；保险库目录为空时发一份 empty（不同步、不拍快照）。ok 当且仅当 status == backed_up。
 
 报告能不能用，只由 agent 所用的 load_json_no_dup_keys 和 validate_vault_report 决定（契约只有 system/code_vault_common.py 一份），
 界面不另写校验规则；本机电脑名取配置里的 vault.source_name，没有设置时整份报告不可用。
@@ -100,10 +100,26 @@ def invalid(rep: Any, source: str | None = None) -> str | None:
     return why
 
 
+def zh(text: Any) -> str:
+    """校验器、宿主机和管理命令给出的英文原因 → 中文说法（规则只有 code_vault_common.reason_zh 一份）。
+    规则加载不了时原样返回。"""
+    try:
+        return vault_agent().reason_zh(text)
+    except Exception:  # system/ 缺失或损坏：宁可显示英文原文
+        return text if isinstance(text, str) else ""
+
+
+def empty_text() -> str:
+    try:
+        return vault_agent().VAULT_EMPTY_TEXT
+    except Exception:
+        return "保险库为空，拖入文件夹开始备份"
+
+
 def parse(rep: dict) -> dict:
-    """把已通过 validate_vault_report 的报告转成界面格式；不再判断字段是否有效。"""
-    snaps = sorted(({"name": x["name"], "time": _rts(x["creation"]), "complete": x["complete"]} for x in rep["snapshots"]),
-                   key=lambda x: (x["time"] or 0, x["name"]), reverse=True)
+    """把已通过 validate_vault_report 的报告转成界面格式；不再判断字段是否有效。
+    快照保持报告里的顺序（宿主机按 createtxg 从新到旧排好）：PVE 的墙钟可能被调过，按时间重排会把顺序排错。"""
+    snaps = [{"name": x["name"], "time": _rts(x["creation"]), "complete": x["complete"]} for x in rep["snapshots"]]
     eff, off = rep["effective_config"], rep["unreachable_since_last_report"]
     return {
         "status": rep["status"],
@@ -118,14 +134,18 @@ def parse(rep: dict) -> dict:
         "snapshots": snaps,
         "snapshot_count": len(snaps),
         "complete_count": sum(1 for x in snaps if x["complete"]),
-        "anomalies": [{"dir": a["dir"], "reason": a["reason"], "last_snapshot_before": _rts(a["last_snapshot_before"]),
-                       "recoverable_until": _rts(a["recoverable_until"])} for a in rep["anomalies"]],
-        "errors": list(rep["errors"]),
+        # recoverable_until 是宿主机按墙钟估的，实际按单调运行时间保留，界面不显示这个精确期限（A4），所以不取
+        "anomalies": [{"dir": a["dir"], "reason": a["reason"], "last_snapshot_before": _rts(a["last_snapshot_before"])}
+                      for a in rep["anomalies"]],
+        "errors": [zh(e) for e in rep["errors"]],
         "settings": {k: eff[k] for k in ("every_minutes", "keep_all_days", "keep_daily_days", "keep_all_days_floor",
                                          "keep_daily_days_floor", "dirs", "using_fallback_config")},
         "truncated": rep["truncated"],
         "truncated_fields": list(rep["truncated_fields"]),
     }
+
+
+LONG_AGO = 366 * 86400  # 超过一年不再给出天数：时钟出错时算出的「36524 天」没有意义
 
 
 def dur(sec: float) -> str:
@@ -134,7 +154,9 @@ def dur(sec: float) -> str:
         return f"{max(1, sec // 60)} 分钟"
     if sec < 86400 * 2:
         return f"{sec // 3600} 小时"
-    return f"{sec // 86400} 天"
+    if sec <= LONG_AGO:
+        return f"{sec // 86400} 天"
+    return "一年以上"
 
 
 def clock_ahead(what: str, ahead: float, cause: str) -> str | None:
@@ -177,7 +199,7 @@ def read_report(s: Settings, source: str | None) -> tuple[dict | None, str | Non
         return None, f"保险库报告无法读取：{exc}"
     why = invalid(raw, source)
     if why:
-        return None, f"保险库报告无法使用：{why}"
+        return None, f"保险库报告无法使用：{zh(why)}"
     return parse(raw), None
 
 
@@ -231,6 +253,8 @@ def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
         return {"state": "idle"}
     out: dict[str, Any] = {"requested_at": int(at)}
     if rep and rep["triggered_by_nonce"] == nonce:
+        if rep["status"] == "empty":  # 按请求跑了一轮，但保险库没有目录：没有可报告的备份结果
+            return {"state": "idle"}
         fin = rep["host_time"] or at
         if now - fin > REQUEST_DONE_SHOW or vault_clock_ahead(rep, now):
             return {"state": "idle"}
@@ -242,10 +266,13 @@ def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
     return {**out, "state": "requested" if now - at <= REQUEST_START_WINDOW else "late"}
 
 
-def request_now(s: Settings, now: float, source: str | None = None) -> dict[str, Any]:
-    """写入新的请求 nonce（原子替换）。已有未处理且未超时的请求时不重复写。source：本机电脑名。"""
+def request_now(s: Settings, now: float, source: str | None = None, dirs_empty: bool = False) -> dict[str, Any]:
+    """写入新的请求 nonce（原子替换）。已有未处理且未超时的请求时不重复写。source：本机电脑名。
+    dirs_empty：保险库没有目录，没有可备份的内容，不写请求。"""
     rep, _ = read_report(s, source)
     cur = request_state(s, now, rep)
+    if dirs_empty:
+        return {"ok": False, "error": empty_text(), "now": {"state": "empty"}}
     if cur["state"] == "not_installed":
         return {"ok": False, "error": "保险库尚未安装", "now": cur}
     if cur["state"] == "requested":
@@ -279,7 +306,9 @@ def _limit_text(sec: int) -> str:
 
 def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     """verdict：ok 正常（backed_up 且 last_success 未超时）/ partial 部分 / failed 失败 /
-    stale 超时未备份（last_success 不为空且已过旧）/ clock 时钟异常（报告里的时间晚于本机超过 CLOCK_SKEW）。
+    stale 超时未备份（last_success 不为空且已过旧）/ clock 时钟异常（报告里的时间晚于本机超过 CLOCK_SKEW）/
+    empty 保险库为空（本机配置里没有保险库目录：不同步、不拍快照，永远不显示「正常」）/
+    waiting 刚加入目录，PVE 上一份报告还是「空」，等待下一轮同步（超过期限仍没有同步则为 stale）。
     同时满足时按 clock、failed、stale、partial 的顺序取最严重的，原因全部列出。
     时钟异常单独判断：报告来自未来时 now - last 永远不会超时，宿主机发现时钟回拨后又不再发新报告，只看超时会一直显示正常。
     last_success 为空时不算超时（契约补充，第十轮）：partial 显示「部分」并说明「还没有完整的备份」；
@@ -287,12 +316,26 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
     rep, err = read_report(s, cfg_vault.get("source_name"))
     req = request_state(s, now, rep)
+    if cfg_vault.get("dirs") == []:
+        # 保险库为空（A2）：以本机配置为准，哪怕上一份报告还是「成功」。已有的历史仍可在快照列表里查看。
+        why = "；".join(x for x in (empty_text(), err) if x)
+        return {**base, "state": "off", "verdict": "empty", "reason": why, "report": rep, "now": {"state": "empty"}}
     if err:
         return {**base, "state": "error", "verdict": None, "reason": err, "report": None, "now": req}
     if rep is None:
         return {**base, "state": "off", "verdict": None, "reason": "还没有保险库报告，PVE 端尚未运行", "report": None, "now": req}
     every = rep["settings"]["every_minutes"] or _int(cfg_vault.get("every_minutes"), 1, 10 ** 6) or 20
     limit = max_age(every)
+    if rep["status"] == "empty":
+        # 本机已有目录，但 PVE 最近一份报告还是「保险库为空」：等下一轮同步；等太久按超时处理
+        clock = vault_clock_ahead(rep, now)
+        waited = now - (rep["host_time"] or now)
+        if clock or waited > limit:
+            why = clock or f"已加入目录，但 PVE 超过 {_limit_text(limit)}没有同步"
+            return {**base, "state": "error", "verdict": "clock" if clock else "stale", "reason": why,
+                    "report": rep, "max_age": limit, "now": req}
+        return {**base, "state": "off", "verdict": "waiting", "reason": "已加入目录，等待 PVE 下一轮同步",
+                "report": rep, "max_age": limit, "now": req}
     last = rep["last_success"]
     stale = last is not None and now - last > limit
     first_err = rep["errors"][0] if rep["errors"] else None

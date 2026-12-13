@@ -907,10 +907,8 @@ def cmd_vault_remove_dir(config_path: str, logger_bin: str, raw_path: str) -> in
         emit_json({"ok": False, "error": f"vault directory not found in config (exact match required): {raw_path}"})
         return 1
 
-    if len(vault_dirs) <= 1:
-        emit_json({"ok": False, "error": "cannot remove the last configured vault directory"})
-        return 1
-
+    # A2: the last vault directory may be removed too. An empty vault syncs nothing and takes no
+    # new snapshot; history already on the PVE host keeps following the retention rules.
     cand = copy.deepcopy(config)
     removed = cand["vault"]["dirs"].pop(match_idx)
     cand["vault"].setdefault("dir_excludes", {}).pop(removed, None)

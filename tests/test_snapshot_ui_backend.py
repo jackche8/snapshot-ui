@@ -251,7 +251,7 @@ def test_vault_report_from_future_is_clock_anomaly(env: Env) -> None:
     assert rep["last_success"].startswith("2126-") and rep["host_time"].startswith("2126-")
     v = layer(status(env), "vault")  # 校时后（真实入口 build_status）
     assert (v["state"], v["verdict"]) == ("error", "clock")
-    assert v["reason"] == "宿主机时间比本机晚 36524 天，可能是 PVE 时钟错误，备份可能已停止"
+    assert v["reason"] == "宿主机时间比本机晚 一年以上，可能是 PVE 时钟错误，备份可能已停止"
     s = Settings()
     cfg = state.load_config(s)["vault"]
     for later in (24 * H, 7 * 24 * H):
@@ -367,12 +367,12 @@ def test_vault_only_partial_snapshots_never_count_as_success(env: Env) -> None:
         rep.update(status="backed_up", ok=True, errors=[], last_success=bad)
         env.vault.write_text(json.dumps(rep), encoding="utf-8")
         v = layer(status(env), "vault")
-        assert v["state"] == "error" and v["verdict"] is None and v["report"] is None and "last_success" in v["reason"], bad
+        assert v["state"] == "error" and v["verdict"] is None and v["report"] is None and ("上次成功时间" in v["reason"] or "last_success" in v["reason"]), bad
 
 
 def test_vault_report_rejected_when_not_contract(env: Env) -> None:
-    """是否可用只由 zfs-vault-agent 的 validate_vault_report 决定，原因原样附上。"""
-    for kind, why in (("v1", "report contains unknown keys"), ("mismatch", "report inconsistent ok=")):
+    """是否可用只由 zfs-vault-agent 的 validate_vault_report 决定，原因译成中文附上（reason_zh）。"""
+    for kind, why in (("v1", "约定之外的字段"), ("mismatch", "与状态")):
         env.write_vault(kind)
         v = layer(status(env), "vault")
         assert v["state"] == "error" and v["report"] is None and v["reason"].startswith("保险库报告无法使用：") and why in v["reason"], (kind, v["reason"])
@@ -381,7 +381,7 @@ def test_vault_report_rejected_when_not_contract(env: Env) -> None:
     for bad in ("awaiting", "skipped_not_due", "unreachable", None, 3):
         env.vault.write_text(json.dumps({**rep, "status": bad, "ok": False}), encoding="utf-8")
         v = layer(status(env), "vault")
-        assert v["state"] == "error" and "invalid status" in v["reason"], v["reason"]
+        assert v["state"] == "error" and "状态值不认识" in v["reason"], v["reason"]
     env.vault.write_text("[1, 2]", encoding="utf-8")
     assert layer(status(env), "vault")["state"] == "error"
     # 重复键、NaN 记号：读取也用 agent 的严格解析
@@ -404,7 +404,7 @@ def test_vault_needs_local_source_name(env: Env) -> None:
         cfg["vault"]["source_name"] = "laptop"
         env.config.write_text(json.dumps(cfg), encoding="utf-8")
         v = layer(status(env), "vault")
-        assert v["state"] == "error" and "source mismatch" in v["reason"]
+        assert v["state"] == "error" and "另一台电脑" in v["reason"]
     finally:
         env.write_config()
 
@@ -518,7 +518,7 @@ def test_vault_inconsistent_report_never_shows_ok(env: Env) -> None:
 def test_vault_report_garbage_does_not_crash(env: Env) -> None:
     env.write_vault("garbage")
     v = layer(status(env), "vault")
-    assert v["state"] == "error" and v["report"] is None and v["reason"].startswith("保险库报告无法使用：report ")
+    assert v["state"] == "error" and v["report"] is None and v["reason"].startswith("保险库报告无法使用：报告")
     json.dumps(status(env), allow_nan=False)
 
 
@@ -867,7 +867,7 @@ def test_vault_anomaly(env: Env) -> None:
     v = layer(status(env), "vault")
     r = v["report"]
     assert r["anomalies"] == [{"dir": str(env.data / "projects"), "reason": "rsync hit --max-delete=500 (rc=25)",
-                               "last_snapshot_before": r["snapshots"][1]["time"], "recoverable_until": NOW - 600 - 1200 + 7 * 86400}]
+                               "last_snapshot_before": r["snapshots"][1]["time"]}]  # 不带按墙钟估的 recoverable_until（A4）
     assert v["verdict"] == "partial" and v["state"] == "partial"
 
 

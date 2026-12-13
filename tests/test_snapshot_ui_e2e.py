@@ -459,7 +459,7 @@ def test_vault_anomaly_and_offline(env: Env, open_page) -> None:
         p = open_page()
         pg = p.page
         note = pg.locator("#ovProtect [data-layer=vault] .anomaly-note")
-        expect = "检测到大规模删除，删除前的快照（12-12 22:07）可找回到 12-19 22:07"
+        expect = "检测到大规模删除，删除前的快照（12-12 22:07）还在保险库里，PVE 至少保留 7 天，请尽快找回"
         assert note.inner_text() == expect and note.locator("svg").count() == 1
         assert expect in note.get_attribute("title") and "rsync hit --max-delete" in note.get_attribute("title")
         pg.click("#ovProtect button[data-action=openVault]")
@@ -1330,7 +1330,7 @@ def test_r14_vault_clock_anomaly(env: Env, open_page) -> None:
         pg = p.page
         pg.wait_for_selector(f"{VAULT_LAYER}:has(.pstate.error:text-is('时钟异常'))")
         assert text(pg, f"{VAULT_LAYER} .vb").startswith("上次成功 2126-")
-        assert "宿主机时间比本机晚 36524 天，可能是 PVE 时钟错误，备份可能已停止" in text(pg, f"{VAULT_LAYER} .how")
+        assert "宿主机时间比本机晚 一年以上，可能是 PVE 时钟错误，备份可能已停止" in text(pg, f"{VAULT_LAYER} .how")
         pg.screenshot(path=str(SHOTS / "52-vault-clock-overview.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 180})
         p.no_overflow()
         p.close()

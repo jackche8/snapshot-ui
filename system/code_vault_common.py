@@ -87,6 +87,8 @@ SYNC_OUTCOMES = frozenset(
         "skipped_not_due",
         "unreachable",
         "failed",
+        # vault.dirs is empty: nothing was synced, nothing may be snapshotted
+        "empty",
     }
 )
 REPORT_STATUSES = frozenset(
@@ -94,8 +96,11 @@ REPORT_STATUSES = frozenset(
         "backed_up",
         "partial",
         "failed",
+        # the PC's vault.dirs is empty: no sync and no snapshot this round (never shown as healthy)
+        "empty",
     }
 )
+VAULT_EMPTY_TEXT = "保险库为空，拖入文件夹开始备份"
 ALLOWED_REPORT_TRUNCATED_FIELDS = frozenset(
     {
         "snapshots",
@@ -779,8 +784,9 @@ def validate_vault_config(
         effective_root = cfg_root
 
     raw_dirs = raw_vault.get("dirs")
-    if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
-        return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
+    # An empty list is valid: the vault then syncs nothing and takes no snapshot ("empty").
+    if not isinstance(raw_dirs, list) or len(raw_dirs) > VAULT_MAX_DIRS:
+        return None, f"vault.dirs must be a list of at most {VAULT_MAX_DIRS} paths"
     dirs: list[str] = []
     for d in raw_dirs:
         norm_d, err = validate_vault_dir(d, vault_root=effective_root)
@@ -1229,6 +1235,13 @@ def validate_sync_result(
             return None, "sync-result inconsistent: outcome='skipped_not_due' requires synced=false and ok=true"
         if unreachable is not None or dirs or errors_out or anomalies:
             return None, "sync-result inconsistent: outcome='skipped_not_due' must have empty dirs/errors/anomalies and unreachable=null"
+    elif outcome == "empty":
+        if not (synced is False and ok is True):
+            return None, "sync-result inconsistent: outcome='empty' requires synced=false and ok=true"
+        if unreachable is not None or dirs or errors_out or anomalies:
+            return None, "sync-result inconsistent: outcome='empty' must have empty dirs/errors/anomalies and unreachable=null"
+        if effective_config is None or effective_config["dirs"]:
+            return None, "sync-result inconsistent: outcome='empty' requires effective_config with no dirs"
     elif outcome == "unreachable":
         if not (synced is False and ok is True):
             return None, "sync-result inconsistent: outcome='unreachable' requires synced=false and ok=true"
@@ -1408,6 +1421,13 @@ def validate_vault_report(
         else:
             return None, "report cannot include anomalies when effective_config.dirs is empty"
 
+    # 保险库为空（A2）：empty 只在目录列表为空时出现，不带错误；有同步结论（backed_up / partial）时目录列表不能为空。
+    if status == "empty":
+        if eff["dirs"] or errs:
+            return None, "report status=empty requires empty effective_config.dirs and no errors"
+    elif status in ("backed_up", "partial") and not eff["dirs"]:
+        return None, f"report status={status} requires non-empty effective_config.dirs"
+
     # 契约补充：backed_up 必有完整快照，last_success 等于 snapshots[] 中第一个 complete 条目的 creation（按列表顺序）。
     if status == "backed_up":
         first_complete_dt = next((parse_iso_utc(s["creation"]) for s in snaps if s["complete"]), None)
@@ -1559,3 +1579,145 @@ def sanitize_client_messages(
         if cleaned not in out:
             out.append(cleaned)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 给界面看的中文说法（A4）。校验器、宿主机和管理命令的原因保持英文（日志只留 ASCII，测试也按英文断言），
+# 界面显示前统一经过 reason_zh()；没有收录的原因原样返回，不会丢信息。只此一处，不在界面里另写一份。
+# ---------------------------------------------------------------------------
+_ZH_EXACT: dict[str, str] = {
+    # 宿主机写进报告 errors[] 的固定说法
+    "host pre-check failed (see PVE host logs for details)": "宿主机预检未通过（详情见 PVE 宿主机日志）",
+    "host backup state file is corrupt": "宿主机的备份状态文件损坏",
+    "host container isolation check failed": "宿主机容器隔离检查未通过",
+    "host vault dataset mount check failed": "宿主机保险库数据集挂载检查未通过",
+    "host vault pool capacity check failed": "宿主机读不到保险库存储池的容量",
+    "vault pool capacity exceeded threshold": "保险库存储池用量超过上限，已停止备份（不会删除快照）",
+    "host vault dataset space check failed": "宿主机读不到保险库数据集的空间用量",
+    "vault dataset quota is not configured": "保险库数据集没有设置配额",
+    "vault dataset quota usage exceeded threshold": "保险库数据集用量超过配额上限，已停止备份（不会删除快照）",
+    "failed to query vault snapshots on host": "宿主机无法列出保险库快照",
+    "failed to query host dataset age high-water mark": "宿主机读不到数据集的年龄高水位",
+    "failed to query host dataset report sequence high-water mark": "宿主机读不到数据集的报告序号高水位",
+    "failed to lock prior vault snapshot on host": "宿主机没能给之前的保险库快照补上锁",
+    "failed to lock backup snapshot on host": "宿主机没能给新快照加锁",
+    "failed to create backup snapshot on host": "宿主机创建备份快照失败",
+    "snapshot retention check encountered an error on host": "宿主机检查快照保留规则时出错，本轮没有清理",
+    "failed to query final snapshot list on host": "宿主机无法列出最终的快照列表",
+    "container sync failed": "同步容器执行失败",
+    "container sync timed out": "同步超时",
+    "container sync output exceeded size limit": "同步结果超过大小上限",
+    "container sync process error": "同步进程出错",
+    "container sync returned empty result": "同步没有返回结果",
+    "container sync returned invalid JSON": "同步返回的结果不是有效的 JSON",
+    "sync result failed source identity verification": "同步结果的电脑名与登记的不一致",
+    "sync result run_id did not match host request": "同步结果不是这一轮请求的结果",
+    "sync result failed host validation": "同步结果没有通过宿主机校验",
+    # 报告校验（agent 与界面共用 validate_vault_report）
+    "report payload must be a JSON object": "报告不是 JSON 对象",
+    "report payload exceeds max JSON depth": "报告的嵌套层数超过上限",
+    "report ok must be a boolean": "报告的 ok 字段不是布尔值",
+    "report invalid unreachable_since_last_report object": "报告的离线统计格式不对",
+    "report unreachable_since_last_report count=0 must have first=null and last=null": "报告的离线统计自相矛盾（次数为 0 却带时间）",
+    "report unreachable_since_last_report count>0 must have first and last timestamps": "报告的离线统计自相矛盾（有次数却没有时间）",
+    "report snapshot entry has invalid name": "报告里有快照名无效",
+    "report snapshot entry complete must be a boolean": "报告里有快照的 complete 字段不是布尔值",
+    "report anomalies must be a list of at most 100 entries": "报告的异常列表格式不对或超过 100 条",
+    "report anomaly has invalid dir": "报告里有异常记录的目录无效",
+    "report anomaly has invalid reason": "报告里有异常记录的原因无效",
+    "report errors must be a list of at most 100 strings": "报告的错误列表格式不对或超过 100 条",
+    "report effective_config must have exact contract keys": "报告的生效配置字段与约定不符",
+    "report effective_config.dirs invalid": "报告的生效目录列表无效",
+    "report effective_config.using_fallback_config must be boolean": "报告的 using_fallback_config 不是布尔值",
+    "report truncated must be a boolean": "报告的 truncated 字段不是布尔值",
+    "report cannot include anomalies when effective_config.dirs is empty": "报告没有生效目录，却带有异常记录",
+    "report status=backed_up requires last_success and a complete snapshot": "报告说备份成功，却没有上次成功时间或完整快照",
+    "report last_success does not match the newest complete snapshot": "报告的上次成功时间与最新完整快照对不上",
+    "report status=empty requires empty effective_config.dirs and no errors": "报告说保险库为空，却带有目录或错误",
+    # 本机身份
+    "local config vault.source_name is not configured": "本机还没有设置保险库电脑名",
+    # 管理命令
+    "root privileges required": "需要管理员权限",
+    "path is required": "缺少路径",
+    "directory path is required": "缺少目录路径",
+    "pattern is required": "缺少排除规则",
+    "both OLD and NEW paths are required": "需要同时给出原目录和新目录",
+    "cannot remove the last configured directory": "至少要保留一个本机快照目录",
+    "failed to load config": "读取配置失败",
+    "failed to save config": "保存配置失败",
+    "invalid vault configuration": "保险库配置无效",
+}
+
+_ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(p), t)
+    for p, t in (
+        # 宿主机
+        (r"^container sync failed \(exit code (-?\d+)\)$", r"同步容器执行失败（退出码 \1）"),
+        (r"^vault report exceeded (\d+) bytes hard limit \((\d+) bytes\)$", r"报告超过 \1 字节上限（实际 \2 字节），只发回了最简结果"),
+        # 报告校验
+        (r"^report missing required keys: (.+)$", r"报告缺少字段：\1"),
+        (r"^report contains unknown keys: (.+)$", r"报告里有约定之外的字段：\1"),
+        (r"^report invalid unicode: (.+)$", r"报告里有无效的字符（\1）"),
+        (r"^report unsupported schema_version: (.+) \(expected (\d+)\)$", r"报告版本是 \1，本机只认版本 \2（两端版本不一致，请同时升级）"),
+        (r"^report source mismatch: expected (.+), got (.+)$", r"报告属于另一台电脑（本机是 \1，报告写的是 \2）"),
+        (r"^report invalid source: (.+)$", r"报告里的电脑名无效（\1）"),
+        (r"^report invalid status: (.+)$", r"报告的状态值不认识（\1），可能是两端版本不一致"),
+        (r"^report inconsistent ok=(.+) for status=(.+) \(must be (.+)\)$", r"报告的 ok（\1）与状态（\2）对不上"),
+        (r"^report status=(backed_up|partial) requires non-empty effective_config\.dirs$", r"报告状态是 \1，却没有生效的目录"),
+        (r"^report snapshots must be a list of at most (\d+) entries$", r"报告的快照列表格式不对或超过 \1 条"),
+        (r"^report snapshot entry must have exact keys .+$", "报告里有快照条目的字段与约定不符"),
+        (r"^report snapshot entry has invalid creation: (.+)$", r"报告里有快照的创建时间无效（\1）"),
+        (r"^report anomaly entry must have exact keys .+$", "报告里有异常记录的字段与约定不符"),
+        (r"^report anomaly has invalid (\w+): (.+)$", r"报告里有异常记录的 \1 无效（\2）"),
+        (r"^report anomaly dir (.+) is not in effective_config\.dirs$", r"报告里有异常记录指向没有生效的目录（\1）"),
+        (r"^report truncated_fields must contain only values in .+$", "报告的截断字段名与约定不符"),
+        (r"^report effective_config\.(\w+) out of range: (.+)$", r"报告的生效配置 \1 超出范围（\2）"),
+        (r"^report invalid unreachable_since_last_report\.(\w+): (.+)$", r"报告的离线统计 \1 无效（\2）"),
+        (r"^report invalid (\w+): (.+)$", r"报告的 \1 字段无效（\2）"),
+        # 本机身份与配置
+        (r"^cannot determine local source_name \((.+)\)$", r"无法确定本机的保险库电脑名（\1）"),
+        (r"^config file not found: (.+)$", r"找不到配置文件 \1"),
+        (r"^vault\.dirs must be a list of at most (\d+) paths$", r"保险库目录最多 \1 个"),
+        (r"^vault directories overlap: (.+) and (.+)$", r"保险库目录互相包含：\1 和 \2"),
+        (r"^vault config invalid: (.+)$", r"保险库配置无效：\1"),
+        # 管理命令
+        (r"^vault directory overlaps with existing directory: (.+) vs (.+)$", r"\1 与已有的保险库目录 \2 互相包含"),
+        (r"^new vault directory overlaps with existing directory: (.+) vs (.+)$", r"新目录 \1 与已有的保险库目录 \2 互相包含"),
+        (r"^vault directory not found in config \(exact match required\): (.+)$", r"配置里没有这个保险库目录：\1"),
+        (r"^directory not found in config \(exact match required\): (.+)$", r"配置里没有这个目录：\1"),
+        (r"^directory already configured: (.+)$", r"这个目录已经在备份里：\1"),
+        (r"^new (?:vault )?directory is identical to old directory: (.+)$", r"新目录与原目录相同：\1"),
+        (r"^maximum (\d+) vault directories allowed$", r"保险库目录最多 \1 个"),
+        (r"^maximum (\d+) exclude patterns allowed(?: per directory)?$", r"排除规则最多 \1 条"),
+        (r"^duplicate exclude pattern: (.+)$", r"排除规则重复：\1"),
+        (r"^exclude pattern already configured: (.+)$", r"这条排除规则已经存在：\1"),
+        (r"^exclude pattern not found in config: (.+)$", r"配置里没有这条排除规则：\1"),
+        (r"^failed to write config: (.+)$", r"写入配置失败：\1"),
+        (r"^keep count must be an integer: (.+)$", r"保留数量必须是整数：\1"),
+        (r"^keep\.(\w+) must be between (\d+) and (\d+), got (-?\d+)$", r"保留数量（\1）要在 \2 到 \3 之间，现在是 \4"),
+        (r"^vault\.(\w+) must be between (\d+) and (\d+), got (-?\d+)$", r"保险库设置 \1 要在 \2 到 \3 之间，现在是 \4"),
+        (r"^vault\.(\w+) must be an integer: (.+)$", r"保险库设置 \1 必须是整数：\2"),
+        (r"^(?:new )?path is not on ZFS: (.+)$", r"这个路径不在 ZFS 上：\1"),
+        (r"^rsync preview timed out after (\d+)s$", r"预览超过 \1 秒没有完成"),
+        (r"^rsync preview failed \(rc=(-?\d+)\): (.*)$", r"预览失败（rsync 退出码 \1）：\2"),
+    )
+]
+
+
+def reason_zh(text: Any) -> str:
+    """把校验器、宿主机报告和管理命令的英文原因换成中文说法；没有收录的原样返回。"""
+    if not isinstance(text, str):
+        return ""
+    hit = _ZH_EXACT.get(text)
+    if hit is not None:
+        return hit
+    for pat, tmpl in _ZH_PATTERNS:
+        m = pat.match(text)
+        if m:
+            # 嵌套的原因（例如「保险库配置无效：<原因>」）再过一遍
+            groups = [reason_zh(g) if g and g != text else (g or "") for g in m.groups()]
+            out = tmpl
+            for i, g in enumerate(groups, 1):
+                out = out.replace(f"\\{i}", g)
+            return out
+    return text

@@ -1063,6 +1063,7 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
             "complete": True,
             "age_lo": age_i,
             "age_clock": age_i,
+            "stamp_pending": False,
             "held": True,
         }
     fakezfs.save_state(str(p_b8["zfs_state"]), zfs_b8)
@@ -1168,6 +1169,7 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
             "complete": True,
             "age_lo": age_v,
             "age_clock": age_v,
+            "stamp_pending": False,
             "held": True,
         }
     zfs_d["fail_rules"] = [{"cmd": "destroy", "target": "code-20261101-100000", "rc": 1, "stderr": "destroy io err"}]
@@ -2310,6 +2312,7 @@ def test_r17_max_prune_per_run_6_legacy_state_ignored_and_approve_clock_removed(
             "complete": True,
             "age_lo": age_old,
             "age_clock": age_old,
+            "stamp_pending": False,
             "held": True,
         }
     fakezfs.save_state(str(p_cap["zfs_state"]), zfs_cap)
@@ -2407,6 +2410,7 @@ def test_r15_run_source_no_prune_only_processes_target_and_readme_section8_simpl
                         "complete": True,
                         "age_lo": 0,
                         "age_clock": 0,
+                        "stamp_pending": False,
                         "held": True,
                     }
                 },

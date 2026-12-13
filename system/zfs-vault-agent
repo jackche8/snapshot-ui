@@ -26,14 +26,17 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 # Vault config/report contract: one copy in code_vault_common.py, installed next to this script.
-# parse_iso_utc is not used here; it is re-exported for snapshot_ui, which reads the report rules through this agent.
+# parse_iso_utc, reason_zh and VAULT_EMPTY_TEXT are not used here; they are re-exported for snapshot_ui,
+# which reads the report rules through this agent.
 from code_vault_common import (  # noqa: E402,F401
     MAX_REPORT_BYTES,
     MAX_REQUEST_NONCE_BYTES,
+    VAULT_EMPTY_TEXT,
     _is_strict_int,
     find_bin,
     load_json_no_dup_keys,
     parse_iso_utc,
+    reason_zh,
     validate_request_nonce,
     validate_source_name,
     validate_vault_config,

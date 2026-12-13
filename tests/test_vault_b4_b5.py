@@ -122,6 +122,7 @@ def test_b4_other_hold_skips_before_release_zero_release_zero_destroy(tmp_path: 
             "complete": True,
             "age_lo": age_i,
             "age_clock": age_i,
+            "stamp_pending": False,
             "held": True,
         }
     fakezfs.save_state(str(p["zfs_state"]), z)
@@ -212,6 +213,7 @@ def test_b4_destroy_failure_reholds_and_reports_failed_with_consistent_state(tmp
             "complete": True,
             "age_lo": age_v,
             "age_clock": age_v,
+            "stamp_pending": False,
             "held": True,
         }
     z["fail_rules"] = [{"cmd": "destroy", "target": s_old1, "rc": 1, "stderr": "dataset is busy (simulated)"}]
@@ -301,6 +303,7 @@ def test_b4_destroy_and_rehold_failure_marks_held_false_and_recovers_next_round(
                     "complete": True,
                     "age_lo": 0,
                     "age_clock": 0,
+                    "stamp_pending": False,
                     "held": True,
                 }
             },
@@ -633,6 +636,7 @@ def test_b5_utc_unique_naming_dst_fallback_collision_guard_and_legacy_compat(tmp
             "complete": True,
             "age_lo": age_v,
             "age_clock": age_v,
+            "stamp_pending": False,
             "held": True,
         }
     fakezfs.save_state(str(p_leg["zfs_state"]), z_l)

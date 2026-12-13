@@ -363,6 +363,7 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "pending_report": None,
             "consistency_failure": None,
             "last_report_seq": None,
+            "last_report_status": None,
             "age_clock": None,
             "last_wall_time": None,
         }, False, None
@@ -389,6 +390,7 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         data.setdefault("pending_report", None)
         data.setdefault("consistency_failure", None)
         data.setdefault("last_report_seq", None)
+        data.setdefault("last_report_status", None)
         data.setdefault("age_clock", None)
         data.setdefault("last_wall_time", None)
         # Legacy `prune_hold` / `clock_baseline` fields from older versions are intentionally ignored.
@@ -1903,6 +1905,31 @@ def verify_host_state_matches_zfs(
                 "automatic snapshot deletion disabled"
             ]
 
+        if "age_lo" in rec:
+            # A4: a record written with the two-bound scheme always carries both `stamp_pending`
+            # (bool) and `age_clock` (int once stamped, null while pending). A record that has
+            # `age_lo` but lacks either, or has the wrong type, is corrupt: without this check a
+            # missing `age_clock` key would skip the comparison with ZFS entirely.
+            rec_pending = rec.get("stamp_pending")
+            if not isinstance(rec_pending, bool):
+                return [], [
+                    f"corrupt or missing recorded stamp_pending for {short_name} ({rec_pending!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
+            if "age_clock" not in rec:
+                return [], [
+                    f"missing recorded age_clock for {short_name}; "
+                    "automatic snapshot deletion disabled"
+                ]
+            rec_age_new = rec["age_clock"]
+            if rec_pending is False and (
+                isinstance(rec_age_new, bool) or not isinstance(rec_age_new, int) or rec_age_new < 0
+            ):
+                return [], [
+                    f"corrupt recorded age_clock for {short_name} ({rec_age_new!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
+
         is_stamp_pending = rec.get("stamp_pending") is True
         if is_stamp_pending:
             if rec.get("age_clock") is not None or s["age_clock"] is not None:
@@ -2370,10 +2397,14 @@ def _flush_pending_report(
     """Attempt to resend an undelivered `pending_report`.
 
     Returns `"none" | "delivered" | "discarded" | "retry_later"`.
-    When `zfs_bin` and `dataset` are provided, enforces dataset `codevault:report_hw` equality:
-    only a pending report whose `host_seq` equals the live dataset `codevault:report_hw` may be
-    resent; otherwise the stale pending report is discarded so restoring an older state JSON can
-    never overwrite a newer report.
+    When `zfs_bin` and `dataset` are provided, the pending report is checked against the live
+    dataset `codevault:report_hw`:
+    - `host_seq` below the high-water mark: stale (e.g. an older state JSON was restored); discarded
+      so it can never overwrite a newer report.
+    - `host_seq` above the high-water mark (or the mark is unset): the round that built the report
+      could not write the mark and could not deliver either. The mark is written first and only
+      then the report is resent; if the write fails again the report stays pending.
+    - equal: resent as is.
     """
     pending = state.get("pending_report")
     if state_corrupt or not isinstance(pending, dict):
@@ -2410,8 +2441,8 @@ def _flush_pending_report(
         if (
             isinstance(pend_seq, bool)
             or not isinstance(pend_seq, int)
-            or ds_report_hw is None
-            or pend_seq != ds_report_hw
+            or not 0 <= pend_seq <= 2**62
+            or (ds_report_hw is not None and pend_seq < ds_report_hw)
         ):
             host_warnings.append(
                 f"discarding stale pending_report for {src_cfg['name']} "
@@ -2420,6 +2451,16 @@ def _flush_pending_report(
             state["pending_report"] = None
             save_host_state(state_path, state)
             return "discarded"
+        if ds_report_hw is None or pend_seq > ds_report_hw:
+            hw_fix_err = write_dataset_hw_prop_and_verify(
+                zfs_bin, dataset, cvc.ZFS_PROP_REPORT_HW, pend_seq
+            )
+            if hw_fix_err is not None:
+                host_warnings.append(
+                    f"keeping pending_report for {src_cfg['name']}: cannot raise "
+                    f"{cvc.ZFS_PROP_REPORT_HW} to {pend_seq}: {hw_fix_err}"
+                )
+                return "retry_later"
     deliv_err = send_report_via_container(
         pct_bin=pct_bin,
         cfg=cfg,
@@ -2605,6 +2646,17 @@ def _process_one_source(
         #     BEFORE consistency check & cleanup, using this round's counter (>= original P, more conservative).
         #     Unresolved pending stamps disable cleanup and mark the round failed, but do NOT halt sync/snapshotting
         #     when the clock is temporarily unreadable (so backups continue uninterrupted).
+        # A4: snapshots whose stamp was still unconfirmed when this round started. Their
+        # `codevault:age_clock` read at round start (if any) was written by a round that could not
+        # verify it, so throttling must not trust it and uses the creation lower bound instead.
+        pending_at_round_start: set[str] = set()
+        if not state_corrupt and isinstance(state.get("snapshots"), dict):
+            pending_at_round_start = {
+                n
+                for n, r in state["snapshots"].items()
+                if isinstance(r, dict) and r.get("stamp_pending") is True
+            }
+
         stamp_pending_errs: list[str] = []
         if not host_errors and not state_corrupt and not pre_list_err:
             stamp_pending_errs = complete_pending_age_stamps(
@@ -2750,7 +2802,12 @@ def _process_one_source(
             last_snap_age: int | None = None
             if pre_snaps:
                 cand_age = pre_snaps[-1].get("age_clock")
-                if isinstance(cand_age, bool) or not isinstance(cand_age, int) or cand_age < 0:
+                if (
+                    pre_snaps[-1]["name"] in pending_at_round_start
+                    or isinstance(cand_age, bool)
+                    or not isinstance(cand_age, int)
+                    or cand_age < 0
+                ):
                     # Previously `stamp_pending` snapshot had no `age_clock` at round start; use its
                     # creation lower bound `age_lo` rather than the just-stamped `current_age_sec`
                     # so recovery round is not falsely throttled to elapsed=0.
@@ -2877,6 +2934,33 @@ def _process_one_source(
                         dataset=dataset,
                     )
                 sync_attempted = False
+            elif outcome == "empty":
+                # A2: the PC's vault.dirs is empty. Nothing was synced, so nothing is snapshotted
+                # or pruned; existing history stays as it is. The PC is told once ("empty" report)
+                # on the transition and whenever it asks through a new request nonce.
+                sync_attempted = False
+                if (
+                    state_corrupt
+                    or state.get("last_report_status") != "empty"
+                    or triggered_nonce is not None
+                ):
+                    if not state_corrupt and state.get("pending_report") is not None:
+                        state["pending_report"] = None
+                        save_host_state(state_path, state)
+                    emit_report = True
+                    report_status = "empty"
+                elif age_hw_write_err is None and not stamp_pending_errs:
+                    _flush_pending_report(
+                        pct_bin=pct_bin,
+                        cfg=cfg,
+                        src_cfg=src_cfg,
+                        state=state,
+                        state_path=state_path,
+                        state_corrupt=state_corrupt,
+                        host_warnings=host_warnings,
+                        zfs_bin=zfs_bin,
+                        dataset=dataset,
+                    )
             elif outcome in ("synced", "partial"):
                 sync_attempted = True
                 # Ruling #3 (Round 10): Never pass untrusted container free text into client_errors;
@@ -3250,6 +3334,9 @@ def _process_one_source(
                     client_errors.append(REPORT_HW_WRITE_FAIL_CLIENT_ERROR)
                 report_status = "failed"
 
+            if report_status == "empty" and (host_errors or client_errors):
+                report_status = "failed"
+
             host_time_iso = cvc.iso_utc(cvc.get_now())
             sanitized_errors = cvc.sanitize_client_messages(
                 client_errors,
@@ -3311,6 +3398,7 @@ def _process_one_source(
             )
             if not state_corrupt:
                 state["last_report_seq"] = report_seq
+                state["last_report_status"] = final_rep["status"]
                 save_host_state(state_path, state)
             if rep_used_fb:
                 host_errors.append(
@@ -3361,7 +3449,7 @@ def _process_one_source(
         cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: [{source_name}] {e}")
 
     if sync_attempted or emit_report:
-        return len(host_errors) == 0 and report_status == "backed_up"
+        return len(host_errors) == 0 and report_status in ("backed_up", "empty")
     return len(host_errors) == 0
 
 
