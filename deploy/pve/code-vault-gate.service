@@ -1,0 +1,31 @@
+[Unit]
+Description=Code vault read-only gate for the vault web page (Unix socket only, no network)
+After=zfs-mount.service local-fs.target
+
+[Service]
+Type=simple
+User=cvgate
+Group=cvgate
+Environment=CODE_VAULT_GATE_SOCKET=/var/lib/code-vault/gate-sock/gate.sock
+ExecStart=/usr/bin/python3 -B /usr/local/sbin/code-vault-gate
+Restart=on-failure
+RestartSec=3
+# The one privilege: read files regardless of their owner (the mirrors belong to the sync
+# container's users).  It cannot write, mount, kill, or use the network.
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0022
+MemoryMax=256M
+TasksMax=64
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

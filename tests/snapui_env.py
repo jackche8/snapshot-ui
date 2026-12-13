@@ -364,6 +364,7 @@ class Env:
             "FAKE_ADMIN_CTL": str(self.admin_ctl),
             "FAKE_ADMIN_LOG": str(self.admin_log),
             "ZFS_VAULT_REQUEST_DIR": str(self.request_dir),
+            "ZFS_VAULT_MANAGED": str(self.base / "etc" / "vault-managed.json"),
             "SNAPSHOT_UI_VAULT_ROOT": str(self.data),
             "ZFS_AUTOSNAP_CONFIG": str(self.config),
             "ZFS_AUTOSNAP_STATUS": str(self.status),

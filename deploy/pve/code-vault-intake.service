@@ -1,0 +1,13 @@
+[Unit]
+Description=Apply requests queued by the vault web page (folders, back up now, add a computer)
+After=zfs-mount.service pve-container.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/sbin/code-vault-intake
+# Adding a computer waits for a running backup round and restarts the sync container.
+TimeoutStartSec=3600
+MemoryMax=256M
+TasksMax=64
+StandardOutput=journal
+StandardError=journal

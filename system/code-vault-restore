@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""code-vault-restore: fetch one file or folder from the vault into the restore folder.
+
+Run on the computer itself, with the one-time command the PVE page shows:
+
+    code-vault-restore 'http://<pve-page>/r/<ticket>'
+
+What it guarantees, whatever the server sends:
+
+  * everything lands under <restore folder>/<snapshot>/<original path>, default /data/restore;
+  * nothing that already exists is overwritten: a taken name gets " (2)", " (3)" ...;
+  * archive entries with "..", absolute names or names outside the one item are refused;
+  * only folders, regular files and symbolic links are created (no devices, no hard links);
+  * nothing is ever written through a symbolic link: every folder is opened by descriptor with
+    O_NOFOLLOW, files are created with O_EXCL, and links are created last.
+
+It only reads from the vault.  It has no way to delete or change a snapshot.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import sys
+import tarfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Iterator
+from typing import Any
+
+DEFAULT_DEST = "/data/restore"
+TICKET_PATH_RE = re.compile(r"^/r/[A-Za-z0-9_-]{20,128}$")
+SNAP_RE = re.compile(r"^code-[0-9]{8}(T[0-9]{6}Z-[A-Za-z0-9]{8}|-[0-9]{6})$")
+MAX_NAME_BYTES = 255
+COPY_CHUNK = 1024 * 1024
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class RestoreError(Exception):
+    pass
+
+
+def candidates(name: str) -> Iterator[str]:
+    """Same rule as the local restore: "name", "name (2)", ...; the number goes before the extension."""
+    yield name
+    stem, ext = os.path.splitext(name)
+    if not stem or (ext and len(ext) > 12):
+        stem, ext = name, ""
+    n = 2
+    while True:
+        yield f"{stem} ({n}){ext}"
+        n += 1
+
+
+def safe_parts(path: str) -> list[str]:
+    parts = [p for p in path.split("/") if p != ""]
+    for part in parts:
+        if part in (".", "..") or "\x00" in part or len(part.encode("utf-8", "surrogateescape")) > MAX_NAME_BYTES:
+            raise RestoreError(f"不安全的路径：{path!r}")
+    return parts
+
+
+def open_restore_root(root: str) -> int:
+    """The restore folder must be a real folder (never a link); it is created when missing."""
+    root = os.path.normpath(root)
+    parent, name = os.path.split(root)
+    if not os.path.isabs(root) or not name:
+        raise RestoreError(f"找回目录 {root} 不合法")
+    try:
+        pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise RestoreError(f"找回目录的上一级 {parent} 打不开：{exc.strerror}") from None
+    try:
+        try:
+            os.mkdir(name, 0o755, dir_fd=pfd)
+            _give_to_caller(name, pfd)
+        except FileExistsError:
+            pass
+        try:
+            return os.open(name, DIR_FLAGS, dir_fd=pfd)
+        except OSError:
+            raise RestoreError(f"找回目录 {root} 不是一个真实的文件夹（可能是链接），已停止") from None
+    finally:
+        os.close(pfd)
+
+
+def _owner() -> tuple[int, int] | None:
+    """Under sudo, hand the restored files to the user who ran the command."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        return int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+    except (KeyError, ValueError):
+        return None
+
+
+def _give_to_caller(name: str, dir_fd: int) -> None:
+    owner = _owner()
+    if owner:
+        try:
+            os.chown(name, owner[0], owner[1], dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            pass
+
+
+def open_or_make_dir(fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, 0o755, dir_fd=fd)
+        _give_to_caller(name, fd)
+    except FileExistsError:
+        pass
+    try:
+        return os.open(name, DIR_FLAGS, dir_fd=fd)
+    except OSError:
+        raise RestoreError(f"{name} 不是真实的文件夹（可能是链接），已停止") from None
+
+
+class Extractor:
+    def __init__(self, parent_fd: int, top: str) -> None:
+        self.parent_fd = parent_fd
+        self.top = top  # name of the item inside the archive
+        self.final: str | None = None  # name it got on disk
+        self.top_fd: int | None = None
+        self.links: list[tuple[list[str], str]] = []
+        self.dir_meta: list[tuple[list[str], int, int]] = []
+        self.files = self.folders = self.skipped = 0
+
+    def _rel(self, member_name: str) -> list[str] | None:
+        if member_name.startswith("/"):
+            return None
+        try:
+            parts = safe_parts(member_name)
+        except RestoreError:
+            return None
+        if not parts or parts[0] != self.top:
+            return None
+        return parts[1:]
+
+    def _walk(self, rel_dirs: list[str], create: bool) -> int:
+        """Descriptor of a folder inside the restored item; the caller closes it."""
+        assert self.top_fd is not None
+        fd = os.dup(self.top_fd)
+        try:
+            for part in rel_dirs:
+                nxt = open_or_make_dir(fd, part) if create else os.open(part, DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _new_top_dir(self) -> None:
+        for name in candidates(self.top):
+            try:
+                os.mkdir(name, 0o755, dir_fd=self.parent_fd)
+            except FileExistsError:
+                continue
+            _give_to_caller(name, self.parent_fd)
+            self.final, self.top_fd = name, os.open(name, DIR_FLAGS, dir_fd=self.parent_fd)
+            return
+
+    def _write_file(self, dir_fd: int, names: Iterator[str], member: tarfile.TarInfo, src: Any) -> str:
+        for name in names:
+            try:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+            except FileExistsError:
+                continue
+            try:
+                with os.fdopen(os.dup(fd), "wb") as out:
+                    left = member.size
+                    while left > 0:
+                        chunk = src.read(min(COPY_CHUNK, left))
+                        if not chunk:
+                            raise RestoreError(f"{member.name} 传输中断")
+                        out.write(chunk)
+                        left -= len(chunk)
+                os.fchmod(fd, (member.mode & 0o777) or 0o644)
+                owner = _owner()
+                if owner:
+                    os.fchown(fd, owner[0], owner[1])
+                os.utime(fd, (member.mtime, member.mtime))
+            except BaseException:
+                os.unlink(name, dir_fd=dir_fd)  # the half-written file this call created itself
+                raise
+            finally:
+                os.close(fd)
+            return name
+        raise AssertionError("unreachable")
+
+    def add(self, member: tarfile.TarInfo, tar: tarfile.TarFile) -> None:
+        rel = self._rel(member.name)
+        if rel is None or not (member.isdir() or member.isreg() or member.issym()):
+            self.skipped += 1
+            return
+        if not rel:  # the item itself
+            if self.final is not None:
+                self.skipped += 1
+            elif member.isdir():
+                self._new_top_dir()
+                self.dir_meta.append(([], member.mode, int(member.mtime)))
+                self.folders += 1
+            elif member.isreg():
+                self.final = self._write_file(self.parent_fd, candidates(self.top), member, tar.extractfile(member))
+                self.files += 1
+            else:
+                self.skipped += 1
+            return
+        if self.top_fd is None:
+            self.skipped += 1
+            return
+        if member.issym():
+            self.links.append((rel, member.linkname))
+            return
+        try:
+            if member.isdir():
+                os.close(self._walk(rel, create=True))
+                self.dir_meta.append((rel, member.mode, int(member.mtime)))
+                self.folders += 1
+            else:
+                dfd = self._walk(rel[:-1], create=True)
+                try:
+                    self._write_file(dfd, iter([rel[-1]]), member, tar.extractfile(member))
+                finally:
+                    os.close(dfd)
+                self.files += 1
+        except (OSError, RestoreError, StopIteration):
+            self.skipped += 1
+
+    def finish(self) -> None:
+        if self.top_fd is None:
+            return
+        for rel, target in self.links:  # links last: nothing above was written through one
+            try:
+                dfd = self._walk(rel[:-1], create=True)
+            except (OSError, RestoreError):
+                self.skipped += 1
+                continue
+            try:
+                os.symlink(target, rel[-1], dir_fd=dfd)
+                _give_to_caller(rel[-1], dfd)
+                self.files += 1
+            except OSError:
+                self.skipped += 1
+            finally:
+                os.close(dfd)
+        for rel, mode, mtime in reversed(self.dir_meta):
+            try:
+                dfd = self._walk(rel, create=False)
+            except OSError:
+                continue
+            try:
+                os.fchmod(dfd, (mode & 0o777) | 0o700)
+                os.utime(dfd, (mtime, mtime))
+            except OSError:
+                pass
+            finally:
+                os.close(dfd)
+        os.close(self.top_fd)
+        self.top_fd = None
+
+
+class _Tail:
+    """Pass-through reader that remembers how the stream ended, to tell a complete archive from a cut one."""
+
+    def __init__(self, raw: Any) -> None:
+        self.raw, self.tail = raw, b""
+
+    def read(self, n: int = -1) -> bytes:
+        data = self.raw.read(n)
+        if data:
+            self.tail = (self.tail + data)[-1024:]
+        return data
+
+    def complete(self) -> bool:
+        while self.read(COPY_CHUNK):
+            pass
+        return len(self.tail) == 1024 and not self.tail.strip(b"\0")  # a tar ends with two empty blocks
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def restore(url: str, dest: str = DEFAULT_DEST) -> tuple[str, Extractor]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not TICKET_PATH_RE.fullmatch(parsed.path) \
+            or parsed.query or parsed.fragment:
+        raise RestoreError("找回地址不对：请整条复制页面上给出的命令")
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+    try:
+        resp = opener.open(urllib.request.Request(url, headers={"User-Agent": "code-vault-restore"}), timeout=60)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 410):
+            raise RestoreError("这条找回命令已经用过或者过期了，请在页面上重新生成") from None
+        raise RestoreError(f"保险库页面返回了错误（{exc.code}）") from None
+    except (urllib.error.URLError, OSError) as exc:
+        raise RestoreError(f"连不上保险库页面：{getattr(exc, 'reason', exc)}") from None
+    with resp:
+        snap = resp.headers.get("X-Restore-Snapshot", "")
+        original = urllib.parse.unquote(resp.headers.get("X-Restore-Path", ""))
+        if not SNAP_RE.fullmatch(snap) or not original.startswith("/"):
+            raise RestoreError("保险库页面的回应不完整，已停止")
+        parts = safe_parts(original)
+        if not parts:
+            raise RestoreError("保险库页面的回应不完整，已停止")
+        fd = open_restore_root(dest)
+        try:
+            for part in [snap, *parts[:-1]]:
+                nxt = open_or_make_dir(fd, part)
+                os.close(fd)
+                fd = nxt
+            ext = Extractor(fd, parts[-1])
+            stream = _Tail(resp)
+            problem: str | None = None
+            try:
+                with tarfile.open(fileobj=stream, mode="r|") as tar:
+                    for member in tar:
+                        ext.add(member, tar)
+                if not stream.complete():
+                    problem = "连接中途断开"
+            except (tarfile.TarError, EOFError, OSError, RestoreError) as exc:
+                problem = str(exc) or "连接中途断开"
+            ext.finish()
+            if problem is not None:
+                where = os.path.join(dest, snap, *parts[:-1], ext.final) if ext.final else None
+                hint = f"；已收到的部分在 {where}，可以重新生成命令再找回一次" if where else ""
+                raise RestoreError(f"传输没有完成（{problem}）{hint}")
+        finally:
+            os.close(fd)
+    if ext.final is None:
+        raise RestoreError("保险库没有返回任何内容")
+    return os.path.join(os.path.normpath(dest), snap, *parts[:-1], ext.final), ext
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    dest = os.environ.get("CODE_VAULT_RESTORE_DIR", DEFAULT_DEST)
+    if len(args) == 3 and args[1] == "--dest":
+        dest, args = args[2], args[:1]
+    if len(args) != 1 or args[0].startswith("-"):
+        print("用法：code-vault-restore '<页面给出的找回地址>' [--dest 找回目录]", file=sys.stderr)
+        return 2
+    try:
+        where, ext = restore(args[0], dest)
+    except RestoreError as exc:
+        print(f"找回失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"已找回到 {where}")
+    print(f"文件 {ext.files} 个，文件夹 {ext.folders} 个" + (f"，跳过 {ext.skipped} 项（不安全或不支持的条目）" if ext.skipped else ""))
+    print("原来位置的文件没有被改动。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

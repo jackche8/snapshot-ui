@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""code-vault-intake: root-side handler for what the PVE web page asks for.
+
+The web container cannot change anything on the host.  It can only have the
+read-only gate drop a request file into `<web dir>/queue/`.  This program (run
+as root by a systemd path unit) validates each request and applies it.
+
+Three kinds of request exist, and that is the whole list:
+
+  config      which directories of one computer are synced, and the excludes;
+  backup_now  ask for a sync of one computer in the next round;
+  join        add a computer (dataset, container user, keys, registration).
+
+None of them deletes a snapshot, releases a hold or changes retention: this
+program never calls `zfs destroy`, `zfs release` or `zfs set`, and never edits
+the retention keys of snap.json.  Removing a directory only stops future
+syncs; snapshots already taken are pruned by code-vault-snap's usual rules.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import secrets
+import sys
+import time
+from typing import Any
+
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+sys.dont_write_bytecode = True
+
+import code_vault_common as cvc  # noqa: E402
+
+DEFAULT_SNAP_CONFIG = "/etc/code-vault/snap.json"
+DEFAULT_HOST_STATE_DIR = "/var/lib/code-vault/host/sources"
+DEFAULT_ENROLL_CONFIG = "/etc/code-vault/enroll.json"
+DEFAULT_QUOTA = "50G"
+MAX_ENROLLED_SOURCES = 32
+CT_UID_BASE = 100000
+FIRST_CT_UID = 1001
+LOCK_WAIT_SECONDS = 1800
+RESULT_KEEP_SECONDS = 86400
+HOST_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) [A-Za-z0-9+/]{32,1024}={0,2}$")
+PUBKEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{40,120}={0,2}( [\w.:@-]{1,80})?$")
+QUOTA_RE = re.compile(r"^[1-9][0-9]{0,5}[MGT]$")
+JOIN_ID_RE = cvc.REQUEST_NONCE_RE
+
+# Runs inside the sync container.  Only the fixed verbs below; the only values
+# interpolated are a validated computer name and a numeric uid, passed as arguments.
+CT_HELPER = r"""
+set -euo pipefail
+verb="$1"; name="${2:-}"; home="/var/lib/code-vault-sync/${name}"
+case "$verb" in
+  user)
+    uid="$3"
+    getent group "vs-${name}" >/dev/null || groupadd -g "$uid" "vs-${name}"
+    getent passwd "vs-${name}" >/dev/null || useradd -u "$uid" -g "$uid" --create-home --home-dir "$home" \
+      --shell /usr/sbin/nologin --comment "Isolated vault sync user for ${name}" "vs-${name}"
+    chmod 0700 "$home"
+    install -d -o "vs-${name}" -g "vs-${name}" -m 0700 "$home/.ssh"
+    for key in pull report; do
+      [ -s "$home/.ssh/${key}_key" ] || runuser -u "vs-${name}" -- ssh-keygen -q -t ed25519 -N '' \
+        -f "$home/.ssh/${key}_key" -C "code-vault-${key}:${name}@ct"
+    done
+    cat "$home/.ssh/pull_key.pub" "$home/.ssh/report_key.pub" ;;
+  pubkeys) cat "$home/.ssh/pull_key.pub" "$home/.ssh/report_key.pub" ;;
+  write-known-hosts)
+    cat > "$home/.ssh/known_hosts.new"
+    chown "vs-${name}:vs-${name}" "$home/.ssh/known_hosts.new"; chmod 0644 "$home/.ssh/known_hosts.new"
+    mv "$home/.ssh/known_hosts.new" "$home/.ssh/known_hosts" ;;
+  read-known-hosts) cat "$home/.ssh/known_hosts" ;;
+  read-sync) cat /etc/code-vault/sync.json ;;
+  write-sync)
+    cat > /etc/code-vault/sync.json.new; chmod 0644 /etc/code-vault/sync.json.new
+    mv /etc/code-vault/sync.json.new /etc/code-vault/sync.json ;;
+  ip) hostname -I ;;
+  *) echo "unknown verb" >&2; exit 2 ;;
+esac
+"""
+
+
+class IntakeError(Exception):
+    """A request that is refused; the message is shown on the page, so it is written for the user."""
+
+
+class Bins:
+    def __init__(self) -> None:
+        self.pct = cvc.find_bin("PCT_BIN", "pct", ("/usr/sbin/pct", "/sbin/pct", "/usr/bin/pct"))
+        self.zfs = cvc.find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/sbin/zfs"))
+        self.systemctl = cvc.find_bin("SYSTEMCTL_BIN", "systemctl", ("/usr/bin/systemctl", "/bin/systemctl"))
+        self.logger = cvc.find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
+
+
+def _run(cmd: list[str], *, stdin: bytes | None = None, timeout: int = 120) -> str:
+    kwargs: dict[str, Any] = {"timeout": timeout, "max_bytes": cvc.MAX_SUBPROCESS_OUTPUT_BYTES}
+    if stdin is not None:
+        kwargs["stdin_data"] = stdin
+    rc, out_b, err_b, bound_err = cvc.run_bounded(cmd, **kwargs)
+    if bound_err or rc != 0:
+        detail = bound_err or err_b.decode("utf-8", "replace").strip() or f"exit code {rc}"
+        raise RuntimeError(f"{os.path.basename(cmd[0])} {cmd[1] if len(cmd) > 1 else ''}: {detail}")
+    return out_b.decode("utf-8", "replace")
+
+
+def _ct(bins: Bins, ctid: int, verb: str, *args: str, stdin: bytes | None = None) -> str:
+    return _run([bins.pct, "exec", str(ctid), "--", "/bin/bash", "-c", CT_HELPER, "code-vault-enroll", verb, *args],
+                stdin=stdin)
+
+
+def _snap_config_path() -> str:
+    return os.environ.get("CODE_VAULT_SNAP_CONFIG", DEFAULT_SNAP_CONFIG)
+
+
+def load_snap_json() -> dict[str, Any]:
+    data, _missing, err = cvc.safe_read_bounded_json(_snap_config_path(), max_bytes=256 * 1024)
+    if err or not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
+        raise RuntimeError(f"host snap.json is unreadable: {err}")
+    return data
+
+
+def _web(*parts: str) -> str:
+    return os.path.join(cvc.web_dir(), *parts)
+
+
+def _write(kind: str, name: str, data: dict[str, Any]) -> None:
+    os.makedirs(_web(kind), mode=0o755, exist_ok=True)
+    cvc.atomic_write_json(_web(kind, f"{name}.json"), data, 0o644)
+
+
+def _read(kind: str, name: str) -> dict[str, Any] | None:
+    data, _missing, err = cvc.safe_read_bounded_json(_web(kind, f"{name}.json"), max_bytes=2 * cvc.MAX_REPORT_BYTES)
+    return data if err is None and isinstance(data, dict) else None
+
+
+def source_root(name: str) -> str | None:
+    """rrsync root of a computer: from its enrolment record, else from the last sync result."""
+    info = _read("sources", name)
+    if info and isinstance(info.get("root"), str):
+        return info["root"]
+    status = _read("status", name)
+    eff = status.get("effective_config") if status else None
+    return eff["root"] if isinstance(eff, dict) and isinstance(eff.get("root"), str) else None
+
+
+# ------------------------------------------------------------------ config
+
+
+def apply_config(req: dict[str, Any], snap: dict[str, Any]) -> None:
+    name = req.get("source")
+    if name not in snap["sources"]:
+        raise IntakeError("没有这台电脑")
+    root = source_root(name)
+    if root is None:
+        raise IntakeError("还没有这台电脑的同步结果，等下一轮备份完成后再修改目录")
+    vault, err = cvc.validate_host_vault(req.get("vault"), root=root)
+    if err or vault is None:
+        raise IntakeError(cvc.reason_zh(err or "invalid host vault settings"))
+    _write("config", name, {"schema": 1, **vault, "updated_at": cvc.iso_utc(cvc.get_now())})
+
+
+def apply_backup_now(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> None:
+    name = req.get("source")
+    if name not in snap["sources"]:
+        raise IntakeError("没有这台电脑")
+    _write("request", name, {"nonce": f"web-{secrets.token_hex(12)}", "requested_at": cvc.iso_utc(cvc.get_now())})
+    try:  # start a round now instead of waiting for the timer; failing to do so only costs a few minutes
+        _run([bins.systemctl, "start", "--no-block", "code-vault-snap.service"], timeout=20)
+    except RuntimeError:
+        pass
+
+
+# -------------------------------------------------------------------- join
+
+
+def validate_join(req: dict[str, Any]) -> dict[str, Any]:
+    name, name_err = cvc.validate_source_name(req.get("name"))
+    if name_err or name is None:
+        raise IntakeError("电脑名只能用小写字母、数字和连字符，最长 32 个字符")
+    join_id = req.get("join_id")
+    if not isinstance(join_id, str) or not JOIN_ID_RE.fullmatch(join_id):
+        raise IntakeError("加入请求编号无效")
+    try:
+        host = str(ipaddress.ip_address(req.get("host")))
+    except ValueError:
+        raise IntakeError("电脑地址必须是 IP 地址") from None
+    port = req.get("port", 22)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise IntakeError("SSH 端口无效")
+    root, root_err = cvc.validate_vault_root(req.get("root"))
+    if root_err or root is None or len(root) > 200 or not re.fullmatch(r"[A-Za-z0-9._/@+-]+", root):
+        raise IntakeError("备份根目录无效（只能是不含空格和特殊字符的绝对路径）")
+    keys = req.get("host_keys")
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 4 or not all(
+        isinstance(k, str) and HOST_KEY_RE.fullmatch(k) for k in keys
+    ):
+        raise IntakeError("电脑的 SSH 主机公钥无效")
+    return {"name": name, "join_id": join_id, "host": host, "port": port, "root": root, "host_keys": sorted(set(keys))}
+
+
+def known_hosts_text(host: str, port: int, keys: list[str]) -> str:
+    target = host if port == 22 else f"[{host}]:{port}"
+    return "".join(f"{target} {key}\n" for key in keys)
+
+
+def _trusted_keys_match(known_hosts: str, reported: list[str]) -> bool:
+    """Is this the computer the container already trusts under that name?
+
+    True when every host key in the container's known_hosts for the name is among the keys the
+    computer reported (and there is at least one).  The file may have been written by hand
+    (ssh-keyscan output, hashed host names, fewer key types), so only the keys are compared.
+    Nothing is rewritten on a match: later connections are still checked against the same file.
+    """
+    trusted = set()
+    for line in known_hosts.splitlines():
+        parts = line.split()
+        if not parts or parts[0].startswith("#"):
+            continue
+        if parts[0].startswith("@") or len(parts) < 3:
+            return False  # @cert-authority / @revoked or a damaged line: do not guess
+        trusted.add(f"{parts[1]} {parts[2]}")
+    return bool(trusted) and trusted <= set(reported)
+
+
+def _quota() -> str:
+    data, _missing, _err = cvc.safe_read_bounded_json(
+        os.environ.get("CODE_VAULT_ENROLL_CONFIG", DEFAULT_ENROLL_CONFIG), max_bytes=4096
+    )
+    quota = data.get("quota") if isinstance(data, dict) else None
+    return quota if isinstance(quota, str) and QUOTA_RE.fullmatch(quota) else DEFAULT_QUOTA
+
+
+def _pubkeys(text: str) -> tuple[str, str]:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) != 2 or not all(PUBKEY_RE.fullmatch(ln) for ln in lines):
+        raise RuntimeError("the sync container did not return two ed25519 public keys")
+    return lines[0], lines[1]
+
+
+def _ct_ip(bins: Bins, ctid: int) -> str:
+    for token in _ct(bins, ctid, "ip").split():
+        try:
+            return str(ipaddress.ip_address(token))
+        except ValueError:
+            continue
+    raise RuntimeError("cannot determine the sync container's IP address")
+
+
+def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, Any]:
+    """Add a computer, or hand an already registered one its public keys again.
+
+    Every step first checks whether it is already done, so a request that failed half-way
+    can simply be sent again.  The registration in snap.json comes last: code-vault-snap
+    never sees a half-built computer.
+    """
+    j = validate_join(req)
+    name, ctid = j["name"], int(snap["ctid"])
+    wanted_hosts = known_hosts_text(j["host"], j["port"], j["host_keys"])
+
+    if name in snap["sources"]:
+        # Already registered: change nothing on the host.  Only the computer whose host key the
+        # container already trusts gets an answer.
+        if not _trusted_keys_match(_ct(bins, ctid, "read-known-hosts", name), j["host_keys"]):
+            raise IntakeError("这个名字已经登记给另一台电脑（主机指纹不一致）")
+        pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "pubkeys", name))
+        return {"state": "ready", "adopted": True, "name": name, "pull_pub": pull_pub, "report_pub": report_pub,
+                "ct_ip": _ct_ip(bins, ctid), "root": source_root(name) or j["root"]}
+
+    if len(snap["sources"]) >= MAX_ENROLLED_SOURCES:
+        raise IntakeError(f"最多登记 {MAX_ENROLLED_SOURCES} 台电脑")
+    parent = snap.get("parent_dataset")
+    if not isinstance(parent, str) or not cvc.is_valid_dataset_name(parent):
+        raise RuntimeError("snap.json has no usable parent_dataset")
+    dataset, mountpoint = f"{parent}/{name}", f"/{parent}/{name}"
+    used_uids = {e.get("host_uid") for e in snap["sources"].values() if isinstance(e, dict)}
+    ct_uid = max([FIRST_CT_UID - 1] + [u - CT_UID_BASE for u in used_uids if isinstance(u, int)]) + 1
+    host_uid = CT_UID_BASE + ct_uid
+
+    # 1) dataset
+    try:
+        _run([bins.zfs, "list", "-H", "-o", "name", dataset])
+    except RuntimeError:
+        _run([bins.zfs, "create", "-o", f"mountpoint={mountpoint}", "-o", f"quota={_quota()}",
+              "-o", "snapdir=hidden", dataset])
+    os.chown(mountpoint, host_uid, host_uid)
+    os.chmod(mountpoint, 0o700)
+
+    # 2) bind mount into the sync container (needs a container restart)
+    pct_conf = _run([bins.pct, "config", str(ctid)])
+    mounts = dict(re.findall(r"^(mp[0-9]+): ([^,\n]+)", pct_conf, re.M))
+    slot = next((k for k, v in mounts.items() if v == mountpoint), None)
+    if slot is None:
+        taken = set(mounts) | {e.get("container_mp") for e in snap["sources"].values() if isinstance(e, dict)}
+        slot = next(f"mp{i}" for i in range(256) if f"mp{i}" not in taken)
+        _run([bins.pct, "set", str(ctid), f"-{slot}", f"{mountpoint},mp=/mirror/{name}"])
+        _run([bins.pct, "reboot", str(ctid)], timeout=300)
+
+    # 3) container user and its own two keys; 4) the computer's host key
+    pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "user", name, str(ct_uid)))
+    _ct(bins, ctid, "write-known-hosts", name, stdin=wanted_hosts.encode("utf-8"))
+
+    # 5) registration inside the container
+    sync_cfg = json.loads(_ct(bins, ctid, "read-sync"))
+    if not isinstance(sync_cfg, dict) or not isinstance(sync_cfg.get("sources"), list):
+        raise RuntimeError("the container's sync.json has an unexpected shape")
+    home = f"/var/lib/code-vault-sync/{name}/.ssh"
+    entry = {"name": name, "host": j["host"], "port": j["port"], "rrsync_root": j["root"],
+             "pull_key": f"{home}/pull_key", "report_key": f"{home}/report_key", "known_hosts": f"{home}/known_hosts"}
+    sync_cfg["sources"] = [e for e in sync_cfg["sources"] if not (isinstance(e, dict) and e.get("name") == name)]
+    sync_cfg["sources"].append(entry)
+    _ct(bins, ctid, "write-sync", stdin=(json.dumps(sync_cfg, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    # 6) PVE-managed settings start empty: nothing is synced until folders are picked on the page.
+    _write("sources", name, {"root": j["root"], "host": j["host"], "port": j["port"],
+                             "enrolled_at": cvc.iso_utc(cvc.get_now())})
+    if _read("config", name) is None:
+        _write("config", name, {"schema": 1, "dirs": [], "exclude": [], "dir_excludes": {},
+                                "updated_at": cvc.iso_utc(cvc.get_now())})
+
+    # 7) last: registration on the host
+    snap["sources"][name] = {"dataset": dataset, "mountpoint": mountpoint, "container_user": f"vs-{name}",
+                             "host_uid": host_uid, "container_mp": slot}
+    cvc.atomic_write_json(_snap_config_path(), snap, 0o644)
+    return {"state": "ready", "adopted": False, "name": name, "pull_pub": pull_pub, "report_pub": report_pub,
+            "ct_ip": _ct_ip(bins, ctid), "root": j["root"]}
+
+
+def apply_join(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> None:
+    join_id = req.get("join_id")
+    if not isinstance(join_id, str) or not JOIN_ID_RE.fullmatch(join_id):
+        raise IntakeError("加入请求编号无效")
+    try:
+        result = enroll(req, snap, bins)
+    except IntakeError as exc:
+        result = {"state": "failed", "error": str(exc)}
+    except (RuntimeError, OSError, ValueError) as exc:
+        cvc.log_msg(bins.logger, "code-vault-intake", f"ERROR: join {join_id} failed: {exc}")
+        result = {"state": "failed", "error": "PVE 上的登记步骤失败，详情见 PVE 日志（journalctl -t code-vault-intake）"}
+    _write("join", join_id, {**result, "finished_at": cvc.iso_utc(cvc.get_now())})
+
+
+# -------------------------------------------------------------------- main
+
+
+def _lock_snap(snap: dict[str, Any]) -> Any:
+    """Hold code-vault-snap's own lock so that no sync or snapshot runs while a computer is added."""
+    state_dir = snap.get("host_state_dir") if isinstance(snap.get("host_state_dir"), str) else DEFAULT_HOST_STATE_DIR
+    path = os.environ.get("CODE_VAULT_SNAP_LOCK") or os.path.join(state_dir, ".code-vault-snap.lock")
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fh = open(path, "a+", encoding="utf-8")
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                raise RuntimeError("code-vault-snap is still running") from None
+            time.sleep(2)
+
+
+def process_queue(bins: Bins | None = None) -> int:
+    bins = bins or Bins()
+    queue = _web("queue")
+    handled = 0
+    for fname in sorted(f for f in os.listdir(queue) if f.endswith(".json")):
+        path = os.path.join(queue, fname)
+        req, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=64 * 1024)
+        request_id = fname[:-5]
+        outcome: dict[str, Any] = {"ok": True}
+        try:
+            if err or not isinstance(req, dict):
+                raise IntakeError("请求内容无法读取")
+            snap = load_snap_json()
+            kind = req.get("kind")
+            if kind == "config":
+                apply_config(req, snap)
+            elif kind == "backup_now":
+                apply_backup_now(req, snap, bins)
+            elif kind == "join":
+                lock = _lock_snap(snap)
+                try:
+                    apply_join(req, load_snap_json(), bins)
+                finally:
+                    lock.close()
+            else:
+                raise IntakeError("不认识的请求类型")
+        except IntakeError as exc:
+            outcome = {"ok": False, "error": str(exc)}
+        except (RuntimeError, OSError, ValueError) as exc:
+            cvc.log_msg(bins.logger, "code-vault-intake", f"ERROR: request {request_id} failed: {exc}")
+            outcome = {"ok": False, "error": "PVE 上处理请求失败，详情见 PVE 日志"}
+        if re.fullmatch(r"[0-9]{1,12}-[0-9a-f]{16}", request_id):
+            _write("result", request_id, {**outcome, "finished_at": cvc.iso_utc(cvc.get_now())})
+        os.unlink(path)  # the request file in our own queue; nothing else is ever removed here
+        handled += 1
+    _expire("result")
+    _expire("join")
+    return handled
+
+
+def _expire(kind: str) -> None:
+    """Forget answers older than a day (files this program wrote itself)."""
+    base = _web(kind)
+    if not os.path.isdir(base):
+        return
+    cutoff = time.time() - RESULT_KEEP_SECONDS
+    for fname in os.listdir(base):
+        path = os.path.join(base, fname)
+        try:
+            if fname.endswith(".json") and os.lstat(path).st_mtime < cutoff:
+                os.unlink(path)
+        except OSError:
+            continue
+
+
+def main() -> int:
+    os.makedirs(cvc.web_dir(), mode=0o755, exist_ok=True)
+    with open(_web(".intake.lock"), "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        process_queue()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

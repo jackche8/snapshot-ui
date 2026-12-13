@@ -1,0 +1,142 @@
+/* 保险库页面（PVE）。布局来自 docs/templates/t1-workbench.html：顶栏 + 左侧目录 + 右侧内容。 */
+:root{--ink:#1e2929;--mute:#5d6b6a;--line:#dfe6e4;--paper:#f7f9f8;--card:#fff;--teal:#106c5a;--teal-bg:#e4f1ed;
+  --ok:#168360;--red:#ab392d;--red-bg:#fbecea;--amber:#8a5100;--amber-bg:#fdf1dc;--grey-bg:#eef2f1}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:13px/1.5 Inter,system-ui,"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper)}
+button,.btn,input,textarea,select{font:inherit;color:inherit}
+button,.btn{cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+a{color:var(--teal)}
+[hidden]{display:none !important}
+:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;vertical-align:-4px}
+.i-w{color:#fff}.i-ok{color:var(--ok)}.i-red{color:var(--red)}.i-amber{color:var(--amber)}.i-mute{color:var(--mute)}.i-teal{color:var(--teal)}
+.btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);white-space:nowrap;text-decoration:none;color:var(--ink)}
+.btn.pri{background:var(--teal);border-color:var(--teal);color:#fff}
+.btn.ico{width:32px;padding:0;justify-content:center}
+.btn.danger{color:var(--red)}
+.btn.plain{border-color:transparent;background:transparent}
+.chip{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:11px;font-size:12px;white-space:nowrap}
+.chip.ok{background:var(--teal-bg);color:var(--ok)}.chip.failed{background:var(--red-bg);color:var(--red)}
+.chip.stale{background:var(--amber-bg);color:var(--amber)}.chip.empty,.chip.waiting{background:var(--grey-bg);color:var(--mute)}
+.chip .i{width:14px;height:14px;vertical-align:-2px}
+.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mute{color:var(--mute)}
+.mono{font:12px/1.5 ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace}
+
+/* 骨架 */
+.app{display:grid;grid-template-columns:272px 1fr;grid-template-rows:48px 1fr;height:100vh;height:100dvh}
+.top{grid-column:1 / 3;display:flex;align-items:center;gap:8px;padding:0 12px;background:var(--card);border-bottom:1px solid var(--line)}
+.top h1{font-size:15px;margin:0;flex:1;display:flex;align-items:center;gap:8px;min-width:0;white-space:nowrap}
+.logo{width:26px;height:26px;border-radius:7px;background:var(--teal);display:inline-flex;align-items:center;justify-content:center;flex:none}
+.side{background:var(--card);border-right:1px solid var(--line);padding:8px;overflow:auto}
+.pc{display:flex;align-items:center;gap:6px;padding:8px 6px 4px;font-weight:600}
+.pc + .pc,.dir + .pc,.hint + .pc{margin-top:8px}
+.grp{padding:6px 6px 2px;font-size:12px;color:var(--mute)}
+.dir{display:flex;align-items:center;gap:8px;width:100%;height:34px;padding:0 8px;border:0;border-radius:8px;background:transparent;text-align:left}
+.dir:hover{background:var(--paper)}
+.dir.on{background:var(--teal-bg)}
+.dir.add{color:var(--teal)}
+.hint{padding:2px 8px 6px;font-size:12px;color:var(--mute)}
+.main{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.head{display:flex;align-items:center;gap:8px;padding:10px 14px;flex-wrap:wrap}
+.head h2{font-size:15px;margin:0;display:flex;align-items:center;gap:8px;min-width:0}
+.head .sp{flex:1}
+.time{display:flex;align-items:center;gap:6px;padding:0 14px 10px;flex-wrap:wrap}
+.time select{height:32px;padding:0 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);flex:0 1 280px;min-width:0}
+.time .note{color:var(--mute);font-size:12px}
+.work{flex:1;display:grid;grid-template-columns:minmax(240px,340px) 1fr;gap:10px;padding:0 14px 14px;min-height:0}
+.pane{background:var(--card);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden}
+.crumbs{display:flex;align-items:center;gap:2px;padding:6px 8px;border-bottom:1px solid var(--line);color:var(--mute);flex-wrap:wrap}
+.crumbs button{border:0;background:transparent;padding:2px 4px;border-radius:6px;color:var(--teal);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.crumbs button:last-of-type{color:var(--ink);font-weight:600}
+.rows{overflow:auto;flex:1}
+.row{display:flex;align-items:center;gap:8px;width:100%;height:34px;padding:0 10px;border:0;border-bottom:1px solid var(--paper);background:transparent;text-align:left}
+button.row:hover{background:var(--paper)}
+.row.on{background:var(--teal-bg)}
+.row small{color:var(--mute);white-space:nowrap}
+.pv-head{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.pv-head b{flex:1;min-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column}
+pre.code{margin:0;padding:10px 12px;font:12px/1.6 ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace;counter-reset:n;tab-size:4}
+pre.code span{display:block;counter-increment:n;white-space:pre;min-height:1.6em}
+pre.code span:before{content:counter(n);display:inline-block;width:34px;margin-right:12px;text-align:right;color:#a3aead;user-select:none}
+.pv-img{flex:1;display:flex;align-items:center;justify-content:center;padding:12px;background:
+  repeating-conic-gradient(#f1f4f3 0% 25%,#fff 0% 50%) 0 0/16px 16px}
+.pv-img img{max-width:100%;max-height:100%;object-fit:contain}
+.pv-note{padding:6px 12px;font-size:12px;color:var(--mute);border-bottom:1px solid var(--paper)}
+.vers{border-top:1px solid var(--line);padding:6px 0;max-height:38%;overflow:auto;flex:none}
+.vers .row{height:30px;border:0}
+.vers .title{font-weight:600}
+
+/* 空状态、错误状态 */
+.blank{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:24px;color:var(--mute)}
+.blank .big{width:44px;height:44px;stroke-width:1.4}
+.blank b{font-size:15px;color:var(--ink)}
+.blank p{margin:0;max-width:440px}
+.blank.drop{outline:2px dashed var(--teal);outline-offset:-12px;background:var(--teal-bg)}
+.banner{display:flex;align-items:center;gap:8px;margin:0 14px 10px;padding:8px 10px;border-radius:8px}
+.banner.failed{background:var(--red-bg);color:var(--red)}
+.banner.stale{background:var(--amber-bg);color:var(--amber)}
+.banner.waiting,.banner.empty,.banner.info{background:var(--grey-bg);color:var(--mute)}
+.banner .grow{white-space:normal}
+
+/* 弹窗 */
+.shade{position:fixed;inset:0;background:rgba(20,30,30,.45);display:flex;align-items:center;justify-content:center;padding:12px;z-index:10}
+.dlg{width:540px;max-width:100%;max-height:100%;display:flex;flex-direction:column;background:var(--card);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}
+.dlg header{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--line);font-weight:600;font-size:15px}
+.dlg .body{padding:12px 14px;overflow:auto}
+.dlg footer{display:flex;gap:8px;justify-content:flex-end;padding:10px 14px;border-top:1px solid var(--line)}
+.field{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}
+.field label{font-weight:600}
+.field small{color:var(--mute)}
+.field input,.field textarea{padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);width:100%}
+.field textarea{min-height:96px;resize:vertical;font:12px/1.5 ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace}
+.two{display:grid;grid-template-columns:1fr 110px;gap:8px}
+.err{color:var(--red);min-height:1.5em}
+.steps{list-style:none;margin:0;padding:0}
+.steps > li{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid var(--paper)}
+.steps > li:last-child{border:0}
+.steps .n{width:22px;height:22px;border-radius:11px;flex:none;display:flex;align-items:center;justify-content:center;font-size:12px;background:var(--paper);color:var(--mute)}
+.steps .done .n{background:var(--ok);color:#fff}.steps .now .n{background:var(--teal);color:#fff}.steps .bad .n{background:var(--red);color:#fff}
+.steps .n .i{width:14px;height:14px}
+.steps .sbody{flex:1;min-width:0}
+.steps li:not(.now):not(.done):not(.bad) .sbody{color:var(--mute)}
+.cmd{display:flex;gap:6px;margin-top:6px;align-items:flex-start}
+.cmd code{flex:1;min-width:0;padding:7px 9px;border-radius:8px;background:#1e2929;color:#d9f2e8;font:12px/1.5 ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:120px;overflow:auto}
+.checks{margin:6px 0 0;padding:0;list-style:none;color:var(--mute)}
+.checks li{display:flex;gap:6px;padding:2px 0}
+.fp{font:12px ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace;background:var(--paper);padding:4px 8px;border-radius:6px;display:block;margin:4px 0;word-break:break-all}
+.acts{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+
+/* 登录 */
+.login{height:100vh;height:100dvh;display:flex;align-items:center;justify-content:center;padding:16px}
+.login form{width:320px;max-width:100%;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:10px}
+.login h1{font-size:16px;margin:0;display:flex;align-items:center;gap:8px}
+.login input{height:36px;padding:0 10px;border:1px solid var(--line);border-radius:8px}
+.login .btn{justify-content:center;height:36px}
+
+#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:20;display:flex;flex-direction:column;gap:6px;align-items:center;pointer-events:none}
+#toast div{background:var(--ink);color:#fff;padding:8px 12px;border-radius:8px;max-width:90vw;box-shadow:0 6px 20px rgba(0,0,0,.2)}
+#toast div.bad{background:var(--red)}
+.only-m{display:none}
+
+/* 手机：目录列表和内容各占一屏 */
+@media (max-width:760px){
+  .app{grid-template-columns:1fr}
+  .top{grid-column:1}
+  .top .lbl,.head .lbl{display:none}
+  .only-m{display:inline-flex}
+  body[data-view=list] .main,body[data-view=detail] .side{display:none}
+  .side{border:0}
+  .dir,.row{height:42px}
+  .work{grid-template-columns:1fr;padding:0 10px 10px}
+  .head,.time{padding-left:10px;padding-right:10px}
+  .banner{margin-left:10px;margin-right:10px}
+  .head .btn{width:32px;padding:0;justify-content:center}
+  body[data-pane=preview] .pane.files,body[data-pane=files] .pane.preview{display:none}
+  .shade{padding:0;align-items:flex-end}
+  .dlg{width:100%;border-radius:12px 12px 0 0;max-height:92%}
+  .two{grid-template-columns:1fr}
+}

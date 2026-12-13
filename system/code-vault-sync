@@ -338,6 +338,7 @@ def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "last_success_start": None,
             "last_valid_vault_config": None,
             "last_request_nonce": None,
+            "last_host_request_nonce": None,
             "dir_file_counts": {},
             "known_dirs": [],
             "unreachable": None,
@@ -355,6 +356,7 @@ def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         if not isinstance(data, dict):
             return {}, True, f"corrupt sync state file {state_path}: root is not JSON object"
         data.setdefault("last_request_nonce", None)
+        data.setdefault("last_host_request_nonce", None)
         data.setdefault("dir_file_counts", {})
         data.setdefault("known_dirs", [])
         data.setdefault("unreachable", None)
@@ -362,6 +364,7 @@ def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             not isinstance(data["dir_file_counts"], dict)
             or not isinstance(data["known_dirs"], list)
             or (data["last_request_nonce"] is not None and not isinstance(data["last_request_nonce"], str))
+            or (data["last_host_request_nonce"] is not None and not isinstance(data["last_host_request_nonce"], str))
             or (data["unreachable"] is not None and not isinstance(data["unreachable"], dict))
         ):
             return {}, True, f"corrupt sync state file {state_path}: invalid field types"
@@ -989,6 +992,7 @@ def cmd_sync(
     rsync_bin: str,
     ssh_bin: str,
     logger_bin: str,
+    host_input: dict[str, Any] | None = None,
 ) -> int:
     src = cfg["sources"].get(source_name)
     if src is None:
@@ -1145,19 +1149,39 @@ def cmd_sync(
                     f"both remote config ({remote_err}) and cached config ({cached_err}) are invalid; stopping sync"
                 )
 
+            # Part B: directories and excludes managed on the PVE page replace the PC's own lists.
+            # Identity, root, schedule and retention still come from the PC's validated config.
+            if host_input is not None:
+                if host_input.get("vault") is not None and active_vault is not None and not errors:
+                    merged, merge_err = cvc.apply_host_vault(
+                        active_vault, host_input["vault"], expected_root=src["rrsync_root"]
+                    )
+                    if merge_err or merged is None:
+                        errors.append(f"host vault settings invalid: {merge_err}")
+                    else:
+                        active_vault = merged
+
             # Step 2: Schedule gate + immediate backup request_nonce override.
-            force_immediate = (
-                request_nonce is not None
-                and request_nonce != state.get("last_request_nonce")
-            )
+            # A request can come from the PC (its request file) or from the PVE page (handed over by
+            # the host).  Each is remembered on its own, so serving one never replays the other.
+            host_nonce = host_input.get("request_nonce") if host_input is not None else None
+            pc_forced = request_nonce is not None and request_nonce != state.get("last_request_nonce")
+            host_forced = host_nonce is not None and host_nonce != state.get("last_host_request_nonce")
+            force_immediate = pc_forced or host_forced
+            served_nonce = request_nonce if pc_forced else host_nonce if host_forced else None
+
+            def mark_requests_served() -> None:
+                if pc_forced:
+                    state["last_request_nonce"] = request_nonce
+                if host_forced:
+                    state["last_host_request_nonce"] = host_nonce
 
             # A2: an empty vault.dirs is a valid config. Nothing is synced, the mirror is not touched
             # (so the host takes no snapshot), and the host is told "empty" instead of a sync verdict.
             if active_vault is not None and not errors and not active_vault["dirs"]:
                 if not state_corrupt:
                     state["unreachable"] = None
-                    if force_immediate and request_nonce is not None:
-                        state["last_request_nonce"] = request_nonce
+                    mark_requests_served()
                     save_sync_state(sync_state_path, state)
                 _, used_fb = _emit_bounded_sync_result(
                     {
@@ -1173,7 +1197,7 @@ def cmd_sync(
                         "dirs": {},
                         "anomalies": [],
                         "stale_subtrees": [],
-                        "triggered_by_nonce": request_nonce if force_immediate else None,
+                        "triggered_by_nonce": served_nonce,
                         "keep_all_days": active_vault["keep_all_days"],
                         "keep_daily_days": active_vault["keep_daily_days"],
                         "effective_config": {**active_vault, "using_fallback_config": using_fallback},
@@ -1227,8 +1251,8 @@ def cmd_sync(
                         )
                         return 1 if used_fb else 0
 
-            if force_immediate and request_nonce is not None:
-                triggered_by_nonce = request_nonce
+            if force_immediate:
+                triggered_by_nonce = served_nonce
 
             # Step 3 & 4: Mirror dir preparation + per-directory rsync into /mirror/<name>.
             pre_sync_failed = bool(errors)
@@ -1341,8 +1365,7 @@ def cmd_sync(
                                     now_done = cvc.get_now()
                                     state["last_success"] = int(now_done)
                                     state["last_success_start"] = int(run_start_ts)
-                                    if triggered_by_nonce is not None:
-                                        state["last_request_nonce"] = triggered_by_nonce
+                                    mark_requests_served()
                                     dfc = state.setdefault("dir_file_counts", {})
                                     for d, cnt in new_dir_counts.items():
                                         dfc[d] = cnt
@@ -1375,8 +1398,7 @@ def cmd_sync(
                                     if len(merged_known) > cvc.MAX_KNOWN_DIRS:
                                         merged_known = merged_known[-cvc.MAX_KNOWN_DIRS :]
                                     state["known_dirs"] = merged_known
-                                    if triggered_by_nonce is not None:
-                                        state["last_request_nonce"] = triggered_by_nonce
+                                    mark_requests_served()
                                     save_sync_state(sync_state_path, state)
                         else:
                             outcome = "failed"
@@ -1534,8 +1556,38 @@ def parse_cli_args(argv: list[str]) -> tuple[str | None, str | None, str | None,
     return subcmd, clean_src, run_id, None
 
 
+HOST_INPUT_FLAG = "--host-config-stdin"
+
+
+def read_host_input(stream: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Read `{"vault": {...} | null, "request_nonce": "..." | null}` handed over by code-vault-snap."""
+    raw = stream.read(cvc.MAX_HOST_INPUT_BYTES + 1)
+    if len(raw) > cvc.MAX_HOST_INPUT_BYTES:
+        return None, f"host input exceeds {cvc.MAX_HOST_INPUT_BYTES} bytes"
+    try:
+        data = cvc.load_json_no_dup_keys(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        return None, f"host input is not valid JSON: {exc}"
+    if not isinstance(data, dict) or set(data.keys()) - {"vault", "request_nonce"}:
+        return None, "host input must be an object with only vault and request_nonce"
+    vault = data.get("vault")
+    if vault is not None and (not isinstance(vault, dict) or set(vault.keys()) - set(cvc.HOST_VAULT_KEYS)):
+        return None, f"host input vault may only contain {list(cvc.HOST_VAULT_KEYS)}"
+    nonce = data.get("request_nonce")
+    if nonce is not None and cvc.validate_request_nonce(nonce) is None:
+        return None, "host input request_nonce is invalid"
+    return {"vault": vault, "request_nonce": nonce}, None
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
+    args = list(sys.argv[1:] if argv is None else argv)
+    host_input: dict[str, Any] | None = None
+    if HOST_INPUT_FLAG in args:
+        args.remove(HOST_INPUT_FLAG)
+        host_input, input_err = read_host_input(sys.stdin.buffer)
+        if input_err or host_input is None:
+            print(f"ERROR: {input_err}", file=sys.stderr)
+            return 2
     subcmd, source_name, run_id, parse_err = parse_cli_args(args)
     if parse_err or subcmd is None or source_name is None or run_id is None:
         print(f"ERROR: {parse_err}", file=sys.stderr)
@@ -1561,6 +1613,7 @@ def main(argv: list[str] | None = None) -> int:
             rsync_bin=rsync_bin,
             ssh_bin=ssh_bin,
             logger_bin=logger_bin,
+            host_input=host_input,
         )
     return cmd_report(
         cfg,

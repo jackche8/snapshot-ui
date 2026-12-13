@@ -260,7 +260,13 @@ class Handler(BaseHTTPRequestHandler):
                 vcfg = state.load_config(app.s)["vault"]
                 self._json(200, vault.request_now(app.s, state.now_ts(app.s), vcfg.get("source_name"), dirs_empty=not vcfg["dirs"]))
             elif url.path == "/api/config":
-                result = admin.call(app.s, str(body.get("action") or ""), body.get("args") or [])
+                action = str(body.get("action") or "")
+                held = vault.managed(app.s) if action in admin.VAULT_DIR_ACTIONS else None
+                if held:  # 保险库目录和排除规则已改由 PVE 页面管理：本机不再改，只给出页面地址
+                    self._json(200, {"ok": False, "managed": True, "url": held["url"],
+                                     "error": "保险库目录现在在 PVE 页面上管理，请到那里修改"})
+                    return
+                result = admin.call(app.s, action, body.get("args") or [])
                 app.roots(fresh=True)
                 self._json(200, result)
             else:

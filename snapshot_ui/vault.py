@@ -15,8 +15,10 @@ status 为 backed_up / partial / failed；保险库目录为空时发一份 empt
 from __future__ import annotations
 
 import datetime
+import json
 import math
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -304,38 +306,34 @@ def _limit_text(sec: int) -> str:
     return f"{sec // 60} 分钟" if sec % 3600 else dur(sec)
 
 
-def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
-    """verdict：ok 正常（backed_up 且 last_success 未超时）/ partial 部分 / failed 失败 /
+def judge(rep: dict | None, err: str | None, now: float, *, dirs_empty: bool, every_default: Any = None) -> dict[str, Any]:
+    """由一份已解析的报告得出结论（不读任何文件；本机界面和 PVE 页面共用这一份规则）。
+    verdict：ok 正常（backed_up 且 last_success 未超时）/ partial 部分 / failed 失败 /
     stale 超时未备份（last_success 不为空且已过旧）/ clock 时钟异常（报告里的时间晚于本机超过 CLOCK_SKEW）/
-    empty 保险库为空（本机配置里没有保险库目录：不同步、不拍快照，永远不显示「正常」）/
+    empty 保险库为空（没有保险库目录：不同步、不拍快照，永远不显示「正常」）/
     waiting 刚加入目录，PVE 上一份报告还是「空」，等待下一轮同步（超过期限仍没有同步则为 stale）。
     同时满足时按 clock、failed、stale、partial 的顺序取最严重的，原因全部列出。
     时钟异常单独判断：报告来自未来时 now - last 永远不会超时，宿主机发现时钟回拨后又不再发新报告，只看超时会一直显示正常。
     last_success 为空时不算超时（契约补充，第十轮）：partial 显示「部分」并说明「还没有完整的备份」；
     backed_up 的 last_success 一定存在（校验器保证）。state 供防删保护汇总：ok → on，partial → partial，其余 → error。"""
-    base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
-    rep, err = read_report(s, cfg_vault.get("source_name"))
-    req = request_state(s, now, rep)
-    if cfg_vault.get("dirs") == []:
-        # 保险库为空（A2）：以本机配置为准，哪怕上一份报告还是「成功」。已有的历史仍可在快照列表里查看。
+    if dirs_empty:
+        # 保险库为空（A2）：以目录设置为准，哪怕上一份报告还是「成功」。已有的历史仍可在快照列表里查看。
         why = "；".join(x for x in (empty_text(), err) if x)
-        return {**base, "state": "off", "verdict": "empty", "reason": why, "report": rep, "now": {"state": "empty"}}
+        return {"state": "off", "verdict": "empty", "reason": why, "report": rep}
     if err:
-        return {**base, "state": "error", "verdict": None, "reason": err, "report": None, "now": req}
+        return {"state": "error", "verdict": None, "reason": err, "report": None}
     if rep is None:
-        return {**base, "state": "off", "verdict": None, "reason": "还没有保险库报告，PVE 端尚未运行", "report": None, "now": req}
-    every = rep["settings"]["every_minutes"] or _int(cfg_vault.get("every_minutes"), 1, 10 ** 6) or 20
+        return {"state": "off", "verdict": None, "reason": "还没有保险库报告，PVE 端尚未运行", "report": None}
+    every = rep["settings"]["every_minutes"] or _int(every_default, 1, 10 ** 6) or 20
     limit = max_age(every)
     if rep["status"] == "empty":
-        # 本机已有目录，但 PVE 最近一份报告还是「保险库为空」：等下一轮同步；等太久按超时处理
+        # 已有目录，但 PVE 最近一份报告还是「保险库为空」：等下一轮同步；等太久按超时处理
         clock = vault_clock_ahead(rep, now)
         waited = now - (rep["host_time"] or now)
         if clock or waited > limit:
             why = clock or f"已加入目录，但 PVE 超过 {_limit_text(limit)}没有同步"
-            return {**base, "state": "error", "verdict": "clock" if clock else "stale", "reason": why,
-                    "report": rep, "max_age": limit, "now": req}
-        return {**base, "state": "off", "verdict": "waiting", "reason": "已加入目录，等待 PVE 下一轮同步",
-                "report": rep, "max_age": limit, "now": req}
+            return {"state": "error", "verdict": "clock" if clock else "stale", "reason": why, "report": rep, "max_age": limit}
+        return {"state": "off", "verdict": "waiting", "reason": "已加入目录，等待 PVE 下一轮同步", "report": rep, "max_age": limit}
     last = rep["last_success"]
     stale = last is not None and now - last > limit
     first_err = rep["errors"][0] if rep["errors"] else None
@@ -348,4 +346,39 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     # 关键的原因放在最前面（时钟异常、超时、或还没有完整备份）：界面上原因过长时会截断
     reasons = [clock, *([late, run] if stale or last is None else [run, late])]
     state = {"ok": "on", "partial": "partial"}.get(verdict, "error")
-    return {**base, "state": state, "verdict": verdict, "reason": "；".join(x for x in reasons if x), "report": rep, "max_age": limit, "now": req}
+    return {"state": state, "verdict": verdict, "reason": "；".join(x for x in reasons if x), "report": rep, "max_age": limit}
+
+
+def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
+    """防删保护里的「异地备份」一行：读本机收到的报告和立即备份请求，结论由 judge() 给出。
+    保险库目录改由 PVE 页面管理后（本机有 vault-managed 标记），是否为空以报告里的目录为准，不再看本机配置。"""
+    base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
+    rep, err = read_report(s, cfg_vault.get("source_name"))
+    req = request_state(s, now, rep)
+    if managed(s):
+        dirs_empty = rep is not None and rep["settings"]["dirs"] == [] and rep["status"] == "empty"
+    else:
+        dirs_empty = cfg_vault.get("dirs") == []
+    res = judge(rep, err, now, dirs_empty=dirs_empty, every_default=cfg_vault.get("every_minutes"))
+    return {**base, **res, "now": {"state": "empty"} if res["verdict"] == "empty" else req}
+
+
+MANAGED_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]{1,255}(/[A-Za-z0-9._~/\-]{0,200})?$")
+
+
+def managed(s: Settings) -> dict[str, str] | None:
+    """这台电脑的保险库目录是否改由 PVE 页面管理：加入命令会写下标记文件（root 所有），内容是页面地址。
+    有标记时本机界面不再修改保险库目录，只给出页面地址。标记读不懂时按「未托管」处理并不给链接。"""
+    path = s.vault_managed_path
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 and st.st_uid != os.geteuid() or st.st_size > 4096:
+            return None
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    url = data.get("url") if isinstance(data, dict) else None
+    if not isinstance(url, str) or not MANAGED_URL_RE.fullmatch(url):
+        return None
+    return {"url": url}

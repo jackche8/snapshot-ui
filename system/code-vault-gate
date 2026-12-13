@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""code-vault-gate: the read-only door between the PVE web page and the vault.
+
+Runs on the PVE host as an unprivileged user that only has CAP_DAC_READ_SEARCH and
+listens on a Unix socket.  The socket directory is bind-mounted into the web
+container; nothing else of the host is.
+
+What it can do is the ROUTES table below and nothing more:
+
+  * read: list computers, list snapshot directories, list a folder inside a
+    snapshot, read a file, compare one path across snapshots, stream a folder
+    as tar, read the outcome of a request;
+  * ask:  drop a request file into the queue (change synced directories and
+    excludes, "back up now", "add a computer").  root-side code-vault-intake
+    validates and applies those; the gate applies nothing itself.
+
+What it cannot do, by construction (tests/test_vault_gate.py checks all of it):
+
+  * no route deletes a snapshot, releases a hold, changes retention or the
+    host's retention floors;
+  * it never starts another program (no zfs, no pct, no shell);
+  * every path is walked one component at a time with O_NOFOLLOW below the
+    snapshot directory, so `..`, absolute paths and symlinks planted by a PC
+    cannot lead anywhere else on the host; symlinks are listed, never followed;
+  * only regular files are opened for reading.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import re
+import secrets
+import socketserver
+import stat
+import sys
+import tarfile
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler
+from typing import Any, Callable, Iterator
+
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+sys.dont_write_bytecode = True
+
+import code_vault_common as cvc  # noqa: E402
+
+DEFAULT_SOCKET = "/run/code-vault-gate/gate.sock"
+DEFAULT_SNAP_CONFIG = "/etc/code-vault/snap.json"
+MAX_LIST_ENTRIES = 5000
+MAX_TAR_ENTRIES = 1_000_000
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_QUEUE_FILES = 200
+MAX_PATH_BYTES = 4096
+READ_CHUNK = 256 * 1024
+REQUEST_KINDS = ("config", "backup_now", "join")
+JOIN_ID_RE = cvc.REQUEST_NONCE_RE
+REQUEST_ID_RE = re.compile(r"^[0-9]{1,12}-[0-9a-f]{16}$")
+
+
+class GateError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# ---------------------------------------------------------------- sources
+
+
+def load_sources() -> dict[str, str]:
+    """name -> mountpoint, straight from the host's snap.json (the gate reads no other part of it)."""
+    path = os.environ.get("CODE_VAULT_SNAP_CONFIG", DEFAULT_SNAP_CONFIG)
+    data, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=256 * 1024)
+    if err or not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
+        raise GateError(503, "host snap.json is unreadable")
+    out: dict[str, str] = {}
+    for name, entry in data["sources"].items():
+        clean, name_err = cvc.validate_source_name(name)
+        mountpoint = entry.get("mountpoint") if isinstance(entry, dict) else None
+        if name_err or clean is None or not isinstance(mountpoint, str) or not mountpoint.startswith("/"):
+            continue
+        out[clean] = os.path.normpath(mountpoint)
+    return out
+
+
+def _mountpoint(source: str) -> str:
+    clean, err = cvc.validate_source_name(source)
+    if err or clean is None:
+        raise GateError(400, "invalid source name")
+    sources = load_sources()
+    if clean not in sources:
+        raise GateError(404, "unknown source")
+    return sources[clean]
+
+
+def _read_web_json(kind: str, name: str) -> dict[str, Any] | None:
+    data, _missing, err = cvc.safe_read_bounded_json(
+        os.path.join(cvc.web_dir(), kind, f"{name}.json"), max_bytes=2 * cvc.MAX_REPORT_BYTES
+    )
+    return data if err is None and isinstance(data, dict) else None
+
+
+# ------------------------------------------------------------ safe paths
+
+
+def split_rel(path: str) -> list[str]:
+    """Split a client path into components; anything that could step outside is refused."""
+    if not isinstance(path, str) or "\x00" in path or len(path.encode("utf-8", "surrogateescape")) > MAX_PATH_BYTES:
+        raise GateError(400, "invalid path")
+    parts = [p for p in path.split("/") if p != ""]
+    for part in parts:
+        if part in (".", "..") or len(part.encode("utf-8", "surrogateescape")) > 255:
+            raise GateError(400, "invalid path")
+    return parts
+
+
+def _open_dir(name: str, dir_fd: int | None) -> int:
+    # O_NOFOLLOW + O_DIRECTORY: a symlink (or anything that is not a directory) fails here.
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise GateError(404, "not a directory") from None
+        if exc.errno == errno.ENOENT:
+            raise GateError(404, "not found") from None
+        raise GateError(403, "cannot open") from None
+
+
+def is_snapshot_dir_name(snap: Any) -> bool:
+    """One of our snapshot names and a single path component (the shared check alone allows a `/`)."""
+    return (isinstance(snap, str) and "/" not in snap and "\x00" not in snap and snap not in (".", "..")
+            and bool(cvc.SNAP_NAME_UTC_RE.fullmatch(snap) or cvc.SNAP_NAME_LEGACY_RE.fullmatch(snap)))
+
+
+def open_snapshot(source: str, snap: str) -> int:
+    """fd of `<mountpoint>/.zfs/snapshot/<snap>`; the name must look like one of our snapshots."""
+    if not is_snapshot_dir_name(snap):
+        raise GateError(400, "invalid snapshot name")
+    fd = _open_dir(_mountpoint(source), None)
+    try:
+        for part in (".zfs", "snapshot", snap):
+            nxt = _open_dir(part, fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def walk_to_parent(root_fd: int, parts: list[str]) -> int:
+    """fd of the directory that holds the last component (a dup of root_fd when parts is short)."""
+    fd = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            nxt = _open_dir(part, fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def entry_kind(mode: int) -> str:
+    if stat.S_ISDIR(mode):
+        return "dir"
+    if stat.S_ISREG(mode):
+        return "file"
+    if stat.S_ISLNK(mode):
+        return "link"
+    return "other"
+
+
+def _lstat(name: str, dir_fd: int) -> os.stat_result:
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise GateError(404, "not found") from None
+    except OSError:
+        raise GateError(403, "cannot stat") from None
+
+
+def open_target(root_fd: int, parts: list[str]) -> tuple[int, os.stat_result]:
+    """Open a directory or a regular file below root_fd.  Symlinks and special files are refused."""
+    if not parts:
+        return os.dup(root_fd), os.fstat(root_fd)
+    parent = walk_to_parent(root_fd, parts)
+    try:
+        st = _lstat(parts[-1], parent)
+        if stat.S_ISDIR(st.st_mode):
+            fd = _open_dir(parts[-1], parent)
+        elif stat.S_ISREG(st.st_mode):
+            try:
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+            except OSError:
+                raise GateError(403, "cannot open") from None
+        else:
+            raise GateError(403, "only folders and regular files can be opened")
+        st = os.fstat(fd)
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            os.close(fd)
+            raise GateError(403, "only folders and regular files can be opened")
+        return fd, st
+    finally:
+        os.close(parent)
+
+
+def _display(name: str) -> str:
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def list_dir(fd: int) -> tuple[list[dict[str, Any]], bool]:
+    entries: list[dict[str, Any]] = []
+    truncated = False
+    with os.scandir(fd) as it:
+        for de in it:
+            if len(entries) >= MAX_LIST_ENTRIES:
+                truncated = True
+                break
+            try:
+                st = de.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            kind = entry_kind(st.st_mode)
+            entries.append({
+                "name": _display(de.name),
+                "type": kind,
+                "size": st.st_size if kind == "file" else None,
+                "mtime": int(st.st_mtime),
+            })
+    entries.sort(key=lambda e: (e["type"] != "dir", e["name"].lower(), e["name"]))
+    return entries, truncated
+
+
+# ---------------------------------------------------------------- routes
+
+
+def r_sources(_q: dict[str, str]) -> dict[str, Any]:
+    out = []
+    for name in sorted(load_sources()):
+        out.append({
+            "name": name,
+            "status": _read_web_json("status", name),
+            "config": _read_web_json("config", name),
+            "request": _read_web_json("request", name),
+            "info": _read_web_json("sources", name),
+        })
+    return {"sources": out}
+
+
+def r_snapshots(q: dict[str, str]) -> dict[str, Any]:
+    fd = _open_dir(_mountpoint(q.get("source", "")), None)
+    try:
+        for part in (".zfs", "snapshot"):
+            nxt = _open_dir(part, fd)
+            os.close(fd)
+            fd = nxt
+        names = sorted(n for n in os.listdir(fd) if is_snapshot_dir_name(n))
+    finally:
+        os.close(fd)
+    return {"snapshots": names}
+
+
+def r_ls(q: dict[str, str]) -> dict[str, Any]:
+    root = open_snapshot(q.get("source", ""), q.get("snap", ""))
+    try:
+        fd, st = open_target(root, split_rel(q.get("path", "")))
+        try:
+            if not stat.S_ISDIR(st.st_mode):
+                raise GateError(400, "not a folder")
+            entries, truncated = list_dir(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root)
+    return {"entries": entries, "truncated": truncated}
+
+
+def r_versions(q: dict[str, str]) -> dict[str, Any]:
+    parts = split_rel(q.get("path", ""))
+    if not parts:
+        raise GateError(400, "path is required")
+    source = q.get("source", "")
+    out = []
+    for snap in r_snapshots({"source": source})["snapshots"]:
+        try:
+            root = open_snapshot(source, snap)
+        except GateError:
+            continue
+        try:
+            parent = walk_to_parent(root, parts)
+            try:
+                st = _lstat(parts[-1], parent)
+            finally:
+                os.close(parent)
+            out.append({"snap": snap, "type": entry_kind(st.st_mode),
+                        "size": st.st_size if stat.S_ISREG(st.st_mode) else None, "mtime": int(st.st_mtime)})
+        except GateError:
+            continue
+        finally:
+            os.close(root)
+    return {"versions": out}
+
+
+def r_join(q: dict[str, str]) -> dict[str, Any]:
+    join_id = q.get("id", "")
+    if not JOIN_ID_RE.fullmatch(join_id):
+        raise GateError(400, "invalid id")
+    return {"join": _read_web_json("join", join_id)}
+
+
+def r_result(q: dict[str, str]) -> dict[str, Any]:
+    request_id = q.get("id", "")
+    if not REQUEST_ID_RE.fullmatch(request_id):
+        raise GateError(400, "invalid id")
+    return {"result": _read_web_json("result", request_id)}
+
+
+def r_request(body: dict[str, Any]) -> dict[str, Any]:
+    """Queue a request for code-vault-intake.  Only the shape is checked here; intake validates the rest."""
+    if not isinstance(body, dict) or body.get("kind") not in REQUEST_KINDS:
+        raise GateError(400, f"kind must be one of {list(REQUEST_KINDS)}")
+    if body["kind"] != "join":
+        clean, err = cvc.validate_source_name(body.get("source"))
+        if err or clean is None or clean not in load_sources():
+            raise GateError(404, "unknown source")
+    queue = os.path.join(cvc.web_dir(), "queue")
+    try:
+        if len(os.listdir(queue)) >= MAX_QUEUE_FILES:
+            raise GateError(429, "too many pending requests")
+        request_id = f"{int(time.time())}-{secrets.token_hex(8)}"
+        payload = json.dumps({**body, "id": request_id}, ensure_ascii=False).encode("utf-8")
+        tmp = os.path.join(queue, f".{request_id}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.rename(tmp, os.path.join(queue, f"{request_id}.json"))
+    except OSError:
+        raise GateError(503, "request queue is not writable") from None
+    return {"queued": True, "id": request_id}
+
+
+def tar_stream(root_fd: int, parts: list[str], out: Any) -> None:
+    """Write a tar of one file or folder.  Folders, regular files and symlinks (as links) only."""
+    fd, st = open_target(root_fd, parts)
+    top = parts[-1] if parts else "snapshot"
+    count = 0
+    with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+
+        def add_file(name: str, ffd: int, fst: os.stat_result) -> None:
+            info = tarfile.TarInfo(name)
+            info.size, info.mtime, info.mode = fst.st_size, int(fst.st_mtime), stat.S_IMODE(fst.st_mode) & 0o777
+            with os.fdopen(os.dup(ffd), "rb") as fh:
+                tar.addfile(info, fh)
+
+        def add_tree(name: str, dfd: int, dst: os.stat_result) -> None:
+            nonlocal count
+            info = tarfile.TarInfo(name)
+            info.type, info.mtime, info.mode = tarfile.DIRTYPE, int(dst.st_mtime), stat.S_IMODE(dst.st_mode) & 0o777
+            tar.addfile(info)
+            for child in sorted(os.listdir(dfd)):
+                count += 1
+                if count > MAX_TAR_ENTRIES:
+                    raise GateError(413, "too many entries")
+                try:
+                    cst = os.stat(child, dir_fd=dfd, follow_symlinks=False)
+                except OSError:
+                    continue
+                cname = f"{name}/{child}"
+                if stat.S_ISLNK(cst.st_mode):
+                    link = tarfile.TarInfo(cname)
+                    link.type, link.mtime = tarfile.SYMTYPE, int(cst.st_mtime)
+                    link.linkname = os.readlink(child, dir_fd=dfd)
+                    tar.addfile(link)
+                elif stat.S_ISDIR(cst.st_mode) or stat.S_ISREG(cst.st_mode):
+                    try:
+                        cfd, cst2 = open_target(dfd, [child])
+                    except GateError:
+                        continue
+                    try:
+                        (add_tree if stat.S_ISDIR(cst2.st_mode) else add_file)(cname, cfd, cst2)
+                    finally:
+                        os.close(cfd)
+
+        try:
+            (add_tree if stat.S_ISDIR(st.st_mode) else add_file)(top, fd, st)
+        finally:
+            os.close(fd)
+
+
+# The complete interface.  There is deliberately no DELETE/PUT and no route that
+# touches snapshots, holds or retention.
+ROUTES: dict[tuple[str, str], Callable[..., Any]] = {
+    ("GET", "/v1/sources"): r_sources,
+    ("GET", "/v1/snapshots"): r_snapshots,
+    ("GET", "/v1/ls"): r_ls,
+    ("GET", "/v1/versions"): r_versions,
+    ("GET", "/v1/join"): r_join,
+    ("GET", "/v1/result"): r_result,
+    ("GET", "/v1/file"): "stream",
+    ("GET", "/v1/tar"): "stream",
+    ("POST", "/v1/requests"): r_request,
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    server_version = "code-vault-gate"
+
+    def address_string(self) -> str:
+        return "unix"
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # quiet: journald gets errors only
+        if args and str(args[1] if len(args) > 1 else "").startswith(("4", "5")):
+            sys.stderr.write("gate: " + fmt % args + "\n")
+
+    def _json(self, status: int, obj: dict[str, Any]) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _dispatch(self, method: str) -> None:
+        url = urllib.parse.urlsplit(self.path)
+        query = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
+        route = ROUTES.get((method, url.path))
+        try:
+            raw = b""
+            if method == "POST":
+                # Read the (bounded) body before deciding anything, so a refused request never leaves
+                # unread bytes on the connection.
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if length <= 0 or length > MAX_REQUEST_BYTES:
+                    self.close_connection = True
+                    raise GateError(413, "request body missing or too large")
+                raw = self.rfile.read(length)
+            if route is None:
+                raise GateError(404, "no such route")
+            if route == "stream":
+                self._stream(url.path, query)
+            elif method == "POST":
+                try:
+                    body = cvc.load_json_no_dup_keys(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    raise GateError(400, "request body is not valid JSON") from None
+                self._json(200, route(body))
+            else:
+                self._json(200, route(query))
+        except GateError as exc:
+            self._json(exc.status, {"error": exc.message})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # never leak a traceback or a host path to the web container
+            sys.stderr.write(f"gate: internal error on {url.path}: {exc!r}\n")
+            self._json(500, {"error": "internal error"})
+
+    def _stream(self, path: str, q: dict[str, str]) -> None:
+        root = open_snapshot(q.get("source", ""), q.get("snap", ""))
+        try:
+            parts = split_rel(q.get("path", ""))
+            if path == "/v1/tar":
+                fd, _st = open_target(root, parts)  # fail with a clean status before any byte is sent
+                os.close(fd)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-tar")
+                self.end_headers()
+                tar_stream(root, parts, self.wfile)
+                return
+            fd, st = open_target(root, parts)
+            try:
+                if not stat.S_ISREG(st.st_mode):
+                    raise GateError(400, "not a regular file")
+                offset = max(0, int(q.get("offset") or 0))
+                limit = int(q["limit"]) if q.get("limit") else st.st_size
+                length = max(0, min(limit, st.st_size - offset))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(length))
+                self.send_header("X-Size", str(st.st_size))
+                self.send_header("X-Mtime", str(int(st.st_mtime)))
+                self.end_headers()
+                for chunk in _read_range(fd, offset, length):
+                    self.wfile.write(chunk)
+            finally:
+                os.close(fd)
+        except ValueError:
+            raise GateError(400, "invalid number") from None
+        finally:
+            os.close(root)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+
+def _read_range(fd: int, offset: int, length: int) -> Iterator[bytes]:
+    while length > 0:
+        chunk = os.pread(fd, min(READ_CHUNK, length), offset)
+        if not chunk:
+            return
+        offset += len(chunk)
+        length -= len(chunk)
+        yield chunk
+
+
+class GateServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def serve(socket_path: str) -> GateServer:
+    try:
+        if stat.S_ISSOCK(os.lstat(socket_path).st_mode):
+            os.unlink(socket_path)
+    except FileNotFoundError:
+        pass
+    old_umask = os.umask(0o111)  # the web container's users reach the socket through the bind mount
+    try:
+        return GateServer(socket_path, Handler)
+    finally:
+        os.umask(old_umask)
+
+
+def main() -> int:
+    server = serve(os.environ.get("CODE_VAULT_GATE_SOCKET", DEFAULT_SOCKET))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

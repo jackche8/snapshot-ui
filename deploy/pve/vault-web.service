@@ -1,0 +1,26 @@
+[Unit]
+Description=Vault web page (inside its own unprivileged container; holds no keys)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vaultweb
+Group=vaultweb
+WorkingDirectory=/opt/snapshot-ui
+Environment=PYTHONPATH=/opt/snapshot-ui
+Environment=CODE_VAULT_GATE_SOCKET=/srv/code-vault-gate/gate.sock
+Environment=VAULT_WEB_STATE=/var/lib/vault-web
+EnvironmentFile=/etc/vault-web.env
+ExecStart=/usr/bin/python3 -B -m vault_web serve --listen ${VAULT_WEB_LISTEN} --public-url ${VAULT_WEB_PUBLIC_URL}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+MemoryMax=256M
+TasksMax=128
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -240,8 +240,9 @@ def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
     cfg["thinpool_stop_percent"] = float(thinpool_stop_percent)
 
     raw_sources = raw.get("sources")
-    if not isinstance(raw_sources, dict) or not raw_sources or len(raw_sources) > cvc.MAX_SOURCES:
-        return None, f"invalid snap config: sources must be a JSON object with 1..{cvc.MAX_SOURCES} entries"
+    # Part B: a freshly deployed host has no computer yet; they are added from the PVE page.
+    if not isinstance(raw_sources, dict) or len(raw_sources) > cvc.MAX_SOURCES:
+        return None, f"invalid snap config: sources must be a JSON object with 0..{cvc.MAX_SOURCES} entries"
 
     sources: dict[str, dict[str, Any]] = {}
     seen_datasets: list[str] = []
@@ -2164,12 +2165,64 @@ def build_snapshot_report_summary(
     return items, last_success_iso, last_snapshot_iso, truncated, None
 
 
+def load_host_web_input(source_name: str) -> tuple[bytes | None, str | None]:
+    """Part B: directories/excludes and the "back up now" request set on the PVE page for one source.
+
+    Returns the JSON handed to `code-vault-sync --host-config-stdin`, or None when the page has set
+    nothing for this source (the PC's own config then keeps driving).  A file that exists but cannot
+    be used is an error: silently falling back to the PC's list could sync a directory the user removed.
+    """
+    payload: dict[str, Any] = {"vault": None, "request_nonce": None}
+    found = False
+    for kind, key in (("config", "vault"), ("request", "request_nonce")):
+        path = os.path.join(cvc.web_dir(), kind, f"{source_name}.json")
+        if not os.path.lexists(path):
+            continue
+        data, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=cvc.MAX_HOST_INPUT_BYTES)
+        if err or data is None:
+            return None, f"cannot read PVE-managed {kind} for {source_name}: {err or 'not found'}"
+        if kind == "config":
+            vault = {k: data[k] for k in cvc.HOST_VAULT_KEYS if k in data}
+            if set(data.keys()) - set(cvc.HOST_VAULT_KEYS) - {"schema", "updated_at"} or "dirs" not in vault:
+                return None, f"PVE-managed config for {source_name} has unexpected content"
+            payload["vault"] = vault
+        else:
+            nonce = cvc.validate_request_nonce(data.get("nonce"))
+            if nonce is None:
+                return None, f"PVE-managed backup request for {source_name} has an invalid nonce"
+            payload["request_nonce"] = nonce
+        found = True
+    if not found:
+        return None, None
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8"), None
+
+
+def publish_web_status(source_name: str, **fields: Any) -> str | None:
+    """Part B: keep a copy of the last report and effective config where the read-only gate can show it."""
+    base = os.path.join(cvc.web_dir(), "status")
+    if not os.path.isdir(cvc.web_dir()):
+        return None  # the PVE page is not installed on this host
+    path = os.path.join(base, f"{source_name}.json")
+    try:
+        os.makedirs(base, mode=0o755, exist_ok=True)
+        current, _missing, _err = cvc.safe_read_bounded_json(path, max_bytes=2 * cvc.MAX_REPORT_BYTES)
+        merged = dict(current) if isinstance(current, dict) else {}
+        merged.update(fields)
+        merged["source"] = source_name
+        if merged != current:
+            cvc.atomic_write_json(path, merged, 0o644)
+    except (OSError, ValueError) as exc:
+        return f"cannot publish status of {source_name} for the PVE page: {exc}"
+    return None
+
+
 def run_container_sync(
     *,
     pct_bin: str,
     cfg: dict[str, Any],
     src_cfg: dict[str, Any],
     run_id: str,
+    host_input: bytes | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Invoke `pct exec <ctid> -- env -i ... runuser -u vs-<name> -- code-vault-sync sync` and strictly enforce rc==0 & schema."""
     name = src_cfg["name"]
@@ -2193,11 +2246,14 @@ def run_container_sync(
         "--run-id",
         run_id,
     ]
+    if host_input is not None:
+        cmd.append("--host-config-stdin")
     rc, out_b, err_b, bound_err = cvc.run_bounded(
         cmd,
         max_bytes=cvc.MAX_SUBPROCESS_OUTPUT_BYTES,
         max_stdout_bytes=cvc.MAX_SYNC_RESULT_BYTES,
         timeout=cfg["sync_timeout_seconds"],
+        **({"stdin_data": host_input} if host_input is not None else {}),
     )
     err_txt = err_b.decode("utf-8", errors="replace").strip()
 
@@ -2754,6 +2810,17 @@ def _process_one_source(
                 state["consistency_failure"] = None
                 save_host_state(state_path, state)
 
+        host_input, host_input_err = load_host_web_input(source_name)
+        if host_input_err:
+            host_errors.append(host_input_err)
+            client_errors.append("PVE-managed vault settings are unreadable")
+        # No sync runs in that case, so no report is sent either; the page that owns these settings
+        # is told directly, and the note is cleared again once the settings are readable.
+        publish_web_status(
+            source_name,
+            settings_error=cvc.reason_zh("PVE-managed vault settings are unreadable") if host_input_err else None,
+        )
+
         pre_check_errors = bool(host_errors)
 
         # 3) Ruling #1 + Non-blocker (Round 10): Fail-closed procfs+cgroup scan BEFORE sync!
@@ -2853,7 +2920,22 @@ def _process_one_source(
                 cfg=cfg,
                 src_cfg=src_cfg,
                 run_id=run_id,
+                # Only named when the PVE page has set something: without the page the call is
+                # exactly what it was before part B.
+                **({"host_input": host_input} if host_input is not None else {}),
             )
+            if sync_res is not None:
+                # A page request counts as served once a round has actually dealt with it (a failed or
+                # unreachable round leaves it pending; the container retries it next round).
+                served = json.loads(host_input).get("request_nonce") if host_input else None
+                pub_err = publish_web_status(
+                    source_name,
+                    effective_config=sync_res.get("effective_config"),
+                    last_round={"at": cvc.iso_utc(run_start_ts), "outcome": sync_res["outcome"]},
+                    **({"served_request": served} if served and sync_res["outcome"] in ("synced", "partial", "empty") else {}),
+                )
+                if pub_err:
+                    host_warnings.append(pub_err)
 
             # Ruling #1 (Round 10): ALWAYS fail-closed scan & terminate residual writers right after sync returns!
             post_writers_ok, stuck_post, post_scan_err = ensure_no_writer_processes(
@@ -3400,6 +3482,9 @@ def _process_one_source(
                 state["last_report_seq"] = report_seq
                 state["last_report_status"] = final_rep["status"]
                 save_host_state(state_path, state)
+            pub_err = publish_web_status(source_name, report=final_rep)
+            if pub_err:
+                host_warnings.append(pub_err)
             if rep_used_fb:
                 host_errors.append(
                     f"client report for {source_name} exceeded {cvc.MAX_REPORT_BYTES} bytes; sent minimal failure report"

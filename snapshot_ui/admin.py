@@ -25,6 +25,9 @@ PATH_ACTIONS = {"add-dir", "remove-dir", "vault-remove-dir"}
 PATTERN_ACTIONS = {"vault-add-exclude", "vault-remove-exclude"}
 REPLACE_ACTIONS = {"replace-dir", "vault-replace-dir"}  # OLD NEW，一次 pkexec，admin 保证原子
 DIR_PATTERNS_ACTIONS = {"vault-add-dir", "vault-set-dir-excludes"}  # DIR [P ...]，一次 pkexec
+# 改保险库目录或排除规则的操作；这台电脑改由 PVE 页面管理后，本机界面不再执行这些
+VAULT_DIR_ACTIONS = {"vault-add-dir", "vault-remove-dir", "vault-replace-dir", "vault-set-dir-excludes",
+                     "vault-add-exclude", "vault-remove-exclude"}
 PREVIEW_DEPTH = (1, 5)
 PREVIEW_TIMEOUT = 8
 MAX_PATH_LEN = 4096

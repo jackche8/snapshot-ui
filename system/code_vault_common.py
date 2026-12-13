@@ -868,6 +868,49 @@ def validate_vault_config(
     return result, None
 
 
+# ---- PVE-managed vault settings (part B) ----------------------------------
+# The web page on PVE may change only which directories are synced and what is
+# excluded.  Retention, schedule and identity never come from the web.
+HOST_VAULT_KEYS = ("dirs", "exclude", "dir_excludes")
+DEFAULT_WEB_DIR = "/var/lib/code-vault/web"
+MAX_HOST_INPUT_BYTES = 64 * 1024
+
+
+def web_dir() -> str:
+    """Directory shared between code-vault-snap, code-vault-intake and code-vault-gate on the PVE host."""
+    return os.environ.get("CODE_VAULT_WEB_DIR", DEFAULT_WEB_DIR)
+
+
+def validate_host_vault(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate the PVE-managed part of a vault config (dirs / exclude / dir_excludes only)."""
+    if not isinstance(raw, dict):
+        return None, "host vault settings must be a JSON object"
+    unknown = sorted(set(raw.keys()) - set(HOST_VAULT_KEYS))
+    if unknown:
+        return None, f"host vault settings may only contain {list(HOST_VAULT_KEYS)}; got {unknown}"
+    # Schedule and retention are not part of the PVE-managed settings; the placeholders below only
+    # let the one canonical validator run and are dropped again before returning.
+    probe = {"root": root, "dirs": raw.get("dirs", []), "exclude": raw.get("exclude", []),
+             "dir_excludes": raw.get("dir_excludes", {}), "keep_env": False, "respect_gitignore": False,
+             "every_minutes": VAULT_INT_BOUNDS["every_minutes"][0],
+             "keep_all_days": MIN_KEEP_ALL_DAYS, "keep_daily_days": MIN_KEEP_ALL_DAYS}
+    clean, err = validate_vault_config(probe, expected_root=root)
+    if err or clean is None:
+        return None, err or "invalid host vault settings"
+    return {key: clean[key] for key in HOST_VAULT_KEYS}, None
+
+
+def apply_host_vault(
+    base: dict[str, Any], host_vault: dict[str, Any], *, expected_root: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Replace dirs / exclude / dir_excludes of a validated vault config with the PVE-managed ones."""
+    merged = {key: val for key, val in base.items() if key in ALLOWED_VAULT_KEYS}
+    for key in HOST_VAULT_KEYS:
+        if key in host_vault:
+            merged[key] = host_vault[key]
+    return validate_vault_config(merged, expected_root=expected_root)
+
+
 def validate_request_nonce(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
@@ -1590,6 +1633,7 @@ _ZH_EXACT: dict[str, str] = {
     "host pre-check failed (see PVE host logs for details)": "宿主机预检未通过（详情见 PVE 宿主机日志）",
     "host backup state file is corrupt": "宿主机的备份状态文件损坏",
     "host container isolation check failed": "宿主机容器隔离检查未通过",
+    "PVE-managed vault settings are unreadable": "PVE 上保存的目录设置无法读取",
     "host vault dataset mount check failed": "宿主机保险库数据集挂载检查未通过",
     "host vault pool capacity check failed": "宿主机读不到保险库存储池的容量",
     "vault pool capacity exceeded threshold": "保险库存储池用量超过上限，已停止备份（不会删除快照）",

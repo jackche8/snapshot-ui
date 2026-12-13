@@ -1091,6 +1091,9 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
     flagged_seen: set[str] = set()
 
     with monkeypatch.context() as mp:
+        # _inproc_run_bounded sets this variable for the in-process fake zfs; registering it here makes
+        # the context put it back, so the simulated year-2129 clock does not leak into later tests.
+        mp.setenv("CODE_VAULT_NOW", str(int(sim["wall"])))
         mp.setattr(snap_mod, "read_host_boot_id", _flaky_read_boot_id)
         mp.setattr(snap_mod.cvc, "run_bounded", _inproc_run_bounded)
         mp.setattr(snap_mod.cvc, "log_msg", lambda *_a, **_k: None)

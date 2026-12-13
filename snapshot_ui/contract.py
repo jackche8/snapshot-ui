@@ -30,6 +30,14 @@ def vault_agent() -> types.ModuleType:
     return load_script(PROJECT_ROOT / "system" / "zfs-vault-agent", "zfs_vault_agent")
 
 
+def common() -> types.ModuleType:
+    """system/code_vault_common.py 本身（agent 加载时已经导入；不另外导入一次，免得在 system/ 下留字节码缓存）。"""
+    import sys
+
+    vault_agent()
+    return sys.modules["code_vault_common"]
+
+
 _autosnap = load_script(PROJECT_ROOT / "system" / "zfs-autosnap", "zfs_autosnap")
 _admin = load_script(PROJECT_ROOT / "system" / "zfs-autosnap-admin", "zfs_autosnap_admin")
 

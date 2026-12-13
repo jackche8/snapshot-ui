@@ -1,0 +1,9 @@
+[Unit]
+Description=Run code-vault-intake when the vault web page has queued a request
+
+[Path]
+DirectoryNotEmpty=/var/lib/code-vault/web/queue
+Unit=code-vault-intake.service
+
+[Install]
+WantedBy=multi-user.target

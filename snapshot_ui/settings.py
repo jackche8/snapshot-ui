@@ -34,6 +34,10 @@ class Settings:
     vault_request_dir: str = field(
         default_factory=lambda: os.environ.get("ZFS_VAULT_REQUEST_DIR", "/var/lib/zfs-autosnap/vault-request")
     )
+    # 加入命令写下的标记：有它表示保险库目录改由 PVE 页面管理（内容是页面地址）
+    vault_managed_path: str = field(
+        default_factory=lambda: os.environ.get("ZFS_VAULT_MANAGED", "/etc/zfs-autosnap/vault-managed.json")
+    )
     # 拖入文件夹时在这里找候选位置；为空时用配置里 vault.root（admin 的默认值 /data）
     vault_root: str = field(default_factory=lambda: os.environ.get("SNAPSHOT_UI_VAULT_ROOT", ""))
     restore_root: str = field(default_factory=lambda: os.environ.get("SNAPSHOT_UI_RESTORE_ROOT", "/data/restore"))
