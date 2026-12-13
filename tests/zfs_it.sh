@@ -848,10 +848,22 @@ zfs holds -H "$DESK_SNAP1" | grep -q $'\tvault\t'
 zfs holds -H "$LAP_SNAP1" | grep -q $'\tvault\t'
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$DESK_SNAP1")" == "1" ]]
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$LAP_SNAP1")" == "1" ]]
-DESK_AGE1="$(zfs list -H -t snapshot -o codevault:age_clock "$DESK_SNAP1")"
-LAP_AGE1="$(zfs list -H -t snapshot -o codevault:age_clock "$LAP_SNAP1")"
-[[ "$DESK_AGE1" =~ ^[0-9]+$ ]]
-[[ "$LAP_AGE1" =~ ^[0-9]+$ ]]
+DESK_AGE1_LINE="$(zfs get -H -p -o value,source codevault:age_clock "$DESK_SNAP1")"
+LAP_AGE1_LINE="$(zfs get -H -p -o value,source codevault:age_clock "$LAP_SNAP1")"
+IFS=$'\t' read -r DESK_AGE1 DESK_AGE1_SRC <<< "$DESK_AGE1_LINE"
+IFS=$'\t' read -r LAP_AGE1 LAP_AGE1_SRC <<< "$LAP_AGE1_LINE"
+[[ "$DESK_AGE1" =~ ^[0-9]+$ && "$DESK_AGE1_SRC" == "local" ]] \
+  || { echo "FAIL: desktop snapshot codevault:age_clock must be local non-negative int: ${DESK_AGE1_LINE}" >&2; exit 1; }
+[[ "$LAP_AGE1" =~ ^[0-9]+$ && "$LAP_AGE1_SRC" == "local" ]] \
+  || { echo "FAIL: laptop snapshot codevault:age_clock must be local non-negative int: ${LAP_AGE1_LINE}" >&2; exit 1; }
+for _ds in "${VAULT_POOL}/sources/desktop" "${VAULT_POOL}/sources/laptop"; do
+  for _hw_prop in codevault:age_hw codevault:report_hw; do
+    _hw_line="$(zfs get -H -p -o value,source "$_hw_prop" "$_ds")"
+    IFS=$'\t' read -r _hw_val _hw_src <<< "$_hw_line"
+    [[ "$_hw_val" =~ ^[0-9]+$ && "$_hw_src" == "local" ]] \
+      || { echo "FAIL: ${_ds} ${_hw_prop} must be local non-negative int: ${_hw_line}" >&2; exit 1; }
+  done
+done
 [[ "$DESK_RUN1" == "$(zfs list -H -t snapshot -o codevault:run_id "$DESK_SNAP1")" ]]
 [[ "$LAP_RUN1" == "$(zfs list -H -t snapshot -o codevault:run_id "$LAP_SNAP1")" ]]
 
@@ -1102,4 +1114,19 @@ assert rep["schema_version"] == 3 and rep["status"] == "backed_up" and rep["ok"]
 assert rep["host_seq"] > prev_seq, (rep["host_seq"], prev_seq)
 assert len(rep["snapshots"]) == expected_cnt, rep
 PY
+# Verify dataset high-water properties (codevault:age_hw & codevault:report_hw) and local snapshot codevault:age_clock
+for _ds in "${VAULT_POOL}/sources/desktop" "${VAULT_POOL}/sources/laptop"; do
+  for _hw_prop in codevault:age_hw codevault:report_hw; do
+    _hw_line="$(zfs get -H -p -o value,source "$_hw_prop" "$_ds")"
+    IFS=$'\t' read -r _hw_val _hw_src <<< "$_hw_line"
+    [[ "$_hw_val" =~ ^[0-9]+$ && "$_hw_src" == "local" ]] \
+      || { echo "FAIL: final ${_ds} ${_hw_prop} must be local non-negative int: ${_hw_line}" >&2; exit 1; }
+  done
+  zfs list -H -t snapshot -o name -d 1 "$_ds" | while read -r _s; do
+    _age_line="$(zfs get -H -p -o value,source codevault:age_clock "$_s")"
+    IFS=$'\t' read -r _age_val _age_src <<< "$_age_line"
+    [[ "$_age_val" =~ ^[0-9]+$ && "$_age_src" == "local" ]] \
+      || { echo "FAIL: final snapshot ${_s} codevault:age_clock must be local non-negative int: ${_age_line}" >&2; exit 1; }
+  done
+done
 echo "PASS: R17 wall-clock rollback continued syncing, snapshotting with vault hold, and delivering valid v3 host_seq report"

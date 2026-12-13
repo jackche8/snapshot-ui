@@ -20,11 +20,11 @@ PVE 非特权 LXC 容器 code-vault-sync (<CT_IP>，容器内【无任何 system
 PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分钟按电脑顺序执行)
   ├── 父数据集 vault/sources（总 quota 180G），子数据集 vault/sources/<name>（独立 quota，snapdir=hidden）
   ├── 校验 zfs_admin_snapshot == 0、thinpool、父/子配额、挂载/findmnt、0700+UID+LXC mp 三者一致
-  ├── 1) 每轮先推进单调运行时间 age_clock 并对遗留 held=false 补锁，随后在限流与未送达报告重发之前执行宿主机状态与 ZFS 的一致性核对（guid、createtxg、creation、complete、age_clock、vault hold；限流轮、skipped_not_due 轮、--no-prune 轮均执行）。核对不通过即判 failed，不同步、不清理，清除旧的未送达报告并立即生成新的 failed 报告（持续同一不一致时沿用该 failed 报告重发，不重复生成）。通过后再按 fail-closed 扫描 /proc（同时匹配 host_uid 与 container_cgroup_prefix cgroup v2 路径），扫不清或发现残留即判 failed；随后校验 min_interval_minutes 限流（限流轮次绝不调用 sync，仅可为未送达旧报告重发 report）
+  ├── 1) 每轮先按 `max(状态值, 数据集 codevault:age_hw)` 推进单调运行时间 `age_clock`（不以快照属性为种子）并写回数据集 `codevault:age_hw` 读回核对（写入失败本轮不清理并报 `failed`），再对遗留 `held=false` 补锁，随后在限流与未送达报告重发之前执行宿主机状态与 ZFS 的一致性核对（guid、createtxg、creation、complete、age_clock、vault hold；限流轮、skipped_not_due 轮、--no-prune 轮均执行）。核对不通过即判 failed，不同步、不清理，清除旧的未送达报告并立即生成新的 failed 报告（持续同一不一致时沿用该 failed 报告重发，不重复生成）。通过后再按 fail-closed 扫描 /proc（同时匹配 host_uid 与 container_cgroup_prefix cgroup v2 路径），扫不清或发现残留即判 failed；随后校验 min_interval_minutes 限流（限流轮次绝不调用 sync，仅在待发报告 `host_seq` 等于数据集 `codevault:report_hw` 时重发 report，否则丢弃过期待发报告）
   ├── 2) pct exec <ctid> -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>（mirror 固定为代码常量 /mirror/<name>，无生产环境覆盖开关；同步结束前原子写入并 fsync /mirror/<name>/.code-vault-run）
   ├── 3) 退出后立即再扫 /proc+cgroup 清零残留进程；pct 非 0 退出码一律判 failed；严格校验 stdout JSON（拒重复键/孤立代理字符、run_id 与全部来源字段一致、结构化异常与固定枚举 truncated_fields、目录与统计齐全）
   ├── 4) 拍快照前复核零写入进程并核对宿主机 <mountpoint>/.code-vault-run 与本轮 run_id 一致，随后以 UTC 唯一命名 code-YYYYmmddTHHMMSSZ-<run_id 前 8 位> 拍快照（创建前校验状态与 ZFS 无同名，兼容旧版 code-YYYYmmdd-HHMMSS 快照的核对与保留），写入 ZFS 属性 codevault:complete=1|0、codevault:run_id=<id> 与 codevault:age_clock=<累计运行秒数>，先落盘 held=false，再加 hold vault 并改为 held=true，并再次核对一致性；保留期按 PVE 实际运行时间计算（停机不计，实际保留时间可能比 7 天、30 天更长），清理前若存在其他 hold 直接跳过不解锁，destroy 失败立即补回 vault 锁
-  └── 5) 正常仅在尝试过同步的轮次经 code-vault-sync report 发回 v3 契约报告（`schema_version=3`，携带单调序号 `host_seq` 等于生成报告时的 `age_clock` 秒数，`snapshots[]` 按 `createtxg` 从新到旧排列；`backed_up | partial | failed`，异常理由由宿主机按固定模板生成，紧凑 JSON ≤256KB；agent 写盘全程持有 .vault.lock 互斥锁，按 `host_seq` 判断先后）；**契约补充**：当轮首状态一致性核对不通过时，即使本轮未尝试同步（包括限流或原本会 skipped_not_due 的轮次），宿主机也会立即生成并发送 failed 报告，且绝不重发或保留旧的 backed_up 报告
+  └── 5) 正常仅在尝试过同步的轮次经 code-vault-sync report 发回 v3 契约报告（`schema_version=3`，新报告携带严格递增的单调序号 `host_seq = max(age_clock 秒数, 状态 last_report_seq + 1, 数据集 codevault:report_hw + 1)`，发前写入并核对数据集 `codevault:report_hw` 与状态 `last_report_seq`，数据集写入失败时报告标为 `failed` 照样发送；`snapshots[]` 按 `createtxg` 从新到旧排列；`backed_up | partial | failed`，异常理由由宿主机按固定模板生成，紧凑 JSON ≤256KB；agent 写盘全程持有 .vault.lock 互斥锁，按 `host_seq` 判断先后）；**契约补充**：当轮首状态一致性核对不通过时，即使本轮未尝试同步（包括限流或原本会 skipped_not_due 的轮次），宿主机也会立即生成并发送 failed 报告，且绝不重发或保留旧的 backed_up 报告
 ```
 
 > **残余风险说明（B4 / 报告无签名）**：每台电脑在容器内使用独立的非特权用户 `vs-<name>`、独立的拉取/汇报密钥以及 `0700` 权限的 `/mirror/<name>` 挂载点，且宿主机校验 `host_uid` 属于容器非特权映射区间并不与宿主机 `/etc/passwd` 冲突，普通同步用户彼此无法越权读写；但若容器内部 `root` 被攻破，攻击者仍可跨 `vs-<name>` 用户访问容器内各电脑的镜像与 SSH 密钥，亦可能伪造发回本机的 `vault.json` 报告（本方案不做报告签名，属于已接受的容器 root 风险）。即便如此，**历史 ZFS 快照与 `vault` hold 均由离线宿主机控制**（且 `zfs_admin_snapshot=0`、`snapdir=hidden`、容器无 ZFS 工具），容器内即使拿到 root 也无法删除任何历史快照。
@@ -718,15 +718,16 @@ write_install_manifest /var/lib/zfs-autosnap/install-manifest.json \
 1. **在主电脑**打印 ED25519 主机指纹：`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
 2. **在容器内**抓取并**人工逐字核对一致**后写入 `/var/lib/code-vault-sync/desktop/.ssh/known_hosts`：
    ```bash
+   PC_IP='<PC_IP>'
    pct exec "${CTID}" -- bash -euo pipefail -c '
-   ssh-keyscan -p 22 -t ed25519 <PC_IP> > /tmp/desktop_hostkey.pub
+   ssh-keyscan -p 22 -t ed25519 "$1" > /tmp/desktop_hostkey.pub
    ssh-keygen -lf /tmp/desktop_hostkey.pub
    # 确认 SHA256 指纹与主电脑完全一致后执行：
    cat /tmp/desktop_hostkey.pub > /var/lib/code-vault-sync/desktop/.ssh/known_hosts
    chown vs-desktop:vs-desktop /var/lib/code-vault-sync/desktop/.ssh/known_hosts
    chmod 0644 /var/lib/code-vault-sync/desktop/.ssh/known_hosts
    rm -f /tmp/desktop_hostkey.pub
-   '
+   ' _ "$PC_IP"
    ```
 
 ### 步骤 3：手动试跑一次并完成恢复验收
@@ -903,6 +904,7 @@ systemctl stop zfs-autosnap-frequent.timer zfs-autosnap-hourly.timer zfs-autosna
 
 ```bash
 set -euo pipefail
+HOME_DS='rpool/USERDATA/<home-dataset>'
 
 # BEGIN remove_root_marked_auth_lines
 remove_root_marked_auth_lines() {
@@ -1074,7 +1076,7 @@ PY
 rollback_from_manifest /var/lib/zfs-autosnap/install-manifest.json
 
 # 检查本机带锁快照（仅查看，不批量解锁）
-zfs list -H -t snapshot -o name -d 1 rpool/DATA rpool/USERDATA/<home-dataset> | while read -r s; do
+zfs list -H -t snapshot -o name -d 1 rpool/DATA "$HOME_DS" | while read -r s; do
   zfs holds -H "$s"
 done
 
@@ -1105,5 +1107,5 @@ systemctl daemon-reload
 - **PVE 时钟异常不需要人工核准或重置**：PVE 宿主机墙上时钟错误（跳前或回拨）只影响快照名和报告中显示的时间，**不影响快照保留策略，也不会让同步和拍快照停下来**。只需把 PVE 时钟校准即可，不需要人工核准或重置宿主机状态。
 - **快照命名与兼容性**：新快照统一使用 UTC 唯一名称 `code-YYYYmmddTHHMMSSZ-<run_id 前 8 位>`（避免夏令时回拨或同秒重名覆盖）；旧格式 `code-YYYYmmdd-HHMMSS` 快照继续参与一致性核对与保留清理。
 - **报告发送规则补充（一致性核对失败）**：除契约默认的「仅在尝试同步的轮次发报告」外，宿主机在每轮推进 `age_clock` 与补锁之后、限流判断及旧报告重发之前就会执行状态与 ZFS 的一致性核对（覆盖限流、`skipped_not_due`、`--no-prune` 等所有轮次）。一旦发现不一致，宿主机立即判 `failed`、跳过同步与清理、丢弃尚未送达的旧报告（绝不重发旧的 `backed_up`），并生成新的 `failed` 报告发回本机；同一不一致持续存在时沿用已生成的 `failed` 报告重发，不每轮重复生成。
-- **报告顺序按单调计数 `host_seq` 判断（校准时钟后自动恢复）**：报告采用 `schema_version=3`，每份报告携带 `host_seq`（等于生成报告时该来源的 `age_clock` 秒数），`snapshots[]`、`last_snapshot` 与 `last_success` 均按 `createtxg` 从新到旧取值。本机 `zfs-vault-agent` 仅按 `host_seq` 判断报告先后（`host_seq` 更大接收，相等且 `run_id` 相同视为重发接收，其余拒收），不再按 `host_time` 比较；因此 PVE 时钟跳快后再校准回来，不需要手工删除本机 `vault.json`，下一轮正常备份后报告即会被自动接收且界面恢复正常显示。
-- **状态丢失重建后的报告恢复**：若宿主机状态文件丢失后按活快照重建，`age_clock`（即 `host_seq`）可能暂时低于本机上一份报告已记录的 `host_seq`，期间新报告会被本机 `zfs-vault-agent` 拒收；待宿主机持续运行、单调计数自然追上并超过原值后会自动恢复接收，无需人工干预。
+- **报告顺序按单调序号 `host_seq` 与数据集高水位判断（校准时钟后自动恢复）**：报告采用 `schema_version=3`，每台电脑对应的数据集记录两个只增不减的本地 ZFS 用户属性——年龄高水位 `codevault:age_hw`（不再以快照属性 `codevault:age_clock` 为种子，快照属性仅用于计算单条快照年龄）与报告序号高水位 `codevault:report_hw`（全新安装状态和数据集均无记录时从 `0` 开始）。生成新报告时 `host_seq = max(age_clock 秒数, 状态 last_report_seq + 1, 数据集 codevault:report_hw + 1)`，发送前先写回数据集 `codevault:report_hw` 并读回核对（写入失败时该报告标为 `failed` 照样发送）；重发待发报告仅在其 `host_seq` 等于数据集 `codevault:report_hw` 时允许，小于高水位的过期旧报告会被直接丢弃。`snapshots[]`、`last_snapshot` 与 `last_success` 均按 `createtxg` 从新到旧取值。本机 `zfs-vault-agent` 仅按 `host_seq` 判断报告先后（`host_seq` 更大接收，相等且 `run_id` 相同视为重发接收，其余拒收），不再按 `host_time` 比较；因此 PVE 时钟跳快后再校准回来，不需要手工删除本机 `vault.json`，下一轮正常备份后报告即会被自动接收且界面恢复正常显示。
+- **状态文件丢失或回滚后的高水位保护**：由于年龄高水位 `codevault:age_hw` 与报告序号高水位 `codevault:report_hw` 持久化在对应电脑的 ZFS 数据集上，宿主机状态 JSON 丢失后不会让计数或报告序号倒退（新生成的 `failed` 报告序号严格高于已发出的高水位，可立即被本机接收），将旧状态 JSON 恢复回去也不会重发已过期的旧报告覆盖更新的报告；仅当数据集与状态同时重置时，才会退回待单调计数自然追上后自动恢复接收，无需人工干预。

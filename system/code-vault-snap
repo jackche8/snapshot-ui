@@ -60,11 +60,16 @@ DEFAULT_SYNC_TIMEOUT_SECONDS = 900
 WRITER_KILL_WAIT_SECONDS = 10.0
 MAX_CREATION_DRIFT_SECONDS = 300
 WALL_CLOCK_DRIFT_WARN_SECONDS = 600
+# Bounds `zfs snapshot` execution timeout AND retention boundary slack so snapshot-creation
+# duration after the pre-snapshot `advance_age_clock` call can never cause premature pruning.
+AGE_ORIGIN_SLACK_SECONDS = 60
 MAX_PRUNE_PER_RUN = 6
 HOLDS_BATCH_SIZE = 100
 MAX_BOOT_ID_BYTES = 128
 AGE_CLOCK_UNREADABLE_CLIENT_ERROR = "宿主机无法读取单调时钟，本轮不清理"
 AGE_CLOCK_SAVE_FAIL_CLIENT_ERROR = "宿主机单调时钟状态写盘失败，本轮不清理"
+AGE_HW_WRITE_FAIL_CLIENT_ERROR = "宿主机更新数据集单调年龄高水位失败，本轮不清理"
+REPORT_HW_WRITE_FAIL_CLIENT_ERROR = "宿主机更新数据集报告序号高水位失败"
 MAX_SNAP_CONFIG_BYTES = 256 * 1024
 MAX_HOST_STATE_BYTES = 16 * 1024 * 1024
 MAX_PCT_CONFIG_BYTES = 256 * 1024
@@ -466,34 +471,90 @@ def _is_valid_age_clock_record(raw: Any) -> bool:
     return True
 
 
+def read_dataset_hw_prop(zfs_bin: str, dataset: str, prop: str) -> tuple[int | None, str | None]:
+    """Read a local non-negative integer high-water property (`codevault:age_hw` / `codevault:report_hw`)
+    from a source dataset. Ignores unset (`-`) and inherited values so parent datasets cannot interfere.
+    Returns `(value_or_None, err_or_None)`.
+    """
+    rc, out_b, err_b, bound_err = cvc.run_bounded(
+        [zfs_bin, "get", "-H", "-p", "-o", "value,source", prop, dataset],
+        timeout=30,
+    )
+    if bound_err or rc != 0:
+        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
+        return None, f"zfs get {prop} failed for {dataset}: {err_txt or rc}"
+    lines = [l for l in out_b.decode("utf-8", errors="replace").splitlines() if l.strip()]
+    if len(lines) != 1:
+        return None, f"unexpected zfs get {prop} output for {dataset}: {lines!r}"
+    parts = lines[0].split("\t")
+    if len(parts) < 2:
+        return None, f"malformed zfs get {prop} output for {dataset}: {lines[0]!r}"
+    val_s = parts[0].strip()
+    src_s = parts[1].strip()
+    if src_s != "local" or val_s in ("", "-"):
+        return None, None
+    parsed = _parse_age_clock_prop(val_s)
+    if parsed is None:
+        return None, f"invalid local dataset property {prop}={val_s!r} on {dataset}"
+    return parsed, None
+
+
+def write_dataset_hw_prop_and_verify(
+    zfs_bin: str, dataset: str, prop: str, value: int
+) -> str | None:
+    """Persist a non-negative integer high-water property on a source dataset and verify by read-back."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 2**62:
+        return f"invalid high-water value for {prop} on {dataset}: {value!r}"
+    rc, _out_b, err_b, bound_err = cvc.run_bounded(
+        [zfs_bin, "set", f"{prop}={value}", dataset],
+        timeout=30,
+    )
+    if bound_err or rc != 0:
+        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
+        return f"zfs set {prop}={value} {dataset} failed: {err_txt or rc}"
+    actual, read_err = read_dataset_hw_prop(zfs_bin, dataset, prop)
+    if read_err is not None:
+        return f"failed to verify {prop} on {dataset}: {read_err}"
+    if actual != value:
+        return f"dataset property {prop} mismatch on {dataset}: expected {value}, got {actual!r}"
+    return None
+
+
 def advance_age_clock(
     *,
+    zfs_bin: str,
+    dataset: str,
+    dataset_age_hw: int | None,
     state: dict[str, Any],
     state_path: str,
-    pre_snaps: list[dict[str, Any]],
     run_start_ts: float,
     boot_id_path: str,
     logger_bin: str,
     source_name: str,
-) -> tuple[int, bool, str | None, str | None]:
+) -> tuple[int, bool, str | None, str | None, str | None]:
     """Advance per-source monotonic `age_clock` ONCE at round start, before sync/snapshot/cleanup.
 
-    Returns `(current_age_sec, clock_readable, prune_skip_host_reason, prune_skip_client_reason)`.
-    - Always non-decreasing: seeded with max(state_seconds, max valid live snapshot `codevault:age_clock`).
-    - Same boot_id & boottime >= recorded: `seconds = max(prev_sec + (boottime - prev_bt), max_live)`.
-    - Different boot_id (reboot): `seconds = max(prev_sec, max_live)`, update `(boot_id, boottime)`.
+    Returns `(current_age_sec, clock_readable, prune_skip_host_reason, prune_skip_client_reason, age_hw_write_err)`.
+    - Always non-decreasing: seeded with max(state_seconds, dataset `codevault:age_hw`), starting from 0
+      when neither has a record. NEVER seeded from snapshot `codevault:age_clock` attributes (which are
+      only used to compute each individual snapshot's own age; values > current_age_sec are treated as 0).
+    - Same boot_id & boottime >= recorded: `seconds = max(prev_sec + (boottime - prev_bt), ds_hw)`.
+    - Different boot_id (reboot): `seconds = max(prev_sec, ds_hw)`, update `(boot_id, boottime)`.
     - Same boot_id & boottime < recorded: do not increase `seconds`, keep recorded `boottime`, log warning.
     - Unreadable boottime/boot_id: clear `(boot_id, boottime)` anchor so recovery never overestimates age,
-      keep `seconds = max(prev_sec, max_live)`, sync/snapshot proceed, cleanup skipped this round.
-    - Atomically persists `age_clock` immediately; write failure disables cleanup for this round.
+      keep `seconds = max(prev_sec, ds_hw)`, sync/snapshot proceed, cleanup skipped this round.
+    - Atomically persists `age_clock` to host state and writes & verifies `codevault:age_hw` on the
+      source dataset; state save failure disables cleanup (`partial`), and dataset `codevault:age_hw`
+      write/verify failure disables cleanup AND marks the round `failed`.
     - Optional logger-only warning if same-boot `|delta_wall - delta_boottime| > WALL_CLOCK_DRIFT_WARN_SECONDS`
       (never affects cleanup or report status).
     """
-    max_live = 0
-    for s in pre_snaps:
-        ac = s.get("age_clock")
-        if isinstance(ac, int) and not isinstance(ac, bool) and ac > max_live:
-            max_live = ac
+    ds_hw = float(dataset_age_hw) if (
+        dataset_age_hw is not None
+        and not isinstance(dataset_age_hw, bool)
+        and isinstance(dataset_age_hw, int)
+        and dataset_age_hw >= 0
+    ) else 0.0
 
     prev_raw = state.get("age_clock")
     prev_sec_opt = _extract_valid_seconds(prev_raw)
@@ -503,7 +564,7 @@ def advance_age_clock(
     cur_boot_id, bid_err = read_host_boot_id(boot_id_path)
     if cur_boottime is None or cur_boot_id is None:
         host_reason = bt_err or bid_err or "cannot read host CLOCK_BOOTTIME or boot_id"
-        eff_sec = max(prev_sec, float(max_live))
+        eff_sec = max(prev_sec, ds_hw)
         # Clear boot anchor so a future recovery on the same boot will not add an unknown gap to snapshots taken now.
         state["age_clock"] = {
             "seconds": eff_sec,
@@ -518,7 +579,7 @@ def advance_age_clock(
                 "code-vault-snap",
                 f"WARNING: [{source_name}] failed to persist age_clock anchor reset: {exc}",
             )
-        return math.floor(eff_sec), False, host_reason, AGE_CLOCK_UNREADABLE_CLIENT_ERROR
+        return math.floor(eff_sec), False, host_reason, AGE_CLOCK_UNREADABLE_CLIENT_ERROR, None
 
     if _is_valid_age_clock_record(prev_raw):
         assert isinstance(prev_raw, dict)
@@ -543,7 +604,7 @@ def advance_age_clock(
                             f"|delta_wall({delta_wall:.1f}s) - delta_boottime({delta_bt:.1f}s)| = "
                             f"{drift:.1f}s > {WALL_CLOCK_DRIFT_WARN_SECONDS}s (advisory only)",
                         )
-                new_sec = max(prev_sec + delta_bt, float(max_live))
+                new_sec = max(prev_sec + delta_bt, ds_hw)
                 new_rec: dict[str, Any] = {
                     "seconds": new_sec,
                     "boot_id": cur_boot_id,
@@ -556,7 +617,7 @@ def advance_age_clock(
                     f"WARNING: [{source_name}] CLOCK_BOOTTIME moved backwards within same boot "
                     f"(recorded={prev_bt:.3f}, current={cur_boottime:.3f}); keeping monotonic age_clock unchanged",
                 )
-                new_sec = max(prev_sec, float(max_live))
+                new_sec = max(prev_sec, ds_hw)
                 new_rec = {
                     "seconds": new_sec,
                     "boot_id": prev_bid,
@@ -564,7 +625,7 @@ def advance_age_clock(
                 }
         else:
             # Rebooted: downtime and pre-shutdown tail are not counted.
-            new_sec = max(prev_sec, float(max_live))
+            new_sec = max(prev_sec, ds_hw)
             new_rec = {
                 "seconds": new_sec,
                 "boot_id": cur_boot_id,
@@ -581,27 +642,38 @@ def advance_age_clock(
             cvc.log_msg(
                 logger_bin,
                 "code-vault-snap",
-                f"WARNING: [{source_name}] invalid age_clock in host state; rebuilding conservatively from live snapshots (max={max_live}s)",
+                f"WARNING: [{source_name}] invalid age_clock in host state; rebuilding from dataset {cvc.ZFS_PROP_AGE_HW}={int(ds_hw)}s",
             )
-        new_sec = max(prev_sec, float(max_live))
+        new_sec = max(prev_sec, ds_hw)
         new_rec = {
             "seconds": new_sec,
             "boot_id": cur_boot_id,
             "boottime": cur_boottime,
         }
 
+    new_sec_int = math.floor(new_sec)
     state["age_clock"] = new_rec
     state["last_wall_time"] = round(run_start_ts, 3)
     try:
         save_host_state(state_path, state)
     except (OSError, ValueError) as exc:
         return (
-            math.floor(new_sec),
+            new_sec_int,
             True,
             f"failed to persist age_clock to {state_path}: {exc}",
             AGE_CLOCK_SAVE_FAIL_CLIENT_ERROR,
+            None,
         )
-    return math.floor(new_sec), True, None, None
+    hw_err = write_dataset_hw_prop_and_verify(zfs_bin, dataset, cvc.ZFS_PROP_AGE_HW, new_sec_int)
+    if hw_err is not None:
+        return (
+            new_sec_int,
+            True,
+            hw_err,
+            AGE_HW_WRITE_FAIL_CLIENT_ERROR,
+            hw_err,
+        )
+    return new_sec_int, True, None, None, None
 
 
 def parse_lxc_config(
@@ -1363,7 +1435,7 @@ def create_snapshot_only(
             f"{cvc.ZFS_PROP_AGE_CLOCK}={age_int}",
             full_snap,
         ],
-        timeout=60,
+        timeout=AGE_ORIGIN_SLACK_SECONDS,
     )
     if bound_err or rc != 0:
         err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
@@ -1437,9 +1509,10 @@ def select_snapshots_to_keep(
 ) -> set[str]:
     """B1 + Ruling #5 + R17: Conservative monotonic-age retention ordered strictly by createtxg.
 
-    - Keeps ALL snapshots with monotonic age <= keep_all_days * 86400 (floor 7d).
-    - For monotonic age <= daily_days * 86400 (floor 30d), groups by `floor(age_clock / 86400)`
-      and keeps the latest `complete=True` snapshot (by createtxg) per monotonic day, else latest any.
+    - Keeps ALL snapshots with monotonic age <= keep_all_days * 86400 + AGE_ORIGIN_SLACK_SECONDS (floor 7d).
+    - For monotonic age <= daily_days * 86400 + AGE_ORIGIN_SLACK_SECONDS (floor 30d), groups by
+      `floor(age_clock / 86400)` and keeps the latest `complete=True` snapshot (by createtxg) per
+      monotonic day, else latest any.
     - Always keeps the newest snapshot by createtxg.
     - Any snapshot with missing, invalid, or future (> current_age_seconds) `age_clock` is treated as
       age 0 (never deleted) and logged.
@@ -1454,8 +1527,8 @@ def select_snapshots_to_keep(
     keep_set: set[str] = {by_txg[-1]["name"]}
 
     now_age = math.floor(current_age_seconds)
-    keep_all_span = eff_all * 86400
-    daily_span = eff_daily * 86400
+    keep_all_span = eff_all * 86400 + AGE_ORIGIN_SLACK_SECONDS
+    daily_span = eff_daily * 86400 + AGE_ORIGIN_SLACK_SECONDS
     day_latest_complete: dict[int, str] = {}
     day_latest_any: dict[int, str] = {}
 
@@ -1956,15 +2029,27 @@ def send_report_via_container(
     return None
 
 
-def _next_report_seq(state: dict[str, Any], current_age_sec: int) -> int:
+def _next_report_seq(
+    state: dict[str, Any],
+    current_age_sec: int,
+    dataset_report_hw: int | None = None,
+) -> int:
     """Compute strictly increasing `host_seq` for a newly generated report:
-    `max(current_age_sec, last_report_seq + 1)` when `last_report_seq` is a valid non-negative int,
-    else `current_age_sec`.
+    `max(current_age_sec, last_report_seq + 1, dataset_report_hw + 1)` across whichever
+    prior watermarks are valid non-negative ints; starts from `current_age_sec` (0 on fresh install).
     """
+    candidates = [current_age_sec]
     prev = state.get("last_report_seq")
     if not isinstance(prev, bool) and isinstance(prev, int) and 0 <= prev < 2**62:
-        return max(current_age_sec, prev + 1)
-    return current_age_sec
+        candidates.append(prev + 1)
+    if (
+        dataset_report_hw is not None
+        and not isinstance(dataset_report_hw, bool)
+        and isinstance(dataset_report_hw, int)
+        and 0 <= dataset_report_hw < 2**62
+    ):
+        candidates.append(dataset_report_hw + 1)
+    return max(candidates)
 
 
 def _build_bounded_client_report(
@@ -2030,15 +2115,25 @@ def _flush_pending_report(
     state_path: str,
     state_corrupt: bool,
     host_warnings: list[str],
-) -> None:
+    zfs_bin: str | None = None,
+    dataset: str | None = None,
+) -> str:
+    """Attempt to resend an undelivered `pending_report`.
+
+    Returns `"none" | "delivered" | "discarded" | "retry_later"`.
+    When `zfs_bin` and `dataset` are provided, enforces dataset `codevault:report_hw` equality:
+    only a pending report whose `host_seq` equals the live dataset `codevault:report_hw` may be
+    resent; otherwise the stale pending report is discarded so restoring an older state JSON can
+    never overwrite a newer report.
+    """
     pending = state.get("pending_report")
     if state_corrupt or not isinstance(pending, dict):
-        return
+        return "none"
     rep_run_id = pending.get("run_id")
     if not isinstance(rep_run_id, str) or not cvc.RUN_ID_RE.fullmatch(rep_run_id):
         state["pending_report"] = None
         save_host_state(state_path, state)
-        return
+        return "discarded"
     try:
         payload = (
             json.dumps(pending, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
@@ -2046,7 +2141,7 @@ def _flush_pending_report(
     except (TypeError, ValueError):
         state["pending_report"] = None
         save_host_state(state_path, state)
-        return
+        return "discarded"
     if len(payload) > cvc.MAX_REPORT_BYTES:
         host_warnings.append(
             f"discarding oversized pending_report for {src_cfg['name']}: "
@@ -2054,7 +2149,28 @@ def _flush_pending_report(
         )
         state["pending_report"] = None
         save_host_state(state_path, state)
-        return
+        return "discarded"
+    if zfs_bin is not None and dataset is not None:
+        ds_report_hw, hw_read_err = read_dataset_hw_prop(zfs_bin, dataset, cvc.ZFS_PROP_REPORT_HW)
+        if hw_read_err is not None:
+            host_warnings.append(
+                f"skipping pending_report resend for {src_cfg['name']}: {hw_read_err}"
+            )
+            return "retry_later"
+        pend_seq = pending.get("host_seq")
+        if (
+            isinstance(pend_seq, bool)
+            or not isinstance(pend_seq, int)
+            or ds_report_hw is None
+            or pend_seq != ds_report_hw
+        ):
+            host_warnings.append(
+                f"discarding stale pending_report for {src_cfg['name']} "
+                f"(host_seq={pend_seq!r}, dataset {cvc.ZFS_PROP_REPORT_HW}={ds_report_hw!r})"
+            )
+            state["pending_report"] = None
+            save_host_state(state_path, state)
+            return "discarded"
     deliv_err = send_report_via_container(
         pct_bin=pct_bin,
         cfg=cfg,
@@ -2066,8 +2182,9 @@ def _flush_pending_report(
         state["pending_report"] = None
         state["unreachable_since_last_report"] = _empty_unreachable_counter()
         save_host_state(state_path, state)
-    else:
-        host_warnings.append(deliv_err)
+        return "delivered"
+    host_warnings.append(deliv_err)
+    return "retry_later"
 
 
 def _process_one_source(
@@ -2186,21 +2303,42 @@ def _process_one_source(
             host_errors.append(pre_list_err)
             client_errors.append("failed to query vault snapshots on host")
 
+        dataset_age_hw: int | None = None
+        dataset_report_hw: int | None = None
+        # True only when this round read report_hw successfully (unset counts as read: fresh install).
+        report_hw_known = False
+        if not pre_list_err:
+            dataset_age_hw, age_hw_read_err = read_dataset_hw_prop(zfs_bin, dataset, cvc.ZFS_PROP_AGE_HW)
+            if age_hw_read_err:
+                host_errors.append(age_hw_read_err)
+                client_errors.append("failed to query host dataset age high-water mark")
+            dataset_report_hw, rep_hw_read_err = read_dataset_hw_prop(
+                zfs_bin, dataset, cvc.ZFS_PROP_REPORT_HW
+            )
+            report_hw_known = rep_hw_read_err is None
+            if rep_hw_read_err:
+                host_errors.append(rep_hw_read_err)
+                client_errors.append("failed to query host dataset report sequence high-water mark")
+
         # 1b) R17: Advance monotonic age_clock ONCE at round start (before pending holds, sync, snapshot, cleanup).
-        current_age_sec = 0
+        current_age_sec = dataset_age_hw if dataset_age_hw is not None else 0
         age_clock_readable = True
         prune_skip_host_reason: str | None = None
         prune_skip_client_reason: str | None = None
+        age_hw_write_err: str | None = None
         if not host_errors and not state_corrupt:
             (
                 current_age_sec,
                 age_clock_readable,
                 prune_skip_host_reason,
                 prune_skip_client_reason,
+                age_hw_write_err,
             ) = advance_age_clock(
+                zfs_bin=zfs_bin,
+                dataset=dataset,
+                dataset_age_hw=dataset_age_hw,
                 state=state,
                 state_path=state_path,
-                pre_snaps=pre_snaps,
                 run_start_ts=run_start_ts,
                 boot_id_path=boot_id_path,
                 logger_bin=logger_bin,
@@ -2254,7 +2392,7 @@ def _process_one_source(
                             and pending_cur.get("run_id") == prev_cf["run_id"]
                         ):
                             pend_seq = pending_cur.get("host_seq")
-                            _flush_pending_report(
+                            flush_res = _flush_pending_report(
                                 pct_bin=pct_bin,
                                 cfg=cfg,
                                 src_cfg=src_cfg,
@@ -2262,16 +2400,20 @@ def _process_one_source(
                                 state_path=state_path,
                                 state_corrupt=state_corrupt,
                                 host_warnings=host_warnings,
+                                zfs_bin=zfs_bin,
+                                dataset=dataset,
                             )
-                            if state.get("pending_report") is None:
+                            if flush_res == "delivered":
                                 prev_cf["delivered"] = True
                                 save_host_state(state_path, state)
+                            elif flush_res == "discarded":
+                                emit_report = True
                             elif (
                                 isinstance(pend_seq, int)
                                 and not isinstance(pend_seq, bool)
                                 and current_age_sec > pend_seq
                             ):
-                                # Pending failed report may have been rejected due to older host_seq (e.g. after state rebuild);
+                                # Pending failed report may have been rejected due to older host_seq (e.g. if both state & dataset hw were reset);
                                 # refresh with current higher host_seq so agent accepts once age_clock catches up.
                                 state["pending_report"] = None
                                 save_host_state(state_path, state)
@@ -2356,15 +2498,18 @@ def _process_one_source(
                     host_warnings.append(
                         f"throttled by min_interval_minutes (monotonic_elapsed={elapsed}s < {cfg['min_interval_minutes']}m); skipping sync"
                     )
-                    _flush_pending_report(
-                        pct_bin=pct_bin,
-                        cfg=cfg,
-                        src_cfg=src_cfg,
-                        state=state,
-                        state_path=state_path,
-                        state_corrupt=state_corrupt,
-                        host_warnings=host_warnings,
-                    )
+                    if age_hw_write_err is None:
+                        _flush_pending_report(
+                            pct_bin=pct_bin,
+                            cfg=cfg,
+                            src_cfg=src_cfg,
+                            state=state,
+                            state_path=state_path,
+                            state_corrupt=state_corrupt,
+                            host_warnings=host_warnings,
+                            zfs_bin=zfs_bin,
+                            dataset=dataset,
+                        )
 
         # 5) Invoke container `code-vault-sync sync` and immediately ensure zero residual writers!
         post_writers_ok = True
@@ -2444,16 +2589,19 @@ def _process_one_source(
                     save_host_state(state_path, state)
                 sync_attempted = False
             elif outcome == "skipped_not_due":
-                # Flush any undelivered pending_report (same run_id), otherwise emit nothing!
-                _flush_pending_report(
-                    pct_bin=pct_bin,
-                    cfg=cfg,
-                    src_cfg=src_cfg,
-                    state=state,
-                    state_path=state_path,
-                    state_corrupt=state_corrupt,
-                    host_warnings=host_warnings,
-                )
+                # Flush any undelivered pending_report (same run_id & matching dataset report_hw), otherwise emit nothing!
+                if age_hw_write_err is None:
+                    _flush_pending_report(
+                        pct_bin=pct_bin,
+                        cfg=cfg,
+                        src_cfg=src_cfg,
+                        state=state,
+                        state_path=state_path,
+                        state_corrupt=state_corrupt,
+                        host_warnings=host_warnings,
+                        zfs_bin=zfs_bin,
+                        dataset=dataset,
+                    )
                 sync_attempted = False
             elif outcome in ("synced", "partial"):
                 sync_attempted = True
@@ -2531,6 +2679,46 @@ def _process_one_source(
                     client_errors.append("同步结果未写入备份数据集")
                     report_status = "failed"
                 else:
+                    # R17-1: Re-advance monotonic `age_clock` right before `zfs snapshot` so container sync
+                    # duration is NOT counted into the new snapshot's age; subsequent cleanup, report
+                    # `host_seq`, and next-round throttling all use this updated `current_age_sec`.
+                    # If the clock is unreadable here, `advance_age_clock` clears the `(boot_id, boottime)`
+                    # anchor and disables cleanup for this round, while the snapshot records the last known
+                    # `current_age_sec`. Because the anchor is cleared, the next readable round re-anchors
+                    # without retroactively adding the unreadable interval, so the snapshot's computed age
+                    # can only be underestimated (never overestimated or prematurely pruned).
+                    pre_snap_age_hw = max(
+                        dataset_age_hw if dataset_age_hw is not None else 0,
+                        current_age_sec,
+                    )
+                    (
+                        snap_age_sec,
+                        snap_clock_readable,
+                        snap_prune_host_reason,
+                        snap_prune_client_reason,
+                        snap_age_hw_err,
+                    ) = advance_age_clock(
+                        zfs_bin=zfs_bin,
+                        dataset=dataset,
+                        dataset_age_hw=pre_snap_age_hw,
+                        state=state,
+                        state_path=state_path,
+                        run_start_ts=cvc.get_now(),
+                        boot_id_path=boot_id_path,
+                        logger_bin=logger_bin,
+                        source_name=source_name,
+                    )
+                    current_age_sec = snap_age_sec
+                    if not snap_clock_readable:
+                        age_clock_readable = False
+                    if snap_prune_host_reason is not None and prune_skip_host_reason is None:
+                        prune_skip_host_reason = snap_prune_host_reason
+                        prune_skip_client_reason = snap_prune_client_reason
+                    if snap_age_hw_err is not None and age_hw_write_err is None:
+                        age_hw_write_err = snap_age_hw_err
+                        prune_skip_host_reason = snap_age_hw_err
+                        prune_skip_client_reason = AGE_HW_WRITE_FAIL_CLIENT_ERROR
+
                     snap_rec, snap_err = create_snapshot_only(
                         zfs_bin,
                         dataset,
@@ -2617,6 +2805,10 @@ def _process_one_source(
                                 host_errors.extend(cleanup_errs)
                                 client_errors.append("snapshot retention check encountered an error on host")
                                 report_status = "failed"
+                            elif age_hw_write_err is not None:
+                                if age_hw_write_err not in host_errors:
+                                    host_errors.append(age_hw_write_err)
+                                report_status = "failed"
                             elif prune_skipped_for_clock:
                                 report_status = "failed" if host_errors else "partial"
                             elif snap_complete and not host_errors and not enriched_anomalies:
@@ -2626,7 +2818,16 @@ def _process_one_source(
                             else:
                                 report_status = "failed"
 
-        # 8) Build and deliver v2 contract report on sync-attempt rounds (or B5 pre-sync consistency failure)!
+        if age_hw_write_err is not None:
+            if age_hw_write_err not in host_errors:
+                host_errors.append(age_hw_write_err)
+            if AGE_HW_WRITE_FAIL_CLIENT_ERROR not in client_errors:
+                client_errors.append(AGE_HW_WRITE_FAIL_CLIENT_ERROR)
+            report_status = "failed"
+            if sync_res is None or sync_res.get("outcome") != "unreachable":
+                emit_report = True
+
+        # 8) Build and deliver v3 contract report on sync-attempt rounds (or B5 pre-sync consistency failure / age_hw write failure)!
         if sync_attempted or emit_report:
             report_snapshots, last_success_iso, last_snapshot_iso, snaps_trunc, snap_list_err = (
                 build_snapshot_report_summary(zfs_bin, dataset)
@@ -2642,6 +2843,23 @@ def _process_one_source(
             if report_status == "backed_up" and (not snapshot_taken or not snapshot_held or host_errors or enriched_anomalies):
                 report_status = "failed"
             elif report_status == "partial" and (not snapshot_taken or not snapshot_held):
+                report_status = "failed"
+
+            report_seq = _next_report_seq(state, current_age_sec, dataset_report_hw)
+            if report_hw_known:
+                rep_hw_err = write_dataset_hw_prop_and_verify(
+                    zfs_bin, dataset, cvc.ZFS_PROP_REPORT_HW, report_seq
+                )
+            else:
+                # The current high-water mark is unknown (read failed). If host state was also lost,
+                # report_seq may be below it, so never overwrite it; this report is failed anyway.
+                rep_hw_err = (
+                    f"{cvc.ZFS_PROP_REPORT_HW} unknown this round; not updating dataset high-water mark"
+                )
+            if rep_hw_err:
+                host_errors.append(rep_hw_err)
+                if REPORT_HW_WRITE_FAIL_CLIENT_ERROR not in client_errors:
+                    client_errors.append(REPORT_HW_WRITE_FAIL_CLIENT_ERROR)
                 report_status = "failed"
 
             host_time_iso = cvc.iso_utc(cvc.get_now())
@@ -2662,8 +2880,6 @@ def _process_one_source(
                         "first": raw_uc["first"],
                         "last": raw_uc["last"],
                     }
-
-            report_seq = _next_report_seq(state, current_age_sec)
 
             raw_report: dict[str, Any] = {
                 "schema_version": cvc.REPORT_SCHEMA_VERSION,

@@ -170,6 +170,53 @@ def _find_snap(state: dict[str, Any], full_snap: str) -> tuple[str, dict[str, An
     return ds_name, None, -1
 
 
+def _resolve_user_prop(
+    state: dict[str, Any],
+    ds_name: str,
+    prop: str,
+    snap: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve a ZFS user property (`namespace:name`) mirroring real ZFS inheritance:
+    local snapshot property -> local dataset property -> ancestor dataset property -> unset (`-`, `-`).
+    """
+    if snap is not None:
+        snap_props = snap.get("properties", {})
+        if prop in snap_props:
+            return str(snap_props[prop]), "local"
+    datasets = state.get("datasets", {})
+    parts = ds_name.split("/")
+    for i in range(len(parts), 0, -1):
+        anc = "/".join(parts[:i])
+        anc_ds = datasets.get(anc)
+        if anc_ds is not None and prop in anc_ds:
+            src = "local" if (snap is None and anc == ds_name) else f"inherited from {anc}"
+            return str(anc_ds[prop]), src
+    return "-", "-"
+
+
+def _inherit_user_props(
+    state: dict[str, Any],
+    ds_name: str,
+    snap: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Build merged user properties (`:` in key) visible on a dataset or snapshot with real ZFS inheritance."""
+    merged: dict[str, str] = {}
+    datasets = state.get("datasets", {})
+    parts = ds_name.split("/")
+    for i in range(1, len(parts) + 1):
+        anc = "/".join(parts[:i])
+        anc_ds = datasets.get(anc)
+        if anc_ds is None:
+            continue
+        for k, v in anc_ds.items():
+            if ":" in k:
+                merged[k] = str(v)
+    if snap is not None:
+        for k, v in snap.get("properties", {}).items():
+            merged[k] = str(v)
+    return merged
+
+
 def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
     types = {"filesystem"}
     props = ["name"]
@@ -222,7 +269,7 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                         "createtxg": int(snap.get("createtxg", 100)),
                         "type": "snapshot",
                     }
-                    row.update(snap.get("properties", {}))
+                    row.update(_inherit_user_props(state, ds_name, snap))
                     rows.append(row)
                 continue
 
@@ -238,18 +285,18 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                 if depth is not None and rel_depth > depth:
                     continue
                 if "filesystem" in types or "all" in types:
-                    rows.append(
-                        {
-                            "name": ds_name,
-                            "mountpoint": ds.get("mountpoint", "none"),
-                            "mounted": ds.get("mounted", "yes"),
-                            "canmount": ds.get("canmount", "on"),
-                            "readonly": ds.get("readonly", "off"),
-                            "used": int(ds.get("used", 0)),
-                            "quota": int(ds.get("quota", 0)),
-                            "type": "filesystem",
-                        }
-                    )
+                    ds_row: dict[str, Any] = {
+                        "name": ds_name,
+                        "mountpoint": ds.get("mountpoint", "none"),
+                        "mounted": ds.get("mounted", "yes"),
+                        "canmount": ds.get("canmount", "on"),
+                        "readonly": ds.get("readonly", "off"),
+                        "used": int(ds.get("used", 0)),
+                        "quota": int(ds.get("quota", 0)),
+                        "type": "filesystem",
+                    }
+                    ds_row.update(_inherit_user_props(state, ds_name))
+                    rows.append(ds_row)
                 if ("snapshot" in types or "all" in types) and (
                     depth is None or rel_depth < depth
                 ):
@@ -261,23 +308,23 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                             "createtxg": int(snap.get("createtxg", 100)),
                             "type": "snapshot",
                         }
-                        row.update(snap.get("properties", {}))
+                        row.update(_inherit_user_props(state, ds_name, snap))
                         rows.append(row)
     else:
         for ds_name, ds in sorted(datasets.items()):
             if "filesystem" in types or "all" in types:
-                rows.append(
-                    {
-                        "name": ds_name,
-                        "mountpoint": ds.get("mountpoint", "none"),
-                        "mounted": ds.get("mounted", "yes"),
-                        "canmount": ds.get("canmount", "on"),
-                        "readonly": ds.get("readonly", "off"),
-                        "used": int(ds.get("used", 0)),
-                        "quota": int(ds.get("quota", 0)),
-                        "type": "filesystem",
-                    }
-                )
+                ds_row = {
+                    "name": ds_name,
+                    "mountpoint": ds.get("mountpoint", "none"),
+                    "mounted": ds.get("mounted", "yes"),
+                    "canmount": ds.get("canmount", "on"),
+                    "readonly": ds.get("readonly", "off"),
+                    "used": int(ds.get("used", 0)),
+                    "quota": int(ds.get("quota", 0)),
+                    "type": "filesystem",
+                }
+                ds_row.update(_inherit_user_props(state, ds_name))
+                rows.append(ds_row)
             if "snapshot" in types or "all" in types:
                 for snap in ds.get("snapshots", []):
                     row = {
@@ -287,7 +334,7 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                         "createtxg": int(snap.get("createtxg", 100)),
                         "type": "snapshot",
                     }
-                    row.update(snap.get("properties", {}))
+                    row.update(_inherit_user_props(state, ds_name, snap))
                     rows.append(row)
 
     if sort_prop in ("creation", "createtxg", "used", "quota"):
@@ -656,11 +703,10 @@ def _cmd_get(state: dict[str, Any], args: list[str]) -> int:
     datasets = state.get("datasets", {})
     for tgt in targets:
         if "@" in tgt:
-            _ds_name, snap, _ = _find_snap(state, tgt)
+            ds_name, snap, _ = _find_snap(state, tgt)
             if snap is None:
                 print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
                 return 1
-            snap_props = snap.get("properties", {})
             for prop in props:
                 if prop == "creation":
                     val = str(int(snap["creation"]))
@@ -674,8 +720,10 @@ def _cmd_get(state: dict[str, Any], args: list[str]) -> int:
                 elif prop == "type":
                     val = "snapshot"
                     src = "-"
-                elif prop in snap_props:
-                    val = str(snap_props[prop])
+                elif ":" in prop:
+                    val, src = _resolve_user_prop(state, ds_name, prop, snap)
+                elif prop in snap.get("properties", {}):
+                    val = str(snap["properties"][prop])
                     src = "local"
                 else:
                     val = "-"
@@ -690,20 +738,23 @@ def _cmd_get(state: dict[str, Any], args: list[str]) -> int:
         ds = datasets[tgt]
         for prop in props:
             if prop == "mounted":
-                val = ds.get("mounted", "yes")
+                val, src = ds.get("mounted", "yes"), "-"
             elif prop == "mountpoint":
-                val = ds.get("mountpoint", "none")
+                val, src = ds.get("mountpoint", "none"), "local"
             elif prop == "quota":
-                val = str(int(ds.get("quota", 0)))
+                val, src = str(int(ds.get("quota", 0))), "local"
             elif prop == "used":
-                val = str(int(ds.get("used", 0)))
+                val, src = str(int(ds.get("used", 0))), "-"
             elif prop == "canmount":
-                val = ds.get("canmount", "on")
+                val, src = ds.get("canmount", "on"), "local"
             elif prop == "readonly":
-                val = ds.get("readonly", "off")
+                val, src = ds.get("readonly", "off"), "local"
+            elif ":" in prop:
+                val, src = _resolve_user_prop(state, tgt, prop)
             else:
                 val = str(ds.get(prop, "-"))
-            row_map = {"name": tgt, "property": prop, "value": val, "source": "local"}
+                src = "local" if prop in ds else "-"
+            row_map = {"name": tgt, "property": prop, "value": val, "source": src}
             print("\t".join(row_map.get(c, "-") for c in cols))
     return 0
 

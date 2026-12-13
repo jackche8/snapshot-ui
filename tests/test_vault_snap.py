@@ -930,10 +930,11 @@ def test_b1_retention_hard_floors_zfs_creation_corrupt_state_and_strict_bounds(t
         write_json(cfg_p, {**base_cfg, **bad_floor})
         assert snap_mod.load_snap_config(str(cfg_p))[0] is None
 
-    # Strict > boundary using monotonic age_clock (ordered strictly by createtxg, NOT creation):
-    # age == 7*86400 KEPT; age == 7*86400+1 eligible for daily thinning!
-    now_age = 7 * 86400 + 1000
-    age_exact = now_age - 7 * 86400  # 1000 (monotonic day 0)
+    # Strict > boundary using monotonic age_clock + AGE_ORIGIN_SLACK_SECONDS (ordered strictly by createtxg, NOT creation):
+    # age == 7*86400 + slack KEPT; age == 7*86400 + slack + 1 eligible for daily thinning!
+    slack = snap_mod.AGE_ORIGIN_SLACK_SECONDS
+    now_age = 7 * 86400 + slack + 1000
+    age_exact = now_age - (7 * 86400 + slack)  # 1000 (monotonic day 0)
     t_now = int(datetime.datetime(2026, 12, 8, 12, 0, 0).timestamp())
     snaps = [
         # Reversed creation timestamps to verify ordering uses createtxg, not creation!

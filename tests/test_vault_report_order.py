@@ -27,6 +27,7 @@ from typing import Any
 
 import pytest
 
+import fakezfs
 from conftest import (
     AGENT_BIN,
     CODE_VAULT_SNAP_BIN,
@@ -70,6 +71,7 @@ def _run_routed_snap(
     p: dict[str, Any],
     *,
     now_ts: int,
+    args: list[str] | None = None,
     pct_faults: dict[str, dict[str, Any]] | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -80,7 +82,7 @@ def _run_routed_snap(
     env = _build_snap_env(p, now_ts=now_ts, pct_faults=pct_faults, extra_env=merged)
     snap_bin = str(sdir / "code-vault-snap") if os.environ.get("TEST_SYSTEM_DIR_OVERRIDE") else CODE_VAULT_SNAP_BIN
     return subprocess.run(
-        [sys.executable, snap_bin],
+        [sys.executable, snap_bin, *(args or [])],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -461,3 +463,304 @@ def test_r17_unreadable_age_clock_two_consecutive_reports_both_accepted_by_agent
     st3 = read_json(p["host_state"])
     assert st3["last_report_seq"] == 3
     assert st3["pending_report"]["host_seq"] == 3
+
+
+# ---------------------------------------------------------------------------
+# R17-2 & R17-3: Dataset high-water marks (codevault:age_hw & codevault:report_hw)
+# ---------------------------------------------------------------------------
+
+
+def test_r17_2_tampered_future_snapshot_age_clock_cannot_poison_counter_or_prune(
+    tmp_path: Path,
+) -> None:
+    """R17-2 exact reproduction:
+    1) Tamper an existing snapshot's `codevault:age_clock` to 40 days; run `--no-prune` -> reports `failed`,
+       and MUST NOT advance monotonic age_clock / dataset `codevault:age_hw` to 40 days!
+    2) Restore the snapshot's `codevault:age_clock` back to its original value.
+    3) Run a normal round -> MUST report `backed_up` and MUST NOT delete the 30-minute-old snapshot!
+    Also verifies dataset `codevault:age_hw`/`codevault:report_hw` local values and that dataset-to-snapshot
+    inheritance does not interfere with local snapshot `codevault:age_clock`.
+    """
+    p = _setup_routed_env(tmp_path / "r17_2_poison", min_interval_minutes=10)
+    t0 = int(datetime.datetime(2026, 12, 13, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+    boot0 = 10_000
+    day = 86400
+    zfs_env = {"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p["zfs_state"])}
+
+    # Round 0 & Round 1 (+30m): create S0 (age=0) and S1 (age=1800)
+    (p["remote_data"] / "projects" / "app.py").write_text("v0\n", encoding="utf-8")
+    assert _run_routed_snap(p, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+    (p["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    assert _run_routed_snap(p, now_ts=t0 + 1800, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1800)}).returncode == 0
+
+    snaps_init = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    assert len(snaps_init) == 2
+    s0_name, s1_name = snaps_init[0]["name"], snaps_init[1]["name"]
+
+    # Step 1: Tamper S0's codevault:age_clock to 40 days and run --no-prune
+    assert subprocess.run(
+        [FAKEZFS_BIN, "set", f"codevault:age_clock={40 * day}", f"vault/sources/desktop@{s0_name}"],
+        env=zfs_env,
+        check=False,
+    ).returncode == 0
+    r_np = _run_routed_snap(
+        p,
+        now_ts=t0 + 2400,
+        args=["run", "--source", "desktop", "--no-prune"],
+        extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 2400)},
+    )
+    assert r_np.returncode != 0
+    rep_np = read_json(p["report_path"])
+    assert rep_np["status"] == "failed" and rep_np["ok"] is False
+    assert read_json(p["host_state"])["age_clock"]["seconds"] == 2400, (
+        "R17-2 regression: tampered snapshot age_clock poisoned host age_clock counter!"
+    )
+
+    # Step 2: Restore S0's codevault:age_clock back to 0
+    assert subprocess.run(
+        [FAKEZFS_BIN, "set", "codevault:age_clock=0", f"vault/sources/desktop@{s0_name}"],
+        env=zfs_env,
+        check=False,
+    ).returncode == 0
+
+    # Step 3: Normal round (+1h from S0, +30m from S1) -> MUST succeed and KEEP S0 and S1!
+    (p["remote_data"] / "projects" / "app.py").write_text("v2\n", encoding="utf-8")
+    r_norm = _run_routed_snap(
+        p,
+        now_ts=t0 + 3600,
+        args=["run", "--source", "desktop"],
+        extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 3600)},
+    )
+    assert r_norm.returncode == 0, r_norm.stderr
+    rep_norm = read_json(p["report_path"])
+    assert rep_norm["status"] == "backed_up" and rep_norm["ok"] is True
+    z_after = fakezfs.load_state(str(p["zfs_state"]))
+    rem_names = [s["name"] for s in z_after["datasets"]["vault/sources/desktop"]["snapshots"]]
+    assert s0_name in rem_names and s1_name in rem_names and len(rem_names) == 3, (
+        f"R17-2 regression: recent snapshot was falsely pruned! remaining={rem_names}"
+    )
+
+    # Verify dataset high-water properties are local non-negative ints, inherited onto snapshots cleanly,
+    # and snapshot codevault:age_clock stays local!
+    for prop, expected in (("codevault:age_hw", "3600"), ("codevault:report_hw", "3600")):
+        g_ds = subprocess.run(
+            [FAKEZFS_BIN, "get", "-H", "-p", "-o", "value,source", prop, "vault/sources/desktop"],
+            env=zfs_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert g_ds.stdout.strip() == f"{expected}\tlocal"
+        g_sn = subprocess.run(
+            [FAKEZFS_BIN, "get", "-H", "-p", "-o", "value,source", prop, f"vault/sources/desktop@{s1_name}"],
+            env=zfs_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert g_sn.stdout.strip() == f"{expected}\tinherited from vault/sources/desktop"
+    g_ac = subprocess.run(
+        [FAKEZFS_BIN, "get", "-H", "-p", "-o", "value,source", "codevault:age_clock", f"vault/sources/desktop@{s1_name}"],
+        env=zfs_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert g_ac.stdout.strip() == "1800\tlocal"
+
+
+def test_r17_3_restored_old_state_cannot_resend_stale_backed_up_over_newer_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R17-3 exact reproduction:
+    1) Undelivered `backed_up` pending_report has host_seq=1201 (delivery failed); snapshot old state JSON.
+    2) State file is lost; next round detects inconsistency and delivers a `failed` report accepted by
+       real zfs-vault-agent; UI reports failed.
+    3) Restore the old state JSON (with pending_report host_seq=1201) and run a throttled round ->
+       host MUST discard stale pending_report (1201 != dataset report_hw 1202) and NOT resend it;
+       vault.json & UI MUST remain `failed`!
+    """
+    from snapshot_ui.settings import Settings
+
+    ui_vault = _bind_ui_agent(monkeypatch)
+    p = _setup_routed_env(tmp_path / "r17_3_stale_resend", min_interval_minutes=10)
+    settings = Settings(vault_path=str(p["report_path"]), vault_request_dir=str(tmp_path / "req-none"))
+    cfg_vault = {"source_name": "desktop", "every_minutes": 20}
+
+    t0 = int(datetime.datetime(2026, 12, 13, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+    boot0 = 10_000
+
+    # Round 0: normal backed_up (host_seq=0) delivered into vault.json
+    (p["remote_data"] / "projects" / "app.py").write_text("v0\n", encoding="utf-8")
+    assert _run_routed_snap(p, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+    assert read_json(p["report_path"])["host_seq"] == 0
+
+    # Round 1 (+1200s): sync fails AND report delivery fails -> advances age_clock=1200, last_report_seq=1200
+    # without taking a new snapshot (vault.json still at host_seq=0)
+    r_fail1 = _run_routed_snap(
+        p,
+        now_ts=t0 + 1200,
+        pct_faults={"desktop": {"raw_stdout": "", "sync_rc": 1, "report_rc": 1}},
+        extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1200)},
+    )
+    assert r_fail1.returncode != 0
+    assert read_json(p["host_state"])["last_report_seq"] == 1200
+
+    # Step 1: Reboot (age_clock stays 1200; elapsed since S0=1200 >= 600 so NOT throttled), sync+snap S1
+    # (age_clock=1200) succeeds, report delivery FAILS -> pending backed_up with host_seq=1201!
+    p["boot_id_file"].write_text("22222222-3333-4444-5555-666666666666\n", encoding="utf-8")
+    (p["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    r_pend = _run_routed_snap(
+        p,
+        now_ts=t0 + 1800,
+        pct_faults={"desktop": {"report_rc": 1}},
+        extra_env={"CODE_VAULT_BOOTTIME": "300"},
+    )
+    assert r_pend.returncode == 0, r_pend.stderr
+    st_old = read_json(p["host_state"])
+    assert st_old["pending_report"]["status"] == "backed_up"
+    assert st_old["pending_report"]["host_seq"] == 1201
+    old_state_backup = p["host_state"].read_bytes()
+
+    # Step 2: Host state file is LOST! Reboot & run with delivery UP -> consistency fails ->
+    # real agent accepts new failed report (with dataset report_hw -> host_seq=1202) and UI shows failed!
+    p["host_state"].unlink()
+    p["boot_id_file"].write_text("33333333-4444-5555-6666-777777777777\n", encoding="utf-8")
+    r_lost = _run_routed_snap(p, now_ts=t0 + 1860, extra_env={"CODE_VAULT_BOOTTIME": "400"})
+    assert r_lost.returncode != 0
+    rep_lost = read_json(p["report_path"])
+    assert rep_lost["status"] == "failed" and rep_lost["ok"] is False
+    assert ui_vault.layer(settings, now=t0 + 1900, cfg_vault=cfg_vault)["verdict"] == "failed"
+
+    # Step 3: Restore old state JSON (with pending_report backed_up host_seq=1201) and run a THROTTLED round!
+    p["host_state"].write_bytes(old_state_backup)
+    p["pct_log"].write_text("", encoding="utf-8")
+    r_throttled = _run_routed_snap(p, now_ts=t0 + 1920, extra_env={"CODE_VAULT_BOOTTIME": "460"})
+    assert r_throttled.returncode == 0, r_throttled.stderr
+
+    # Old pending_report (1201) MUST have been discarded (not resent) and UI MUST stay failed!
+    rep_after = read_json(p["report_path"])
+    assert rep_after["status"] == "failed" and rep_after["ok"] is False, (
+        f"R17-3 regression: stale pending backed_up (1201) overwrote newer failed report! vault.json={rep_after}"
+    )
+    assert rep_after["host_seq"] == 1202
+    assert p["pct_log"].read_text(encoding="utf-8").strip() == ""
+    assert read_json(p["host_state"])["pending_report"] is None
+    lay_after = ui_vault.layer(settings, now=t0 + 1960, cfg_vault=cfg_vault)
+    assert lay_after["verdict"] == "failed" and lay_after["state"] == "error", lay_after
+
+
+def test_r17_dataset_hw_write_failure_skips_cleanup_and_reports_failed(tmp_path: Path) -> None:
+    """Dataset high-water write failures:
+    A) `codevault:age_hw` write failure -> skips cleanup (0 destroys) AND reports `failed` (not partial/backed_up).
+    B) `codevault:report_hw` write failure -> report is STILL sent, with `status='failed'` and explicit reason.
+    C) Parent dataset `codevault:age_hw`/`codevault:report_hw` does NOT contaminate child source dataset.
+    """
+    t0 = int(datetime.datetime(2026, 12, 13, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+    boot0 = 50_000
+    day = 86400
+
+    # --- Subcase A: codevault:age_hw write failure -> NO cleanup, status=failed ---
+    p_a = _setup_routed_env(tmp_path / "hw_fail_age", min_interval_minutes=10)
+    (p_a["remote_data"] / "projects" / "app.py").write_text("v0\n", encoding="utf-8")
+    assert _run_routed_snap(p_a, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+    old_snap = fakezfs.load_state(str(p_a["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+
+    # Advance past 35 days so old_snap WOULD be eligible for cleanup, and inject zfs set failure on age_hw!
+    z_a = fakezfs.load_state(str(p_a["zfs_state"]))
+    z_a["fail_rules"].append(
+        {"cmd": "set", "target": "codevault:age_hw", "rc": 1, "stderr": "injected zfs set age_hw failure"}
+    )
+    fakezfs.save_state(str(p_a["zfs_state"]), z_a)
+
+    (p_a["remote_data"] / "projects" / "app.py").write_text("v1_40d\n", encoding="utf-8")
+    r_a = _run_routed_snap(
+        p_a,
+        now_ts=t0 + 40 * day,
+        extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 40 * day)},
+    )
+    assert r_a.returncode != 0
+    z_a_after = fakezfs.load_state(str(p_a["zfs_state"]))
+    assert not any(c[0] == "destroy" for c in z_a_after["history"]), "MUST NOT prune when age_hw write fails!"
+    snaps_a = [s["name"] for s in z_a_after["datasets"]["vault/sources/desktop"]["snapshots"]]
+    assert old_snap in snaps_a and len(snaps_a) == 2
+    rep_a = read_json(p_a["report_path"])
+    assert rep_a["status"] == "failed" and rep_a["ok"] is False, rep_a
+    assert any("高水位" in e and "不清理" in e for e in rep_a["errors"]), rep_a["errors"]
+
+    # --- Subcase B: codevault:report_hw write failure -> report STILL sent, status=failed with reason ---
+    p_b = _setup_routed_env(tmp_path / "hw_fail_report", min_interval_minutes=10)
+    (p_b["remote_data"] / "projects" / "app.py").write_text("vb0\n", encoding="utf-8")
+    assert _run_routed_snap(p_b, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+
+    z_b = fakezfs.load_state(str(p_b["zfs_state"]))
+    z_b["fail_rules"].append(
+        {"cmd": "set", "target": "codevault:report_hw", "rc": 1, "stderr": "injected zfs set report_hw failure"}
+    )
+    fakezfs.save_state(str(p_b["zfs_state"]), z_b)
+
+    (p_b["remote_data"] / "projects" / "app.py").write_text("vb1\n", encoding="utf-8")
+    r_b = _run_routed_snap(
+        p_b,
+        now_ts=t0 + 1800,
+        extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1800)},
+    )
+    assert r_b.returncode != 0
+    rep_b = read_json(p_b["report_path"])
+    assert rep_b["status"] == "failed" and rep_b["ok"] is False and rep_b["host_seq"] == 1800, rep_b
+    assert any("报告序号高水位" in e for e in rep_b["errors"]), rep_b["errors"]
+
+    # --- Subcase C: Parent dataset properties do NOT contaminate fresh child source dataset ---
+    p_c = _setup_routed_env(tmp_path / "hw_parent_isolation", min_interval_minutes=10)
+    zfs_env_c = {"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p_c["zfs_state"])}
+    assert subprocess.run(
+        [FAKEZFS_BIN, "set", "codevault:age_hw=9999999", "vault/sources"],
+        env=zfs_env_c,
+        check=False,
+    ).returncode == 0
+    assert subprocess.run(
+        [FAKEZFS_BIN, "set", "codevault:report_hw=8888888", "vault/sources"],
+        env=zfs_env_c,
+        check=False,
+    ).returncode == 0
+    (p_c["remote_data"] / "projects" / "app.py").write_text("vc0\n", encoding="utf-8")
+    r_c = _run_routed_snap(p_c, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)})
+    assert r_c.returncode == 0, r_c.stderr
+    rep_c = read_json(p_c["report_path"])
+    assert rep_c["status"] == "backed_up" and rep_c["host_seq"] == 0, rep_c
+    assert read_json(p_c["host_state"])["age_clock"]["seconds"] == 0
+
+
+def test_r17_report_hw_read_failure_never_lowers_dataset_high_water(tmp_path: Path) -> None:
+    """State JSON lost AND round-start read of `codevault:report_hw` fails: the round stops at the host
+    pre-check (rc != 0, no sync, no report) and must never overwrite the unknown, possibly higher,
+    dataset high-water mark with a lower seq. Step 8 also refuses to write it when it was not read."""
+    t0 = int(datetime.datetime(2026, 12, 13, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+    boot0 = 50_000
+    p = _setup_routed_env(tmp_path / "hw_read_fail", min_interval_minutes=10)
+    zfs_env = {"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p["zfs_state"])}
+    ds = "vault/sources/desktop"
+    (p["remote_data"] / "projects" / "app.py").write_text("v0\n", encoding="utf-8")
+    assert _run_routed_snap(p, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+
+    # A higher seq was issued earlier (e.g. before a state restore); then the host state JSON is lost.
+    assert subprocess.run([FAKEZFS_BIN, "set", "codevault:report_hw=5000", ds], env=zfs_env, check=False).returncode == 0
+    p["host_state"].unlink()
+    z = fakezfs.load_state(str(p["zfs_state"]))
+    z["fail_rules"].append({"cmd": "get", "target": "codevault:report_hw", "rc": 1, "stderr": "injected get failure"})
+    fakezfs.save_state(str(p["zfs_state"]), z)
+
+    (p["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    r = _run_routed_snap(p, now_ts=t0 + 1800, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1800)})
+    assert r.returncode != 0
+    assert "codevault:report_hw" in r.stderr, r.stderr
+    assert read_json(p["report_path"])["host_time"] == "2026-12-13T10:00:00Z"  # nothing newer delivered
+
+    z = fakezfs.load_state(str(p["zfs_state"]))
+    z["fail_rules"] = [x for x in z["fail_rules"] if x.get("cmd") != "get"]
+    fakezfs.save_state(str(p["zfs_state"]), z)
+    out = subprocess.run(
+        [FAKEZFS_BIN, "get", "-H", "-p", "-o", "value,source", "codevault:report_hw", ds],
+        env=zfs_env, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert out == "5000\tlocal", f"dataset report_hw high-water was lowered: {out!r}"
