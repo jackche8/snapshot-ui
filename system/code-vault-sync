@@ -34,10 +34,12 @@ import code_vault_common as cvc  # noqa: E402
 
 DEFAULT_CONFIG_PATH = "/etc/code-vault/sync.json"
 MIRROR_BASE_DIR = "/mirror"
+MOUNTINFO_PATH = "/proc/self/mountinfo"
 DEFAULT_STATE_DIR = "/var/lib/code-vault-sync"
 DEFAULT_PULL_USER = "root"
 DEFAULT_REPORT_USER = "zfsbackup"
 MAX_WALK_ENTRIES = 1_000_000
+OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 
 ALLOWED_SYNC_CONFIG_KEYS = frozenset(
     {
@@ -489,11 +491,55 @@ def _safe_components(path_str: str) -> list[str]:
     return parts
 
 
+def _unescape_mountinfo_path(raw: str) -> str:
+    return OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def check_no_nested_mounts(
+    mirror_root: str, *, mountinfo_path: str | None = None
+) -> str | None:
+    """Round 11 Ruling #1: Fail-closed `/proc/self/mountinfo` check rejecting ANY mount strictly under mirror_root."""
+    try:
+        st_base = os.lstat(mirror_root)
+    except OSError as exc:
+        return f"failed to stat mirror root {mirror_root}: {exc}"
+    if stat.S_ISLNK(st_base.st_mode) or not stat.S_ISDIR(st_base.st_mode):
+        return f"mirror_dir is not a real directory: {mirror_root}"
+
+    norm_raw = posixpath.normpath(mirror_root)
+    norm_real = posixpath.normpath(os.path.realpath(mirror_root))
+    prefixes = {p.rstrip("/") + "/" for p in (norm_raw, norm_real) if p and p != "/"}
+    if not prefixes:
+        return f"invalid mirror root path: {mirror_root}"
+
+    mi_path = MOUNTINFO_PATH if mountinfo_path is None else mountinfo_path
+    try:
+        with open(mi_path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read(4 * 1024 * 1024)
+    except OSError as exc:
+        return f"failed to read mountinfo {mi_path}: {exc}"
+
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return f"mountinfo {mi_path} is empty; refusing sync"
+
+    for line in lines:
+        fields = line.split(" ")
+        if len(fields) < 7 or "-" not in fields[6:]:
+            return f"malformed mountinfo entry in {mi_path}; refusing sync"
+        mp = posixpath.normpath(_unescape_mountinfo_path(fields[4]))
+        for pref in prefixes:
+            if mp.startswith(pref):
+                return f"nested mountpoint detected under mirror root {mirror_root}: {mp}"
+    return None
+
+
 def _ensure_no_symlink_and_mkdir(base: str, parts: list[str], create: bool) -> str | None:
     cur = base
     st_base = os.lstat(cur)
     if stat.S_ISLNK(st_base.st_mode) or not stat.S_ISDIR(st_base.st_mode):
         raise OSError(f"mirror_dir is not a real directory: {cur}")
+    base_dev = st_base.st_dev
     for part in parts:
         cur = os.path.join(cur, part)
         try:
@@ -502,12 +548,30 @@ def _ensure_no_symlink_and_mkdir(base: str, parts: list[str], create: bool) -> s
             if not create:
                 return None
             os.mkdir(cur, 0o755)
-            continue
+            st = os.lstat(cur)
         if stat.S_ISLNK(st.st_mode):
             raise OSError(f"symlink component not allowed in mirror tree: {cur}")
         if not stat.S_ISDIR(st.st_mode):
             raise OSError(f"non-directory component in mirror tree: {cur}")
+        if st.st_dev != base_dev:
+            raise OSError(
+                f"nested mount boundary detected: {cur} (st_dev={st.st_dev}) != "
+                f"mirror root {base} (st_dev={base_dev})"
+            )
     return cur
+
+
+def verify_mirror_target_st_dev(mirror_root: str, active_dirs: list[str]) -> str | None:
+    """Round 11 Ruling #1: Verify every target directory and its parents share mirror_root's st_dev."""
+    try:
+        for d in active_dirs:
+            parts = _safe_components(d)
+            found = _ensure_no_symlink_and_mkdir(mirror_root, parts, create=False)
+            if found is None:
+                return f"mirror target directory missing before marker write: {d}"
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    return None
 
 
 def _count_entries(path: str) -> int:
@@ -568,6 +632,9 @@ def prep_mirror_dirs(
     active_dirs: list[str],
     stale_candidates: list[str],
 ) -> tuple[dict[str, int], list[str], str | None]:
+    nested_err = check_no_nested_mounts(mirror_root)
+    if nested_err is not None:
+        return {}, [], nested_err
     counts: dict[str, int] = {}
     stale_subtrees: list[str] = []
     try:
@@ -631,6 +698,30 @@ def sync_directory(
     """
     rel = src_dir.lstrip("/")
     dst_dir = os.path.join(src_mirror_dir, rel)
+
+    # Round 11 Ruling #1: Verify dst_dir is on the exact same filesystem (st_dev) as mirror root BEFORE invoking rsync!
+    try:
+        base_st = os.lstat(src_mirror_dir)
+        dst_st = os.lstat(dst_dir)
+        if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISDIR(dst_st.st_mode):
+            raise OSError(f"mirror target is not a real directory: {dst_dir}")
+        if dst_st.st_dev != base_st.st_dev:
+            raise OSError(
+                f"nested mount boundary detected: {dst_dir} (st_dev={dst_st.st_dev}) != "
+                f"mirror root {src_mirror_dir} (st_dev={base_st.st_dev})"
+            )
+    except OSError as exc:
+        err_msg = f"mirror mount boundary check failed for {src_dir}: {exc}"
+        empty_res = {
+            "files": 0,
+            "deleted_files": 0,
+            "files_transferred": 0,
+            "bytes_transferred": 0,
+            "bytes_received": 0,
+            "rsync_rc": -1,
+            "error": err_msg[:500],
+        }
+        return empty_res, [], [], err_msg, False
 
     max_delete = max(cvc.MAX_DELETE_FLOOR, int(existing_count * cfg["max_delete_ratio"]))
     filter_args = cvc.build_rsync_filter_args(vault_cfg, src_dir)
@@ -1134,7 +1225,14 @@ def cmd_sync(
                         )
 
                         if all_rcs_clean and not hard_errors and not anomalies and not errors:
-                            marker_err = write_run_marker(src_mirror_dir, run_id)
+                            post_mount_err = check_no_nested_mounts(src_mirror_dir) or verify_mirror_target_st_dev(
+                                src_mirror_dir, active_vault["dirs"]
+                            )
+                            marker_err = (
+                                post_mount_err
+                                if post_mount_err is not None
+                                else write_run_marker(src_mirror_dir, run_id)
+                            )
                             if marker_err is not None:
                                 outcome = "failed"
                                 synced = False
@@ -1162,7 +1260,14 @@ def cmd_sync(
                                     cvc.atomic_write_json(sync_state_path, state, mode=0o600)
                         elif all_dirs_present and ok_dir_count >= 1 and non_ok_have_error:
                             # Ruling #4: partial requires >=1 dir with rc in (0, 24) and all other dirs carrying explicit rc + error!
-                            marker_err = write_run_marker(src_mirror_dir, run_id)
+                            post_mount_err = check_no_nested_mounts(src_mirror_dir) or verify_mirror_target_st_dev(
+                                src_mirror_dir, active_vault["dirs"]
+                            )
+                            marker_err = (
+                                post_mount_err
+                                if post_mount_err is not None
+                                else write_run_marker(src_mirror_dir, run_id)
+                            )
                             if marker_err is not None:
                                 outcome = "failed"
                                 synced = False

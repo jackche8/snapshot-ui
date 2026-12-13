@@ -112,38 +112,26 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 
 ### 通用安全安装辅助函数（PVE 宿主机与客户端共用）
 
-> 首次安装采用**统一目标预检 + 冲突即停**策略：
-> - 宿主机与客户端的每一个目标文件（程序、systemd unit、配置文件、Polkit 策略、`zfsbackup` 的 `authorized_keys`）都先通过 `precheck_install_file` 统一预检，再通过 `safe_install_file` 安装；
-> - 目标已存在且 SHA256 不同时立即停止，**不做「备份后替换」**（后续升级另行编写升级流程）；目标已存在且 SHA256 完全相同时跳过且不记入安装清单；
+> 首次安装采用**统一目标预检 + 存在即停**策略：
+> - 宿主机与客户端的每一个目标文件（程序、systemd unit、配置文件、Polkit 策略、`zfsbackup` 的 `authorized_keys`）都先通过 `precheck_install_file` 统一预检，全部通过后才执行任何写盘操作（包括宿主机 `/etc/modprobe.d/zfs.conf`），再通过 `safe_install_file` 安装；
+> - **目标已存在即停止（无论内容是否相同）**，不再跳过已有文件，也不做「备份后替换」（后续升级另行编写升级流程）；
+> - `seed-map` 在独立的 `mktemp -d` 暂存目录内通过 `ZFS_AUTOSNAP_CONFIG=<暂存目录>/config.json` 执行，`.bak` 仅产生于暂存目录并随暂存目录删除，最终配置由 `safe_install_file` 安装到 `/etc/zfs-autosnap/config.json`，清单中记录最终配置的 SHA256；
 > - 创建账号前使用 `check_account_clean_for_install` 检查：账号已存在、家目录已存在或 `authorized_keys` 已存在（即使账号不存在），均立即停止；
-> - 清单记录 `users`（含 `created_by_install` 布尔值）、`created_files`（含 `sha256`）、`created_dirs`（仅本次新建目录）及 `authorized_keys_entries`。
+> - 清单由同目录 `mktemp` 排他创建临时文件后原子重命名落盘，记录 `users`（含 `created_by_install` 布尔值）、`created_files`（含 `sha256`）、`created_dirs`（仅本次新建目录）及 `authorized_keys_entries`。
 
 ```bash
 # BEGIN precheck_install_file
 precheck_install_file() {
   local src="$1"
   local dst="$2"
-  local src_sha dst_sha
 
-  if [[ -L "$dst" ]]; then
-    echo "ERROR: refusing to install over symlink: ${dst}" >&2
-    return 1
-  fi
   if [[ ! -f "$src" ]]; then
     echo "ERROR: missing install source file: ${src}" >&2
     return 1
   fi
-  if [[ -e "$dst" ]]; then
-    if [[ ! -f "$dst" ]]; then
-      echo "ERROR: target exists and is not a regular file: ${dst}" >&2
-      return 1
-    fi
-    src_sha="$(sha256sum "$src" | awk '{print $1}')"
-    dst_sha="$(sha256sum "$dst" | awk '{print $1}')"
-    if [[ "$src_sha" != "$dst_sha" ]]; then
-      echo "ERROR: target file already exists with different content: ${dst}; aborting fresh install" >&2
-      return 1
-    fi
+  if [[ -L "$dst" || -e "$dst" ]]; then
+    echo "ERROR: target already exists: ${dst}; aborting fresh install" >&2
+    return 1
   fi
   return 0
 }
@@ -157,14 +145,9 @@ safe_install_file() {
   local created_log="$4"
   local owner="${5:-root}"
   local group="${6:-root}"
-  local src_sha dst_sha
+  local dst_sha
 
   precheck_install_file "$src" "$dst" || return 1
-  src_sha="$(sha256sum "$src" | awk '{print $1}')"
-  if [[ -e "$dst" ]]; then
-    echo "INFO: ${dst} already identical (sha256=${src_sha}); skipping without recording in manifest"
-    return 0
-  fi
   install -m "$mode" "$src" "$dst"
   if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     chown "${owner}:${group}" "$dst"
@@ -173,6 +156,29 @@ safe_install_file() {
   printf '%s\t%s\n' "$dst" "$dst_sha" >> "$created_log"
 }
 # END safe_install_file
+
+# BEGIN prepare_seeded_config
+prepare_seeded_config() {
+  local raw_cfg="$1"
+  local admin_bin="$2"
+  local out_cfg="$3"
+  local seed_dir
+
+  if [[ ! -f "$raw_cfg" ]]; then
+    echo "ERROR: missing raw config file: ${raw_cfg}" >&2
+    return 1
+  fi
+  seed_dir="$(mktemp -d /tmp/snapui-seed-map.XXXXXX)"
+  cp -- "$raw_cfg" "${seed_dir}/config.json"
+  if ! ZFS_AUTOSNAP_CONFIG="${seed_dir}/config.json" "$admin_bin" seed-map >/dev/null; then
+    rm -rf -- "$seed_dir"
+    echo "ERROR: seed-map failed in isolated staging directory; /etc was not modified" >&2
+    return 1
+  fi
+  cp -- "${seed_dir}/config.json" "$out_cfg"
+  rm -rf -- "$seed_dir"
+}
+# END prepare_seeded_config
 
 # BEGIN safe_mkdir_tracked
 safe_mkdir_tracked() {
@@ -313,11 +319,25 @@ write_install_manifest() {
   local created_files_log="$3"
   local created_dirs_log="$4"
   local auth_entries_log="$5"
+  local parent base tmp
 
-  python3 - "$manifest_path" "$users_log" "$created_files_log" "$created_dirs_log" "$auth_entries_log" <<'PY'
+  if [[ -L "$manifest_path" || -e "$manifest_path" ]]; then
+    echo "ERROR: install manifest already exists: ${manifest_path}; aborting" >&2
+    return 1
+  fi
+  parent="$(dirname "$manifest_path")"
+  base="$(basename "$manifest_path")"
+  if [[ -L "$parent" || ! -d "$parent" ]]; then
+    echo "ERROR: manifest parent directory is missing or a symlink: ${parent}" >&2
+    return 1
+  fi
+
+  # Exclusively create random temp file in same directory (O_CREAT|O_EXCL via mktemp) before atomic rename.
+  tmp="$(mktemp "${parent}/.${base}.XXXXXX")"
+  if ! python3 - "$tmp" "$users_log" "$created_files_log" "$created_dirs_log" "$auth_entries_log" <<'PY'
 import datetime, json, os, sys
 
-manifest_path, users_log, files_log, dirs_log, auth_log = sys.argv[1:6]
+tmp_path, users_log, files_log, dirs_log, auth_log = sys.argv[1:6]
 users = []
 with open(users_log, encoding="utf-8") as fh:
     for raw in fh:
@@ -360,15 +380,29 @@ manifest = {
     "created_dirs": created_dirs,
     "authorized_keys_entries": auth_entries,
 }
-parent = os.path.dirname(os.path.abspath(manifest_path))
-os.makedirs(parent, exist_ok=True)
-tmp = os.path.join(parent, "." + os.path.basename(manifest_path) + ".tmp")
-with open(tmp, "w", encoding="utf-8") as fh:
+with open(tmp_path, "w", encoding="utf-8") as fh:
     json.dump(manifest, fh, indent=2)
     fh.write("\n")
-os.chmod(tmp, 0o644)
-os.replace(tmp, manifest_path)
+    fh.flush()
+    os.fsync(fh.fileno())
+os.chmod(tmp_path, 0o644)
 PY
+  then
+    rm -f -- "$tmp"
+    return 1
+  fi
+
+  if [[ -L "$manifest_path" || -e "$manifest_path" ]]; then
+    rm -f -- "$tmp"
+    echo "ERROR: install manifest appeared concurrently: ${manifest_path}; aborting" >&2
+    return 1
+  fi
+  mv -n -- "$tmp" "$manifest_path"
+  if [[ -e "$tmp" ]]; then
+    rm -f -- "$tmp"
+    echo "ERROR: refusing to overwrite existing manifest: ${manifest_path}" >&2
+    return 1
+  fi
 }
 # END write_install_manifest
 ```
@@ -379,16 +413,14 @@ PY
 set -euo pipefail
 # 先加载上方「通用安全安装辅助函数」后再执行本节
 
-# 1) 检查宿主机安装清单是否已存在 + 检查 zfs_admin_snapshot 必须为 0
+# 1) 只读预检：检查宿主机安装清单不存在且 zfs_admin_snapshot 必须为 0（不修改任何系统文件！）
 if [[ -e /var/lib/code-vault/install-manifest.json || -L /var/lib/code-vault/install-manifest.json ]]; then
   echo "ERROR: /var/lib/code-vault/install-manifest.json already exists; roll back or inspect previous install" >&2
   exit 1
 fi
 [[ "$(cat /sys/module/zfs/parameters/zfs_admin_snapshot)" == "0" ]]
-grep -qs 'zfs_admin_snapshot=0' /etc/modprobe.d/zfs.conf || \
-  echo 'options zfs zfs_admin_snapshot=0' >> /etc/modprobe.d/zfs.conf
 
-# 2) 先生成暂存 snap.json 并对全部 5 个宿主机安装目标统一预检（任何冲突先报错停止，不改任何文件！）
+# 2) 先生成暂存 snap.json 并对全部 5 个宿主机安装目标统一预检（任何已存在目标即报错停止，不改任何文件！）
 HOST_STAGE="$(mktemp -d /tmp/snapui-host-stage.XXXXXX)"
 HOST_USERS_LOG="${HOST_STAGE}/users.log"
 HOST_FILES_LOG="${HOST_STAGE}/files.log"
@@ -436,7 +468,9 @@ precheck_install_file "${HOST_STAGE}/snap.json" /etc/code-vault/snap.json
 precheck_install_file system/code-vault-snap.service /etc/systemd/system/code-vault-snap.service
 precheck_install_file system/code-vault-snap.timer /etc/systemd/system/code-vault-snap.timer
 
-# 3) 创建 thin LV、ZFS 池、总配额父数据集 vault/sources 与主电脑子数据集 vault/sources/desktop
+# 3) 全部目标预检通过后，才执行系统写入：持久化 zfs_admin_snapshot=0 模块配置、建 thin LV、ZFS 池与数据集
+grep -qs 'zfs_admin_snapshot=0' /etc/modprobe.d/zfs.conf || \
+  echo 'options zfs zfs_admin_snapshot=0' >> /etc/modprobe.d/zfs.conf
 lvs pve/data
 lvcreate -V 200G -T pve/data -n vault-zfs
 zpool create -o ashift=12 -O compression=lz4 -O atime=off -O mountpoint=none \
@@ -452,7 +486,7 @@ install -d -o root -g root -m 0700 /var/lib/code-vault/sources
 chown 101001:101001 /vault/sources/desktop
 chmod 0700 /vault/sources/desktop
 
-# 5) 统一通过 safe_install_file 安装宿主机程序、配置与 systemd unit（仅记录本次实际新建文件与 SHA256，暂不启 timer！）
+# 5) 统一通过 safe_install_file 安装宿主机程序、配置与 systemd unit（目标已存在即停，记录新建文件与 SHA256，暂不启 timer！）
 safe_install_file system/code_vault_common.py /usr/local/sbin/code_vault_common.py 0644 "$HOST_FILES_LOG"
 safe_install_file system/code-vault-snap /usr/local/sbin/code-vault-snap 0755 "$HOST_FILES_LOG"
 safe_install_file "${HOST_STAGE}/snap.json" /etc/code-vault/snap.json 0644 "$HOST_FILES_LOG"
@@ -548,9 +582,10 @@ cat /var/lib/code-vault-sync/desktop/.ssh/report_key.pub
 ### 步骤 1C：主电脑 `desktop` 安全安装（统一冲突预检、账号与家目录检查、安全换行追加、写入安装清单）
 
 > - 先加载上方「通用安全安装辅助函数」；
-> - 先检查 `install-manifest.json`、检查 `zfsbackup` 账号及 `/var/lib/zfsbackup` 家目录/授权文件均不存在、并对**全部目标文件**统一执行 `precheck_install_file`；若任何目标文件（含旧版 `/usr/local/sbin/zfs-autosnap`、配置或 Polkit）已存在且内容不同，立即停止，由管理员手工确认/移走旧文件后再执行首次安装（不做备份替换）；
+> - 先检查 `install-manifest.json`、检查 `zfsbackup` 账号及 `/var/lib/zfsbackup` 家目录/授权文件均不存在、并对**全部目标文件**统一执行 `precheck_install_file`；若任何目标文件（含旧版 `/usr/local/sbin/zfs-autosnap`、配置或 Polkit）已存在（无论内容是否相同），立即停止，由管理员手工确认/移走旧文件后再执行首次安装（不跳过、不做备份替换）；
+> - 在独立暂存目录通过 `prepare_seeded_config` 执行 `seed-map` 生成含可信 `dir_datasets` 的最终配置（不触碰 `/etc/zfs-autosnap/config.json.bak`），再用 `safe_install_file` 安装到 `/etc/zfs-autosnap/config.json`，清单记录最终配置的 SHA256；
 > - 追加 `/root/.ssh/authorized_keys` 前先确保文件以换行符结尾，绝不拼接到管理员原有密钥行；
-> - 清单 `/var/lib/zfs-autosnap/install-manifest.json` 记录 `users`（含 `created_by_install: true`）、本次实际新建文件的 `sha256`、本次新建目录以及追加的授权行。
+> - 清单 `/var/lib/zfs-autosnap/install-manifest.json` 经同目录 `mktemp` 排他创建后原子落盘，记录 `users`（含 `created_by_install: true`）、本次新建文件的 `sha256`、本次新建目录以及追加的授权行。
 
 ```bash
 set -euo pipefail
@@ -631,13 +666,16 @@ precheck_install_file system/org.ppbox.zfs-autosnap.policy /usr/share/polkit-1/a
 precheck_install_file "${CLIENT_STAGE}/config.json" /etc/zfs-autosnap/config.json
 precheck_install_file "${CLIENT_STAGE}/zfsbackup_authorized_keys" /var/lib/zfsbackup/.ssh/authorized_keys
 
-# 3) 创建 zfsbackup 系统账号（不自动建家目录，家目录由 safe_mkdir_tracked 显式建并记入清单）
+# 3) 在独立暂存目录内运行 seed-map 生成最终配置（.bak 仅产生在暂存目录并随暂存目录删除，不覆盖 /etc 已有 .bak！）
+prepare_seeded_config "${CLIENT_STAGE}/config.json" system/zfs-autosnap-admin "${CLIENT_STAGE}/config.final.json"
+
+# 4) 创建 zfsbackup 系统账号（不自动建家目录，家目录由 safe_mkdir_tracked 显式建并记入清单）
 useradd --system --no-create-home --home-dir /var/lib/zfsbackup \
   --shell /bin/sh --comment "Restricted ZFS vault config/report agent" zfsbackup
 passwd -l zfsbackup
 printf 'zfsbackup\ttrue\n' >> "$CLIENT_USERS_LOG"
 
-# 4) 创建本次新建目录（仅记录本次实际新建目录，供回退时按空目录 rmdir）
+# 5) 创建本次新建目录（仅记录本次实际新建目录，供回退时按空目录 rmdir）
 safe_mkdir_tracked /etc/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfs-autosnap/vault 0755 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
@@ -645,20 +683,17 @@ safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 spp spp "$CLIENT_DIR
 safe_mkdir_tracked /var/lib/zfsbackup 0750 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup/.ssh 0700 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 
-# 5) 全部安装目标统一通过 safe_install_file 落盘（相同内容跳过且不入清单，不同内容已在步骤 2 拦截）
+# 6) 全部安装目标统一通过 safe_install_file 落盘（目标存在即停，config.json 安装的是 seed-map 后的最终版本，清单摘要与最终文件一致！）
 safe_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap 0755 "$CLIENT_FILES_LOG"
 safe_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin 0755 "$CLIENT_FILES_LOG"
 safe_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent 0755 "$CLIENT_FILES_LOG"
 safe_install_file system/org.ppbox.zfs-autosnap.policy \
   /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy 0644 "$CLIENT_FILES_LOG"
-safe_install_file "${CLIENT_STAGE}/config.json" /etc/zfs-autosnap/config.json 0644 "$CLIENT_FILES_LOG"
+safe_install_file "${CLIENT_STAGE}/config.final.json" /etc/zfs-autosnap/config.json 0644 "$CLIENT_FILES_LOG"
 safe_install_file "${CLIENT_STAGE}/zfsbackup_authorized_keys" \
   /var/lib/zfsbackup/.ssh/authorized_keys 0600 "$CLIENT_FILES_LOG" zfsbackup zfsbackup
 
-# 6) 写入本机可信「目录 -> 数据集」映射（会拒绝未挂载子数据集并校验 findmnt）
-/usr/local/sbin/zfs-autosnap-admin seed-map
-
-# 7) 追加 root 拉取授权行（确保独立成行）并写入客户端安装清单
+# 7) 追加 root 拉取授权行（确保独立成行）并经排他 mktemp 写入客户端安装清单
 install -d -o root -g root -m 0700 /root/.ssh
 ROOT_AUTH_LINE='command="/usr/bin/rrsync -ro /data",from="<CT_IP>",restrict <粘贴 desktop pull_key.pub 整行> # snapshot-ui:code-vault'
 safe_append_marked_auth_line /root/.ssh/authorized_keys "$ROOT_AUTH_LINE"

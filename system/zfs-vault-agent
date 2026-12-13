@@ -11,6 +11,7 @@ Any other command or invalid input exits with code 2 and logs via logger.
 from __future__ import annotations
 
 import datetime
+import errno
 import fcntl
 import json
 import os
@@ -382,25 +383,30 @@ def validate_vault_report(
 
 
 def _read_prev_report_meta(report_path: str) -> tuple[datetime.datetime | None, str | None, str | None]:
-    """Read existing report under lock; fail closed (return error) if file exists but cannot be read/parsed."""
-    if not os.path.lexists(report_path):
-        return None, None, None
-    if os.path.islink(report_path):
-        return None, None, f"refusing to overwrite symlink report: {report_path}"
+    """Read existing report under lock; ONLY errno.ENOENT means no prior report; all other errors fail closed."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(report_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return None, None, f"existing report path is not a regular file: {report_path}"
-            with os.fdopen(fd, "rb") as fh:
-                fd = -1
-                raw = fh.read(MAX_REPORT_BYTES + 1)
-        finally:
-            if fd >= 0:
-                os.close(fd)
+        fd = os.open(report_path, flags)
     except OSError as exc:
-        return None, None, f"failed to read existing report {report_path}: {exc}"
+        if exc.errno == errno.ENOENT:
+            return None, None, None
+        return None, None, f"failed to open existing report {report_path} (errno={exc.errno}): {exc}"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, None, f"existing report path is not a regular file: {report_path}"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_REPORT_BYTES + 1)
+    except OSError as exc:
+        return None, None, f"failed to read existing report {report_path} (errno={exc.errno}): {exc}"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     if not raw:
         return None, None, f"existing report {report_path} is empty; refusing overwrite"
@@ -779,18 +785,23 @@ def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
         print(f"ERROR: failed to create report directory {parent}: {exc}", file=sys.stderr)
         return 1
 
-    # Ruling #4 (Round 10): Serialize read-old-report -> monotonic time check -> atomic replace under stable `.vault.lock`!
+    # Ruling #4 (Round 10) + Ruling #2 (Round 11): Open `.vault.lock` directly with O_NOFOLLOW (no lexists/islink race)
+    # and hold exclusive flock across read-old-report -> monotonic time check -> atomic replace!
     lock_path = os.path.join(parent, ".vault.lock")
-    if os.path.islink(lock_path):
-        log_reject(logger_bin, f"refusing to use symlink lock file: {lock_path}")
-        return 2
     try:
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as exc:
-        print(f"ERROR: failed to open report lock {lock_path}: {exc}", file=sys.stderr)
-        return 1
+        if exc.errno == errno.ELOOP:
+            log_reject(logger_bin, f"refusing to use symlink lock file: {lock_path}")
+            return 2
+        log_reject(logger_bin, f"failed to open report lock {lock_path} (errno={exc.errno}): {exc}")
+        return 2
 
     try:
+        st_lock = os.fstat(lock_fd)
+        if not stat.S_ISREG(st_lock.st_mode):
+            log_reject(logger_bin, f"report lock path is not a regular file: {lock_path}")
+            return 2
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         prev_dt, prev_rid, prev_err = _read_prev_report_meta(report_path)
         if prev_err is not None:

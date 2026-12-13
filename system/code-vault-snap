@@ -363,7 +363,11 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
 def parse_lxc_config(
     pct_config_path: str,
 ) -> tuple[bool, dict[str, tuple[str, str]], list[tuple[int, int, int]], str | None]:
-    """Parse LXC <ctid>.conf returning (unprivileged, {mpN: (host_path, ct_mp)}, [(ct_start, host_start, count)], err)."""
+    """Parse active LXC <ctid>.conf returning (unprivileged, {mpN: (volume_or_host_path, ct_mp)}, idmaps, err).
+
+    Recognizes ALL mpN volume formats (absolute host paths, storage:vol, explicit volume=..., any key order)
+    and fails closed on duplicate or malformed mpN lines. Stops at Proxmox `[snapshot]` section headers.
+    """
     try:
         st = os.lstat(pct_config_path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -380,6 +384,9 @@ def parse_lxc_config(
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
+        if line.startswith("[") and line.endswith("]"):
+            # Proxmox stores historical snapshot sections after active config.
+            break
         m_unp = UNPRIV_LINE_RE.match(line)
         if m_unp:
             unprivileged = m_unp.group(1) in ("1", "true", "yes")
@@ -395,16 +402,53 @@ def parse_lxc_config(
             continue
         mp_key = m_mp.group(1)
         spec = m_mp.group(2).strip()
+        if mp_key in mounts:
+            return False, {}, [], f"duplicate LXC mount entry {mp_key} in {pct_config_path}"
         parts = [p.strip() for p in spec.split(",") if p.strip()]
         if not parts:
-            continue
-        host_path = parts[0]
+            return False, {}, [], f"empty LXC mount entry {mp_key} in {pct_config_path}"
+
+        volume: str | None = None
         ct_mp: str | None = None
-        for kv in parts[1:]:
-            if kv.startswith("mp="):
-                ct_mp = kv[3:]
-        if host_path.startswith("/") and ct_mp and ct_mp.startswith("/"):
-            mounts[mp_key] = (posixpath.normpath(host_path), posixpath.normpath(ct_mp))
+        for idx_p, tok in enumerate(parts):
+            if tok.startswith("mp="):
+                if ct_mp is not None:
+                    return False, {}, [], f"duplicate mp= in LXC mount entry {mp_key}: {spec!r}"
+                ct_mp = tok[3:].strip()
+            elif tok.startswith("volume="):
+                if volume is not None:
+                    return False, {}, [], f"duplicate volume= in LXC mount entry {mp_key}: {spec!r}"
+                volume = tok[7:].strip()
+            elif idx_p == 0 and "=" not in tok:
+                volume = tok
+
+        if not volume or not ct_mp:
+            return (
+                False,
+                {},
+                [],
+                f"invalid LXC mount entry {mp_key} (missing volume or mp=): {spec!r}",
+            )
+        if not ct_mp.startswith("/") or ".." in ct_mp.split("/") or any(ord(c) < 32 for c in ct_mp):
+            return (
+                False,
+                {},
+                [],
+                f"invalid LXC mount target in {mp_key}: {ct_mp!r}",
+            )
+        norm_ct_mp = posixpath.normpath(ct_mp)
+        if volume.startswith("/"):
+            if ".." in volume.split("/") or any(ord(c) < 32 for c in volume):
+                return (
+                    False,
+                    {},
+                    [],
+                    f"invalid LXC host bind path in {mp_key}: {volume!r}",
+                )
+            norm_vol = posixpath.normpath(volume)
+        else:
+            norm_vol = volume
+        mounts[mp_key] = (norm_vol, norm_ct_mp)
     return unprivileged, mounts, idmaps, None
 
 
@@ -516,12 +560,22 @@ def verify_source_isolation(
                 f"got ({cfg_host_path} -> {cfg_ct_path})"
             )
 
-    for other_key, (h_path, c_path) in lxc_mounts.items():
+    for other_key, (h_vol, c_path) in lxc_mounts.items():
         if other_key == expected_mp_key:
             continue
-        if cvc.paths_overlap(h_path, mp) or cvc.paths_overlap(c_path, expected_ct_path):
+        if c_path.startswith(expected_ct_path + "/"):
             errors.append(
-                f"LXC mount collision: {other_key} ({h_path} -> {c_path}) overlaps source {name}"
+                f"nested LXC mount rejected for {name}: {other_key} ({h_vol} -> {c_path}) "
+                f"is mounted strictly under {expected_ct_path}"
+            )
+        elif c_path == expected_ct_path or expected_ct_path.startswith(c_path + "/") or c_path == "/":
+            errors.append(
+                f"LXC mount target overlap for {name}: {other_key} ({h_vol} -> {c_path}) "
+                f"overlaps {expected_ct_path}"
+            )
+        if h_vol.startswith("/") and cvc.paths_overlap(h_vol, mp):
+            errors.append(
+                f"LXC mount collision: {other_key} ({h_vol} -> {c_path}) overlaps host mountpoint {mp}"
             )
 
     return errors

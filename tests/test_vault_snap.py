@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -15,11 +16,14 @@ import pytest
 
 import fakezfs
 from conftest import (
+    ADMIN_BIN,
     AGENT_BIN,
     CODE_VAULT_COMMON_PATH,
     CODE_VAULT_SNAP_BIN,
     CODE_VAULT_SYNC_BIN,
+    FAKEFINDMNT_BIN,
     FAKELOGGER_BIN,
+    FAKEZFS_BIN,
     SYNC_TEST_SHIM_BIN,
     SYSTEM_DIR,
     base_env,
@@ -1448,15 +1452,79 @@ def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(t
     assert any("目录 /data/backup 同步未完成（rsync rc=23）" == e for e in rep2["errors"])
 
 
+def test_r11_item1_host_rejects_nested_and_overlapping_pct_mounts_all_volume_formats(tmp_path: Path) -> None:
+    """Round 11 Item 1 counterexamples (host side):
+    Host MUST parse ALL `mpN:` formats (`storage:vol`, `volume=...`, reversed key order, host bind path),
+    reject ANY mp strictly under `/mirror/<name>/` or overlapping `/mirror/<name>` (0 pct calls, 0 snapshots),
+    fail closed on malformed/duplicate `mpN:`, and cleanly handle Proxmox `[snapshot]` sections & unrelated mounts.
+    """
+    t0 = 1797150000
+    bad_cases = (
+        ("storage_vol_nested", "mp1: local-lvm:vm-120-disk-1,mp=/mirror/desktop/data", "nested"),
+        ("volume_kv_nested", "mp1: volume=local-zfs:subvol-120-disk-1,mp=/mirror/desktop/data/projects,size=10G", "nested"),
+        ("reversed_kv_nested", "mp1: mp=/mirror/desktop/data,volume=local-lvm:vm-120-disk-2", "nested"),
+        ("host_bind_nested", "mp1: /srv/decoy,mp=/mirror/desktop/sub", "nested"),
+        ("ancestor_mirror", "mp1: local-lvm:vm-120-disk-3,mp=/mirror", "overlap"),
+        ("ancestor_root", "mp1: local-lvm:vm-120-disk-4,mp=/", "overlap"),
+        ("duplicate_target", "mp1: local-lvm:vm-120-disk-5,mp=/mirror/desktop", "overlap"),
+        ("malformed_no_mp", "mp1: local-lvm:vm-120-disk-6,size=8G", "invalid lxc mount"),
+        ("duplicate_mp_field", "mp1: local-lvm:vm-120-disk-6,mp=/mirror/desktop/data,mp=/srv/safe", "duplicate mp="),
+        ("duplicate_key", "mp0: local-lvm:vm-120-disk-7,mp=/srv/dup", "duplicate lxc mount"),
+    )
+    for label, extra_line, expected_tok in bad_cases:
+        p = setup_single_snap_env(tmp_path / label)
+        (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+        orig = p["pct_conf"].read_text(encoding="utf-8")
+        p["pct_conf"].write_text(orig + extra_line + "\n", encoding="utf-8")
+        r = run_snap(p, now_ts=t0)
+        assert r.returncode != 0, f"{label} MUST be rejected"
+        assert expected_tok in r.stderr.lower(), (label, r.stderr)
+        assert not p["pct_log"].exists(), f"{label} MUST NOT invoke pct"
+        assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+
+    # Two sources whose mp targets contain each other -> rejected!
+    p_two = setup_single_snap_env(tmp_path / "two_source_overlap")
+    (p_two["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    p_two["pct_conf"].write_text(
+        p_two["pct_conf"].read_text(encoding="utf-8") + "mp1: /vault/sources/desktop/sub,mp=/mirror/desktop/sub\n",
+        encoding="utf-8",
+    )
+    r_two = run_snap(p_two, now_ts=t0)
+    assert r_two.returncode != 0 and "nested" in r_two.stderr.lower()
+    assert not p_two["pct_log"].exists()
+
+    # Positive check: unrelated storage volume (`mp9: local-lvm:...,mp=/srv/scratch`) + Proxmox `[snap1]` section
+    # repeating historical `mp0:` MUST NOT block valid desktop backup!
+    p_ok = setup_single_snap_env(tmp_path / "unrelated_and_snapshot_sec")
+    (p_ok["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    orig_ok = p_ok["pct_conf"].read_text(encoding="utf-8")
+    p_ok["pct_conf"].write_text(
+        orig_ok
+        + "mp9: local-lvm:vm-120-disk-9,mp=/srv/scratch,size=2G\n"
+        + "\n[pre_upgrade]\n"
+        + f"mp0: {p_ok['mountpoint']},mp=/mirror/desktop\n",
+        encoding="utf-8",
+    )
+    r_ok = run_snap(p_ok, now_ts=t0)
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert read_json(p_ok["report_path"])["status"] == "backed_up"
+
+
 def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(tmp_path: Path) -> None:
-    """Round 10 Group 5 counterexamples: uniform safe_install_file (host & client), NO safe_backup_and_replace,
-    leftover home/authorized_keys rejection, rollback uses plain `userdel` (NO -r) + sha256 check + empty dir rmdir!
+    """Round 10 Group 5 + Round 11 Item 3 & Non-blocker counterexamples:
+    - Target already exists -> STOP EVEN IF CONTENT IS IDENTICAL (no skip, no safe_backup_and_replace);
+    - Host `/etc/modprobe.d/zfs.conf` modification occurs STRICTLY AFTER all `precheck_install_file` checks;
+    - Client `seed-map` runs in isolated staging dir (`prepare_seeded_config`), leaving `/etc/.../config.json.bak` untouched,
+      and manifest records the FINAL seeded config's exact SHA256;
+    - `write_install_manifest` uses exclusive `mktemp` in same dir (no fixed `.tmp`) and refuses overwrite;
+    - Leftover home/authorized_keys rejected even without user; rollback uses plain `userdel` (NO `-r`) + sha256 + empty `rmdir`.
     """
     readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
     assert '"mirror_dir": "/mirror"' not in readme
     assert "synced_awaiting_snapshot" not in readme
     assert "safe_backup_and_replace" not in readme
     assert "userdel -r" not in readme
+    assert ".install-manifest.json.tmp" not in readme
     for required in (
         "vault/sources",
         "vault/sources/desktop",
@@ -1474,6 +1542,7 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         "/var/lib/zfs-autosnap/install-manifest.json",
         "precheck_install_file",
         "safe_install_file",
+        "prepare_seeded_config",
         "safe_mkdir_tracked",
         "check_account_clean_for_install",
         "write_install_manifest",
@@ -1481,6 +1550,12 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         "sha256sum",
     ):
         assert required in readme, f"README missing: {required}"
+
+    # Round 11 Non-blocker: Step 1A MUST place `/etc/modprobe.d/zfs.conf` edit AFTER all 5 `precheck_install_file` checks!
+    step_1a = readme.split("### 步骤 1A：", 1)[1].split("### 步骤 1B：", 1)[0]
+    last_precheck_idx = step_1a.rfind("precheck_install_file")
+    modprobe_write_idx = step_1a.find("/etc/modprobe.d/zfs.conf")
+    assert last_precheck_idx > 0 and modprobe_write_idx > last_precheck_idx
 
     def extract_block(tag: str) -> str:
         return readme.split(f"# BEGIN {tag}", 1)[1].split(f"# END {tag}", 1)[0]
@@ -1490,6 +1565,7 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
             "set -euo pipefail",
             extract_block("precheck_install_file"),
             extract_block("safe_install_file"),
+            extract_block("prepare_seeded_config"),
             extract_block("safe_mkdir_tracked"),
             extract_block("check_account_clean_for_install"),
             extract_block("safe_append_marked_auth_line"),
@@ -1499,17 +1575,19 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         ]
     )
 
-    def run_bash(script: str, *args: str) -> subprocess.CompletedProcess[str]:
+    def run_bash(script: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["/usr/bin/bash", "-c", f"{all_fns}\n{script}\n", "t", *args],
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
         )
 
-    # 1) Host-side install conflict counterexample (code-vault-snap / unit / snap.json):
-    #    Pre-existing different systemd service -> precheck_install_file STOPS BEFORE touching any file!
+    # 1) Host-side install conflict counterexamples:
+    #    1a) Different content -> STOP before touching any file!
+    #    1b) Round 11 Item 3: IDENTICAL content -> MUST ALSO STOP (NO skip!)!
     host_stage = tmp_path / "host_stage"
     host_dst = tmp_path / "host_dst"
     host_stage.mkdir()
@@ -1524,7 +1602,6 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
     src_svc.write_text("[Unit]\nDescription=snap\n", encoding="utf-8")
     src_cfg.write_text('{"ctid":120}\n', encoding="utf-8")
 
-    # Pre-existing conflicting service file on PVE host!
     dst_svc = host_dst / "systemd" / "code-vault-snap.service"
     dst_svc.write_text("[Unit]\nDescription=custom_admin_unit\n", encoding="utf-8")
     r_host_conf = run_bash(
@@ -1540,22 +1617,33 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         str(dst_svc),
         str(host_dst / "etc" / "snap.json"),
     )
-    assert r_host_conf.returncode != 0 and "different content" in r_host_conf.stderr.lower()
+    assert r_host_conf.returncode != 0 and "already exists" in r_host_conf.stderr.lower()
     assert not (host_dst / "sbin" / "code-vault-snap").exists()
     assert dst_svc.read_text(encoding="utf-8") == "[Unit]\nDescription=custom_admin_unit\n"
 
-    # Remove conflict, put identical pre-existing file for snap.json -> skipped cleanly without recording in manifest!
+    # 1b) Round 11 Item 3 counterexample: pre-existing IDENTICAL file -> precheck AND safe_install_file MUST STOP!
     dst_svc.unlink()
     dst_cfg = host_dst / "etc" / "snap.json"
     dst_cfg.write_text(src_cfg.read_text(encoding="utf-8"), encoding="utf-8")
-    h_users = tmp_path / "h_users.log"
     h_files = tmp_path / "h_files.log"
+    h_files.write_text("", encoding="utf-8")
+    r_same_pre = run_bash('precheck_install_file "$1" "$2"', str(src_cfg), str(dst_cfg))
+    assert r_same_pre.returncode != 0 and "already exists" in r_same_pre.stderr.lower()
+    r_same_inst = run_bash('safe_install_file "$1" "$2" 0644 "$3"', str(src_cfg), str(dst_cfg), str(h_files))
+    assert r_same_inst.returncode != 0 and "already exists" in r_same_inst.stderr.lower()
+    assert h_files.read_text(encoding="utf-8") == ""
+
+    # Fresh install succeeds cleanly, manifest uses exclusive mktemp (leaves decoy `.tmp` untouched & refuses existing manifest)!
+    dst_cfg.unlink()
+    h_users = tmp_path / "h_users.log"
     h_dirs = tmp_path / "h_dirs.log"
     h_auth = tmp_path / "h_auth.log"
     for lf in (h_users, h_files, h_dirs, h_auth):
         lf.write_text("", encoding="utf-8")
     h_new_dir = host_dst / "fresh_host_dir"
     h_manifest = tmp_path / "host-manifest.json"
+    decoy_fixed_tmp = tmp_path / ".host-manifest.json.tmp"
+    decoy_fixed_tmp.write_text("DO_NOT_TOUCH\n", encoding="utf-8")
     r_h_inst = run_bash(
         """
         safe_mkdir_tracked "$1" 0755 root root "$6"
@@ -1578,14 +1666,26 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         str(h_auth),
     )
     assert r_h_inst.returncode == 0, r_h_inst.stderr
+    assert decoy_fixed_tmp.read_text(encoding="utf-8") == "DO_NOT_TOUCH\n"
+    # Second write_install_manifest to same path MUST refuse to overwrite!
+    assert (
+        run_bash(
+            'write_install_manifest "$1" "$2" "$3" "$4" "$5"',
+            str(h_manifest),
+            str(h_users),
+            str(h_files),
+            str(h_dirs),
+            str(h_auth),
+        ).returncode
+        != 0
+    )
+
     hm = read_json(h_manifest)
     assert hm["schema_version"] == 3
     recorded_host_paths = [e["path"] for e in hm["created_files"]]
-    assert str(h_new_dir / "code-vault-snap") in recorded_host_paths
-    assert str(dst_svc) in recorded_host_paths
-    assert str(dst_cfg) not in recorded_host_paths  # identical pre-existing file NOT recorded!
+    assert set(recorded_host_paths) == {str(h_new_dir / "code-vault-snap"), str(dst_svc), str(dst_cfg)}
 
-    # Modify dst_svc on host, then rollback host manifest -> unmodified deleted, modified preserved, identical preserved, empty dir removed!
+    # Modify dst_svc on host, then rollback host manifest -> unmodified deleted, modified preserved, empty dir removed!
     dst_svc.write_text("[Unit]\nDescription=admin_edited_after_install\n", encoding="utf-8")
     fake_userdel_log = tmp_path / "userdel.log"
     fake_userdel = tmp_path / "fake_userdel.sh"
@@ -1595,11 +1695,118 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
     assert r_h_rb.returncode == 0, r_h_rb.stderr
     assert not (h_new_dir / "code-vault-snap").exists()
     assert not h_new_dir.exists()  # became empty -> rmdir!
+    assert not dst_cfg.exists()
     assert dst_svc.exists() and "sha256 mismatch" in r_h_rb.stderr.lower()
-    assert dst_cfg.exists()
     assert not fake_userdel_log.exists()
 
-    # 2) Client account / leftover home dir / leftover authorized_keys checks (EVEN when user does NOT exist!):
+    # 2) Round 11 Item 3 counterexample: staging `prepare_seeded_config` with REAL `zfs-autosnap-admin seed-map`!
+    #    - Pre-existing `/etc/.../config.json.bak` MUST NOT be overwritten!
+    #    - Installed `/etc/.../config.json` contains seeded `dir_datasets`!
+    #    - Manifest recorded SHA256 MUST equal the FINAL installed `config.json` SHA256!
+    seed_zfs_state = tmp_path / "seed_zfs.json"
+    seed_data_dir = tmp_path / "fake_data_root"
+    seed_data_dir.mkdir()
+    seed_st = fakezfs.init_state(str(seed_zfs_state), pools={"rpool": {"capacity": 20}})
+    fakezfs.add_dataset(seed_st, "rpool/DATA", mountpoint=str(seed_data_dir), mounted="yes")
+    fakezfs.save_state(str(seed_zfs_state), seed_st)
+
+    # Non-root shim executing REAL `system/zfs-autosnap-admin` (patching only geteuid=0 for unprivileged pytest).
+    admin_shim = tmp_path / "admin_root_shim.py"
+    admin_shim.write_text(
+        f"""#!/usr/bin/python3
+import importlib.machinery, importlib.util, os, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("admin_under_test", {ADMIN_BIN!r})
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+mod.os.geteuid = lambda: 0
+sys.exit(mod.main())
+""",
+        encoding="utf-8",
+    )
+    admin_shim.chmod(0o755)
+
+    etc_dir = tmp_path / "etc_autosnap"
+    etc_dir.mkdir()
+    preexisting_bak = etc_dir / "config.json.bak"
+    preexisting_bak.write_text('{"old_admin_backup": true}\n', encoding="utf-8")
+
+    raw_cfg = tmp_path / "draft_config.json"
+    write_json(
+        raw_cfg,
+        {
+            "dirs": [str(seed_data_dir)],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "retired": {},
+            "vault": {
+                "source_name": "desktop",
+                "root": "/data",
+                "dirs": ["/data/projects"],
+                "exclude": ["node_modules/"],
+                "dir_excludes": {},
+                "keep_env": True,
+                "respect_gitignore": True,
+                "every_minutes": 20,
+                "keep_all_days": 7,
+                "keep_daily_days": 30,
+            },
+        },
+    )
+    final_cfg_stage = tmp_path / "final_config.json"
+    installed_cfg = etc_dir / "config.json"
+    s_users = tmp_path / "s_users.log"
+    s_files = tmp_path / "s_files.log"
+    s_dirs = tmp_path / "s_dirs.log"
+    s_auth = tmp_path / "s_auth.log"
+    for lf in (s_users, s_files, s_dirs, s_auth):
+        lf.write_text("", encoding="utf-8")
+    s_manifest = tmp_path / "seed-manifest.json"
+
+    seed_env = base_env(
+        {
+            "FAKEZFS_STATE": str(seed_zfs_state),
+            "ZFS_BIN": FAKEZFS_BIN,
+            "FINDMNT_BIN": FAKEFINDMNT_BIN,
+            "LOGGER_BIN": FAKELOGGER_BIN,
+            "FAKELOGGER_LOG": str(tmp_path / "seed_admin.log"),
+            "PKEXEC_UID": "1000",
+        }
+    )
+    r_seed = run_bash(
+        """
+        precheck_install_file "$1" "$4"
+        prepare_seeded_config "$1" "$2" "$3"
+        safe_install_file "$3" "$4" 0644 "$5"
+        write_install_manifest "$6" "$7" "$5" "$8" "$9"
+        """,
+        str(raw_cfg),
+        str(admin_shim),
+        str(final_cfg_stage),
+        str(installed_cfg),
+        str(s_files),
+        str(s_manifest),
+        str(s_users),
+        str(s_dirs),
+        str(s_auth),
+        env=seed_env,
+    )
+    assert r_seed.returncode == 0, r_seed.stderr
+    # Pre-existing /etc/.../config.json.bak MUST be untouched!
+    assert preexisting_bak.read_text(encoding="utf-8") == '{"old_admin_backup": true}\n'
+    # Installed config MUST have real `dir_datasets` populated by seed-map!
+    inst_data = read_json(installed_cfg)
+    assert inst_data["dir_datasets"] == {str(seed_data_dir): "rpool/DATA"}
+    # Manifest SHA256 MUST exactly match FINAL installed config.json!
+    actual_sha = hashlib.sha256(installed_cfg.read_bytes()).hexdigest()
+    sm = read_json(s_manifest)
+    assert sm["created_files"] == [{"path": str(installed_cfg), "sha256": actual_sha}]
+    # Rollback deletes final config.json cleanly (SHA256 matches!) while preserving preexisting_bak!
+    assert run_bash('rollback_from_manifest "$1" "$2"', str(s_manifest), str(fake_userdel)).returncode == 0
+    assert not installed_cfg.exists()
+    assert preexisting_bak.read_text(encoding="utf-8") == '{"old_admin_backup": true}\n'
+
+    # 3) Client account / leftover home dir / leftover authorized_keys checks (EVEN when user does NOT exist!):
     fake_id_missing = tmp_path / "id_missing.sh"
     fake_id_missing.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     fake_id_missing.chmod(0o755)
@@ -1643,7 +1850,7 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         == 0
     )
 
-    # 3) Client manifest v3 rollback: plain `userdel` (NO `-r`!), only created_by_install=true deleted,
+    # 4) Client manifest v3 rollback: plain `userdel` (NO `-r`!), only created_by_install=true deleted,
     #    sha256 mismatch preserves modified file AND its non-empty parent dir, authorized_keys keeps admin key!
     c_users = tmp_path / "c_users.log"
     c_files = tmp_path / "c_files.log"

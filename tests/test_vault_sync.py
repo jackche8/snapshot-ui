@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import io
 import json
@@ -1246,3 +1247,293 @@ def test_sync_p1_4_combined_1mb_cap_pgid_no_container_units_and_lock(
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         p_lk, sr_lk = run_sync_cmd(paths, now_ts=1797155000, run_id="run_lock_1")
         assert p_lk.returncode != 0 and sr_lk["outcome"] == "failed"
+
+
+def test_r11_item1_container_rejects_nested_mountinfo_and_st_dev_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 11 Item 1 counterexamples (container side):
+    - mountinfo listing ANY mount strictly under mirror_root (incl. octal-escaped spaces) -> failed, rsync NEVER runs;
+    - mountinfo listing mirror_root itself and sibling `<mirror_root>2` -> ALLOWED;
+    - unreadable/empty/malformed mountinfo -> fail closed;
+    - target dir or parent dir `st_dev` != mirror_root `st_dev` -> failed, rsync NEVER runs, NO `.code-vault-run`.
+    """
+    paths = setup_sync_env(tmp_path / "nested_ct", vault_dirs=["/data/projects"])
+    (paths["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    t0 = 1797150000
+    mirror_dir = str(paths["mirror_dir"])
+
+    rsync_spy_log = tmp_path / "rsync_spy.log"
+    rsync_spy = tmp_path / "rsync_spy.sh"
+    rsync_spy.write_text(f'#!/bin/sh\necho "$@" >> "{rsync_spy_log}"\nexec /usr/bin/rsync "$@"\n', encoding="utf-8")
+    rsync_spy.chmod(0o755)
+
+    # 1) Nested mountpoint in mountinfo under mirror_root -> MUST fail BEFORE invoking rsync!
+    mi_nested = tmp_path / "mountinfo_nested"
+    mi_nested.write_text(
+        f"27 2 0:24 / / rw,relatime - zfs rpool/ROOT rw\n"
+        f"40 27 0:50 / {mirror_dir} rw,relatime - zfs vault/sources/desktop rw\n"
+        f"41 40 0:51 / {mirror_dir}/data/projects rw,relatime - ext4 /dev/sdb1 rw\n",
+        encoding="utf-8",
+    )
+    p_n1, sr_n1 = run_sync_cmd(
+        paths,
+        now_ts=t0,
+        run_id="run_r11_mi01",
+        extra_env={"TEST_MOUNTINFO_PATH": str(mi_nested), "RSYNC_BIN": str(rsync_spy)},
+    )
+    assert p_n1.returncode != 0
+    assert sr_n1["outcome"] == "failed" and sr_n1["synced"] is False and sr_n1["ok"] is False
+    assert any("nested mountpoint" in e.lower() for e in sr_n1["errors"])
+    assert not rsync_spy_log.exists(), "rsync MUST NOT run when nested mount exists in mountinfo"
+    assert not (paths["mirror_dir"] / ".code-vault-run").exists()
+
+    # 2) Octal-escaped space path under mirror_root (`my\040sub`) -> ALSO detected & rejected!
+    mi_esc = tmp_path / "mountinfo_escaped"
+    mi_esc.write_text(
+        f"27 2 0:24 / / rw,relatime - zfs rpool/ROOT rw\n"
+        f"41 27 0:51 / {mirror_dir}/my\\040sub rw,relatime - tmpfs tmpfs rw\n",
+        encoding="utf-8",
+    )
+    p_n2, sr_n2 = run_sync_cmd(
+        paths,
+        now_ts=t0 + 60,
+        run_id="run_r11_mi02",
+        extra_env={"TEST_MOUNTINFO_PATH": str(mi_esc), "RSYNC_BIN": str(rsync_spy)},
+    )
+    assert p_n2.returncode != 0 and sr_n2["outcome"] == "failed"
+    assert any("my sub" in e for e in sr_n2["errors"])
+    assert not rsync_spy_log.exists()
+
+    # 3) Missing / empty / malformed mountinfo -> fail closed!
+    for label, mi_content in (
+        ("empty", ""),
+        ("malformed", "bad line without separator\n"),
+    ):
+        mi_bad = tmp_path / f"mountinfo_{label}"
+        mi_bad.write_text(mi_content, encoding="utf-8")
+        p_b, sr_b = run_sync_cmd(
+            paths,
+            now_ts=t0 + 120,
+            run_id=f"run_r11_{label}",
+            extra_env={"TEST_MOUNTINFO_PATH": str(mi_bad), "RSYNC_BIN": str(rsync_spy)},
+        )
+        assert p_b.returncode != 0 and sr_b["outcome"] == "failed", label
+        assert not rsync_spy_log.exists()
+
+    p_miss, sr_miss = run_sync_cmd(
+        paths,
+        now_ts=t0 + 180,
+        run_id="run_r11_miss",
+        extra_env={"TEST_MOUNTINFO_PATH": str(tmp_path / "no_such_mountinfo"), "RSYNC_BIN": str(rsync_spy)},
+    )
+    assert p_miss.returncode != 0 and sr_miss["outcome"] == "failed"
+    assert not rsync_spy_log.exists()
+
+    # 4) Positive boundary check: mountinfo containing mirror_root itself + sibling `<mirror_root>2` -> ALLOWED!
+    mi_ok = tmp_path / "mountinfo_ok"
+    mi_ok.write_text(
+        f"27 2 0:24 / / rw,relatime - zfs rpool/ROOT rw\n"
+        f"40 27 0:50 / {mirror_dir} rw,relatime - zfs vault/sources/desktop rw\n"
+        f"42 27 0:52 / {mirror_dir}2 rw,relatime - zfs vault/sources/desktop2 rw\n",
+        encoding="utf-8",
+    )
+    p_ok, sr_ok = run_sync_cmd(
+        paths,
+        now_ts=t0 + 240,
+        run_id="run_r11_miok",
+        extra_env={"TEST_MOUNTINFO_PATH": str(mi_ok), "RSYNC_BIN": str(rsync_spy)},
+    )
+    assert p_ok.returncode == 0 and sr_ok["outcome"] == "synced"
+    assert rsync_spy_log.exists()
+
+    # 5) st_dev mismatch fixture (target dir st_dev != mirror_root st_dev even when mountinfo looks clean):
+    #    MUST fail in prep_mirror_dirs, sync_directory, AND full cmd_sync without running rsync or writing marker!
+    paths_dev = setup_sync_env(tmp_path / "stdev_mismatch", vault_dirs=["/data/projects"])
+    (paths_dev["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    dst_proj = paths_dev["mirror_dir"] / "data" / "projects"
+    dst_proj.mkdir(parents=True, exist_ok=True)
+    real_base_dev = os.lstat(paths_dev["mirror_dir"]).st_dev
+    fake_dev_spy = tmp_path / "rsync_dev_spy.log"
+    rsync_dev = tmp_path / "rsync_dev_spy.sh"
+    rsync_dev.write_text(f'#!/bin/sh\necho "$@" >> "{fake_dev_spy}"\nexit 0\n', encoding="utf-8")
+    rsync_dev.chmod(0o755)
+
+    sync_mod = load_script_module(Path(CODE_VAULT_SYNC_BIN), "code_vault_sync_stdev_r11")
+    monkeypatch.setattr(sync_mod, "MIRROR_BASE_DIR", str(paths_dev["mirror_base"]))
+    monkeypatch.setattr(sync_mod, "MOUNTINFO_PATH", str(mi_ok))
+
+    orig_lstat = os.lstat
+
+    class _DevPatchedStat:
+        def __init__(self, real_st: os.stat_result, dev: int) -> None:
+            self._real = real_st
+            self.st_dev = dev
+
+        def __getattr__(self, item: str) -> Any:
+            return getattr(self._real, item)
+
+    target_str = str(dst_proj)
+
+    def _lstat_mismatch(p: Any, *args: Any, **kwargs: Any) -> Any:
+        st = orig_lstat(p, *args, **kwargs)
+        if os.fspath(p) == target_str:
+            return _DevPatchedStat(st, real_base_dev + 9999)
+        return st
+
+    monkeypatch.setattr(sync_mod.os, "lstat", _lstat_mismatch)
+    # 5a: prep_mirror_dirs rejects st_dev mismatch
+    _, _, prep_err = sync_mod.prep_mirror_dirs(str(paths_dev["mirror_dir"]), ["/data/projects"], [])
+    assert prep_err is not None and "st_dev" in prep_err
+
+    # 5b: sync_directory rejects st_dev mismatch without calling rsync
+    cfg_dev, cfg_err = sync_mod.load_sync_config(str(paths_dev["sync_cfg"]))
+    assert cfg_err is None and cfg_dev is not None
+    vault_cfg = {**DEFAULT_VAULT_CFG, "source_name": "desktop", "dirs": ["/data/projects"]}
+    d_res, _, _, hard_err, _ = sync_mod.sync_directory(
+        cfg=cfg_dev,
+        src=cfg_dev["sources"]["desktop"],
+        src_mirror_dir=str(paths_dev["mirror_dir"]),
+        vault_cfg=vault_cfg,
+        src_dir="/data/projects",
+        existing_count=0,
+        prev_files=None,
+        rsync_bin=str(rsync_dev),
+        ssh_bin=str(paths_dev["ssh_wrapper"]),
+    )
+    assert hard_err is not None and "st_dev" in hard_err and d_res["rsync_rc"] == -1
+    assert not fake_dev_spy.exists()
+
+    # 5c: full cmd_sync rejects st_dev mismatch, rc!=0, NO rsync, NO .code-vault-run!
+    for k, v in {
+        "CODE_VAULT_NOW": str(t0),
+        "TEST_AGENT_BIN": AGENT_BIN,
+        "TEST_HOSTS_MAP_JSON": json.dumps(paths_dev["hosts_map"]),
+        "FAKELOGGER_LOG": str(paths_dev["sync_log"]),
+    }.items():
+        monkeypatch.setenv(k, v)
+    rc_dev = sync_mod.cmd_sync(
+        cfg_dev,
+        "desktop",
+        "run_r11_stdev1",
+        rsync_bin=str(rsync_dev),
+        ssh_bin=str(paths_dev["ssh_wrapper"]),
+        logger_bin=FAKELOGGER_BIN,
+    )
+    out_dev = capsys.readouterr().out
+    assert rc_dev != 0
+    sr_dev = json.loads(out_dev)
+    assert sr_dev["outcome"] == "failed" and sr_dev["synced"] is False and sr_dev["ok"] is False
+    assert any("st_dev" in e for e in sr_dev["errors"])
+    assert not fake_dev_spy.exists()
+    assert not (paths_dev["mirror_dir"] / ".code-vault-run").exists()
+
+
+def test_r11_item2_agent_only_enoent_means_missing_eio_and_symlink_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 11 Item 2 counterexample:
+    - Agent uses direct `os.open(O_RDONLY|O_NOFOLLOW)` (NO lexists/exists);
+    - ONLY `errno.ENOENT` means no prior report;
+    - `os.lstat` returning EIO OR `os.open` returning EIO/EACCES/ELOOP MUST reject (rc=2) and NEVER let older backed_up overwrite newer failed!
+    """
+    agent_src = Path(AGENT_BIN).read_text(encoding="utf-8")
+    read_meta_src = agent_src.split("def _read_prev_report_meta", 1)[1].split("def validate_source_name", 1)[0]
+    assert "lexists" not in read_meta_src and "exists(" not in read_meta_src and "islink(" not in read_meta_src
+
+    cfg_path = tmp_path / "config.json"
+    report_path = tmp_path / "vault" / "vault.json"
+    report_path.parent.mkdir(parents=True)
+    log_path = tmp_path / "agent.log"
+    write_json(
+        cfg_path,
+        {
+            "dirs": ["/data"],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "vault": {**DEFAULT_VAULT_CFG, "source_name": "desktop"},
+        },
+    )
+    monkeypatch.setenv("FAKELOGGER_LOG", str(log_path))
+
+    agent_mod = load_script_module(Path(AGENT_BIN), "agent_r11_eio_mod")
+
+    def call_cmd_report(payload: dict[str, Any]) -> int:
+        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        fake_stdin = type("FakeStdin", (), {"buffer": io.BytesIO(raw)})()
+        monkeypatch.setattr(agent_mod.sys, "stdin", fake_stdin)
+        return agent_mod.cmd_report(FAKELOGGER_BIN, str(cfg_path), str(report_path))
+
+    # Seed newer FAILED report (10:05) on disk!
+    newer_fail = make_v2_report(
+        source="desktop",
+        run_id="run_r11_fail05",
+        host_time="2026-12-13T10:05:00Z",
+        status="failed",
+        errors=["sync failed"],
+    )
+    older_ok = make_v2_report(
+        source="desktop",
+        run_id="run_r11_ok00",
+        host_time="2026-12-13T10:00:00Z",
+        status="backed_up",
+        last_success="2026-12-13T10:00:00Z",
+        last_snapshot="2026-12-13T10:00:00Z",
+        snapshots=[{"name": "code-20261213-100000", "creation": "2026-12-13T10:00:00Z", "complete": True}],
+    )
+    assert call_cmd_report(newer_fail) == 0
+    assert read_json(report_path)["run_id"] == "run_r11_fail05"
+
+    # 1) Exact review-snap8 counterexample: os.lstat returns EIO -> agent STILL reads via os.open and REJECTS older backed_up (rc=2)!
+    def _lstat_eio(_p: Any, *args: Any, **kwargs: Any) -> Any:
+        raise OSError(errno.EIO, "Input/output error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "lstat", _lstat_eio)
+        assert call_cmd_report(older_ok) == 2
+    assert read_json(report_path)["run_id"] == "run_r11_fail05"
+    assert read_json(report_path)["status"] == "failed"
+
+    # 2) os.open on report_path returns EIO / EACCES / ELOOP -> MUST reject (rc=2) and NEVER overwrite vault.json!
+    orig_open = os.open
+    for err_code, err_msg in (
+        (errno.EIO, "Input/output error"),
+        (errno.EACCES, "Permission denied"),
+        (errno.ELOOP, "Too many levels of symbolic links"),
+    ):
+        def _open_fault(path: Any, *args: Any, _ec: int = err_code, _em: str = err_msg, **kwargs: Any) -> int:
+            if os.fspath(path) == str(report_path):
+                raise OSError(_ec, _em)
+            return orig_open(path, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(agent_mod.os, "open", _open_fault)
+            assert call_cmd_report(older_ok) == 2, f"errno={err_code} must reject with rc=2"
+        assert read_json(report_path)["run_id"] == "run_r11_fail05"
+
+    # 3) Real dangling symlink at report_path -> O_NOFOLLOW returns ELOOP -> rejected with rc=2!
+    report_path.unlink()
+    dangling_target = tmp_path / "never_create_me.json"
+    report_path.symlink_to(dangling_target)
+    assert call_cmd_report(older_ok) == 2
+    assert report_path.is_symlink() and not dangling_target.exists()
+    report_path.unlink()
+
+    # 4) Genuine ENOENT (file does not exist) -> allowed (rc=0)!
+    assert call_cmd_report(older_ok) == 0
+    assert read_json(report_path)["run_id"] == "run_r11_ok00"
+
+    # 5) Real symlink at `.vault.lock` -> O_NOFOLLOW returns ELOOP -> rejected with rc=2!
+    lock_p = report_path.parent / ".vault.lock"
+    lock_p.unlink()
+    lock_p.symlink_to(tmp_path / "lock_target")
+    next_ok = make_v2_report(
+        source="desktop",
+        run_id="run_r11_ok02",
+        host_time="2026-12-13T10:15:00Z",
+        status="backed_up",
+        last_success="2026-12-13T10:15:00Z",
+        last_snapshot="2026-12-13T10:15:00Z",
+        snapshots=[{"name": "code-20261213-101500", "creation": "2026-12-13T10:15:00Z", "complete": True}],
+    )
+    assert call_cmd_report(next_ok) == 2
+    assert read_json(report_path)["run_id"] == "run_r11_ok00"
