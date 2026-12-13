@@ -77,18 +77,32 @@ def snap_dir(ctx: Ctx, parts: list[str]) -> str:
     return path
 
 
-def live_dir(ctx: Ctx, parts: list[str]) -> str | None:
-    """现在的对应目录；任一级不存在或不是真实目录时返回 None。"""
+# 现在对应位置的状态：ok 可读的真实目录；missing 某一级不存在或已不是文件夹（快照里的条目确实不在了）；
+# forbidden 没有权限；error 读取失败；link 某一级现在是链接（不跟随）。后三种都无法比较，结果标为“无法比较”。
+LIVE_UNKNOWN = ("forbidden", "error", "link")
+LIVE_WHY = {"forbidden": "没有权限读取", "error": "读取失败", "link": "现在是一个链接，不跟随比较"}
+
+
+def _os_why(exc: OSError) -> str:
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return "missing"
+    return "forbidden" if isinstance(exc, PermissionError) else "error"
+
+
+def live_dir(ctx: Ctx, parts: list[str]) -> tuple[str | None, str]:
+    """现在的对应目录及其状态（见上）。只有 ok 时返回路径。"""
     path = ctx.live_root
     for p in parts:
         path = os.path.join(path, p)
         try:
             st = os.lstat(path)
-        except OSError:
-            return None
-        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            return None
-    return path
+        except OSError as exc:
+            return None, _os_why(exc)
+        if stat.S_ISLNK(st.st_mode):
+            return None, "link"
+        if not stat.S_ISDIR(st.st_mode):
+            return None, "missing"
+    return path, "ok"
 
 
 def _kind(mode: int) -> str:
@@ -129,58 +143,80 @@ def compare(info: dict, live_st: os.stat_result | None, live_path: str) -> str:
     return "same" if int(live_st.st_mtime) == info["mtime"] else "modified"
 
 
-def _item(name: str, rel: str, info: dict, state: str, live_st: os.stat_result | None) -> dict:
+def _item(name: str, rel: str, info: dict, state: str, live_st: os.stat_result | None, why: str = "") -> dict:
     now = None
     if live_st is not None:
         lk = _kind(live_st.st_mode)
         now = {"kind": lk, "size": None if lk == "dir" else live_st.st_size, "mtime": int(live_st.st_mtime)}
-    return {"name": name, "rel": rel, **info, "state": state, "now": now}
+    return {"name": name, "rel": rel, **info, "state": state, "now": now, "why": why}
 
 
-def _live_entries(live: str | None) -> tuple[dict[str, os.DirEntry], bool]:
-    if live is None:
-        return {}, True
+def _live_entries(live: str | None, status: str) -> tuple[dict[str, os.DirEntry], str]:
+    """列出现在的目录；读不了时返回对应的状态，不把它当成空目录。"""
+    if live is None or status != "ok":
+        return {}, status
     try:
         with os.scandir(live) as it:
-            return {e.name: e for e in it}, True
-    except OSError:
-        return {}, False
+            return {e.name: e for e in it}, "ok"
+    except OSError as exc:
+        return {}, _os_why(exc) if not isinstance(exc, FileNotFoundError) else "missing"
+
+
+def _live_state(info: dict, name: str, live: str | None, status: str, live_map: dict) -> tuple[str, os.stat_result | None, str]:
+    """(与现在比较的结果, 现在的 stat, 无法比较的原因)。"""
+    if status == "missing":
+        return "deleted", None, ""
+    if status != "ok":
+        return "unknown", None, status
+    le = live_map.get(name)
+    if le is None:
+        return "deleted", None, ""
+    try:
+        live_st = le.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return "deleted", None, ""
+    except OSError as exc:
+        return "unknown", None, _os_why(exc)
+    st = compare(info, live_st, os.path.join(live or "", name))
+    return st, live_st, "error" if st == "unknown" else ""
 
 
 def _sort(items: list[dict]) -> list[dict]:
     return sorted(items, key=lambda i: (i["kind"] != "dir", i["name"].lower(), i["name"]))
 
 
+LIST_MAX = 20000  # 单层最多读取的条目数；超出时只列出前面这些并说明
+
+
 def list_dir(ctx: Ctx, rel: str) -> dict:
     parts = split_rel(rel)
     d = snap_dir(ctx, parts)
+    entries, truncated = [], ""
     try:
         with os.scandir(d) as it:
-            entries = list(it)
+            for e in it:
+                if len(entries) >= LIST_MAX:
+                    truncated = f"这个文件夹超过 {LIST_MAX} 项，只列出了其中 {LIST_MAX} 项，请用搜索查找"
+                    break
+                entries.append(e)
     except PermissionError:
         raise FileError("forbidden", "没有权限读取这个文件夹", 403) from None
-    live = live_dir(ctx, parts)
-    live_map, live_readable = _live_entries(live)
-    items, skipped = [], 0
+    except OSError as exc:
+        raise FileError("read_error", f"读取快照失败：{exc.strerror or exc}", 500) from None
+    live, lstatus = live_dir(ctx, parts)
+    live_map, lstatus = _live_entries(live, lstatus)
+    items, skipped, unknown = [], 0, 0
     for e in entries:
         try:
             info = _info(e.stat(follow_symlinks=False), e.path)
         except OSError:
             skipped += 1
             continue
-        le = live_map.get(e.name)
-        live_st = None
-        if le is not None:
-            try:
-                live_st = le.stat(follow_symlinks=False)
-            except OSError:
-                live_st = None
-        if not live_readable:
-            state = "unknown"
-        else:
-            state = compare(info, live_st, os.path.join(live or "", e.name))
-        items.append(_item(e.name, "/".join([*parts, e.name]), info, state, live_st))
-    return {"items": _sort(items), "skipped": skipped, "live_exists": live is not None}
+        state, live_st, why = _live_state(info, e.name, live, lstatus, live_map)
+        unknown += state == "unknown"
+        items.append(_item(e.name, "/".join([*parts, e.name]), info, state, live_st, why))
+    return {"items": _sort(items), "skipped": skipped, "live_exists": lstatus == "ok", "live": lstatus,
+            "unknown": unknown, "truncated": truncated}
 
 
 @dataclass
@@ -190,6 +226,8 @@ class Budget:
     max_results: int
     dirs: int = 0
     skipped: int = 0
+    unknown: int = 0  # 现在无法读取、因而无法判断的位置
+    unknown_examples: list[str] = field(default_factory=list)
     truncated: str = ""
     start: float = field(default_factory=time.monotonic)
 
@@ -206,6 +244,17 @@ class Budget:
         self.dirs += 1
         return True
 
+    def late(self) -> bool:
+        """逐条检查时间上限：一个文件夹里有大量条目时也能按时停下。"""
+        if not self.truncated and time.monotonic() - self.start > self.max_seconds:
+            self.truncated = f"扫描超过 {int(self.max_seconds)} 秒，超出上限"
+        return bool(self.truncated)
+
+    def mark_unknown(self, path: str) -> None:
+        self.unknown += 1
+        if len(self.unknown_examples) < 5:
+            self.unknown_examples.append(path)
+
     def full(self, n: int) -> bool:
         if n >= self.max_results:
             self.truncated = f"结果超过 {self.max_results} 条"
@@ -213,14 +262,19 @@ class Budget:
         return False
 
     def result(self, items: list[dict]) -> dict:
-        return {"items": items, "skipped": self.skipped, "truncated": self.truncated, "scanned_dirs": self.dirs}
+        incomplete = ""
+        if self.unknown:
+            incomplete = f"有 {self.unknown} 个位置现在无法读取（没有权限或读取失败），其中的文件无法判断是否已删除"
+        return {"items": items, "skipped": self.skipped, "truncated": self.truncated, "scanned_dirs": self.dirs,
+                "unknown": self.unknown, "unknown_examples": self.unknown_examples, "incomplete": incomplete}
 
 
 def _scan(ctx: Ctx, parts: list[str], budget: Budget, on_entry) -> None:
-    """深度优先遍历快照里的真实目录；on_entry 返回 True 表示继续进入该子目录。"""
-    stack = [(snap_dir(ctx, parts), live_dir(ctx, parts), parts)]
+    """深度优先遍历快照里的真实目录；on_entry(e, st, state, live_st, why, p) 返回 True 表示继续进入该子目录。"""
+    live, lstatus = live_dir(ctx, parts)
+    stack = [(snap_dir(ctx, parts), live, lstatus, parts)]
     while stack:
-        sdir, ldir, p = stack.pop()
+        sdir, ldir, lstatus, p = stack.pop()
         if not budget.tick():
             return
         try:
@@ -229,24 +283,36 @@ def _scan(ctx: Ctx, parts: list[str], budget: Budget, on_entry) -> None:
         except OSError:
             budget.skipped += 1
             continue
-        live_map, _ = _live_entries(ldir)
+        live_map, lstatus = _live_entries(ldir, lstatus)
+        if entries and lstatus in LIVE_UNKNOWN:
+            budget.mark_unknown(os.path.join(ctx.live_root, *p))
         for e in sorted(entries, key=lambda x: x.name, reverse=True):
+            if budget.late():
+                return
             try:
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 budget.skipped += 1
                 continue
-            le = live_map.get(e.name)
-            try:
-                live_st = le.stat(follow_symlinks=False) if le is not None else None
-            except OSError:
-                live_st = None
-            descend = on_entry(e, st, live_st, p, ldir)
+            info = _info(st, e.path)
+            state, live_st, why = _live_state(info, e.name, ldir, lstatus, live_map)
+            if state == "unknown" and lstatus == "ok":
+                budget.mark_unknown(os.path.join(ldir or "", e.name))
+            descend = on_entry(e, info, state, live_st, why, p)
             if budget.truncated:
                 return
             if descend and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-                child_live = os.path.join(ldir, e.name) if ldir and live_st is not None and stat.S_ISDIR(live_st.st_mode) else None
-                stack.append((e.path, child_live, [*p, e.name]))
+                if state == "deleted":
+                    child = (None, "missing")
+                elif state == "unknown":
+                    child = (None, why or lstatus)
+                elif live_st is not None and stat.S_ISLNK(live_st.st_mode):
+                    child = (None, "link")
+                elif live_st is not None and stat.S_ISDIR(live_st.st_mode):
+                    child = (os.path.join(ldir or "", e.name), "ok")
+                else:
+                    child = (None, "missing")
+                stack.append((e.path, *child, [*p, e.name]))
 
 
 def search(ctx: Ctx, rel: str, q: str, budget: Budget) -> dict:
@@ -255,11 +321,9 @@ def search(ctx: Ctx, rel: str, q: str, budget: Budget) -> dict:
         raise FileError("bad_query", "请输入要搜索的文件名")
     found: list[dict] = []
 
-    def on_entry(e, st, live_st, p, ldir) -> bool:
+    def on_entry(e, info, state, live_st, why, p) -> bool:
         if needle in e.name.lower():
-            info = _info(st, e.path)
-            state = compare(info, live_st, os.path.join(ldir or "", e.name))
-            found.append(_item(e.name, "/".join([*p, e.name]), info, state, live_st))
+            found.append(_item(e.name, "/".join([*p, e.name]), info, state, live_st, why))
             budget.full(len(found))
         return True
 
@@ -268,15 +332,16 @@ def search(ctx: Ctx, rel: str, q: str, budget: Budget) -> dict:
 
 
 def deleted_since(ctx: Ctx, rel: str, budget: Budget) -> dict:
-    """那时有、现在没有：只列最外层被删除的条目，不再进入已删除的文件夹。"""
+    """那时有、现在没有：只列最外层被删除的条目，不再进入已删除的文件夹。
+    现在无法读取的位置不算删除：不列入结果、不再深入，计入 unknown 并把结果标为不完整。"""
     found: list[dict] = []
 
-    def on_entry(e, st, live_st, p, ldir) -> bool:
-        if live_st is None:
-            found.append(_item(e.name, "/".join([*p, e.name]), _info(st, e.path), "deleted", None))
+    def on_entry(e, info, state, live_st, why, p) -> bool:
+        if state == "deleted":
+            found.append(_item(e.name, "/".join([*p, e.name]), info, "deleted", None))
             budget.full(len(found))
             return False
-        return True
+        return state != "unknown"
 
     _scan(ctx, split_rel(rel), budget, on_entry)
     return budget.result(sorted(found, key=lambda i: i["rel"].lower()))

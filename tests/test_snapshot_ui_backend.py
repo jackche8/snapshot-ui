@@ -151,6 +151,24 @@ def test_guard_layer_each_tool(env: Env) -> None:
     assert {i["key"]: i["ok"] for i in layer(status(env), "guard")["items"]}["claude"] is False
     env.set_guard(True, True, True)
     assert layer(status(env), "guard")["state"] == "on"
+    assert {i["state"] for i in layer(status(env), "guard")["items"]} == {"verified"}
+
+
+def test_guard_layer_detected_vs_verified(env: Env) -> None:
+    """只检测到配置、没法确认生效的，不算启用；空的规则文件不算安装。"""
+    env.set_guard(True, True, True)
+    rules = env.userhome / ".codex" / "rules" / "backup-guard.rules"
+    rules.write_text("", encoding="utf-8")
+    g = layer(status(env), "guard")
+    codex = next(i for i in g["items"] if i["key"] == "codex")
+    assert codex["state"] == "missing" and g["state"] == "partial" and "Codex" in g["reason"]
+    rules.write_text('prefix_rule(pattern=["zfs", "destroy"], decision="forbidden")\n', encoding="utf-8")
+    codex = next(i for i in layer(status(env), "guard")["items"] if i["key"] == "codex")
+    assert codex["state"] == "configured" and codex["ok"] is False
+    env.claude.write_text('{"hooks": {"PreToolUse": [{"command": "python3 /nonexistent/backup_guard.py"}]}}', encoding="utf-8")
+    g = layer(status(env), "guard")
+    claude = next(i for i in g["items"] if i["key"] == "claude")
+    assert claude["state"] == "configured" and "未验证生效" in g["reason"] and g["state"] == "partial"
 
 
 def test_vault_layer_states(env: Env) -> None:
@@ -284,7 +302,7 @@ def test_deleted_since_lists_outermost_only(env: Env) -> None:
 def wait_job(job: restore.Job) -> dict:
     for _ in range(200):
         pub = job.public()
-        if pub["state"] in ("done", "error"):
+        if pub["state"] in ("done", "failed"):
             return pub
         time.sleep(0.02)
     raise AssertionError("找回任务没有结束")
@@ -296,7 +314,7 @@ def test_restore_copies_with_metadata_and_numbering(env: Env) -> None:
     src = Path(ctx.snap_root) / "spp" / "文档" / "报告.docx"
     os.chmod(src, 0o640)
     pub = wait_job(r.start(ctx, ["spp/文档/报告.docx", "spp/文档/计划.md", "spp/外部链接"]))
-    assert pub["state"] == "done" and pub["error_count"] == 0
+    assert pub["state"] == "done" and pub["error_count"] == 0 and pub["result"] == "ok" and pub["copied"] == 3
     base = env.restore / ctx.snapshot / str(env.home).lstrip("/") / "spp"
     dst = base / "文档" / "报告.docx"
     assert dst.read_text(encoding="utf-8") == src.read_text(encoding="utf-8")
@@ -316,7 +334,7 @@ def test_restore_directory_and_nested_selection(env: Env) -> None:
     ctx = ctx_for(env, "rpool/DATA", NOW - 6 * 3600)
     r = restore.Restorer(str(env.restore))
     pub = wait_job(r.start(ctx, ["projects/AccountHub", "projects/AccountHub/package.json"]))
-    assert len(pub["items"]) == 1 and pub["done_files"] == 2 and pub["total_files"] == 2
+    assert len(pub["items"]) == 1 and pub["copied"] == 2 and pub["total_files"] == 2 and pub["result"] == "ok"
     target = Path(pub["items"][0]["target"])
     assert (target / "src" / "index.js").exists()
     pub = wait_job(r.start(ctx, ["projects/AccountHub"]))
@@ -330,7 +348,7 @@ def test_restore_refuses_symlinked_target_component(env: Env) -> None:
     (env.restore / ctx.snapshot).mkdir(parents=True)
     os.symlink(elsewhere, env.restore / ctx.snapshot / str(env.data).lstrip("/").split("/")[0])
     pub = wait_job(restore.Restorer(str(env.restore)).start(ctx, ["desktop/todo.txt"]))
-    assert pub["state"] == "error" and "不是普通文件夹" in pub["message"]
+    assert pub["state"] == "failed" and "不是普通文件夹" in pub["message"]
     assert list(elsewhere.iterdir()) == []
 
 
@@ -655,8 +673,11 @@ def test_vault_request_not_installed_and_symlink(env: Env, tmp_path: Path) -> No
 def _real_admin(env: Env, monkeypatch: pytest.MonkeyPatch):
     from conftest import ADMIN_BIN, FAKELOGGER_BIN, load_script_module
 
+    from conftest import FAKEFINDMNT_BIN
+
     mod = load_script_module(Path(ADMIN_BIN), "zfs_autosnap_admin_replace")
     monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setenv("FINDMNT_BIN", FAKEFINDMNT_BIN)  # 新版 admin 用 findmnt 核实挂载来源
     monkeypatch.setenv("LOGGER_BIN", FAKELOGGER_BIN)
     monkeypatch.setenv("FAKELOGGER_LOG", str(env.base / "logger.jsonl"))
     return mod
@@ -892,3 +913,29 @@ def test_candidates_scan_is_bounded(env: Env, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(locate, "MAX_SECONDS", -1)
     r = locate.find(Settings(), str(env.data), "cc-relay", [])
     assert r["ok"] is True and r["complete"] is False and r["candidates"] == []
+
+
+@pytest.mark.skipif(not _has_readonly_admin(), reason="真实 admin 还没有只读子命令 vault-preview")
+def test_b7_wildcard_rule_hits_sibling_with_real_rsync(env: Env, real_data: Path) -> None:
+    """审查 B7 的反向验证（真实 admin + 真实 rsync 预演）：名称含通配符的目录写成规则会连带排除同级的同名目录，
+    所以界面禁止为这类路径生成规则；只勾选 xy/build 时，x*/build 不受影响。"""
+    from conftest import ADMIN_BIN
+
+    s = Settings()
+    s.admin = ADMIN_BIN
+    proj = real_data / "proj"
+    for d in ("x*/build", "xy/build"):
+        (proj / d).mkdir(parents=True)
+        (proj / d / "f.txt").write_text("f\n" * 50, encoding="utf-8")
+
+    def builds(pats: list[str]) -> dict[str, str | None]:
+        _vault_config(env, [str(proj)], {str(proj): pats})
+        r = admin.preview(s, str(proj), 2)
+        assert r["ok"] is True, r
+        kids = {c["name"]: c for c in r["tree"]["children"]}
+        return {n: {c["name"]: c for c in kids[n]["children"]}["build"]["excluded_by"] for n in ("x*", "xy")}
+
+    hit = builds(["/x*/build/"])
+    assert hit["x*"] and hit["xy"], hit  # 通配符规则误伤了 xy/build：这正是界面要禁止的
+    only = builds(["/xy/build/"])
+    assert only["xy"] and only["x*"] is None, only

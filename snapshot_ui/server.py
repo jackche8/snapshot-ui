@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
+import sys
+import traceback
 import subprocess
 import threading
 import time
@@ -39,22 +42,16 @@ class App:
         self.restorer = Restorer(settings.restore_root)
         self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
         self.allowed_origins = {f"http://{h}" for h in self.allowed_hosts}
-        self._roots: tuple[float, dict[str, str]] = (0.0, {})
+        self._roots: tuple[float, dict[str, tuple[str, bool]]] = (0.0, {})
         self._lock = threading.Lock()
 
-    # 浏览根目录：数据集 → 挂载点，只允许当前配置推出的数据集
-    def roots(self, fresh: bool = False) -> dict[str, str]:
+    # 浏览根目录白名单：当前配置推出的数据集，加上配置 retired 里已停止备份、仍挂载的数据集
+    def roots(self, fresh: bool = False) -> dict[str, tuple[str, bool]]:
         with self._lock:
             at, cached = self._roots
             if not fresh and time.monotonic() - at < 5:
                 return cached
-        cfg = state.load_config(self.s)
-        fss = zfs.filesystems(self.s)
-        result = {}
-        for path in cfg["dirs"]:
-            fs, _ = zfs.resolve_dir(path, fss)
-            if fs:
-                result[fs.name] = fs.mountpoint
+        result = state.browse_roots(state.load_config(self.s), zfs.filesystems(self.s))
         with self._lock:
             self._roots = (time.monotonic(), result)
         return result
@@ -65,7 +62,7 @@ class App:
             roots = self.roots(fresh=True)
         if not ds or ds not in roots:
             raise files.FileError("bad_root", "这个位置不在备份范围内", 404)
-        return files.Ctx(roots[ds], snap or "")
+        return files.Ctx(roots[ds][0], snap or "")
 
     def budget(self) -> files.Budget:
         return files.Budget(self.s.scan_max_dirs, self.s.scan_max_seconds, self.s.scan_max_results)
@@ -138,7 +135,20 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _json(self, code: int, payload: Any) -> None:
-        self._send(code, json.dumps(payload, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        """严格 JSON：不输出 NaN / Infinity。万一某处漏网，把非有限数值降为 null 再输出，接口照常可用。"""
+        try:
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            body = json.dumps(_finite_only(payload), ensure_ascii=False, allow_nan=False)
+        self._send(code, body.encode(), "application/json; charset=utf-8")
+
+    def _crash(self, exc: BaseException) -> None:
+        """意外错误：记到标准错误（不含请求内容），给前端一个可见的错误，而不是断开连接。"""
+        traceback.print_exception(exc, file=sys.stderr)
+        try:
+            self._fail(500, f"服务内部错误：{type(exc).__name__}", "internal")
+        except OSError:
+            pass
 
     def _fail(self, code: int, error: str, kind: str = "forbidden") -> None:
         self._json(code, {"ok": False, "code": kind, "error": error})
@@ -210,6 +220,8 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(exc.status, exc.message, exc.code)
         except zfs.CmdError as exc:
             self._fail(503, str(exc), "zfs")
+        except Exception as exc:  # noqa: BLE001
+            self._crash(exc)
 
     def do_POST(self) -> None:  # noqa: N802
         url = urlsplit(self.path)
@@ -256,6 +268,33 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(exc.status, exc.message, exc.code)
         except zfs.CmdError as exc:
             self._fail(503, str(exc), "zfs")
+        except Exception as exc:  # noqa: BLE001
+            self._crash(exc)
+
+
+def _finite_only(v: Any) -> Any:
+    """把非有限浮点数换成 None（显式栈，不递归）。"""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if not isinstance(v, (dict, list)):
+        return v
+    out: Any = {} if isinstance(v, dict) else []
+    stack = [(v, out)]
+    while stack:
+        src, dst = stack.pop()
+        pairs = src.items() if isinstance(src, dict) else enumerate(src)
+        for k, x in pairs:
+            if isinstance(x, float):
+                x = x if math.isfinite(x) else None
+            elif isinstance(x, (dict, list)):
+                y: Any = {} if isinstance(x, dict) else []
+                stack.append((x, y))
+                x = y
+            if isinstance(dst, dict):
+                dst[k] = x
+            else:
+                dst.append(x)
+    return out
 
 
 def make_server(settings: Settings, port: int, host: str = "127.0.0.1") -> tuple[ThreadingHTTPServer, App]:

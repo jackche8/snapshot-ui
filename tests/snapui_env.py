@@ -207,10 +207,14 @@ class Env:
         fakezfs.save_state(str(self.state), st)
 
     def set_guard(self, claude: bool, codex: bool, agy: bool) -> None:
+        """按真实安装的样子写三个工具的拦截配置：钩子调用本项目 guards/ 里的脚本，Codex 规则与 guards/ 中一致。"""
+        script = PROJECT_ROOT / "guards" / "backup_guard.py"
+        hook = json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": f"/usr/bin/python3 {script}"}]}]}})
+        rules = (PROJECT_ROOT / "guards" / "backup-guard.rules").read_text(encoding="utf-8")
         targets = [
-            (self.claude, claude, '{"hooks": {"PreToolUse": [{"command": "python3 /opt/guards/backup_guard.py"}]}}'),
-            (self.userhome / ".codex" / "rules" / "backup-guard.rules", codex, "# rules\n"),
-            (self.userhome / ".gemini" / "config" / "hooks.json", agy, '{"hooks": [{"command": "backup_guard"}]}'),
+            (self.claude, claude, hook),
+            (self.userhome / ".codex" / "rules" / "backup-guard.rules", codex, rules),
+            (self.userhome / ".gemini" / "config" / "hooks.json", agy, json.dumps({"hooks": [{"command": f"python3 {script}"}]})),
         ]
         for path, on, content in targets:
             if on:

@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import resource
 import sys
 
 from .server import make_server
 from .settings import Settings
+
+
+def _raise_fd_limit() -> None:
+    """找回深层文件夹时每层占两个目录描述符：把软上限提到 8192（不超过硬上限），避免默认 1024 不够用。"""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ValueError, OSError):
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -17,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "serve":
+        _raise_fd_limit()
         try:
             httpd, app = make_server(Settings(), args.port)
         except OSError as exc:

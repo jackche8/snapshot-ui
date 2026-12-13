@@ -298,6 +298,9 @@ def test_find_deleted_guide(env: Env, open_page) -> None:
     pg.wait_for_selector("#guideBody .dl-row .nm b")
     names = pg.locator("#guideBody .dl-row .nm b").all_inner_texts()
     assert set(names) == {"AccountHub", "AGENT.PPWIKI.MD", "image-api"}
+    # 不默认全选：由用户勾选
+    assert pg.is_disabled("#guideFoot button[data-gaction=restore]") and pg.locator("#guideBody input[data-gaction=one]:checked").count() == 0
+    pg.click("#guideBody input[data-gaction=all]")
     assert "找回 3 项" in text(pg, "#guideFoot")
     p.shot("08-guide-results")
     pg.click("#guideBody input[data-rel='projects/image-api']")
@@ -405,9 +408,14 @@ def test_vault_drawer(env: Env, open_page) -> None:
     assert pg.locator("#vaultBody .vsnap").count() == 30
     assert "疑似大规模删除" in text(pg, "#vaultBody .warnlist")
     assert "rc=23" in text(pg, "#vaultBody .warnlist")
-    assert "rsync -rlptD" in text(pg, "#vaultBody .steps") and "--delete" in text(pg, "#vaultBody .steps")
-    assert "zfs list -t snapshot" in text(pg, "#vaultBody .steps")
-    assert "tank/vault/ppbox" in text(pg, "#vaultBody .steps")
+    steps = text(pg, "#vaultBody .steps")
+    assert "rsync -rlptD --ignore-existing" in steps and "zfs list -t snapshot" in steps
+    assert "/vault/sources/<电脑名>/.zfs/snapshot/<快照名>/<原路径>/" in steps
+    # 命令固定不变：不拼接报告或配置里的值，这些值只出现在占位符说明里
+    assert "tank/vault/ppbox" not in steps and str(env.data) not in steps and "code-2026" not in steps
+    assert str(env.data / "projects").lstrip("/") in text(pg, "#vaultBody .kv.ph")
+    # 保护是否有效 与 最近一次运行是否成功 分开显示
+    assert text(pg, "#vaultBody .vsum").split("\n")[:4] == ["保护", "有效", "最近一次运行", "失败"]
     p.shot("11-vault-drawer")
     env.write_vault("fresh")
 
@@ -915,3 +923,331 @@ def test_vault_backup_now(env: Env, open_page) -> None:
         env.request_dir.mkdir(exist_ok=True)
         env.write_request(None)
         env.write_vault("fresh")
+
+
+# ================= 界面审查（afb1723）阻断项的前端复现：修复前失败，修复后通过 =================
+def latest_snap_dir(env: Env, ds: str = "rpool/DATA", label: str = "frequent") -> Path:
+    name = max(((n, t) for n, t in env.snaps[ds] if n.startswith(f"auto-{label}-")), key=lambda x: x[1])[0]
+    mp = env.data if ds == "rpool/DATA" else env.home
+    return mp / ".zfs" / "snapshot" / name
+
+
+def oldest_snap_dir(env: Env, ds: str = "rpool/DATA") -> Path:
+    name = min(env.snaps[ds], key=lambda x: x[1])[0]
+    return (env.data if ds == "rpool/DATA" else env.home) / ".zfs" / "snapshot" / name
+
+
+def open_folder(pg, rel: str) -> None:
+    pg.click(f"#table .tr[data-rel='{rel}'] button.nm")
+    pg.wait_for_selector(f"#crumbs button[data-rel='{rel}']")
+    pg.wait_for_selector("#table .tr:not(.th), #table .center")
+
+
+def test_review_b2_restore_result_is_honest(env: Env, open_page) -> None:
+    env.clear_restore()
+    bad = latest_snap_dir(env, "rpool/USERDATA/home") / "spp" / "文档" / "报告.docx"
+    os.chmod(bad, 0)
+    try:
+        for width, shots in ((1280, ("35-restore-failed", "36-restore-partial")), (400, (None, "42-narrow-restore-partial"))):
+            p = open_page(width=width, height=860)
+            pg = p.page
+            pg.click("#rootSeg button:has-text('家目录')")
+            pg.wait_for_selector("#table .tr[data-rel='spp/文档']")
+            if shots[0]:
+                open_folder(pg, "spp/文档")
+                pg.click("#table .tr[data-rel='spp/文档/报告.docx'] button[data-action=restoreOne]")
+                pg.click("button[data-action=doRestore]")
+                pg.wait_for_selector("#rTitle:text-is('找回失败')")
+                assert "没有找回任何内容" in text(pg, "#rBody") and "1 项未能复制" in text(pg, "#rBody")
+                assert pg.locator("#rFoot button[data-action=openFolder]").count() == 0
+                assert not list(env.restore.rglob("报告.docx"))
+                p.shot(shots[0])
+                pg.click("#rFoot button[data-action=closeRestore]")
+                pg.click("#crumbs button[data-rel='spp']")
+                pg.wait_for_selector("#table .tr[data-rel='spp/文档']")
+            pg.click("#table .tr[data-rel='spp/文档'] button[data-action=restoreOne]")
+            pg.click("button[data-action=doRestore]")
+            pg.wait_for_selector("#rTitle:text-is('部分找回')")
+            assert "已复制 1 个文件，1 项失败" in text(pg, "#rBody .done-box h3")
+            assert "其中有内容未能复制" in text(pg, "#rBody .done-list")
+            p.no_overflow()
+            p.shot(shots[1])
+            pg.click("#rFoot button[data-action=closeRestore]")
+            p.close()
+    finally:
+        os.chmod(bad, 0o644)
+        env.clear_restore()
+
+
+def test_review_b3_unreadable_now_is_not_deleted(env: Env, open_page) -> None:
+    live = env.data / "projects"
+    os.chmod(live, 0)
+    try:
+        p = open_page()
+        pg = p.page
+        open_folder(pg, "projects")
+        open_folder(pg, "projects/snapshot-ui")
+        badges = pg.locator("#table .tr:not(.th) .badge").all_inner_texts()
+        assert badges and set(badges) == {"无法比较"}, badges
+        assert "无法与现在比较（没有权限），不代表已删除" in text(pg, "#fInfo")
+        p.no_overflow()
+        p.shot("37-unknown-compare")
+        pg.click("button[data-action=openGuide]")
+        pg.locator("#guideBody .opt", has_text="备份目录").first.click()
+        pg.locator("#guideBody button[data-gaction=time]", has_text="最早").click()
+        pg.wait_for_selector("#guideBody .dl-row .nm b")
+        names = pg.locator("#guideBody .dl-row .nm b").all_inner_texts()
+        assert names == ["AGENT.PPWIKI.MD"], names  # projects 现在读不了：里面的条目不能算作已删除
+        assert "结果不完整" in text(pg, "#guideBody .alert-box[role=status]")
+        p.shot("38-guide-incomplete")
+    finally:
+        os.chmod(live, 0o755)
+
+
+def test_review_b4_wizard_respects_limit(env: Env, open_page) -> None:
+    old = oldest_snap_dir(env) / "desktop"
+    made = [old / f"bulk-{i:03d}.txt" for i in range(501)]
+    for f in made:
+        f.write_text("x\n", encoding="utf-8")
+    try:
+        p = open_page()
+        pg = p.page
+        pg.click("button[data-action=openGuide]")
+        pg.locator("#guideBody .opt", has=pg.locator(".ol", has_text="desktop")).first.click()
+        pg.locator("#guideBody button[data-gaction=time]", has_text="最早").click()
+        pg.wait_for_selector("#guideBody .dl-row .nm b")
+        assert pg.locator("#guideBody .dl-row").count() == 502
+        # 不默认全选；全选只选到上限，并说明要分批
+        assert pg.locator("#guideBody input[data-gaction=one]:checked").count() == 0
+        assert pg.is_disabled("#guideFoot button[data-gaction=restore]")
+        pg.click("#guideBody input[data-gaction=all]")
+        assert "选中前 500 项（共 502 项，一次最多找回 500 项，请分批）" in text(pg, "#guideBody .dl-all")
+        assert "找回 500 项" in text(pg, "#guideFoot") and not pg.is_disabled("#guideFoot button[data-gaction=restore]")
+        last = pg.locator("#guideBody .dl-row input[data-gaction=one]").nth(501)
+        last.click()
+        assert not last.is_checked()
+        pg.wait_for_selector("#toast:has-text('一次最多找回 500 项')")
+        p.shot("43-guide-limit")
+    finally:
+        for f in made:
+            f.unlink()
+
+
+def test_review_b5_status_counts_every_dir_and_unknown(env: Env, open_page) -> None:
+    notzfs = env.base / "notzfs"
+    notzfs.mkdir(exist_ok=True)
+    env.write_config(dirs=[str(env.data), str(env.home / "spp"), str(notzfs)])
+    try:
+        p = open_page()
+        pg = p.page
+        assert text(pg, "#ovStatus h1") == "备份异常"
+        assert str(notzfs) in text(pg, "#ovStatus")
+        p.shot("39-status-dir-error")
+        p.close()
+    finally:
+        env.write_config()
+    p = open_page()
+    pg = p.page
+    assert text(pg, "#ovStatus h1") == "备份正常"
+    pg.route("**/api/status", lambda route: route.abort())
+    pg.click("#top button[data-action=refresh]")
+    pg.wait_for_selector("#ovStatus.unknown h1:text-is('状态未知')")
+    assert "上次成功读取 今天 22:37" in text(pg, "#ovStatus")
+    p.errors.clear()  # 被拦截的请求会在控制台留下网络错误，这是本测试故意制造的
+    p.shot("40-status-unknown")
+    pg.unroute("**/api/status")
+    pg.click("#top button[data-action=refresh]")
+    pg.wait_for_selector("#ovStatus:not(.unknown) h1:text-is('备份正常')")
+
+
+def test_review_b7_ancestor_wildcard_cannot_be_excluded(env: Env, open_page) -> None:
+    root = env.data / "work" / "globs"
+    for d in ("x*/build", "xy/build", "xy/src"):
+        (root / d).mkdir(parents=True, exist_ok=True)
+        (root / d / "f.txt").write_text("f\n", encoding="utf-8")
+    env.set_pkexec("ok")
+    try:
+        p = open_page(query=q_add(root))
+        pg = p.page
+        pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
+        assert pg.is_disabled("[data-vex='x*']")
+        pg.click("[data-vtw='x*']")
+        # 上级名称里有通配符：子目录也不能单独排除，否则 /x*/build/ 会连带排除 xy/build
+        child = "[data-vex='x*/build']"
+        assert pg.is_disabled(child), "含通配符的上级目录下，子目录仍可勾选"
+        assert "连带排除其他同名目录" in pg.get_attribute(child, "title")
+        # 反向：勾选同级的 xy/build 只生成它自己的规则
+        pg.click("[data-vtw='xy']")
+        tick(pg, "xy/build")
+        p.shot("44-exclude-unsafe-path")
+        calls = len(env.pk_calls())
+        pg.click("#vFoot [data-vact=save]")
+        pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('保险库加入')")
+        assert env.pk_calls()[calls:] == [{"action": "vault-add-dir", "args": [str(root), "--exclude", "/xy/build/"]}]
+    finally:
+        import shutil
+
+        shutil.rmtree(root)
+        env.write_config()
+
+
+def test_review_b8_stale_results_are_cleared(env: Env, open_page) -> None:
+    p = open_page()
+    pg = p.page
+    pg.click("#table .tr[data-rel='projects'] input[data-action=check]")
+    assert pg.is_visible("#selbar")
+    # 切到没有快照的类别：旧快照的列表和选择都要清掉
+    pg.click("#typeSeg button[data-type=weekly]")
+    assert not pg.is_visible("#selbar")
+    assert "还没有每周快照" in text(pg, "#table")
+    assert pg.locator("#table .tr:not(.th)").count() == 0
+    pg.click("#typeSeg button[data-type=frequent]")
+    pg.wait_for_selector("#table .tr[data-rel='projects']")
+    # 向导：位置列表重建、序号变化后，仍对应原来选的位置和结果
+    open_folder(pg, "projects")
+    pg.click("button[data-action=openGuide]")
+    pg.locator("#guideBody .opt", has_text="备份目录").first.click()
+    pg.locator("#guideBody button[data-gaction=time]", has_text="最早").click()
+    pg.wait_for_selector("#guideBody .dl-row .nm b")
+    pg.click("#guide button[data-action=closeDrawer]")
+    pg.click("#crumbs button[data-rel='']")
+    pg.wait_for_selector("#table .tr[data-rel='projects']")
+    pg.click("button[data-action=openGuide]")
+    pg.wait_for_selector("#guideBody .dl-row .nm b")
+    assert pg.get_attribute("#guideBody .opt[aria-pressed=true]", "title") == str(env.data)
+    assert set(pg.locator("#guideBody .dl-row .nm b").all_inner_texts()) == {"AccountHub", "AGENT.PPWIKI.MD", "image-api"}
+
+
+def write_retired(env: Env) -> None:
+    import json
+
+    cfg = json.loads(env.config.read_text(encoding="utf-8"))
+    cfg.update(dirs=[str(env.data)], retired={"rpool/USERDATA/home": "2026-12-12T20:00:00+00:00"})
+    env.config.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+
+def test_review_b9_retired_dataset_entry(env: Env, open_page) -> None:
+    write_retired(env)
+    try:
+        for width, shot in ((1280, "45-retired-root"), (400, "46-narrow-retired-root")):
+            p = open_page(width=width, height=860)
+            pg = p.page
+            assert text(pg, "#ovStatus h1") == "备份正常"  # 已停止备份的数据集不参与健康判断
+            btn = pg.locator("#rootSeg button", has_text="已停止")
+            assert btn.count() == 1 and "家目录" in btn.inner_text()
+            btn.click()
+            pg.wait_for_selector("#table .tr[data-rel='spp']")
+            assert "已停止备份，快照过期前可找回" in text(pg, "#fInfo")
+            open_folder(pg, "spp")
+            pg.wait_for_selector("#table .tr[data-rel='spp/文档']")
+            p.no_overflow()
+            p.shot(shot)
+            if width == 1280:
+                pg.click("button[data-action=openGuide]")
+                pg.wait_for_selector("#guideBody .opt:has-text('已停止备份')")
+            p.close()
+    finally:
+        env.write_config()
+
+
+def test_review_b10_vault_steps_never_embed_values(env: Env, open_page) -> None:
+    evil = str(env.data / 'x"; touch /tmp/pwned; echo "')
+    env.write_config(vault={"dirs": [evil], "exclude": [], "dir_excludes": {}, "keep_env": True, "respect_gitignore": True,
+                            "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30})
+    env.write_vault("fresh")
+    try:
+        p = open_page()
+        pg = p.page
+        pg.click("#ovProtect button[data-action=openVault]")
+        pg.wait_for_selector("#vault:not([hidden]) .steps")
+        steps = text(pg, "#vaultBody .steps")
+        assert "touch" not in steps and "code-" not in steps
+        assert "mkdir /data/restore/vault-<快照名>" in steps and "--ignore-existing" in steps and "--delete" not in steps.replace("不要加 --delete", "")
+        assert 'touch /tmp/pwned' in text(pg, "#vaultBody .kv.ph")  # 只作为说明文字出现
+        assert pg.get_attribute("#vaultBody .stepsbox button[data-action=copy]", "data-text") == steps
+    finally:
+        env.write_config()
+
+
+def test_review_drawer_focus_loop_and_list_focus(env: Env, open_page) -> None:
+    p = open_page()
+    pg = p.page
+    inside = "document.getElementById('dirs').contains(document.activeElement)"
+    pg.click("button[data-action=openDirs]")
+    pg.wait_for_selector("#dirs:not([hidden])")
+    pg.wait_for_timeout(60)
+    assert pg.evaluate(inside)
+    pg.keyboard.press("Shift+Tab")
+    assert pg.evaluate(inside), "Shift+Tab 离开了抽屉"
+    for _ in range(80):
+        pg.keyboard.press("Tab")
+        assert pg.evaluate(inside), "Tab 离开了抽屉"
+    pg.keyboard.press("Escape")
+    # 列表重绘后焦点回到同一行
+    sel = "#table .tr[data-rel='projects'] input[data-action=check]"
+    pg.focus(sel)
+    pg.keyboard.press("Space")
+    assert pg.is_checked(sel)
+    assert pg.evaluate("document.activeElement.closest('.tr')?.dataset.rel") == "projects"
+    assert pg.evaluate("document.activeElement.dataset.action") == "check"
+
+
+def test_review_special_names_are_escaped(env: Env, open_page) -> None:
+    names = ["<img src=x onerror=window.__pwn=1>.txt", "a\"b'c&d<e>.md"]
+    d = latest_snap_dir(env) / "desktop"
+    for n in names:
+        (d / n).write_text("x\n", encoding="utf-8")
+    try:
+        p = open_page()
+        pg = p.page
+        open_folder(pg, "desktop")
+        shown = pg.locator("#table .tr:not(.th) .c-name button.nm").all_inner_texts()
+        assert all(n in shown for n in names), shown
+        assert pg.evaluate("document.querySelectorAll('#table img, #table [onerror]').length") == 0
+        rels = pg.evaluate("[...document.querySelectorAll('#table .tr[data-rel]')].map((r) => r.dataset.rel)")
+        assert f"desktop/{names[1]}" in rels
+        row = pg.locator("#table .tr", has=pg.locator("button.nm", has_text="onerror"))
+        row.locator("button[data-action=restoreOne]").click()
+        pg.wait_for_selector("#restoreDlg[open]")
+        assert names[0] in text(pg, "#rBody .items")
+        assert pg.evaluate("document.querySelectorAll('#restoreDlg img').length + (window.__pwn ? 1 : 0)") == 0
+        pg.click("#rFoot button[data-action=closeRestore]")
+    finally:
+        for n in names:
+            (d / n).unlink()
+
+
+def test_review_keep_span_updates_and_env_note(env: Env, open_page) -> None:
+    p = open_page()
+    pg = p.page
+    pg.click("button[data-action=openDirs]")
+    pg.wait_for_selector("#dirs:not([hidden])")
+    box = "#dirsBody .numbox:has(input[data-num='keep:frequent']) small"
+    assert text(pg, box) == "约 24 小时"
+    pg.fill("#dirsBody input[data-num='keep:frequent']", "8")
+    assert text(pg, box) == "约 2 小时"
+    pg.fill("#dirsBody input[data-num='keep:frequent']", "0")
+    assert text(pg, box).startswith("请输入 1–")
+    assert "并不会排除 .env" in text(pg, "#keepEnvNote")
+
+
+def test_review_large_folder_renders_in_pages(env: Env, open_page) -> None:
+    bulk = latest_snap_dir(env) / "bulk"
+    bulk.mkdir()
+    for i in range(650):
+        (bulk / f"f-{i:04d}.txt").write_text("x", encoding="utf-8")
+    try:
+        p = open_page()
+        pg = p.page
+        open_folder(pg, "bulk")
+        assert pg.locator("#table .tr:not(.th)").count() == 300
+        more = "#table button[data-action=more]"
+        assert text(pg, more) == "再显示 300 项（还有 350 项）"
+        pg.click(more)
+        assert pg.locator("#table .tr:not(.th)").count() == 600
+        assert text(pg, more) == "再显示 50 项（还有 50 项）"
+        assert pg.evaluate("document.activeElement.dataset.action") == "more"
+    finally:
+        import shutil
+
+        shutil.rmtree(bulk)

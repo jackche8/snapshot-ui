@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import re
 import secrets
@@ -34,21 +35,41 @@ REQUEST_DONE_SHOW = 30 * 60  # 完成后保留提示的时长
 CLOCK_MARGIN = 60  # PVE 与本机时钟的容差
 
 
-def ts(raw: Any) -> int | None:
-    """ISO 时间字符串或 Unix 秒 → Unix 秒。"""
-    if isinstance(raw, bool):
+TS_MIN = 946684800  # 2000-01-01：更早的时间视为无效
+TS_MAX = 4102444800  # 2100-01-01：更晚的时间视为无效
+INT_MAX = 2 ** 62
+
+
+def no_constant(name: str) -> None:
+    """json.load 的 parse_constant：文件里的 NaN / Infinity 一律当作缺失。"""
+    return None
+
+
+def _finite(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    if isinstance(raw, (int, float)):
-        return int(raw) if raw > 0 else None
+    try:
+        v = float(raw)
+    except OverflowError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def ts(raw: Any) -> int | None:
+    """ISO 时间字符串或 Unix 秒 → Unix 秒；非有限值、无法解析或不在 2000–2100 年之间时为 None。"""
     if isinstance(raw, str) and raw:
         try:
             d = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except ValueError:
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=datetime.timezone.utc)
+            v: float | None = d.timestamp()
+        except (ValueError, OverflowError, OSError):
             return None
-        if d.tzinfo is None:
-            d = d.replace(tzinfo=datetime.timezone.utc)
-        return int(d.timestamp())
-    return None
+    else:
+        v = _finite(raw)
+    if v is None or not TS_MIN <= v <= TS_MAX:
+        return None
+    return int(v)
 
 
 def _first(d: Any, *keys: str) -> Any:
@@ -60,19 +81,31 @@ def _first(d: Any, *keys: str) -> Any:
     return None
 
 
-def _int(raw: Any) -> int | None:
+def _int(raw: Any, lo: int = -INT_MAX, hi: int = INT_MAX) -> int | None:
+    """整数或整数字符串（可带 %）；非有限值、超出 [lo, hi] 时为 None。"""
     if isinstance(raw, bool):
         return None
-    if isinstance(raw, int):
-        return raw
-    if isinstance(raw, float):
-        return int(raw)
     if isinstance(raw, str):
         try:
-            return int(raw.strip().rstrip("%"))
+            raw = int(raw.strip().rstrip("%"))
         except ValueError:
             return None
-    return None
+    if isinstance(raw, float):
+        v = _finite(raw)
+        if v is None or not -INT_MAX <= v <= INT_MAX:
+            return None
+        raw = int(v)
+    if not isinstance(raw, int) or not lo <= raw <= hi:
+        return None
+    return raw
+
+
+def _pct(raw: Any) -> int | None:
+    return _int(raw, 0, 100)
+
+
+def _size(raw: Any) -> int | None:
+    return _int(raw, 0)
 
 
 def _str(raw: Any) -> str | None:
@@ -106,12 +139,12 @@ def _dir_results(raw: Any) -> list[dict]:
         if not isinstance(v, dict):
             continue
         path = _first(v, "path", "dir", "source", "name") or key
-        rc = _int(_first(v, "rsync_rc", "rc", "exit_code", "returncode"))
+        rc = _int(_first(v, "rsync_rc", "rc", "exit_code", "returncode"), -255, 255)
         ok = _first(v, "ok")
         out.append({
             "path": str(path) if path else "（未命名目录）",
-            "files": _int(_first(v, "files", "file_count", "num_files", "files_total")),
-            "bytes": _int(_first(v, "bytes_transferred", "bytes", "transferred_bytes")),
+            "files": _size(_first(v, "files", "file_count", "num_files", "files_total")),
+            "bytes": _size(_first(v, "bytes_transferred", "bytes", "transferred_bytes")),
             "rc": rc,
             # 0 成功；24 源文件在拉取中消失（无害）；25 达到删除上限，已暂停镜像删除（警告，不算失败）
             "ok": bool(ok) if isinstance(ok, bool) else (rc in (0, 24, 25) if rc is not None else None),
@@ -141,12 +174,14 @@ def _snapshots(raw: Any) -> list[dict]:
 
 
 def _num(raw: Any) -> float | None:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
-        return None
-    try:
-        return round(float(str(raw).strip().rstrip("%")), 1)
-    except ValueError:
-        return None
+    """百分比（可带小数）：只接受 0–100 的有限值。"""
+    if isinstance(raw, str):
+        try:
+            raw = float(raw.strip().rstrip("%"))
+        except ValueError:
+            return None
+    v = _finite(raw)
+    return round(v, 1) if v is not None and 0 <= v <= 100 else None
 
 
 def _anomalies(raw: Any) -> list[dict]:
@@ -169,8 +204,8 @@ def _anomalies(raw: Any) -> list[dict]:
 def _unreachable(raw: Any) -> dict | None:
     if not isinstance(raw, dict):
         return None
-    count = _int(raw.get("count"))
-    if not count or count < 1:
+    count = _int(raw.get("count"), 0, 10 ** 9)
+    if not count:
         return None
     return {"since": ts(raw.get("since")), "count": count, "last_attempt": ts(raw.get("last_attempt"))}
 
@@ -205,33 +240,35 @@ def parse(rep: dict) -> dict:
     last_success = max((c for c in candidates if c), default=None)
     stale = _strs(rep.get("stale_subtrees"))
     nonce = rep.get("triggered_by_nonce")
+    source = rep.get("source")
     return {
         "ok": ok,
+        "source": source if isinstance(source, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", source) else None,
         "started": started,
         "finished": finished,
         "last_success": last_success,
         "dirs": _dir_results(_first(rep, "dirs", "results", "dir_results")),
         "dataset_name": _first(ds, "name") or (rep.get("dataset") if isinstance(rep.get("dataset"), str) else None),
         "mountpoint": _first(ds, "mountpoint") or _first(rep, "mountpoint", "target_root"),
-        "used": _int(_first(ds, "used") if ds else _first(rep, "dataset_used", "used")),
-        "quota": _int(_first(ds, "quota") if ds else _first(rep, "dataset_quota", "quota")),
-        "pool_percent": _int(_first(pool, "percent", "capacity", "used_percent") if pool else _first(rep, "pool_percent")),
+        "used": _size(_first(ds, "used") if ds else _first(rep, "dataset_used", "used")),
+        "quota": _size(_first(ds, "quota") if ds else _first(rep, "dataset_quota", "quota")),
+        "pool_percent": _pct(_first(pool, "percent", "capacity", "used_percent") if pool else _first(rep, "pool_percent")),
         "thinpool": rep.get("thinpool") if isinstance(rep.get("thinpool"), str) else None,
         "thinpool_data_percent": _num(rep.get("thinpool_data_percent")),
         "thinpool_metadata_percent": _num(rep.get("thinpool_metadata_percent")),
         "snapshots": snaps,
-        "snapshot_count": _int(_first(rep, "snapshot_count")) or len(snaps),
+        "snapshot_count": _int(_first(rep, "snapshot_count"), 0, 10 ** 7) or len(snaps),
         "anomalies": _anomalies(rep.get("anomalies")),
         "stale_subtrees": {"count": len(stale), "examples": stale[:5]},
         "triggered_by_nonce": nonce if isinstance(nonce, str) and NONCE_RE.fullmatch(nonce) else None,
         "unreachable": unreachable,
         "host": _host(rep.get("host")),
         "settings": {
-            "every_minutes": _int(settings.get("every_minutes")),
-            "keep_all_days": _int(settings.get("keep_all_days")),
-            "keep_daily_days": _int(settings.get("keep_daily_days")),
-            "keep_all_days_floor": _int(settings.get("keep_all_days_floor")),
-            "keep_daily_days_floor": _int(settings.get("keep_daily_days_floor")),
+            "every_minutes": _int(settings.get("every_minutes"), 1, 10 ** 6),
+            "keep_all_days": _int(settings.get("keep_all_days"), 0, 10 ** 6),
+            "keep_daily_days": _int(settings.get("keep_daily_days"), 0, 10 ** 6),
+            "keep_all_days_floor": _int(settings.get("keep_all_days_floor"), 0, 10 ** 6),
+            "keep_daily_days_floor": _int(settings.get("keep_daily_days_floor"), 0, 10 ** 6),
             "keep_env": settings.get("keep_env") if isinstance(settings.get("keep_env"), bool) else None,
             "respect_gitignore": settings.get("respect_gitignore") if isinstance(settings.get("respect_gitignore"), bool) else None,
             "using_fallback_config": settings.get("using_fallback_config") is True,
@@ -242,7 +279,7 @@ def parse(rep: dict) -> dict:
     }
 
 
-def _dur(sec: float) -> str:
+def dur(sec: float) -> str:
     sec = int(sec)
     if sec < 3600:
         return f"{max(1, sec // 60)} 分钟"
@@ -257,7 +294,7 @@ def read_report(s: Settings) -> tuple[dict | None, str | None]:
         return None, None
     try:
         with open(s.vault_path, encoding="utf-8") as fh:
-            raw = json.load(fh)
+            raw = json.load(fh, parse_constant=no_constant)
         if not isinstance(raw, dict):
             raise ValueError("根节点不是对象")
     except (OSError, ValueError) as exc:
@@ -350,7 +387,9 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
         return {**base, "state": "off", "reason": "还没有保险库报告，PVE 端尚未运行", "report": None, "now": req}
     every = rep["settings"]["every_minutes"] or _int(cfg_vault.get("every_minutes")) or 20
     limit = max(3 * every * 60, 3600)
-    out = {**base, "report": rep, "max_age": limit, "now": req}
+    # 「保护是否有效」（state）与「最近一次运行是否成功」（last_run）分开给出
+    last_run = "unreachable" if rep["unreachable"] else "ok" if rep["ok"] else "failed"
+    out = {**base, "report": rep, "max_age": limit, "now": req, "last_run": last_run}
     # 电脑离线期间 PVE 拉不到，不算故障：以报告本身是否新鲜为准
     ref = rep["finished"] if rep["unreachable"] and rep["finished"] else rep["last_success"]
     if ref is None:
@@ -359,7 +398,7 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     age = now - ref
     if age > limit:
         what = "最近一次报告" if rep["unreachable"] else "最近一次成功"
-        return {**out, "state": "error", "reason": f"{what}在 {_dur(age)}前，超过 {_dur(limit)}"}
+        return {**out, "state": "error", "reason": f"{what}在 {dur(age)}前，超过 {dur(limit)}"}
     if not rep["ok"] and rep["errors"]:
         return {**out, "state": "on", "reason": f"最近一次运行失败：{rep['errors'][0]}"}
     return {**out, "state": "on", "reason": ""}

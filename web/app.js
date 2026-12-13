@@ -107,13 +107,19 @@ const KEEP_SPAN = { frequent: (n) => (n % 4 ? `${(n / 4).toFixed(1)} 小时` : `
 // 保留数量低于这些值时提示（不足 1 小时 / 1 天 / 1 周 / 4 周）
 const KEEP_SMALL = { frequent: 4, hourly: 24, daily: 7, weekly: 4 }
 const STATE_LABEL = { deleted: '已删除', modified: '已修改', same: '未变', unknown: '无法比较' }
-const STATE_TIP = { deleted: '现在已不存在', modified: '现在的内容与快照不同', same: '与现在相同', unknown: '现在的文件夹无法读取' }
+const STATE_TIP = { deleted: '现在已不存在', modified: '现在的内容与快照不同', same: '与现在相同', unknown: '现在的位置无法读取，无法比较' }
+// 现在的位置为什么无法比较（后端给出）：不把它们当成已删除
+const WHY_TIP = { forbidden: '现在没有权限读取，无法比较，不代表已删除', error: '现在读取失败，无法比较，不代表已删除', link: '现在是一个链接，不跟随比较' }
+const maxItems = () => ST?.limits?.restore_max_items || 500 // 一次最多找回的条目数，与后端一致
 const P_ICON = { hold: 'lock', guard: 'shield', vault: 'hardDrive' }
 const P_STATE = { on: '已启用', partial: '部分启用', off: '未启用', error: '异常' }
 const staleHint = '应每 15 分钟生成一次。自动快照可能已停止，已有快照仍可正常找回文件。'
 
 let ST = null // /api/status
-const S = { root: null, type: 'frequent', snap: null, rel: '', filter: 'all', q: '', list: null, loading: false, error: null, sel: new Map(), seq: 0 }
+const S = { root: null, type: 'frequent', snap: null, rel: '', filter: 'all', q: '', list: null, loading: false, error: null, sel: new Map(), seq: 0, limit: 300, focus: null }
+const PAGE = 300 // 文件列表一次渲染的行数，大文件夹分批显示
+let LAST_OK = null // 上次成功读取状态的时间（服务端时间，毫秒）
+let ST_ERR = null // 最近一次刷新失败的原因；有值时总览显示「状态未知」
 
 const roots = () => ST?.roots || []
 const rootOf = (ds) => roots().find((r) => r.dataset === ds) || null
@@ -143,45 +149,59 @@ async function loadStatus() {
   const data = await api('/api/status')
   SKEW = data.now * 1000 - Date.now()
   data.roots.forEach((r) => { r.snaps = r.snapshots.map((s) => ({ ...s, t: s.creation * 1000 })) })
-  ST = data
+  ST = data; LAST_OK = data.now * 1000; ST_ERR = null
 }
 
 /* ======================= 总览 ======================= */
 function renderOverview() {
   const st = ST.status, w = st.worst, latest = w?.latest ? sec(w.latest.creation) : null
   const nextFreq = ST.timers?.frequent ? sec(ST.timers.frequent) : null
-  const runWarn = Object.entries(ST.runs?.runs || {}).filter(([, r]) => r && r.ok === false)
+  // 15 分钟快照的运行错误已在 problems 里；其他类别的错误作为提示
+  const runWarn = Object.entries(ST.runs?.runs || {}).filter(([k, r]) => k !== 'frequent' && r && r.ok === false)
   const ov = $('#ovStatus')
-  ov.className = st.ok ? '' : 'bad'
-  let line
-  if (st.ok) line = `最新快照 ${when(latest)}（${ago(latest)}）`
-  else if (latest) line = `最新快照停在 ${when(latest)}，已经 ${dur(now() - latest)}没有新快照`
-  else line = st.reason || '没有找到自动快照'
-  ov.innerHTML = `<div class="st-main"><span class="st-ico">${icon(st.ok ? 'check' : 'alertTriangle')}</span><div>
-    <h1>${st.ok ? '备份正常' : '备份异常'}</h1>
+  const stale = !st.ok && !st.clock_skew && latest && w.age > st.stale_seconds
+  let head, line, sub, tone
+  if (ST_ERR) {
+    // 刷新失败：不能继续显示旧的“备份正常”，明确是未知，并给出上次成功读取的时间
+    tone = 'unknown'; head = '状态未知'
+    line = `无法读取最新状态：${ST_ERR}`
+    sub = `上次成功读取 ${when(LAST_OK)}（${ago(LAST_OK)}），下面显示的是当时的信息。会每分钟自动重试，也可以点右上角刷新。`
+  } else if (st.ok) {
+    tone = ''; head = '备份正常'; line = `最新快照 ${when(latest)}（${ago(latest)}）`
+    sub = `${nextFreq ? `下次运行 ${hm(nextFreq)} · ` : ''}每 15 分钟一次`
+  } else {
+    tone = 'bad'; head = '备份异常'
+    line = stale ? `最新快照停在 ${when(latest)}，已经 ${dur(now() - latest)}没有新快照` : st.reason || '没有找到自动快照'
+    sub = stale ? `${st.reason}。${staleHint}` : latest ? '已有快照仍可正常找回文件。' : staleHint
+  }
+  const more = ST_ERR ? [] : (st.problems || []).filter((x) => x !== line && !(stale && x === st.reason))
+  ov.className = tone
+  ov.innerHTML = `<div class="st-main"><span class="st-ico">${icon(tone === 'unknown' ? 'alert' : st.ok ? 'check' : 'alertTriangle')}</span><div>
+    <h1>${head}</h1>
     <p>${esc(line)}</p>
-    <div class="sub">${st.ok ? `${nextFreq ? `下次运行 ${hm(nextFreq)} · ` : ''}每 15 分钟一次` : esc(latest ? `${st.reason}。${staleHint}` : staleHint)}</div>
-    ${runWarn.map(([k, r]) => `<div class="warnline">${esc(`上次${planOf(k).label}快照出错${r.errors?.length ? '：' + r.errors[0] : ''}`)}</div>`).join('')}
-    ${ST.config?.error ? `<div class="warnline">${esc(ST.config.error)}</div>` : ''}
-    ${(ST.errors || []).map((e) => `<div class="warnline">${esc(e)}</div>`).join('')}</div></div>`
+    <div class="sub">${esc(sub)}</div>
+    ${more.map((x) => `<div class="warnline">${esc(x)}</div>`).join('')}
+    ${runWarn.map(([k, r]) => `<div class="warnline">${esc(`上次${planOf(k).label}快照出错${r.errors?.length ? '：' + r.errors[0] : ''}`)}</div>`).join('')}</div></div>`
 
   $('#ovDisk').innerHTML = (ST.pools || []).map((p) => `
     <div class="metric"><div class="cap">${icon('hardDrive')}磁盘 ${esc(p.name)}<span class="${p.health === 'ONLINE' ? 'ok' : 'ptone-bad'}">${esc(p.health)}${p.health === 'ONLINE' ? ' 正常' : ''}</span></div>
       <span class="bar" role="img" aria-label="已用 ${p.cap ?? '?'}%"><i style="width:${Math.min(p.cap ?? 0, 100)}%"></i></span>
       <div class="val">可用 <b>${fmtSize(p.free)}</b> / ${fmtSize(p.size)} · 已用 ${p.cap ?? '?'}%</div></div>`).join('') +
-    `<div class="metric"><div class="cap">快照占用</div><div class="val">${roots().map((r) => `${esc(r.label)} <b>${fmtSize(r.snap_used) || '—'}</b>`).join(' · ') || '—'}</div></div>`
+    `<div class="metric"><div class="cap">快照占用</div><div class="val">${roots().map((r) => `${esc(r.label)}${r.retired ? '（已停止）' : ''} <b>${fmtSize(r.snap_used) || '—'}</b>`).join(' · ') || '—'}</div></div>`
 
   const layers = ST.protection, n = layers.filter((p) => p.state === 'on').length
-  const tone = n === layers.length ? 'ok' : n === 0 ? 'bad' : 'part'
-  $('#ovProtect').className = tone
-  $('#ovProtect').innerHTML = `<div class="ph"><b>防删保护</b><span class="sum ptone-${tone}">${n === layers.length ? '全部启用' : n === 0 ? '未启用' : '部分启用'} ${n}/${layers.length}</span></div>
+  const ptone = n === layers.length ? 'ok' : n === 0 ? 'bad' : 'part'
+  $('#ovProtect').className = ptone
+  $('#ovProtect').innerHTML = `<div class="ph"><b>防删保护</b><span class="sum ptone-${ptone}">${n === layers.length ? '全部启用' : n === 0 ? '未启用' : '部分启用'} ${n}/${layers.length}</span></div>
     ${layers.map(layerRow).join('')}`
   hydrate($('#ovProtect'))
 }
 function layerRow(p) {
   let detail = '', cls = '', title = p.how, extra = ''
   if (p.key === 'guard') {
-    detail = `<span class="gitems">${p.items.map((i) => `<span class="gitem ${i.ok ? 'ok' : ''}" title="${esc(i.path)}">${icon(i.ok ? 'check' : 'close')}${esc(i.label)}</span>`).join('')}</span>`
+    const G_ICON = { verified: 'check', configured: 'alert', missing: 'close' }
+    const G_TIP = { verified: '已验证生效', configured: '检测到配置，未验证生效', missing: '未安装' }
+    detail = `<span class="gitems">${p.items.map((i) => `<span class="gitem ${i.state === 'verified' ? 'ok' : i.state === 'configured' ? 'part' : ''}" title="${esc(`${i.label}：${G_TIP[i.state] || ''}${i.note ? `。${i.note}` : ''}\n${i.path}`)}">${icon(G_ICON[i.state] || 'close')}${esc(i.label)}</span>`).join('')}</span>`
     title = `${p.how}${p.reason ? '。' + p.reason : ''}`
   } else if (p.key === 'vault' && p.report) {
     const r = p.report, warn = r.warnings.length
@@ -190,6 +210,7 @@ function layerRow(p) {
     // 上次成功等关键信息不收缩，始终可见；异常原因和提示放在后面，过长时截断，悬停或聚焦看全文
     detail = `<span class="vb">${esc(bits.join(' · '))}${warn ? ` · <span class="ptone-part">${warn} 条警告</span>` : ''}</span>`
     if (p.state !== 'on' && p.reason) detail += `<span class="vnote ptone-bad" tabindex="0" title="${esc(p.reason)}">${esc(p.reason)}</span>`
+    else if (p.last_run === 'failed') detail += `<span class="vnote ptone-bad" tabindex="0" title="${esc(p.reason || '最近一次运行失败')}">最近一次运行失败</span>`
     if (anomaly) detail += `<span class="vnote ptone-part anomaly-note" tabindex="0" title="${esc(anomalyFull(r))}">${icon('alertTriangle')}<span class="ellipsis">${esc(anomaly)}</span></span>`
     if (offline) detail += `<span class="vnote offline-note" tabindex="0" title="${esc(offlineTip(r))}">${icon('wifiOff')}<span class="ellipsis">${esc(offline)}</span></span>`
     cls = 'vault-how'
@@ -240,7 +261,8 @@ function renderStrip() {
   }
   const labels = tickLabels(S.type, list), st = ST.status
   const freq = latestOf(root, 'frequent')
-  const gap = !st.ok && freq && (S.type === 'frequent' || S.type === 'hourly')
+  // 只有最新的 15 分钟快照确实过期时才标出断档（其他原因的“异常”不画断档）
+  const gap = freq && now() - freq.t > st.stale_seconds * 1000 && (S.type === 'frequent' || S.type === 'hourly')
   strip.innerHTML = `<div class="ticks-row"><div class="ticks ${list.length < 12 ? 'few' : ''}" id="ticks" role="group" aria-label="${planOf(S.type).label}快照">${list.map((s, i) => {
     const lb = labels[i], d = new Date(s.t)
     const major = S.type !== 'frequent' || d.getMinutes() === 0
@@ -267,10 +289,10 @@ function pickInitial() {
 /* ======================= 文件区 ======================= */
 const isDir = (it) => it.kind === 'dir'
 const fIcon = (it) => `<span class="ficon ${isDir(it) ? 'dir' : ''} ${it.state === 'deleted' ? 'del' : ''}">${icon(isDir(it) ? 'folder' : 'file')}</span>`
-const badge = (s) => `<span class="badge ${s}" title="${STATE_TIP[s] || ''}">${STATE_LABEL[s] || s}</span>`
+const badge = (s, why = '') => `<span class="badge ${s}" title="${esc((s === 'unknown' && WHY_TIP[why]) || STATE_TIP[s] || '')}">${STATE_LABEL[s] || s}</span>`
 function renderBar() {
   const root = curRoot()
-  $('#rootSeg').innerHTML = roots().map((r) => `<button data-action="root" data-ds="${esc(r.dataset)}" aria-pressed="${S.root === r.dataset}" title="${esc(r.mountpoint)}（${esc(r.dataset)}）">${icon(r.mountpoint === '/home' ? 'home' : 'folder')}${esc(r.label)}</button>`).join('')
+  $('#rootSeg').innerHTML = roots().map((r) => `<button data-action="root" data-ds="${esc(r.dataset)}" aria-pressed="${S.root === r.dataset}" class="${r.retired ? 'retired' : ''}" title="${esc(`${r.mountpoint}（${r.dataset}）${r.retired ? '：已停止备份，快照过期前仍可浏览和找回' : ''}`)}">${icon(r.retired ? 'history' : r.mountpoint === '/home' ? 'home' : 'folder')}${esc(r.label)}${r.retired ? '<span class="ret">已停止</span>' : ''}</button>`).join('')
   if (!root) { $('#crumbs').innerHTML = ''; $('#filterSeg').innerHTML = ''; $('#fInfo').innerHTML = ''; return }
   const segs = S.rel ? S.rel.split('/') : []
   $('#crumbs').innerHTML = [`<button data-action="cd" data-rel="" title="${esc(root.mountpoint)}">${esc(root.mountpoint)}</button>`, ...segs.map((s, i) => `<span class="sep">/</span><button data-action="cd" data-rel="${esc(segs.slice(0, i + 1).join('/'))}" title="${esc(s)}">${esc(s)}</button>`)].join('')
@@ -280,14 +302,36 @@ function renderBar() {
   const notes = []
   if (L?.skipped) notes.push(`<span class="skip" title="没有权限读取的条目不会显示">${L.skipped} 项无权限读取，已跳过</span>`)
   if (L?.truncated) notes.push(`<span class="skip" title="${esc(L.truncated)}">${icon('alert')}结果不完整：${esc(L.truncated)}</span>`)
+  if (L?.unknown) notes.push(`<span class="skip" title="${esc(WHY_TIP[L.live] || '现在的位置无法读取')}">${icon('alert')}${L.unknown} 项无法与现在比较（${esc(L.live === 'forbidden' ? '没有权限' : L.live === 'link' ? '现在是链接' : '读取失败')}），不代表已删除</span>`)
+  if (L?.incomplete) notes.push(`<span class="skip" title="${esc(L.incomplete)}">${icon('alert')}结果不完整：${esc(L.incomplete)}</span>`)
+  if (root.retired) notes.unshift(`<span class="skip retired-note" title="不再拍新快照；已有快照按保留规则过期，过期前可以浏览和找回">${icon('history')}已停止备份，快照过期前可找回</span>`)
   $('#fInfo').innerHTML = S.snap ? `<span class="snapchip ellipsis" title="${esc(`${root.mountpoint}/.zfs/snapshot/${S.snap.name}`)}">${icon('clock')}正在查看 <b>${when(S.snap.t)}</b> 的快照 <span class="mono">${esc(S.snap.name)}</span></span>${notes.join('')}
     <span class="ro">${icon('lock')}<span>快照只读，找回只会复制到 ${esc(ST.restore_root)}，不会覆盖现有文件</span></span>` : ''
 }
 function renderTable() {
   const t = $('#table'), root = curRoot()
+  const ae = document.activeElement
+  if (ae && ae !== t && t.contains(ae)) S.focus = { rel: ae.closest('[data-rel]')?.dataset.rel ?? null, act: ae.dataset.action || null }
+  else if (ae === t) S.focus = { table: true }
+  drawTable(t, root)
+  if (S.focus && !S.loading) {
+    const f = S.focus; S.focus = null
+    const lost = !document.activeElement || document.activeElement === document.body || t.contains(document.activeElement)
+    if (lost) {
+      const row = f.rel != null ? $(`.tr[data-rel="${CSS.escape(f.rel)}"]`, t) : null
+      const el = (row && (f.act ? $(`[data-action="${f.act}"]`, row) : $('.nm', row))) || (f.act === 'more' && $('[data-action="more"]', t)) || $('.tr:not(.th) .nm', t) || t
+      el.focus()
+    }
+  }
+}
+function drawTable(t, root) {
   const head = `<div class="tr th"><span></span><span>名称</span><span>与现在相比</span><span>快照中修改时间</span><span style="text-align:right;padding-right:6px">大小</span><span></span></div>`
   if (!root) { t.innerHTML = `<div class="center"><div class="box err">${icon('alertTriangle')}<h3>没有可浏览的备份</h3><p>配置里的目录都不在 ZFS 上，或者无法读取 ZFS 信息。</p></div></div>`; return }
-  if (!S.snap) { t.innerHTML = `<div class="center"><div class="box">${icon('clock')}<h3>这里还没有快照</h3><p>自动快照生成后即可浏览。</p></div></div>`; return }
+  if (!S.snap) {
+    const other = snapsOf(root).length
+    t.innerHTML = `<div class="center"><div class="box">${icon('clock')}<h3>${other ? `还没有${planOf(S.type).label}快照` : '这里还没有快照'}</h3><p>${other ? '可以切换到其他类别查看。' : '自动快照生成后即可浏览。'}</p></div></div>`
+    return
+  }
   if (S.loading) { t.innerHTML = head + Array.from({ length: 8 }, (_, i) => `<div class="skrow"><span></span><span class="skel" style="width:${40 + ((i * 37) % 40)}%"></span><span class="skel" style="width:50px"></span><span class="skel"></span><span class="skel"></span><span></span></div>`).join(''); return }
   if (S.error) {
     const e = S.error, gone = e.code === 'gone'
@@ -306,24 +350,25 @@ function renderTable() {
     t.innerHTML = head + `<div class="center"><div class="box">${icon(S.q ? 'search' : 'folderOpen')}<h3>${msg}</h3>${S.q ? '<p>搜索范围是当前文件夹及其子文件夹。</p>' : ''}</div></div>`
     return
   }
-  t.innerHTML = head + rows.map((it) => {
+  const shown = rows.slice(0, S.limit), rest = rows.length - shown.length
+  t.innerHTML = head + shown.map((it) => {
     const sub = S.q && it.rel.includes('/') ? parentRel(it.rel).slice(S.rel ? S.rel.length + 1 : 0) : ''
     const sel = S.sel.has(it.rel)
     return `<div class="tr ${it.state} ${sel ? 'sel' : ''}" data-rel="${esc(it.rel)}">
       <span class="c-chk"><input type="checkbox" data-action="check" ${sel ? 'checked' : ''} aria-label="选择 ${esc(it.name)}" /></span>
       <span class="c-name">${fIcon(it)}<button class="nm ${isDir(it) ? 'd' : ''}" data-action="${isDir(it) ? 'open' : 'check'}" title="${esc(isDir(it) ? '打开 ' + it.name : it.name)}">${esc(it.name)}</button>${it.kind === 'link' ? `<span class="linkmark" title="链接到 ${esc(it.link)}">${icon('link')}</span>` : ''}${sub ? `<span class="sub">${esc(sub)}/</span>` : ''}</span>
-      <span class="c-state">${badge(it.state)}</span>
+      <span class="c-state">${badge(it.state, it.why)}</span>
       <span class="c-time">${mdhm(sec(it.mtime))}</span>
       <span class="c-size">${isDir(it) ? '—' : fmtSize(it.size)}</span>
       <span class="c-act"><button class="icon" data-action="restoreOne" data-icon="restore" aria-label="找回 ${esc(it.name)}" title="找回：复制到 ${esc(ST.restore_root)}，不覆盖现有文件"></button></span></div>`
-  }).join('')
+  }).join('') + (rest > 0 ? `<div class="more-row"><button class="line" data-action="more">再显示 ${Math.min(PAGE, rest)} 项（还有 ${rest} 项）</button></div>` : '')
   hydrate(t)
 }
 function renderSel() {
   const bar = $('#selbar'), n = S.sel.size
   bar.hidden = !n
   if (!n) return
-  bar.innerHTML = `<div class="grow"><b>已选 ${n} 项</b><small class="path">复制到 ${esc(restorePreview(S.snap, curRoot(), [...S.sel.keys()]))}/ ，不会覆盖现有文件</small></div>
+  bar.innerHTML = `<div class="grow"><b>已选 ${n} 项${n >= maxItems() ? `（一次最多 ${maxItems()} 项）` : ''}</b><small class="path">复制到 ${esc(restorePreview(S.snap, curRoot(), [...S.sel.keys()]))}/ ，不会覆盖现有文件</small></div>
     <button class="line" data-action="clearSel">取消选择</button><button class="primary" data-action="restoreSel" data-icon="restore">找回 ${n} 项</button>`
   hydrate(bar)
 }
@@ -331,7 +376,7 @@ function renderFiles() { renderBar(); renderTable(); renderSel() }
 async function load() {
   const seq = ++S.seq
   if (!S.snap || !curRoot()) { S.list = null; renderFiles(); return }
-  S.loading = true; S.error = null; renderFiles()
+  S.loading = true; S.error = null; S.limit = PAGE; renderFiles()
   const p = { ds: S.root, snap: S.snap.name, path: S.rel }
   try {
     const list = S.q ? await api('/api/search?' + qs({ ...p, q: S.q })) : await api('/api/list?' + qs(p))
@@ -361,23 +406,34 @@ function renderRestore() {
   const { snap, root, items, job } = R, n = items.length
   const baseRel = commonDir(items.map((i) => i.rel))
   const folder = restorePreview(snap, root, items.map((i) => i.rel))
-  $('#rTitle').textContent = R.phase === 'done' ? (job.error_count ? '部分找回' : '已找回') : `找回 ${n} 项`
-  if (R.phase === 'running') {
+  const failed = R.phase === 'done' && job.result === 'failed'
+  $('#rTitle').textContent = R.phase === 'done' ? (failed ? '找回失败' : job.result === 'partial' ? '部分找回' : '已找回') : R.phase === 'lost' ? '无法获取找回进度' : `找回 ${n} 项`
+  if (R.phase === 'lost') {
+    $('#rBody').innerHTML = `<div class="alert-box">${icon('alert')}<div class="grow">${esc(R.error)}<small>找回可能仍在后台进行。稍后可以到 <span class="path">${esc(folder)}/</span> 查看，确认后再决定是否重新找回，重新找回不会覆盖已有文件。</small></div></div>`
+    $('#rFoot').innerHTML = `<button class="primary" data-action="closeRestore">关闭</button>`
+  } else if (R.phase === 'running') {
     const counting = job?.state === 'counting' || !job
     const pct = job && job.total_bytes ? Math.min(100, Math.round((job.done_bytes / job.total_bytes) * 100)) : 0
-    $('#rBody').innerHTML = `<div class="lbl">${counting ? '正在统计要复制的内容…' : `正在复制 ${job.done_files} / ${job.total_files} 个文件`}</div>
+    $('#rBody').innerHTML = `<div class="lbl">${counting ? '正在统计要复制的内容…' : `正在复制 ${job.processed} / ${job.total_files} 个文件`}</div>
       <span class="progress ${counting ? 'indet' : ''}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="找回进度"><i style="width:${pct}%"></i></span>
       <small>${counting ? '' : `${fmtSize(job.done_bytes)} / ${fmtSize(job.total_bytes)}`}　复制到 <span class="path">${esc(folder)}/</span></small>`
     $('#rFoot').innerHTML = `<button class="primary" disabled><span class="spin"></span>正在复制…</button>`
   } else if (R.phase === 'done') {
     const renamed = job.items.filter((i) => i.renamed).length
-    $('#rBody').innerHTML = `<div class="done-box"><h3>${icon('checkCircle')}已复制 ${job.done_files} 个文件</h3><p>原位置的文件没有改动。${renamed ? `其中 ${renamed} 项在找回目录里已有同名内容，已自动加序号。` : ''}</p></div>
-      <div class="done-list">${job.items.slice(0, 8).map((i) => `<div>${icon('file')}<span class="path">${esc(i.target)}${i.renamed ? `<span class="ren">同名已存在，改名为「${esc(i.target.split('/').pop())}」</span>` : ''}</span></div>`).join('')}
-        ${job.items.length > 8 ? `<small>另外 ${job.items.length - 8} 项</small>` : ''}</div>
-      ${job.error_count ? `<div class="alert-box">${icon('alert')}<div class="grow">${job.error_count} 项未能复制（例如没有读取权限）。<div class="errlist">${job.errors.map(esc).join('<br>')}</div></div></div>` : ''}
-      ${job.skipped ? `<small>跳过 ${job.skipped} 个特殊文件（设备、管道等）。</small>` : ''}
-      <div class="copyline"><span class="path">${esc(job.folder)}/</span><button data-action="copy" data-text="${esc(job.folder)}" data-icon="copy" aria-label="复制路径" title="复制路径"></button></div>`
-    $('#rFoot').innerHTML = `<button class="line" data-action="closeRestore">完成</button><button class="primary" data-action="openFolder" data-icon="folderOpen">打开所在文件夹</button>`
+    const counts = [`已复制 ${job.copied} 个文件`, job.failed ? `${job.failed} 项失败` : '', job.skipped ? `跳过 ${job.skipped} 项` : ''].filter(Boolean).join('，')
+    const errs = job.failed ? `<div class="alert-box" role="alert">${icon('alert')}<div class="grow">${job.failed} 项未能复制（例如没有读取权限、磁盘已满）。${job.failed > job.errors.length ? `下面列出前 ${job.errors.length} 项。` : ''}<div class="errlist">${job.errors.map(esc).join('<br>')}</div></div></div>` : ''
+    const skip = job.skipped ? `<small>跳过 ${job.skipped} 个特殊文件（设备、管道等），它们无法复制。</small>` : ''
+    if (failed) {
+      $('#rBody').innerHTML = `<div class="done-box bad"><h3>${icon('alertTriangle')}没有找回任何内容</h3><p>${job.message && job.message !== '没有找回任何内容' ? `${esc(job.message)}。` : ''}原位置的文件没有改动，找回目录里也没有留下不完整的文件。</p></div>${errs}${skip}`
+      $('#rFoot').innerHTML = `<button class="primary" data-action="closeRestore">关闭</button>`
+    } else {
+      $('#rBody').innerHTML = `<div class="done-box ${job.result === 'partial' ? 'part' : ''}"><h3>${icon(job.result === 'partial' ? 'alertTriangle' : 'checkCircle')}${esc(counts)}</h3><p>原位置的文件没有改动。${renamed ? `其中 ${renamed} 项在找回目录里已有同名内容，已自动加序号。` : ''}${job.failed ? '失败的文件没有留下不完整的副本。' : ''}</p></div>
+        <div class="done-list">${job.items.slice(0, 8).map((i) => `<div>${icon('file')}<span class="path">${esc(i.target)}${i.renamed ? `<span class="ren">同名已存在，改名为「${esc(i.target.split('/').pop())}」</span>` : ''}${i.partial ? '<span class="ren">其中有内容未能复制</span>' : ''}</span></div>`).join('')}
+          ${job.items.length > 8 ? `<small>另外 ${job.items.length - 8} 项</small>` : ''}</div>
+        ${errs}${skip}
+        <div class="copyline"><span class="path">${esc(job.folder)}/</span><button data-action="copy" data-text="${esc(job.folder)}" data-icon="copy" aria-label="复制路径" title="复制路径"></button></div>`
+      $('#rFoot').innerHTML = `<button class="line" data-action="closeRestore">完成</button><button class="primary" data-action="openFolder" data-icon="folderOpen">打开所在文件夹</button>`
+    }
   } else {
     const still = items.filter((i) => i.state !== 'deleted').length
     const known = items.filter((i) => i.size != null && !isDir(i))
@@ -396,31 +452,54 @@ function renderRestore() {
   }
   hydrate($('#restoreDlg'))
 }
+/** 提交前重新核对：位置还在可浏览范围内、快照还在、条目数量在上限以内 */
+function restoreProblem() {
+  const root = rootOf(R.root?.dataset)
+  if (!root) return '这个位置已不在可浏览的范围内，请关闭后重新选择'
+  if (!snapsOf(root).some((x) => x.name === R.snap?.name)) return '这个快照已不存在（可能已按保留规则清理），请关闭后重新选择时间'
+  if (!R.items.length) return '没有选择要找回的条目'
+  if (R.items.length > maxItems()) return `一次最多找回 ${maxItems()} 项，请分批找回`
+  return ''
+}
 async function doRestore() {
+  const bad = restoreProblem()
+  if (bad) { R.error = bad; renderRestore(); return }
   R.phase = 'running'; R.error = null; R.job = null; renderRestore()
   try {
     R.job = await api('/api/restore', { ds: R.root.dataset, snap: R.snap.name, paths: R.items.map((i) => i.rel) })
     pollRestore()
   } catch (e) { R.phase = 'confirm'; R.error = e.message; renderRestore() }
 }
-async function pollRestore() {
-  try { R.job = await api(`/api/restore/${R.job.id}`) } catch (e) { R.phase = 'confirm'; R.error = e.message; renderRestore(); return }
-  if (R.job.state === 'done') { R.phase = 'done'; S.sel.clear(); renderSel(); renderTable(); renderRestore(); return }
-  if (R.job.state === 'error') { R.phase = 'confirm'; R.error = R.job.message || '找回失败'; renderRestore(); return }
+async function pollRestore(tries = 0) {
+  let j
+  try { j = await api(`/api/restore/${R.job.id}`) } catch (e) {
+    // 偶发连接失败时重试几次；仍然失败就如实说明，不退回确认页（避免重复找回）
+    if (tries < 5) { R.timer = setTimeout(() => pollRestore(tries + 1), 1000); return }
+    R.phase = 'lost'; R.error = `无法获取找回进度：${e.message}`; renderRestore(); return
+  }
+  R.job = j
+  if (j.state === 'done' || j.state === 'failed') {
+    R.phase = 'done'
+    if (j.items.length) { S.sel.clear(); renderSel(); renderTable() }
+    renderRestore(); $('#rFoot .primary')?.focus(); return
+  }
   renderRestore()
   R.timer = setTimeout(pollRestore, 400)
 }
 async function openFolder() {
   try {
-    const r = await api('/api/open-folder', { job: R.job.id })
+    const r = await api('/api/open-folder', { job: R.job?.id })
     toast(r.ok ? `已在文件管理器中打开 ${r.folder}` : r.error)
   } catch (e) { toast(e.message) }
 }
 
 /* ======================= 找回误删的文件（抽屉） ======================= */
-const G = { places: [], place: null, time: null, date: '', clock: '', res: null, loading: false, error: null, checked: new Set(), seq: 0 }
-const gPlace = () => (G.place != null ? G.places[G.place] : null)
-const gSnap = () => { const p = gPlace(); return p && G.time != null ? resolveTime(rootOf(p.ds), G.time, null, 'frequent') : null }
+const G = { places: [], place: null, placeKey: null, time: null, date: '', clock: '', res: null, resKey: null, loading: false, error: null, checked: new Set(), seq: 0 }
+const placeKey = (p) => (p ? `${p.ds}:${p.rel}` : null)
+const gPlace = () => (G.place != null ? G.places[G.place] || null : null)
+const gSnap = () => { const p = gPlace(), r = p && rootOf(p.ds); return r && G.time != null ? resolveTime(r, G.time, null, 'frequent') : null }
+const gKey = () => { const p = gPlace(), s = gSnap(); return p && s ? `${placeKey(p)}@${s.name}` : null }
+const gValid = () => !!G.res && G.resKey === gKey() // 结果必须对应当前的位置和快照
 function placesFromConfig() {
   const out = [], seen = new Set()
   const add = (ds, rel, label, kind) => { const k = `${ds}:${rel}`; if (seen.has(k) || !rootOf(ds)) return; seen.add(k); out.push({ ds, rel, label, kind }) }
@@ -431,13 +510,22 @@ function placesFromConfig() {
     const rel = d.path === r.mountpoint ? '' : d.path.slice(r.mountpoint === '/' ? 1 : r.mountpoint.length + 1)
     add(r.dataset, rel, d.path, 'dir')
   }
+  for (const r of roots().filter((x) => x.retired)) add(r.dataset, '', `${r.mountpoint}`, 'retired')
   return { out, add }
+}
+function syncPlace() {
+  // 位置列表每次重建，序号会变：按位置键重新找到原来选的位置；找不到就清空，旧结果作废
+  const i = G.placeKey ? G.places.findIndex((p) => placeKey(p) === G.placeKey) : -1
+  G.place = i >= 0 ? i : null
+  if (i < 0) G.placeKey = null
+  if (!gValid()) { G.res = null; G.resKey = null; G.checked.clear() }
 }
 async function openGuide() {
   const { out, add } = placesFromConfig()
   G.places = out
-  if (G.place != null && G.place >= out.length) G.place = null
+  syncPlace()
   renderGuide(); openDrawer('guide')
+  if (gPlace() && gSnap() && !G.res && !G.loading) guideLoad()
   // 再补上每个备份目录下一层的文件夹（取自最新快照），方便直接选
   for (const p of out.filter((x) => x.kind === 'dir')) {
     const root = rootOf(p.ds), snap = pickLatestAny(root)
@@ -448,6 +536,7 @@ async function openGuide() {
     } catch { /* 读取失败时只保留备份目录本身 */ }
   }
   G.places = out
+  syncPlace()
   if (!$('#guide').hidden) renderGuide()
 }
 const pickLatestAny = (root) => { const l = snapsOf(root); return l[l.length - 1] || null }
@@ -460,11 +549,14 @@ function renderGuide() {
   if (place && snap) {
     if (G.loading) res = `<div class="dlist">${Array.from({ length: 4 }, () => '<div class="dl-row"><span></span><span></span><span class="skel"></span><span></span></div>').join('')}</div><small>正在对比 ${when(snap.t)} 的快照与现在…</small>`
     else if (G.error) res = `<div class="alert-box">${icon('alert')}<div class="grow">${esc(G.error)}</div></div>`
-    else if (G.res) {
-      const items = G.res.items
-      const notes = `${G.res.truncated ? `<div class="alert-box warnish">${icon('alert')}<div class="grow">结果不完整：${esc(G.res.truncated)}。请选更小的文件夹再试。</div></div>` : ''}${G.res.skipped ? `<small>${G.res.skipped} 项无权限读取，已跳过。</small>` : ''}`
-      if (!items.length) res = `<div class="center" style="padding:16px"><div class="box">${icon('checkCircle')}<h3>那时有的文件现在都还在</h3><p>${when(snap.t)} 之后，${esc(fullPath(root, place.rel))} 里没有文件被删除。可以试试更早的时间。</p></div></div>${notes}`
-      else res = `${notes}<label class="dl-all"><input type="checkbox" data-gaction="all" ${G.checked.size === items.length ? 'checked' : ''} />全选（${items.length} 项）</label>
+    else if (gValid()) {
+      const items = G.res.items, lim = maxItems(), over = items.length > lim
+      const ex = G.res.unknown_examples?.length ? `<small class="mono">${esc(G.res.unknown_examples.join('、'))}</small>` : ''
+      const notes = `${G.res.truncated ? `<div class="alert-box warnish">${icon('alert')}<div class="grow">结果不完整：${esc(G.res.truncated)}。请选更小的文件夹再试。</div></div>` : ''}${G.res.incomplete ? `<div class="alert-box warnish" role="status">${icon('alert')}<div class="grow">结果不完整：${esc(G.res.incomplete)}。这些位置里的文件没有列入下面的结果。${ex}</div></div>` : ''}${G.res.skipped ? `<small>快照里 ${G.res.skipped} 项无权限读取，已跳过。</small>` : ''}`
+      if (!items.length) res = G.res.incomplete || G.res.truncated
+        ? `${notes}<small>在能读取的位置里，没有找到 ${when(snap.t)} 之后被删除的文件。</small>`
+        : `<div class="center" style="padding:16px"><div class="box">${icon('checkCircle')}<h3>那时有的文件现在都还在</h3><p>${when(snap.t)} 之后，${esc(fullPath(root, place.rel))} 里没有文件被删除。可以试试更早的时间。</p></div></div>${notes}`
+      else res = `${notes}<label class="dl-all"><input type="checkbox" data-gaction="all" ${G.checked.size && G.checked.size === Math.min(items.length, lim) ? 'checked' : ''} />${over ? `选中前 ${lim} 项（共 ${items.length} 项，一次最多找回 ${lim} 项，请分批）` : `全选（${items.length} 项）`}</label>
         <div class="dlist">${items.map((i) => `<label class="dl-row"><input type="checkbox" data-gaction="one" data-rel="${esc(i.rel)}" ${G.checked.has(i.rel) ? 'checked' : ''} />${fIcon(i)}<span class="nm"><b>${esc(i.name)}</b><small>${esc(fullPath(root, parentRel(i.rel)).replace(/\/$/, ''))}/</small></span><span class="sz">${isDir(i) ? '文件夹' : fmtSize(i.size)}</span></label>`).join('')}</div>`
     }
   }
@@ -472,28 +564,28 @@ function renderGuide() {
     <div class="step ${place ? 'done' : ''}"><h3><span class="no">1</span>文件原来在哪个文件夹？</h3>
       <div class="opts">${G.places.map((p, i) => {
         const full = fullPath(rootOf(p.ds), p.rel)
-        const [name, side] = p.kind === 'cur' ? [p.label, full] : p.kind === 'sub' ? [full.split('/').pop(), full.slice(0, full.lastIndexOf('/') + 1)] : [full, '备份目录']
-        return `<button class="opt" data-gaction="place" data-i="${i}" aria-pressed="${G.place === i}" title="${esc(full)}">${icon(p.kind === 'cur' ? 'clock' : 'folder')}<span class="ol">${esc(name)}</span><span class="path">${esc(side)}</span></button>`
+        const [name, side] = p.kind === 'cur' ? [p.label, full] : p.kind === 'sub' ? [full.split('/').pop(), full.slice(0, full.lastIndexOf('/') + 1)] : [full, p.kind === 'retired' ? '已停止备份' : '备份目录']
+        return `<button class="opt" data-gaction="place" data-i="${i}" aria-pressed="${G.place === i}" title="${esc(full)}">${icon(p.kind === 'cur' ? 'clock' : p.kind === 'retired' ? 'history' : 'folder')}<span class="ol">${esc(name)}</span><span class="path">${esc(side)}</span></button>`
       }).join('') || '<small>没有可用的备份目录。</small>'}</div></div>
     <div class="step ${snap ? 'done' : ''}"><h3><span class="no">2</span>什么时候它还在？</h3>
       <div class="chips">${quick.map(([t, v]) => `<button data-gaction="time" data-t="${v}" aria-pressed="${G.time === v && !G.date}">${t}</button>`).join('')}</div>
       <div class="dt-row">或指定<input class="field" type="date" id="gDate" value="${G.date}" aria-label="日期" /><input class="field" type="time" id="gTime" value="${G.clock}" aria-label="时间" /></div>
       ${place && snap ? `<div class="resolved">${icon('clock')}将对比 ${when(snap.t)} 的快照（${planOf(snap.label).label}）</div>` : place && G.time != null ? `<div class="resolved" style="color:var(--red)">${icon('alert')}${oldest ? `比最早的快照（${mdhm(oldest.t)}）还早，没有可用的快照` : '这里还没有快照'}</div>` : ''}</div>
-    <div class="step"><h3><span class="no">3</span>那时有、现在没有的文件${G.res && !G.loading ? `（${G.res.items.length}）` : ''}</h3>
+    <div class="step"><h3><span class="no">3</span>那时有、现在没有的文件${gValid() && !G.loading ? `（${G.res.items.length}）` : ''}</h3>
       ${res || '<small>选好文件夹和时间后，这里会列出结果。</small>'}</div>`
-  const n = G.checked.size
-  $('#guideFoot').innerHTML = `<button class="line" data-gaction="view" ${place && snap ? '' : 'disabled'}>在文件区查看</button><button class="primary" data-gaction="restore" ${n ? '' : 'disabled'}>${icon('restore')}找回 ${n || ''} 项</button>`
+  const n = gValid() ? G.checked.size : 0
+  $('#guideFoot').innerHTML = `<button class="line" data-gaction="view" ${place && snap ? '' : 'disabled'}>在文件区查看</button><button class="primary" data-gaction="restore" ${n && n <= maxItems() ? '' : 'disabled'}>${icon('restore')}找回 ${n || ''} 项</button>`
 }
 async function guideLoad() {
-  const place = gPlace(), snap = gSnap()
-  G.res = null; G.error = null; G.checked.clear()
-  if (!place || !snap) { renderGuide(); return }
+  const place = gPlace(), snap = gSnap(), key = gKey()
   const seq = ++G.seq
+  G.res = null; G.resKey = null; G.error = null; G.checked.clear()
+  if (!place || !snap) { G.loading = false; renderGuide(); return }
   G.loading = true; renderGuide()
   try {
     const res = await api('/api/deleted?' + qs({ ds: place.ds, snap: snap.name, path: place.rel }))
     if (seq !== G.seq) return
-    G.res = res; res.items.forEach((i) => G.checked.add(i.rel))
+    G.res = res; G.resKey = key // 不默认全选：由用户勾选要找回的条目
   } catch (e) { if (seq !== G.seq) return; G.error = e.message }
   G.loading = false; renderGuide()
 }
@@ -566,7 +658,7 @@ function renderDirs() {
       <h4>每类保留数量</h4>
       <div class="keepgrid">${PLANS.slice(0, 4).map((p) => num('keep', p.key, keep[p.key], lim.keep, p.label, `约 ${KEEP_SPAN[p.key](keep[p.key])}`)).join('')}</div>
       <div class="alert-box warnish" id="keepWarn" ${small ? '' : 'hidden'} style="margin-top:8px">${icon('alert')}<div class="grow">设得很小时，误删后发现得晚就只能靠更长周期的快照或保险库。</div></div>
-      <div class="safe" style="margin-top:8px;background:var(--paper);color:var(--muted)">${icon('history')}<div>移除目录只表示以后不再新拍快照，已有快照按保留数量自然过期（${esc(spans)}），过期前仍可找回。调小保留数量后，超出的旧快照会在下次运行时清理。</div></div>
+      <div class="safe" style="margin-top:8px;background:var(--paper);color:var(--muted)">${icon('history')}<div>移除目录只表示以后不再新拍快照，已有快照按保留数量自然过期（${esc(spans)}）。整个数据集都不再备份时，它会出现在文件区的「已停止」位置里，过期前仍可浏览和找回。调小保留数量后，超出的旧快照会在下次运行时清理。</div></div>
     </section>
     <section class="dsec" aria-labelledby="secVault">
       <h3 id="secVault">${icon('hardDrive')}<span class="grow">异地保险库（只备份代码）</span><span id="vNowBtn">${nowButton(nowSt)}</span><button class="text" data-action="openVault" data-icon="list">保险库快照</button></h3>
@@ -578,7 +670,8 @@ function renderDirs() {
       <div class="excl">${v.exclude.map((x) => `<span class="chip">${esc(x)}<button data-action="rmExclude" data-pattern="${esc(x)}" data-icon="close" aria-label="删除排除规则 ${esc(x)}" title="删除这条规则"></button></span>`).join('') || '<small>没有排除规则。</small>'}</div>
       <form class="addrow" id="exclForm"><input class="field" id="exclInput" placeholder="例如 dist/ 或 *.log" autocomplete="off" spellcheck="false" aria-label="新的排除规则" /><button class="line" type="submit" data-icon="plus">添加规则</button></form>
       <h4>选项</h4>
-      <label class="toggle"><input type="checkbox" data-toggle="keep_env" ${v.keep_env ? 'checked' : ''} />保留 .env 密钥文件</label>
+      <label class="toggle"><input type="checkbox" data-toggle="keep_env" ${v.keep_env ? 'checked' : ''} aria-describedby="keepEnvNote" />保留 .env 密钥文件</label>
+      <small class="tnote" id="keepEnvNote">开启时即使 .gitignore 忽略了 .env 也照样备份。关闭只是不再强制备份，并不会排除 .env；要排除请在上面添加规则，例如 .env</small>
       <label class="toggle"><input type="checkbox" data-toggle="respect_gitignore" ${v.respect_gitignore ? 'checked' : ''} />遵守各仓库的 .gitignore</label>
       <div class="setgrid" style="margin-top:6px">
         ${num('vault', 'every_minutes', v.every_minutes, lim.vault.every_minutes, '频率（分钟）', `${lim.vault.every_minutes.min}–${lim.vault.every_minutes.max}`)}
@@ -608,6 +701,10 @@ function effectiveLine(rep) {
   if (s.keep_daily_days) bits.push(`每天一份 ${s.keep_daily_days} 天`)
   const line = bits.length ? `PVE 上次运行使用的设置：${bits.join(' · ')}` : ''
   return s.using_fallback_config ? `${line}${line ? '。' : ''}PVE 没取到最新配置，沿用了上次的有效配置` : line
+}
+function keepSpanUpdate(el) { // 输入保留数量时实时显示大约能保留多久
+  const name = el.dataset.num.split(':')[1], n = Number(el.value), r = ST.limits.keep, hint = el.closest('.numbox')?.querySelector('small')
+  if (hint) hint.textContent = Number.isInteger(n) && n >= r.min && n <= r.max ? `约 ${KEEP_SPAN[name](n)}` : `请输入 ${r.min}–${r.max} 的整数`
 }
 function keepWarnUpdate() {
   const small = $$('#dirsBody [data-num^="keep:"]').some((el) => el.tagName === 'INPUT' && Number(el.value) > 0 && Number(el.value) < KEEP_SMALL[el.dataset.num.split(':')[1]])
@@ -730,7 +827,7 @@ async function removeLocalDir(path) {
   const html = `<div class="safe">${icon('history')}<div><b>已有快照不会被删除。</b>它们按保留数量自然过期（${esc(spans)}），过期前仍可找回。</div></div>
     ${d.peers.length
       ? `<div class="alert-box warnish">${icon('info')}<div class="grow">${esc(path)} 与 ${esc(d.peers.join('、'))} 同在 ${esc(d.dataset)}。只是从列表中移除，该数据集仍在备份，${esc(path)} 仍会随它一起被快照。</div></div>`
-      : d.dataset ? `<p>以后不再为 <span class="mono">${esc(d.dataset)}</span> 新拍快照，浏览时也不再显示 ${esc(d.mountpoint)}。</p>` : ''}`
+      : d.dataset ? `<p>以后不再为 <span class="mono">${esc(d.dataset)}</span> 新拍快照。${esc(d.mountpoint)} 会移到文件区的「已停止」位置，快照过期前仍可浏览和找回。</p>` : ''}`
   if (await confirmBox(`停止备份 ${path}？`, html, '停止备份')) await adminDo('remove-dir', [path], `移除备份目录 ${path}`)
 }
 async function removeVaultDir(path) {
@@ -755,8 +852,16 @@ const V = { step: 'closed' }
 let vSeq = 0
 const SRC_TEXT = { ext: '来自桌面图标', ctx: '来自文件管理器右键', drop: '来自拖入，已识别路径', pick: '来自拖入，已确认位置', manual: '手动输入' }
 const ADD_ERRORS = { not_dir: '只能加入文件夹，收到的不是文件夹', bad_path: '路径里有无法处理的字符', missing: '没有收到文件夹路径' }
-const NAME_UNSAFE = /[*?[\]\\]|\.\./ // 写成规则会被当成通配符或被 admin 拒绝，这类名称不提供单独勾选
+// 排除规则写成 /完整相对路径/。路径里任何一级（包括上级目录和定位到的子目录本身）含通配符、反斜杠、控制字符、
+// 首尾空白或 . / ..，rsync 都会按模式解释，可能连带排除同级的同名目录，所以这类路径不提供单独勾选。
+const SEG_UNSAFE = /[*?[\]\\\x00-\x1f\x7f]|^\s|\s$|^\.{1,2}$/
 const joinRel = (a, b) => (a && b ? `${a}/${b}` : a || b)
+const UNSAFE_TIP = '路径里有通配符或特殊字符（例如 * ? [ ] \\），写成排除规则会连带排除其他同名目录，不能单独排除'
+function relUnsafe(rel) {
+  const full = joinRel(V.base, rel)
+  const lim = ST?.limits?.vault_max_pattern_len || 200
+  return !full || full.split('/').some((x) => !x || SEG_UNSAFE.test(x)) || full.length + 2 > lim
+}
 const patOf = (rel) => (rel || V.base ? `/${joinRel(V.base, rel)}/` : null)
 function vReset(patch) {
   vSeq++
@@ -820,7 +925,7 @@ function vRow(n, rel, depth, parentOff, idx) {
   const locked = !!n.excluded_by && !was, mine = V.pats.has(pat)
   const off = parentOff || locked || mine
   const kids = n.children.length, open = V.open.has(rel), id = `vx-${idx}`
-  const unsafe = !mine && !off && NAME_UNSAFE.test(n.name)
+  const unsafe = !mine && !off && relUnsafe(rel)
   const rule = n.excluded_by || ''
   const tag = locked ? `<span class="vt-rule" title="已按规则自动排除：${esc(rule)}"><span class="full">${esc(rule)}</span><span class="short">${esc(rule.split(' ')[0])}</span></span>` : parentOff ? '<span class="vt-rule soft">随上级排除</span>' : ''
   const tot = n.total_bytes
@@ -834,7 +939,7 @@ function vRow(n, rel, depth, parentOff, idx) {
   }
   const head = `<div class="vt-row ${off ? 'off' : ''} d${depth}" role="treeitem" aria-level="${depth + 1}" ${kids ? `aria-expanded="${open}"` : ''}>
       ${kids ? `<button class="icon vt-tw" data-vtw="${esc(rel)}" data-icon="${open ? 'chevronDown' : 'chevronRight'}" aria-label="${open ? '收起' : '展开'} ${esc(n.name)}" title="${open ? '收起' : '展开'}"></button>` : '<span class="vt-tw"></span>'}
-      <input type="checkbox" id="${id}" data-vex="${esc(rel)}" ${off ? 'checked' : ''} ${locked || parentOff || unsafe ? 'disabled' : ''} aria-label="不备份 ${esc(joinRel(V.base, rel) || n.name)}" ${unsafe ? 'title="名称里有通配符或 ..，不能单独排除"' : ''} />
+      <input type="checkbox" id="${id}" data-vex="${esc(rel)}" ${off ? 'checked' : ''} ${locked || parentOff || unsafe ? 'disabled' : ''} aria-label="不备份 ${esc(joinRel(V.base, rel) || n.name)}" ${unsafe ? `title="${esc(UNSAFE_TIP)}"` : ''} />
       <label for="${id}" class="vt-nm">${icon('folder')}<span class="mono" title="${esc(n.name)}">${esc(n.name)}</span>${tag}</label>
       ${size}
     </div>`
@@ -992,27 +1097,37 @@ function openFromParams(p) {
 }
 
 /* ======================= 保险库快照（抽屉） ======================= */
-function vaultSteps(rep) {
-  const ds = rep?.dataset_name || '<保险库数据集>'
-  const snap = rep?.snapshots?.[0]?.name || '<快照名>'
-  const dir = (ST.config?.vault?.dirs?.[0] || '/data/projects').replace(/\/+$/, '')
-  return `# 从保险库找回：在 PVE 上操作（本工具只读，不做远程找回），详见 system/README.md
-# 1. 在 PVE 上列出保险库快照
-zfs list -t snapshot -o name,creation,createtxg -s createtxg -d 1 ${ds}
-# 2. 浏览快照，目录按原路径存放
-SNAP="${snap}"
-MP="$(zfs get -H -o value mountpoint ${ds})"
-ls -la "$MP/.zfs/snapshot/$SNAP${dir}/"
-# 3. 在本机先建好落点目录
-mkdir -p "/data/restore/vault-$SNAP"
-# 4. 在 PVE 上推回本机的隔离目录（不要加 --delete，不要直接覆盖原目录）
-rsync -rlptD --info=progress2 "$MP/.zfs/snapshot/$SNAP${dir}/" "spp@<本机地址>:/data/restore/vault-$SNAP${dir}/"`
+// 命令固定不变，不拼接报告或目录里的任何值；尖括号是占位符，由用户替换。落点必须是新建的空目录，
+// rsync 加 --ignore-existing，不覆盖任何已有文件，也不加 --delete。
+const VAULT_STEPS = `# 第 1 步（在 PVE 上）：列出这台电脑在保险库里的快照
+zfs list -t snapshot -o name,creation -s creation vault/sources/<电脑名>
+
+# 第 2 步（在 PVE 上）：查看某个快照里的目录，目录按原路径存放
+ls -la /vault/sources/<电脑名>/.zfs/snapshot/<快照名>/<原路径>/
+
+# 第 3 步（在本机）：新建一个全新的空目录作为落点。提示已存在时换一个名字，不要复用已有目录
+mkdir -p /data/restore
+mkdir /data/restore/vault-<快照名>
+
+# 第 4 步（在本机）：从 PVE 复制到这个新目录。--ignore-existing 保证不覆盖任何已有文件，不要加 --delete
+rsync -rlptD --ignore-existing root@<PVE 地址>:/vault/sources/<电脑名>/.zfs/snapshot/<快照名>/<原路径>/ /data/restore/vault-<快照名>/`
+function vaultStepsBox(rep) {
+  const snap = rep?.snapshots?.[0]?.name, dir = ST.config?.vault?.dirs?.[0]
+  const eg = (v) => (v ? `，例如 <span class="mono">${esc(v)}</span>` : '')
+  return `<h4 style="margin:14px 0 6px">从保险库找回</h4>
+    <p class="dnote" style="padding-top:0">需要在 PVE 和本机上手动操作，这一版不做远程找回。命令是固定的，把尖括号里的占位符换成实际值再执行：</p>
+    <div class="stepsbox"><pre class="steps">${esc(VAULT_STEPS)}</pre><button class="icon" data-action="copy" data-what="步骤" data-text="${esc(VAULT_STEPS)}" data-icon="copy" aria-label="复制步骤" title="复制步骤"></button></div>
+    <dl class="kv ph">
+      <dt class="mono">&lt;电脑名&gt;</dt><dd>这台电脑在保险库里的名字${eg(rep?.source)}</dd>
+      <dt class="mono">&lt;快照名&gt;</dt><dd>第 1 步列出的快照名${eg(snap)}</dd>
+      <dt class="mono">&lt;原路径&gt;</dt><dd>要找回的目录，去掉开头的 /${eg(dir ? dir.replace(/^\/+|\/+$/g, '') : '')}。含空格时把整段路径放进引号</dd>
+      <dt class="mono">&lt;PVE 地址&gt;</dt><dd>PVE 主机的地址</dd>
+    </dl>
+    <small>落点必须是第 3 步新建的空目录；复制完核对内容，再手动挪回需要的位置。</small>`
 }
 function renderVault() {
   const p = vaultLayer(), rep = p?.report
-  const steps = vaultSteps(rep)
-  const stepsBox = `<h4 style="margin:14px 0 6px">从保险库找回</h4><p class="dnote" style="padding-top:0">需要在 PVE 上操作，这一版只读，不做远程找回。步骤如下，可以复制：</p>
-    <div class="stepsbox"><pre class="steps">${esc(steps)}</pre><button class="icon" data-action="copy" data-what="步骤" data-text="${esc(steps)}" data-icon="copy" aria-label="复制步骤" title="复制步骤"></button></div>`
+  const stepsBox = vaultStepsBox(rep)
   if (!rep) {
     $('#vaultBody').innerHTML = `<div class="center"><div class="box ${p?.state === 'error' ? 'err' : ''}">${icon(p?.state === 'error' ? 'alertTriangle' : 'hardDrive')}<h3>${p?.state === 'error' ? '保险库报告异常' : '保险库还没有运行'}</h3><p>${esc(p?.reason || '')}</p></div></div>${stepsBox}`
     hydrate($('#vaultBody')); return
@@ -1021,7 +1136,8 @@ function renderVault() {
   const st = rep.stale_subtrees
   $('#vaultBody').innerHTML = `
     <div class="vsum">
-      <div>状态<b class="ptone-${p.state === 'on' ? 'ok' : 'bad'}">${p.state === 'on' ? '正常' : '异常'}</b></div>
+      <div>保护<b class="ptone-${p.state === 'on' ? 'ok' : 'bad'}">${p.state === 'on' ? '有效' : p.state === 'off' ? '未启用' : '失效'}</b></div>
+      <div>最近一次运行<b class="ptone-${p.last_run === 'ok' ? 'ok' : p.last_run === 'unreachable' ? 'part' : 'bad'}">${{ ok: '成功', failed: '失败', unreachable: '电脑离线' }[p.last_run] || '未知'}</b></div>
       <div>上次成功<b>${rep.last_success ? when(sec(rep.last_success)) : '无'}</b></div>
       <div>大小<b>${rep.used != null ? fmtSize(rep.used) + quota : '—'}</b></div>
       <div>快照<b>${rep.snapshot_count} 个</b></div>
@@ -1053,6 +1169,17 @@ function openDrawer(id) {
   setTimeout(() => $(`#${id} .d-head button`).focus(), 20)
 }
 function closeDrawer() { $('#shade').hidden = true; $$('.drawer').forEach((d) => (d.hidden = true)); lastFocus?.focus?.() }
+const FOCUSABLE = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+function trapDrawerTab(e) { // 抽屉是模态的：Tab / Shift+Tab 在抽屉内循环
+  if (e.key !== 'Tab' || $('#shade').hidden || document.querySelector('dialog[open]')) return
+  const d = $$('.drawer').find((x) => !x.hidden); if (!d) return
+  const list = $$(FOCUSABLE, d).filter((el) => !el.disabled && el.offsetParent !== null)
+  if (!list.length) return
+  const first = list[0], last = list[list.length - 1], cur = document.activeElement
+  if (!d.contains(cur)) { e.preventDefault(); (e.shiftKey ? last : first).focus() }
+  else if (e.shiftKey && cur === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && cur === last) { e.preventDefault(); first.focus() }
+}
 function renderAll(reloadFiles = true) {
   renderOverview()
   const root = curRoot()
@@ -1073,7 +1200,13 @@ document.addEventListener('click', (e) => {
   const a = el.dataset.action, row = el.closest('[data-rel]')
   const item = row && S.list?.items.find((i) => i.rel === row.dataset.rel)
   switch (a) {
-    case 'type': { S.type = el.dataset.type; const s = latestOf(curRoot(), S.type); if (s) selectSnap(s); else { renderTypes(); renderStrip() } break }
+    case 'type': {
+      S.type = el.dataset.type
+      const s = latestOf(curRoot(), S.type)
+      if (s) selectSnap(s)
+      else { S.snap = null; S.list = null; S.error = null; S.sel.clear(); S.seq++; renderTypes(); renderStrip(); renderFiles() } // 没有这一类快照：清掉旧快照的结果和选择
+      break
+    }
     case 'pick': selectSnap(snapsOf(curRoot()).find((s) => s.name === el.dataset.name), true); break
     case 'step': {
       const l = typeList(curRoot(), S.type), i = l.findIndex((s) => s.name === S.snap?.name), n = l[i + Number(el.dataset.dir)]
@@ -1090,7 +1223,15 @@ document.addEventListener('click', (e) => {
     case 'up': cd(parentRel(S.rel)); break
     case 'open': cd(item.rel); break
     case 'filter': S.filter = el.dataset.f; renderFiles(); break
-    case 'check': { if (!item) break; if (e.target.tagName !== 'INPUT') e.preventDefault(); S.sel.has(item.rel) ? S.sel.delete(item.rel) : S.sel.set(item.rel, item); renderTable(); renderSel(); break }
+    case 'check': {
+      if (!item) break
+      if (e.target.tagName !== 'INPUT') e.preventDefault()
+      if (S.sel.has(item.rel)) S.sel.delete(item.rel)
+      else if (S.sel.size >= maxItems()) toast(`一次最多找回 ${maxItems()} 项，请先找回已选的，再分批选择`)
+      else S.sel.set(item.rel, item)
+      renderTable(); renderSel(); break
+    }
+    case 'more': S.limit += PAGE; renderTable(); break
     case 'clearSel': S.sel.clear(); renderTable(); renderSel(); break
     case 'restoreOne': openRestore(S.snap, curRoot(), [item]); break
     case 'restoreSel': openRestore(S.snap, curRoot(), [...S.sel.values()]); break
@@ -1123,15 +1264,27 @@ document.addEventListener('click', (e) => {
 $('#guide').addEventListener('click', (e) => {
   const el = e.target.closest('[data-gaction]'); if (!el || el.disabled) return
   const a = el.dataset.gaction
-  if (a === 'place') { G.place = Number(el.dataset.i); guideLoad() }
+  if (a === 'place') { G.place = Number(el.dataset.i); G.placeKey = placeKey(gPlace()); guideLoad() }
   if (a === 'time') { G.time = Number(el.dataset.t); G.date = ''; G.clock = ''; guideLoad() }
-  if (a === 'one') { e.stopPropagation(); el.checked ? G.checked.add(el.dataset.rel) : G.checked.delete(el.dataset.rel); renderGuide() }
-  if (a === 'all') { el.checked ? G.res.items.forEach((i) => G.checked.add(i.rel)) : G.checked.clear(); renderGuide() }
+  if (a === 'one') {
+    e.stopPropagation()
+    if (!gValid()) return
+    if (el.checked && G.checked.size >= maxItems()) { el.checked = false; toast(`一次最多找回 ${maxItems()} 项，请分批找回`); return }
+    el.checked ? G.checked.add(el.dataset.rel) : G.checked.delete(el.dataset.rel); renderGuide()
+  }
+  if (a === 'all') { if (!gValid()) return; G.checked.clear(); if (el.checked) G.res.items.slice(0, maxItems()).forEach((i) => G.checked.add(i.rel)); renderGuide() }
   if (a === 'view') {
-    const p = gPlace(), s = gSnap(); closeDrawer()
+    const p = gPlace(), s = gSnap()
+    if (!p || !s) { toast('请先选择位置和时间'); return }
+    closeDrawer()
     S.root = p.ds; S.rel = p.rel; S.q = ''; $('#q').value = ''; S.filter = 'deleted'; selectSnap(s)
   }
-  if (a === 'restore') { const p = gPlace(); openRestore(gSnap(), rootOf(p.ds), G.res.items.filter((i) => G.checked.has(i.rel))) }
+  if (a === 'restore') {
+    // 提交前核对：结果必须仍对应当前的位置和快照，否则重新对比
+    if (!gValid()) { toast('位置或时间已变化，已重新对比，请重新选择要找回的条目'); guideLoad(); return }
+    const p = gPlace()
+    openRestore(gSnap(), rootOf(p.ds), G.res.items.filter((i) => G.checked.has(i.rel)))
+  }
 })
 $('#guide').addEventListener('change', (e) => {
   if (e.target.id !== 'gDate' && e.target.id !== 'gTime') return
@@ -1140,7 +1293,11 @@ $('#guide').addEventListener('change', (e) => {
 })
 $('#dirs').addEventListener('input', (e) => {
   const el = e.target
-  if (el.dataset.num) { const b = $(`#dirsBody button[data-num="${el.dataset.num}"]`); if (b) b.disabled = el.value === el.dataset.orig || el.value === ''; keepWarnUpdate() }
+  if (el.dataset.num) {
+    const b = $(`#dirsBody button[data-num="${el.dataset.num}"]`); if (b) b.disabled = el.value === el.dataset.orig || el.value === ''
+    if (el.dataset.num.startsWith('keep:')) keepSpanUpdate(el)
+    keepWarnUpdate()
+  }
   if (el.id === 'editInput' && D.edit) D.edit.value = el.value
 })
 $('#dirs').addEventListener('keydown', (e) => {
@@ -1193,6 +1350,7 @@ $('#strip').addEventListener('keydown', (e) => {
   setTimeout(() => $('#ticks [aria-pressed="true"]')?.focus(), 0)
 })
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#shade').hidden && !document.querySelector('dialog[open]')) closeDrawer() })
+document.addEventListener('keydown', trapDrawerTab)
 
 /* ======================= 启动 ======================= */
 async function refresh(manual = false) {
@@ -1203,8 +1361,9 @@ async function refresh(manual = false) {
     if (!$('#dirs').hidden) renderNowSlots()
     if (manual) toast('已刷新')
   } catch (e) {
-    if (!ST) $('#ovStatus').innerHTML = `<div class="st-main"><span class="st-ico">${icon('alertTriangle')}</span><div><h1>无法读取备份状态</h1><p>${esc(e.message)}</p></div></div>`
-    $('#ovStatus').className = 'bad'
+    ST_ERR = e.message
+    if (ST) renderOverview()
+    else { $('#ovStatus').className = 'unknown'; $('#ovStatus').innerHTML = `<div class="st-main"><span class="st-ico">${icon('alert')}</span><div><h1>状态未知</h1><p>${esc(`无法读取备份状态：${e.message}`)}</p><div class="sub">会每分钟自动重试，也可以点右上角刷新。</div></div></div>` }
     toast(e.message, 5000)
   }
 }
