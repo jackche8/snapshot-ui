@@ -1085,7 +1085,7 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
     # Newest snapshot is index 0!
     assert rep_b8["snapshots"][0]["creation"] == rep_b8["last_snapshot"]
 
-    # Irreducible >256KB report -> valid v2 failed fallback <= 256KB!
+    # Irreducible >256KB report -> valid v3 failed fallback <= 256KB!
     huge_rep = {
         **rep_b8,
         "effective_config": {
@@ -1098,6 +1098,7 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
         source_name="desktop",
         run_id="run_b8_fb01",
         host_time="2026-12-13T10:00:00Z",
+        host_seq=1200,
         last_success="2026-12-13T09:00:00Z",
         last_snapshot="2026-12-13T09:00:00Z",
         unreachable_counter={"count": 0, "first": None, "last": None},
@@ -1106,6 +1107,7 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
     )
     assert used_fb is True and len(fb_bytes) <= 256 * 1024
     assert cvc.validate_vault_report(fb_rep, expected_source="desktop")[1] is None
+    assert fb_rep["schema_version"] == 3 and fb_rep["host_seq"] == 1200
     assert fb_rep["status"] == "failed" and fb_rep["ok"] is False and fb_rep["truncated"] is True
 
 

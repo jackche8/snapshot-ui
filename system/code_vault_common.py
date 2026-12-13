@@ -29,7 +29,7 @@ RUN_MARKER_FILENAME = ".code-vault-run"
 ZFS_PROP_COMPLETE = "codevault:complete"
 ZFS_PROP_RUN_ID = "codevault:run_id"
 ZFS_PROP_AGE_CLOCK = "codevault:age_clock"
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 3
 
 DEFAULT_VAULT_ROOT = "/data"
 VAULT_ROOT_PREFIX = "/data/"
@@ -122,6 +122,7 @@ ALLOWED_REPORT_KEYS = frozenset(
         "source",
         "run_id",
         "host_time",
+        "host_seq",
         "status",
         "ok",
         "triggered_by_nonce",
@@ -1267,7 +1268,7 @@ def validate_vault_report(
     *,
     expected_source: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate `/var/lib/zfs-autosnap/vault/vault.json` strictly per vault-contract-r9.md (schema_version=2)."""
+    """Validate `/var/lib/zfs-autosnap/vault/vault.json` strictly per vault report contract (schema_version=3)."""
     if not isinstance(raw, dict):
         return None, "report payload must be a JSON object"
     if not check_json_depth(raw):
@@ -1300,6 +1301,10 @@ def validate_vault_report(
     host_time = raw.get("host_time")
     if parse_iso_utc(host_time) is None:
         return None, f"report invalid host_time: {host_time!r}"
+
+    host_seq = raw.get("host_seq")
+    if not _is_strict_int(host_seq) or host_seq < 0 or host_seq > 2**62:
+        return None, f"report invalid host_seq: {host_seq!r}"
 
     status = raw.get("status")
     if not isinstance(status, str) or status not in REPORT_STATUSES:
@@ -1398,13 +1403,13 @@ def validate_vault_report(
         else:
             return None, "report cannot include anomalies when effective_config.dirs is empty"
 
-    # 契约第十轮补充：backed_up 必有完整快照，last_success 等于最新 complete 快照的创建时间。
+    # 契约补充：backed_up 必有完整快照，last_success 等于 snapshots[] 中第一个 complete 条目的 creation（按列表顺序）。
     if status == "backed_up":
-        complete_times = [parse_iso_utc(s["creation"]) for s in snaps if s["complete"]]
+        first_complete_dt = next((parse_iso_utc(s["creation"]) for s in snaps if s["complete"]), None)
         last_success_dt = parse_iso_utc(raw.get("last_success"))
-        if last_success_dt is None or not complete_times:
+        if last_success_dt is None or first_complete_dt is None:
             return None, "report status=backed_up requires last_success and a complete snapshot"
-        if last_success_dt != max(complete_times):
+        if last_success_dt != first_complete_dt:
             return None, "report last_success does not match the newest complete snapshot"
 
     return raw, None

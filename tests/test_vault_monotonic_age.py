@@ -293,10 +293,10 @@ def test_r17_s4_wall_clock_rollback_continues_sync_and_snapshot(tmp_path: Path) 
 
 
 def test_r17_cross_layer_rollback_report_agent_and_ui_parse(tmp_path: Path) -> None:
-    """Section 3 cross-layer test:
-    Real host flow produces a report after wall-clock rollback (newest createtxg has smaller creation than
-    an older snapshot) -> passes real `zfs-vault-agent` (and compile+exec validation without system/__pycache__)
-    -> parsed cleanly by read-only `snapshot_ui.vault`!
+    """Section 3 + R17 Part 3 cross-layer test:
+    Real host flow produces schema_version=3 reports ordered by createtxg & host_seq across wall-clock
+    rollbacks -> real `zfs-vault-agent` ACCEPTS rolled-back reports (because host_seq increased!) ->
+    validated via compile+exec (no system/__pycache__) -> parsed cleanly by read-only `snapshot_ui.vault`!
     """
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
@@ -310,28 +310,30 @@ def test_r17_cross_layer_rollback_report_agent_and_ui_parse(tmp_path: Path) -> N
     t_low = int(datetime.datetime(2026, 12, 13, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
     boot0 = 10_000
 
-    # Round 0 at t_high: snapshot S0 (creation=t_high, complete=True) taken, report delivery fails once
-    # so client vault.json does not yet contain a future host_time.
+    # Round 0 at t_high: snapshot S0 (creation=t_high, complete=True) taken, report delivered (host_seq=0).
     (p["remote_data"] / "projects" / "app.py").write_text("v1_high\n", encoding="utf-8")
-    r0 = run_snap(
-        p,
-        now_ts=t_high,
-        pct_faults={"desktop": {"report_rc": 1}},
-        extra_env={"CODE_VAULT_BOOTTIME": str(boot0)},
-    )
+    r0 = run_snap(p, now_ts=t_high, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)})
     assert r0.returncode == 0, r0.stderr
-    assert not p["report_path"].exists()
+    rep0 = read_json(p["report_path"])
+    assert rep0["schema_version"] == 3 and rep0["host_seq"] == 0
 
-    # Round 1 at t_low (< t_high!): wall clock rolled back, S1 has higher createtxg but LOWER creation!
+    # Round 1 at t_low (< t_high!): wall clock rolled back 7 days, S1 has higher createtxg & host_seq=1200 ->
+    # real zfs-vault-agent MUST accept directly WITHOUT deleting vault.json!
     (p["remote_data"] / "projects" / "app.py").write_text("v2_low\n", encoding="utf-8")
     r1 = run_snap(p, now_ts=t_low, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1200)})
     assert r1.returncode == 0, r1.stderr
 
-    # Real zfs-vault-agent accepted and wrote vault.json!
-    assert p["report_path"].exists(), "real zfs-vault-agent must accept rollback report"
     rep = read_json(p["report_path"])
+    assert rep["schema_version"] == 3 and rep["host_seq"] == 1200
     assert rep["status"] == "backed_up" and rep["ok"] is True
+    assert rep["run_id"] != rep0["run_id"]
     assert len(rep["snapshots"]) == 2
+    # snapshots[] ordered newest-to-oldest by createtxg: S1 (t_low) first, S0 (t_high) second!
+    assert rep["snapshots"][0]["creation"] == "2026-12-13T10:00:00Z"
+    assert rep["snapshots"][1]["creation"] == "2026-12-20T12:00:00Z"
+    assert rep["last_success"] == "2026-12-13T10:00:00Z"
+    assert rep["last_snapshot"] == "2026-12-13T10:00:00Z"
+    assert read_json(p["host_state"])["pending_report"] is None
 
     # Direct compile+exec agent validation passes
     validated, val_err = agent_ns["validate_vault_report"](rep, expected_source="desktop")
@@ -342,28 +344,19 @@ def test_r17_cross_layer_rollback_report_agent_and_ui_parse(tmp_path: Path) -> N
     parsed = ui_vault.parse(rep)
     assert parsed["status"] == "backed_up" and parsed["ok"] is True
     assert parsed["snapshot_count"] == 2 and parsed["complete_count"] == 2
-    # Both agent and UI derive newest complete snapshot from max(creation) == t_high
-    assert parsed["last_success"] == t_high
-    assert parsed["last_snapshot"] == t_high
-    assert parsed["snapshots"][0]["time"] == t_high
-    assert parsed["snapshots"][1]["time"] == t_low
+    assert parsed["last_success"] == t_low
+    assert parsed["last_snapshot"] == t_low
 
-    # Also verify: if client vault.json ALREADY had host_time=t_high and host rolls back to t_low - 600,
-    # backup still succeeds (rc=0, 3rd snapshot created) while agent preserves its anti-replay host_time rule,
-    # and the generated pending_report itself still passes agent validate_vault_report + ui_vault.parse!
-    p["report_path"].write_text(
-        json.dumps({**rep, "host_time": "2026-12-20T12:00:00Z"}, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+    # Round 2: another rollback to t_low - 600 with host_seq=2400 -> STILL accepted directly by real agent!
     (p["remote_data"] / "projects" / "app.py").write_text("v3_lower\n", encoding="utf-8")
     r2 = run_snap(p, now_ts=t_low - 600, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 2400)})
     assert r2.returncode == 0, r2.stderr
-    assert len(fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
-    pend = read_json(p["host_state"])["pending_report"]
-    assert pend is not None and pend["status"] == "backed_up"
-    assert agent_ns["validate_vault_report"](pend, expected_source="desktop")[1] is None
-    assert ui_vault.invalid(pend, "desktop") is None
-    assert ui_vault.parse(pend)["snapshot_count"] == 3
+    rep2 = read_json(p["report_path"])
+    assert rep2["host_seq"] == 2400 and rep2["status"] == "backed_up"
+    assert len(rep2["snapshots"]) == 3
+    assert agent_ns["validate_vault_report"](rep2, expected_source="desktop")[1] is None
+    assert ui_vault.invalid(rep2, "desktop") is None
+    assert ui_vault.parse(rep2)["last_success"] == t_low - 600
     assert not (SYSTEM_DIR / "__pycache__").exists()
 
 
@@ -491,16 +484,24 @@ def test_r17_s6_state_lost_rebuilds_age_clock_from_live_snapshots_max(tmp_path: 
 
     # Case A: Delete entire host state file, then run on a fresh boot with high boottime (999999).
     # age_clock rebuilds conservatively to max live snapshot age_clock (200000) BEFORE early consistency check,
-    # and B5 early consistency check reports failed because host state snapshot map is empty vs 3 live ZFS snaps!
+    # and B5 early consistency check reports failed because host state snapshot map is empty vs 3 live ZFS snaps.
+    # Because rebuilt host_seq (200000) == previous vault.json host_seq (200000), agent rejects this first round
+    # (saving failed in pending_report); once age_clock advances past 200000 on the next tick, agent accepts automatically!
     p["host_state"].unlink()
     p["boot_id_file"].write_text("44444444-5555-6666-7777-888888888888\n", encoding="utf-8")
     r_lost = run_snap(p, now_ts=t0 + 300_000, extra_env={"CODE_VAULT_BOOTTIME": "999999"})
     assert r_lost.returncode != 0
-    assert read_json(p["report_path"])["status"] == "failed"
     st_rebuilt = read_json(p["host_state"])
     assert st_rebuilt["age_clock"]["seconds"] == 200_000
     assert st_rebuilt["age_clock"]["boot_id"] == "44444444-5555-6666-7777-888888888888"
     assert st_rebuilt["age_clock"]["boottime"] == 999999.0
+    assert st_rebuilt["pending_report"]["status"] == "failed" and st_rebuilt["pending_report"]["host_seq"] == 200_000
+    # Next tick +300s -> age_clock catches up to 200300 > 200000 -> agent accepts failed report automatically!
+    r_catchup = run_snap(p, now_ts=t0 + 300_300, extra_env={"CODE_VAULT_BOOTTIME": "1000299"})
+    assert r_catchup.returncode != 0
+    rep_cu = read_json(p["report_path"])
+    assert rep_cu["status"] == "failed" and rep_cu["host_seq"] == 200_300
+    assert read_json(p["host_state"])["pending_report"] is None
     # Zero snapshots deleted!
     assert len(fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
 
@@ -654,14 +655,16 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
     s0 = fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
 
     # Wait 2 days in reality, boottime is unreadable -> sync & snap S1 succeed, report=partial with reason, 0 destroys!
+    # Note: because boottime is unreadable, age_clock stays at 0 (== prior vault.json host_seq=0), so agent rejects
+    # same-host_seq overwrite and host persists the partial report in pending_report until clock recovers.
     (p1["remote_data"] / "projects" / "app.py").write_text("v1_unreadable\n", encoding="utf-8")
     r_unr = run_snap(p1, now_ts=t0 + 2 * day, extra_env={"CODE_VAULT_BOOTTIME": "not_a_float"})
     assert r_unr.returncode != 0  # partial returns non-zero
     snaps_u = fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
     assert len(snaps_u) == 2
     s1_unr = snaps_u[1]["name"]
-    rep_u = read_json(p1["report_path"])
-    assert rep_u["status"] == "partial" and rep_u["ok"] is False
+    rep_u = read_json(p1["host_state"])["pending_report"]
+    assert rep_u is not None and rep_u["status"] == "partial" and rep_u["ok"] is False
     assert any("单调时钟" in e and "不清理" in e for e in rep_u["errors"]), rep_u["errors"]
 
     # Also test missing boot_id file with an expired snapshot present -> NO cleanup!
@@ -676,8 +679,15 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
     )
     assert r_nobid.returncode != 0
     assert len(fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
-    rep_nb = read_json(p1["report_path"])
-    assert rep_nb["status"] == "partial" and any("不清理" in e for e in rep_nb["errors"])
+    rep_nb = read_json(p1["host_state"])["pending_report"]
+    assert rep_nb is not None and rep_nb["status"] == "partial" and any("不清理" in e for e in rep_nb["errors"])
+
+    # Fresh source with unreadable boottime on its very first run delivers partial directly to vault.json!
+    p1_fresh = setup_single_snap_env(tmp_path / "unreadable_boot_first", min_interval_minutes=10)
+    (p1_fresh["remote_data"] / "projects" / "app.py").write_text("v0_unr\n", encoding="utf-8")
+    assert run_snap(p1_fresh, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": "not_a_float"}).returncode != 0
+    rep_f = read_json(p1_fresh["report_path"])
+    assert rep_f["status"] == "partial" and rep_f["ok"] is False and any("不清理" in e for e in rep_f["errors"])
 
     # Now Day 7 + 1h on the SAME boot_id, boottime readable again!
     # Because anchor was cleared on unreadable rounds, S1 (only 5d old!) MUST NOT have its age overestimated to 7d+1h!

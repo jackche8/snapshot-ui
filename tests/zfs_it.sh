@@ -428,7 +428,7 @@ SSH_ORIGINAL_COMMAND="config" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_VAULT_R
   "${SYS_DIR}/zfs-vault-agent" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["source_name"] == "desktop" and d["root"] == "/data"'
 
 set +e
-printf '{"schema_version":2,"source":"desktop","run_id":"run_bad_ok01","host_time":"2026-12-13T10:00:00Z","status":"failed","ok":true,"triggered_by_nonce":null,"last_success":null,"last_snapshot":null,"unreachable_since_last_report":{"count":0,"first":null,"last":null},"snapshots":[],"anomalies":[],"errors":[],"effective_config":{"keep_all_days":7,"keep_daily_days":30,"keep_all_days_floor":7,"keep_daily_days_floor":30,"every_minutes":20,"dirs":["/data/projects"],"using_fallback_config":false},"truncated":false,"truncated_fields":[]}\n' | \
+printf '{"schema_version":3,"source":"desktop","run_id":"run_bad_ok01","host_time":"2026-12-13T10:00:00Z","host_seq":0,"status":"failed","ok":true,"triggered_by_nonce":null,"last_success":null,"last_snapshot":null,"unreachable_since_last_report":{"count":0,"first":null,"last":null},"snapshots":[],"anomalies":[],"errors":[],"effective_config":{"keep_all_days":7,"keep_daily_days":30,"keep_all_days_floor":7,"keep_daily_days_floor":30,"every_minutes":20,"dirs":["/data/projects"],"using_fallback_config":false},"truncated":false,"truncated_fields":[]}\n' | \
   SSH_ORIGINAL_COMMAND="report" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_VAULT_REPORT="$SRC_REPORT_DESK" \
   "${SYS_DIR}/zfs-vault-agent" >/dev/null 2>&1
 rc_bad_ok=$?
@@ -848,12 +848,14 @@ zfs holds -H "$DESK_SNAP1" | grep -q $'\tvault\t'
 zfs holds -H "$LAP_SNAP1" | grep -q $'\tvault\t'
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$DESK_SNAP1")" == "1" ]]
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$LAP_SNAP1")" == "1" ]]
-[[ "$(zfs list -H -t snapshot -o codevault:age_clock "$DESK_SNAP1")" =~ ^[0-9]+$ ]]
-[[ "$(zfs list -H -t snapshot -o codevault:age_clock "$LAP_SNAP1")" =~ ^[0-9]+$ ]]
+DESK_AGE1="$(zfs list -H -t snapshot -o codevault:age_clock "$DESK_SNAP1")"
+LAP_AGE1="$(zfs list -H -t snapshot -o codevault:age_clock "$LAP_SNAP1")"
+[[ "$DESK_AGE1" =~ ^[0-9]+$ ]]
+[[ "$LAP_AGE1" =~ ^[0-9]+$ ]]
 [[ "$DESK_RUN1" == "$(zfs list -H -t snapshot -o codevault:run_id "$DESK_SNAP1")" ]]
 [[ "$LAP_RUN1" == "$(zfs list -H -t snapshot -o codevault:run_id "$LAP_SNAP1")" ]]
 
-python3 - "$SRC_REPORT_DESK" "$SRC_REPORT_LAP" "${VAULT_MNT_DESK}/.code-vault-run" "${VAULT_MNT_LAP}/.code-vault-run" <<'PY'
+python3 - "$SRC_REPORT_DESK" "$SRC_REPORT_LAP" "${VAULT_MNT_DESK}/.code-vault-run" "${VAULT_MNT_LAP}/.code-vault-run" "$DESK_AGE1" "$LAP_AGE1" <<'PY'
 import json, sys
 desk_txt = open(sys.argv[1]).read()
 lap_txt = open(sys.argv[2]).read()
@@ -861,13 +863,13 @@ assert "laptop" not in desk_txt and "alice" not in desk_txt, desk_txt
 assert "desktop" not in lap_txt and "/data/projects" not in lap_txt, lap_txt
 d = json.loads(desk_txt)
 l = json.loads(lap_txt)
-assert d["schema_version"] == 2 and d["source"] == "desktop" and d["status"] == "backed_up" and d["ok"] is True, d
+assert d["schema_version"] == 3 and d["host_seq"] == int(sys.argv[5]) and d["source"] == "desktop" and d["status"] == "backed_up" and d["ok"] is True, d
 assert d["run_id"] == open(sys.argv[3]).read().strip(), d
 assert d["snapshots"][0]["complete"] is True and d["last_success"] == d["last_snapshot"], d
-assert l["schema_version"] == 2 and l["source"] == "laptop" and l["status"] == "backed_up" and l["ok"] is True, l
+assert l["schema_version"] == 3 and l["host_seq"] == int(sys.argv[6]) and l["source"] == "laptop" and l["status"] == "backed_up" and l["ok"] is True, l
 assert l["run_id"] == open(sys.argv[4]).read().strip(), l
 PY
-echo "PASS: host-driven 2-source sync+snap+report (.code-vault-run, codevault:complete=1, v2 contract, privacy isolation)"
+echo "PASS: host-driven 2-source sync+snap+report (.code-vault-run, codevault:complete=1, v3 host_seq contract, privacy isolation)"
 
 echo "[10/15] Testing R9-1 pre-sync min_interval throttle (sync NOT invoked, ZERO pct calls, no new report)"
 PCT_BEFORE_TH="$(wc -l < "$PCT_CALL_LOG")"
@@ -1009,7 +1011,7 @@ import json, sys
 rep_txt = open(sys.argv[1]).read()
 assert "desktop" not in rep_txt and "/data/projects" not in rep_txt, rep_txt
 rep = json.loads(rep_txt)
-assert rep["schema_version"] == 2 and rep["source"] == "laptop" and rep["status"] == "backed_up" and rep["ok"] is True, rep
+assert rep["schema_version"] == 3 and rep["host_seq"] > 0 and rep["source"] == "laptop" and rep["status"] == "backed_up" and rep["ok"] is True, rep
 assert rep["unreachable_since_last_report"]["count"] == 3, rep["unreachable_since_last_report"]
 assert rep["unreachable_since_last_report"]["first"] and rep["unreachable_since_last_report"]["last"], rep
 assert len(rep["snapshots"]) == 1 and rep["snapshots"][0]["complete"] is True, rep
@@ -1039,7 +1041,7 @@ python3 - "$SRC_REPORT_DESK" "${HOST_STATE_DIR}/desktop.json" <<'PY'
 import json, sys
 rep = json.load(open(sys.argv[1]))
 st = json.load(open(sys.argv[2]))
-assert rep["status"] == "backed_up" and rep["ok"] is True, rep
+assert rep["schema_version"] == 3 and rep["host_seq"] > 0 and rep["status"] == "backed_up" and rep["ok"] is True, rep
 assert "prune_hold" not in st and "clock_baseline" not in st, st
 PY
 
@@ -1054,7 +1056,8 @@ fi
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq $(( DESK_CNT_PRE_JUMP + 2 )) ]]
 echo "PASS: R17 +100y forward clock jump kept history via monotonic age_clock without prune_hold, and run --source --no-prune isolated desktop"
 
-echo "[15/15] Testing R17 wall clock rollback (back from 2126 to current epoch): sync & snapshot continue normally without skipping"
+echo "[15/15] Testing R17 wall clock rollback (back from 2126 to current epoch): sync, snapshot, AND v3 host_seq report accepted WITHOUT deleting vault.json"
+DESK_SEQ_BEFORE_RB="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["host_seq"])' "$SRC_REPORT_DESK")"
 T_ROLLBACK_1="$(( T_DAY0 + 10000 ))"
 BOOT_ROLLBACK_1="$(( BOOT_JUMP + 3600 ))"
 DESK_CNT_BEFORE_RB="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)"
@@ -1069,9 +1072,19 @@ DESK_SNAP_RB1="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$DESK_SNAP_RB1")" == "1" ]]
 zfs holds -H "$DESK_SNAP_RB1" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
   || { echo "FAIL: R17 rolled-back snapshot ${DESK_SNAP_RB1} missing vault hold!" >&2; exit 1; }
+# Verify real zfs-vault-agent ACCEPTED rollback report WITHOUT removing the prior 2126 vault.json!
+python3 - "$SRC_REPORT_DESK" "$DESK_SEQ_BEFORE_RB" "$DESK_CNT_AFTER_RB1" "${DESK_SNAP_RB1##*@}" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+prev_seq, expected_cnt, expected_top = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+assert rep["schema_version"] == 3 and rep["status"] == "backed_up" and rep["ok"] is True, rep
+assert rep["host_seq"] > prev_seq, (rep["host_seq"], prev_seq)
+assert len(rep["snapshots"]) == expected_cnt and rep["snapshots"][0]["name"] == expected_top, rep
+assert rep["last_success"] == rep["snapshots"][0]["creation"] == rep["last_snapshot"], rep
+PY
 
-# Clear old 2126 report and roll wall clock back even further -> verify real zfs-vault-agent accepts rolled-back report!
-rm -f "$SRC_REPORT_DESK"
+# Roll wall clock back even further -> real zfs-vault-agent STILL accepts directly via monotonic host_seq!
+DESK_SEQ_RB1="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["host_seq"])' "$SRC_REPORT_DESK")"
 T_ROLLBACK_2="$(( T_DAY0 + 8400 ))"
 BOOT_ROLLBACK_2="$(( BOOT_ROLLBACK_1 + 1800 ))"
 printf 'rollback_v2\n' > "${PROJ_ROOT}/clock_jump.txt"
@@ -1081,11 +1094,12 @@ zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | while rea
   zfs holds -H "$s" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
     || { echo "FAIL: R17 snapshot ${s} missing vault hold after rollback!" >&2; exit 1; }
 done
-python3 - "$SRC_REPORT_DESK" "$(( DESK_CNT_AFTER_RB1 + 1 ))" <<'PY'
+python3 - "$SRC_REPORT_DESK" "$(( DESK_CNT_AFTER_RB1 + 1 ))" "$DESK_SEQ_RB1" <<'PY'
 import json, sys
 rep = json.load(open(sys.argv[1]))
-expected_cnt = int(sys.argv[2])
-assert rep["status"] == "backed_up" and rep["ok"] is True, rep
+expected_cnt, prev_seq = int(sys.argv[2]), int(sys.argv[3])
+assert rep["schema_version"] == 3 and rep["status"] == "backed_up" and rep["ok"] is True, rep
+assert rep["host_seq"] > prev_seq, (rep["host_seq"], prev_seq)
 assert len(rep["snapshots"]) == expected_cnt, rep
 PY
-echo "PASS: R17 wall-clock rollback continued syncing, snapshotting with vault hold, and delivering valid v2 report"
+echo "PASS: R17 wall-clock rollback continued syncing, snapshotting with vault hold, and delivering valid v3 host_seq report"

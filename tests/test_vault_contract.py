@@ -263,6 +263,9 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
         make_v2_report(status="skipped_not_due", ok=False),
         make_v2_report(source="laptop"),
         {**make_v2_report(), "schema_version": 1},
+        {**make_v2_report(), "schema_version": 2},
+        {**make_v2_report(), "host_seq": -1},
+        {**make_v2_report(), "host_seq": True},
         {**make_v2_report(), "extra": True},
         {k: v for k, v in make_v2_report().items() if k != "last_success"},
         make_v2_report(unreachable_since_last_report={"count": 2, "first": None, "last": None}),
@@ -327,8 +330,8 @@ def test_e2e_r9_host_driven_two_hosts_v2_contract_partial_throttle_offline_and_p
     rep_l0 = read_json(lap["report_path"])
     assert cvc.validate_vault_report(rep_d0, expected_source="desktop")[1] is None
     assert cvc.validate_vault_report(rep_l0, expected_source="laptop")[1] is None
-    assert rep_d0["schema_version"] == 2 and rep_d0["status"] == "backed_up" and rep_d0["ok"] is True
-    assert rep_l0["schema_version"] == 2 and rep_l0["status"] == "backed_up" and rep_l0["ok"] is True
+    assert rep_d0["schema_version"] == 3 and rep_d0["host_seq"] == 0 and rep_d0["status"] == "backed_up" and rep_d0["ok"] is True
+    assert rep_l0["schema_version"] == 3 and rep_l0["host_seq"] == 0 and rep_l0["status"] == "backed_up" and rep_l0["ok"] is True
     assert (desk["mountpoint"] / ".code-vault-run").read_text(encoding="utf-8").strip() == rep_d0["run_id"]
     assert (lap["mountpoint"] / ".code-vault-run").read_text(encoding="utf-8").strip() == rep_l0["run_id"]
     desk_s0 = rep_d0["snapshots"][0]["name"]

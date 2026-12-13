@@ -1780,30 +1780,28 @@ def build_snapshot_report_summary(
 ) -> tuple[list[dict[str, Any]], str | None, str | None, bool, str | None]:
     """Query live ZFS snapshots; returns (newest_first_items, last_success_iso, last_snapshot_iso, truncated, err).
 
-    Orders snapshots newest-to-oldest by (creation, createtxg, name) and derives last_success / last_snapshot
-    from max creation so reports remain consistent with zfs-vault-agent and snapshot_ui/vault.py even after
-    a wall-clock rollback.
+    Orders snapshots strictly newest-to-oldest by (createtxg, name), and derives last_snapshot from the
+    newest snapshot by createtxg and last_success from the newest complete snapshot by createtxg.
     """
     actual_snaps, err = list_code_snapshots(zfs_bin, dataset)
     if err:
         return [], None, None, False, f"final snapshot list query failed: {err}"
 
-    by_creation_desc = sorted(
+    by_txg_desc = sorted(
         actual_snaps,
-        key=lambda s: (s["creation"], s["createtxg"], s["name"]),
+        key=lambda s: (s["createtxg"], s["name"]),
         reverse=True,
     )
     last_snapshot_iso: str | None = (
-        cvc.iso_utc(by_creation_desc[0]["creation"]) if by_creation_desc else None
+        cvc.iso_utc(by_txg_desc[0]["creation"]) if by_txg_desc else None
     )
-    complete_snaps = [s for s in by_creation_desc if s["complete"] is True]
+    complete_snaps = [s for s in by_txg_desc if s["complete"] is True]
     last_success_iso: str | None = (
         cvc.iso_utc(complete_snaps[0]["creation"]) if complete_snaps else None
     )
 
-    truncated = len(by_creation_desc) > cvc.MAX_REPORT_SNAPSHOTS
-    # vault-contract-r9.md: snapshots[] ordered NEWEST-TO-OLDEST, max 200 entries!
-    newest_first = by_creation_desc[: cvc.MAX_REPORT_SNAPSHOTS]
+    truncated = len(by_txg_desc) > cvc.MAX_REPORT_SNAPSHOTS
+    newest_first = by_txg_desc[: cvc.MAX_REPORT_SNAPSHOTS]
     items: list[dict[str, Any]] = [
         {
             "name": s["name"],
@@ -1962,13 +1960,14 @@ def _build_bounded_client_report(
     source_name: str,
     run_id: str,
     host_time: str,
+    host_seq: int,
     last_success: str | None,
     last_snapshot: str | None,
     unreachable_counter: dict[str, Any],
     host_floor_all: int,
     host_floor_daily: int,
 ) -> tuple[dict[str, Any], bytes, bool]:
-    """B8 + vault-contract-r9.md: Hard-bound compact v2 report <= 256KB; fallback is tiny valid v2 failed report."""
+    """B8 + R17: Hard-bound compact v3 report <= 256KB; fallback is tiny valid v3 failed report."""
 
     def _fallback(actual_size: int) -> dict[str, Any]:
         return {
@@ -1976,6 +1975,7 @@ def _build_bounded_client_report(
             "source": source_name,
             "run_id": run_id,
             "host_time": host_time,
+            "host_seq": host_seq,
             "status": "failed",
             "ok": False,
             "triggered_by_nonce": None,
@@ -2240,6 +2240,7 @@ def _process_one_source(
                             and pending_cur.get("status") == "failed"
                             and pending_cur.get("run_id") == prev_cf["run_id"]
                         ):
+                            pend_seq = pending_cur.get("host_seq")
                             _flush_pending_report(
                                 pct_bin=pct_bin,
                                 cfg=cfg,
@@ -2252,6 +2253,16 @@ def _process_one_source(
                             if state.get("pending_report") is None:
                                 prev_cf["delivered"] = True
                                 save_host_state(state_path, state)
+                            elif (
+                                isinstance(pend_seq, int)
+                                and not isinstance(pend_seq, bool)
+                                and current_age_sec > pend_seq
+                            ):
+                                # Pending failed report may have been rejected due to older host_seq (e.g. after state rebuild);
+                                # refresh with current higher host_seq so agent accepts once age_clock catches up.
+                                state["pending_report"] = None
+                                save_host_state(state_path, state)
+                                emit_report = True
                         else:
                             if state.get("pending_report") is not None:
                                 state["pending_report"] = None
@@ -2644,6 +2655,7 @@ def _process_one_source(
                 "source": source_name,
                 "run_id": run_id,
                 "host_time": host_time_iso,
+                "host_seq": current_age_sec,
                 "status": report_status,
                 "ok": report_status == "backed_up",
                 "triggered_by_nonce": triggered_nonce,
@@ -2671,6 +2683,7 @@ def _process_one_source(
                 source_name=source_name,
                 run_id=run_id,
                 host_time=host_time_iso,
+                host_seq=current_age_sec,
                 last_success=last_success_iso,
                 last_snapshot=last_snapshot_iso,
                 unreachable_counter=unreach_cnt,

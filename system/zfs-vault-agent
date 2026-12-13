@@ -35,7 +35,7 @@ MAX_REPORT_SNAPSHOTS = 200
 MAX_REQUEST_NONCE_BYTES = 64
 MAX_JSON_DEPTH = 20
 
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 3
 REPORT_STATUSES = frozenset({"backed_up", "partial", "failed"})
 ALLOWED_REPORT_TRUNCATED_FIELDS = frozenset({"snapshots", "anomalies", "errors", "payload"})
 ALLOWED_REPORT_KEYS = frozenset(
@@ -44,6 +44,7 @@ ALLOWED_REPORT_KEYS = frozenset(
         "source",
         "run_id",
         "host_time",
+        "host_seq",
         "status",
         "ok",
         "triggered_by_nonce",
@@ -274,6 +275,10 @@ def validate_vault_report(
     if parse_iso_utc(raw.get("host_time")) is None:
         return None, f"report invalid host_time: {raw.get('host_time')!r}"
 
+    host_seq = raw.get("host_seq")
+    if not _is_strict_int(host_seq) or host_seq < 0 or host_seq > 2**62:
+        return None, f"report invalid host_seq: {host_seq!r}"
+
     status = raw.get("status")
     if not isinstance(status, str) or status not in REPORT_STATUSES:
         return None, f"report invalid status: {status!r}"
@@ -371,19 +376,19 @@ def validate_vault_report(
         else:
             return None, "report cannot include anomalies when effective_config.dirs is empty"
 
-    # 契约第十轮补充：backed_up 必有完整快照，last_success 等于最新 complete 快照的创建时间。
+    # 契约补充：backed_up 必有完整快照，last_success 等于 snapshots[] 中第一个 complete 条目的 creation（按列表顺序）。
     if status == "backed_up":
-        complete_times = [parse_iso_utc(s["creation"]) for s in snaps if s["complete"]]
+        first_complete_dt = next((parse_iso_utc(s["creation"]) for s in snaps if s["complete"]), None)
         last_success_dt = parse_iso_utc(raw.get("last_success"))
-        if last_success_dt is None or not complete_times:
+        if last_success_dt is None or first_complete_dt is None:
             return None, "report status=backed_up requires last_success and a complete snapshot"
-        if last_success_dt != max(complete_times):
+        if last_success_dt != first_complete_dt:
             return None, "report last_success does not match the newest complete snapshot"
 
     return raw, None
 
 
-def _read_prev_report_meta(report_path: str) -> tuple[datetime.datetime | None, str | None, str | None]:
+def _read_prev_report_meta(report_path: str) -> tuple[int | None, str | None, str | None]:
     """Read existing report under lock; ONLY errno.ENOENT means no prior report; all other errors fail closed."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -419,11 +424,11 @@ def _read_prev_report_meta(report_path: str) -> tuple[datetime.datetime | None, 
         return None, None, f"existing report {report_path} is corrupt JSON: {exc}"
     if not isinstance(prev, dict):
         return None, None, f"existing report {report_path} root is not a JSON object"
-    prev_dt = parse_iso_utc(prev.get("host_time"))
-    if prev_dt is None:
-        return None, None, f"existing report {report_path} has missing or invalid host_time; refusing overwrite"
+    prev_seq = prev.get("host_seq")
+    if not _is_strict_int(prev_seq) or prev_seq < 0 or prev_seq > 2**62:
+        return None, None, f"existing report {report_path} has missing or invalid host_seq; refusing overwrite"
     prev_rid = prev.get("run_id") if isinstance(prev.get("run_id"), str) else None
-    return prev_dt, prev_rid, None
+    return prev_seq, prev_rid, None
 
 
 def validate_source_name(raw_name: Any) -> tuple[str | None, str | None]:
@@ -739,7 +744,7 @@ def cmd_config(config_path: str, request_path: str) -> int:
 
 
 def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
-    # B4 + vault-contract-r9.md: verify source_name, status/ok consistency, monotonic host_time, and compact size <= 256KB!
+    # B4 + R17: verify source_name, status/ok consistency, monotonic host_seq ordering, and compact size <= 256KB!
     expected_source, src_err = _resolve_local_source_name(config_path)
     if src_err or expected_source is None:
         log_reject(logger_bin, f"local source identity check failed: {src_err}")
@@ -765,8 +770,8 @@ def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
         log_reject(logger_bin, val_err or "invalid report payload")
         return 2
 
-    new_dt = parse_iso_utc(validated["host_time"])
-    assert new_dt is not None
+    new_seq = validated["host_seq"]
+    assert _is_strict_int(new_seq)
 
     # Encode compact JSON and verify final on-disk size <= MAX_REPORT_BYTES BEFORE acquiring lock!
     compact_bytes = (
@@ -804,21 +809,21 @@ def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
             log_reject(logger_bin, f"report lock path is not a regular file: {lock_path}")
             return 2
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        prev_dt, prev_rid, prev_err = _read_prev_report_meta(report_path)
+        prev_seq, prev_rid, prev_err = _read_prev_report_meta(report_path)
         if prev_err is not None:
             log_reject(logger_bin, prev_err)
             return 2
-        if prev_dt is not None:
-            if new_dt < prev_dt:
+        if prev_seq is not None:
+            if new_seq < prev_seq:
                 log_reject(
                     logger_bin,
-                    f"report host_time regression ({validated['host_time']} < previous report)",
+                    f"report host_seq regression ({new_seq} < {prev_seq})",
                 )
                 return 2
-            if new_dt == prev_dt and validated["run_id"] != prev_rid:
+            if new_seq == prev_seq and validated["run_id"] != prev_rid:
                 log_reject(
                     logger_bin,
-                    f"report host_time equals previous report with different run_id ({validated['run_id']})",
+                    f"report host_seq equals previous report ({new_seq}) with different run_id ({validated['run_id']})",
                 )
                 return 2
 

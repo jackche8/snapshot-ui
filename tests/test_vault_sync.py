@@ -61,6 +61,7 @@ def make_v2_report(
     source: str = "desktop",
     run_id: str = "run_test_00000001",
     host_time: str = "2026-12-13T10:00:00Z",
+    host_seq: int = 0,
     status: str = "backed_up",
     ok: bool | None = None,
     triggered_by_nonce: str | None = None,
@@ -74,12 +75,13 @@ def make_v2_report(
     truncated: bool = False,
     truncated_fields: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Construct a vault-contract-r9.md schema_version=2 report."""
+    """Construct a schema_version=3 vault report (name kept for compatibility with UI test imports)."""
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "source": source,
         "run_id": run_id,
         "host_time": host_time,
+        "host_seq": host_seq,
         "status": status,
         "ok": (status == "backed_up") if ok is None else ok,
         "triggered_by_nonce": triggered_by_nonce,
@@ -538,8 +540,8 @@ def test_zfs_vault_agent_r9_contract_strict_checks_and_compact_disk_size(tmp_pat
         request_file.write_text(bad_nonce, encoding="utf-8")
         assert json.loads(run_agent("config").stdout.decode())["request_nonce"] is None
 
-    # 2) Valid v2 report accepted and written as COMPACT JSON (0o644)
-    good1 = make_v2_report(source="desktop", run_id="run_ag_0001", host_time="2026-12-13T10:00:00Z", status="backed_up")
+    # 2) Valid v3 report accepted and written as COMPACT JSON (0o644)
+    good1 = make_v2_report(source="desktop", run_id="run_ag_0001", host_time="2026-12-13T10:00:00Z", host_seq=100, status="backed_up")
     r_ok = run_agent("report", json.dumps(good1).encode("utf-8"))
     assert r_ok.returncode == 0, r_ok.stderr.decode()
     raw_disk = report_path.read_bytes()
@@ -550,26 +552,40 @@ def test_zfs_vault_agent_r9_contract_strict_checks_and_compact_disk_size(tmp_pat
 
     # 3) Review-snap6 counterexample: status="failed" with ok=True MUST be rejected (rc=2)!
     for bad_rep in (
-        make_v2_report(run_id="run_ag_bad1", host_time="2026-12-13T10:05:00Z", status="failed", ok=True),
-        make_v2_report(run_id="run_ag_bad2", host_time="2026-12-13T10:05:00Z", status="partial", ok=True),
-        make_v2_report(run_id="run_ag_bad3", host_time="2026-12-13T10:05:00Z", status="backed_up", ok=False),
-        make_v2_report(run_id="run_ag_bad4", host_time="2026-12-13T10:05:00Z", status="synced_awaiting_snapshot", ok=False),
-        make_v2_report(source="laptop", run_id="run_ag_bad5", host_time="2026-12-13T10:05:00Z", status="backed_up"),
-        {**make_v2_report(run_id="run_ag_bad6", host_time="2026-12-13T10:05:00Z"), "schema_version": 1},
-        {**make_v2_report(run_id="run_ag_bad7", host_time="2026-12-13T10:05:00Z"), "extra_key": 1},
+        make_v2_report(run_id="run_ag_bad1", host_time="2026-12-13T10:05:00Z", host_seq=200, status="failed", ok=True),
+        make_v2_report(run_id="run_ag_bad2", host_time="2026-12-13T10:05:00Z", host_seq=200, status="partial", ok=True),
+        make_v2_report(run_id="run_ag_bad3", host_time="2026-12-13T10:05:00Z", host_seq=200, status="backed_up", ok=False),
+        make_v2_report(run_id="run_ag_bad4", host_time="2026-12-13T10:05:00Z", host_seq=200, status="synced_awaiting_snapshot", ok=False),
+        make_v2_report(source="laptop", run_id="run_ag_bad5", host_time="2026-12-13T10:05:00Z", host_seq=200, status="backed_up"),
+        {**make_v2_report(run_id="run_ag_bad6", host_time="2026-12-13T10:05:00Z", host_seq=200), "schema_version": 2},
+        {**make_v2_report(run_id="run_ag_bad6b", host_time="2026-12-13T10:05:00Z", host_seq=200), "schema_version": 1},
+        {**make_v2_report(run_id="run_ag_bad7", host_time="2026-12-13T10:05:00Z", host_seq=200), "extra_key": 1},
+        {**make_v2_report(run_id="run_ag_bad8", host_time="2026-12-13T10:05:00Z"), "host_seq": -1},
+        {**make_v2_report(run_id="run_ag_bad9", host_time="2026-12-13T10:05:00Z"), "host_seq": True},
     ):
         assert run_agent("report", json.dumps(bad_rep).encode("utf-8")).returncode == 2
         assert read_json(report_path) == good1
 
-    # 4) Monotonic host_time enforcement:
-    #    - Earlier host_time -> REJECT (rc=2)!
-    older = make_v2_report(run_id="run_ag_old1", host_time="2026-12-13T09:59:59Z", status="backed_up")
+    # 4) Monotonic host_seq enforcement (host_time no longer determines ordering):
+    #    - Lower host_seq (even with later host_time!) -> REJECT (rc=2)!
+    older = make_v2_report(run_id="run_ag_old1", host_time="2026-12-13T12:00:00Z", host_seq=99, status="backed_up")
     assert run_agent("report", json.dumps(older).encode("utf-8")).returncode == 2
-    #    - Equal host_time with DIFFERENT run_id -> REJECT (rc=2)!
-    same_ts_diff_id = make_v2_report(run_id="run_ag_diff", host_time="2026-12-13T10:00:00Z", status="backed_up")
-    assert run_agent("report", json.dumps(same_ts_diff_id).encode("utf-8")).returncode == 2
-    #    - Equal host_time with SAME run_id -> ALLOWED (idempotent retry)!
+    #    - Equal host_seq with DIFFERENT run_id -> REJECT (rc=2)!
+    same_seq_diff_id = make_v2_report(run_id="run_ag_diff", host_time="2026-12-13T12:00:00Z", host_seq=100, status="backed_up")
+    assert run_agent("report", json.dumps(same_seq_diff_id).encode("utf-8")).returncode == 2
+    #    - Equal host_seq with SAME run_id -> ALLOWED (idempotent retry)!
     assert run_agent("report", json.dumps(good1).encode("utf-8")).returncode == 0
+    #    - Higher host_seq with EARLIER host_time (wall clock rolled back!) -> ACCEPTED (rc=0)!
+    rolled_back = make_v2_report(
+        run_id="run_ag_rb1",
+        host_time="2026-12-12T08:00:00Z",
+        host_seq=150,
+        status="backed_up",
+        last_success="2026-12-12T08:00:00Z",
+        last_snapshot="2026-12-12T08:00:00Z",
+    )
+    assert run_agent("report", json.dumps(rolled_back).encode("utf-8")).returncode == 0
+    assert read_json(report_path)["run_id"] == "run_ag_rb1"
 
     # 5) Large valid report (~245KB compact) does NOT bloat past 256KB on disk (review-snap6 non-blocker #3)!
     many_anoms = [
@@ -588,6 +604,7 @@ def test_zfs_vault_agent_r9_contract_strict_checks_and_compact_disk_size(tmp_pat
     large_rep = make_v2_report(
         run_id="run_ag_large",
         host_time="2026-12-13T10:05:00Z",
+        host_seq=200,
         status="partial",
         anomalies=many_anoms,
         snapshots=many_snaps,
@@ -608,7 +625,7 @@ def test_zfs_vault_agent_r9_contract_strict_checks_and_compact_disk_size(tmp_pat
         assert run_agent(bad_cmd).returncode == 2
 
     write_json(cfg_path, {"vault": DEFAULT_VAULT_CFG})  # no source_name
-    good2 = make_v2_report(run_id="run_ag_0002", host_time="2026-12-13T10:10:00Z")
+    good2 = make_v2_report(run_id="run_ag_0002", host_time="2026-12-13T10:10:00Z", host_seq=300)
     assert run_agent("report", json.dumps(good2).encode("utf-8")).returncode == 2
     assert run_agent("report", json.dumps(good2).encode("utf-8"), env_source_name="desktop").returncode == 0
     assert len(read_logger_lines(log_path)) >= 14
@@ -859,10 +876,10 @@ def test_r10_group4_agent_flock_interleaving_and_fail_closed_prev_report(
     monkeypatch.setattr(agent_mod, "atomic_write_bytes", slow_atomic)
 
     older_ok = make_v2_report(
-        source="desktop", run_id="run_race_old01", host_time="2026-12-13T10:00:00Z", status="backed_up"
+        source="desktop", run_id="run_race_old01", host_time="2026-12-13T10:00:00Z", host_seq=100, status="backed_up"
     )
     newer_fail = make_v2_report(
-        source="desktop", run_id="run_race_new02", host_time="2026-12-13T10:05:00Z", status="failed", errors=["failed"]
+        source="desktop", run_id="run_race_new02", host_time="2026-12-13T10:05:00Z", host_seq=200, status="failed", errors=["failed"]
     )
     older_bytes = (json.dumps(older_ok, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -886,13 +903,13 @@ def test_r10_group4_agent_flock_interleaving_and_fail_closed_prev_report(
     assert final_disk["run_id"] == "run_race_new02"
     assert final_disk["status"] == "failed" and final_disk["ok"] is False
 
-    # Reverse direction: Thread 1 holds lock writing 10:10 failed; concurrent older 10:08 backed_up MUST exit 2!
+    # Reverse direction: Thread 1 holds lock writing host_seq=300 failed; concurrent older host_seq=250 backed_up MUST exit 2!
     entered_write.clear()
     newest_fail = make_v2_report(
-        source="desktop", run_id="run_race_new03", host_time="2026-12-13T10:10:00Z", status="failed", errors=["failed2"]
+        source="desktop", run_id="run_race_new03", host_time="2026-12-13T10:10:00Z", host_seq=300, status="failed", errors=["failed2"]
     )
     stale_ok = make_v2_report(
-        source="desktop", run_id="run_race_old04", host_time="2026-12-13T10:08:00Z", status="backed_up"
+        source="desktop", run_id="run_race_old04", host_time="2026-12-13T10:08:00Z", host_seq=250, status="backed_up"
     )
     newest_bytes = (json.dumps(newest_fail, separators=(",", ":")) + "\n").encode("utf-8")
     t2_rc: list[int] = []
@@ -911,14 +928,14 @@ def test_r10_group4_agent_flock_interleaving_and_fail_closed_prev_report(
     assert proc_stale.returncode == 2
     assert read_json(report_path)["run_id"] == "run_race_new03"
 
-    # 2) Existing report exists but is corrupt, empty, missing host_time, or unreadable -> MUST refuse overwrite (rc=2)!
+    # 2) Existing report exists but is corrupt, empty, missing host_seq, or unreadable -> MUST refuse overwrite (rc=2)!
     next_ok = make_v2_report(
-        source="desktop", run_id="run_after_bad1", host_time="2026-12-13T10:20:00Z", status="backed_up"
+        source="desktop", run_id="run_after_bad1", host_time="2026-12-13T10:20:00Z", host_seq=400, status="backed_up"
     )
     for label, content in (
         ("corrupt_json", b"{not valid json"),
         ("empty_file", b""),
-        ("missing_host_time", b'{"schema_version":2,"source":"desktop"}'),
+        ("missing_host_seq", b'{"schema_version":3,"source":"desktop","host_time":"2026-12-13T10:00:00Z"}'),
     ):
         report_path.write_bytes(content)
         r_bad = run_agent_proc(next_ok)
@@ -1463,11 +1480,12 @@ def test_r11_item2_agent_only_enoent_means_missing_eio_and_symlink_fail_closed(
         monkeypatch.setattr(agent_mod.sys, "stdin", fake_stdin)
         return agent_mod.cmd_report(FAKELOGGER_BIN, str(cfg_path), str(report_path))
 
-    # Seed newer FAILED report (10:05) on disk!
+    # Seed newer FAILED report (host_seq=200) on disk!
     newer_fail = make_v2_report(
         source="desktop",
         run_id="run_r11_fail05",
         host_time="2026-12-13T10:05:00Z",
+        host_seq=200,
         status="failed",
         errors=["sync failed"],
     )
@@ -1475,6 +1493,7 @@ def test_r11_item2_agent_only_enoent_means_missing_eio_and_symlink_fail_closed(
         source="desktop",
         run_id="run_r11_ok00",
         host_time="2026-12-13T10:00:00Z",
+        host_seq=100,
         status="backed_up",
         last_success="2026-12-13T10:00:00Z",
         last_snapshot="2026-12-13T10:00:00Z",
@@ -1530,6 +1549,7 @@ def test_r11_item2_agent_only_enoent_means_missing_eio_and_symlink_fail_closed(
         source="desktop",
         run_id="run_r11_ok02",
         host_time="2026-12-13T10:15:00Z",
+        host_seq=300,
         status="backed_up",
         last_success="2026-12-13T10:15:00Z",
         last_snapshot="2026-12-13T10:15:00Z",
@@ -1721,12 +1741,13 @@ def test_r13_writer_reader_limits_run_marker_sync_state_and_agent_report_boundar
     report_path = tmp_path / "vault.json"
     log_path = tmp_path / "agent.jsonl"
 
-    def build_report_of_exact_bytes(target_bytes: int, run_id: str, host_time: str) -> bytes:
+    def build_report_of_exact_bytes(target_bytes: int, run_id: str, host_time: str, host_seq: int) -> bytes:
         rep: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": 3,
             "source": "desktop",
             "run_id": run_id,
             "host_time": host_time,
+            "host_seq": host_seq,
             "status": "failed",
             "ok": False,
             "triggered_by_nonce": None,
@@ -1779,12 +1800,12 @@ def test_r13_writer_reader_limits_run_marker_sync_state_and_agent_report_boundar
             check=False,
         )
 
-    exact_rep = build_report_of_exact_bytes(262144, "run_r13_exact", "2026-12-13T01:00:00+00:00")
+    exact_rep = build_report_of_exact_bytes(262144, "run_r13_exact", "2026-12-13T01:00:00+00:00", 100)
     r_exact = send_agent_report(exact_rep)
     assert r_exact.returncode == 0, r_exact.stderr.decode("utf-8", errors="replace")
     assert report_path.read_bytes() == exact_rep
 
-    over_rep = build_report_of_exact_bytes(262145, "run_r13_over1", "2026-12-13T02:00:00+00:00")
+    over_rep = build_report_of_exact_bytes(262145, "run_r13_over1", "2026-12-13T02:00:00+00:00", 200)
     r_over = send_agent_report(over_rep)
     assert r_over.returncode == 2
     assert report_path.read_bytes() == exact_rep
@@ -1880,10 +1901,11 @@ def test_r14_parse_iso_utc_overflow_returns_none_and_validators_reject_without_r
 
     def base_report() -> dict[str, Any]:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "source": "desktop",
             "run_id": "run_r14_iso",
             "host_time": "2026-12-13T01:00:00Z",
+            "host_seq": 0,
             "status": "backed_up",
             "ok": True,
             "triggered_by_nonce": None,

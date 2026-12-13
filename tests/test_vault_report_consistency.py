@@ -1,4 +1,4 @@
-"""契约第十轮补充：backed_up 必有完整快照，last_success 等于最新 complete 快照的创建时间。
+"""契约补充：backed_up 必有完整快照，last_success 等于 snapshots[] 中第一个 complete 条目的 creation（按 createtxg 从新到旧顺序）。
 
 宿主机/容器侧（code_vault_common）与本机 agent（zfs-vault-agent）两份校验必须一致。
 """
@@ -31,8 +31,9 @@ def validate(request):
         dict(status="backed_up", last_success=None, snapshots=[COMPLETE_NEW]),
         dict(status="backed_up", last_success=T_NEW, snapshots=[PARTIAL_NEW]),
         dict(status="backed_up", last_success=T_OLD, last_snapshot=T_NEW, snapshots=[COMPLETE_NEW, COMPLETE_OLD]),
+        dict(status="backed_up", last_success=T_NEW, last_snapshot=T_OLD, snapshots=[COMPLETE_OLD, COMPLETE_NEW]),
     ],
-    ids=["no_last_success", "no_complete_snapshot", "last_success_not_newest_complete"],
+    ids=["no_last_success", "no_complete_snapshot", "last_success_not_newest_complete", "rollback_list_order_mismatch"],
 )
 def test_inconsistent_backed_up_rejected(validate, kwargs):
     assert validate(make_v2_report(**kwargs)) is not None
@@ -42,11 +43,12 @@ def test_inconsistent_backed_up_rejected(validate, kwargs):
     "kwargs",
     [
         dict(status="backed_up", last_success=T_NEW, snapshots=[COMPLETE_NEW, COMPLETE_OLD]),
+        dict(status="backed_up", last_success=T_OLD, last_snapshot=T_OLD, snapshots=[COMPLETE_OLD, COMPLETE_NEW]),
         dict(status="partial", last_success=None, last_snapshot=T_NEW, snapshots=[PARTIAL_NEW]),
         dict(status="partial", last_success=T_OLD, last_snapshot=T_NEW, snapshots=[PARTIAL_NEW, COMPLETE_OLD]),
         dict(status="failed", last_success=T_OLD, last_snapshot=T_OLD, snapshots=[COMPLETE_OLD]),
     ],
-    ids=["backed_up", "first_partial", "partial_after_complete", "failed"],
+    ids=["backed_up", "rollback_first_complete_accepted", "first_partial", "partial_after_complete", "failed"],
 )
 def test_consistent_reports_accepted(validate, kwargs):
     assert validate(make_v2_report(**kwargs)) is None
