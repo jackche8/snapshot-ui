@@ -85,6 +85,11 @@ def test_snapshot_hold_dedup_and_same_minute_idempotent(tmp_path: Path) -> None:
         config_path,
         {
             "dirs": [str(data_dir), str(sub_dir), str(user_dir)],
+            "dir_datasets": {
+                str(data_dir): "rpool/DATA",
+                str(sub_dir): "rpool/DATA",
+                str(user_dir): "rpool/HOME",
+            },
             "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
         },
     )
@@ -143,10 +148,16 @@ def test_missing_config_uses_defaults(tmp_path: Path) -> None:
     log_path = tmp_path / "logger.jsonl"
 
     res = _run_autosnap("frequent", state_path, config_path, status_path, log_path, now_ts=1797100800)
-    assert res.returncode == 0, res.stderr
+    # Missing config uses DEFAULT_CONFIG (/data, /home/spp) and still takes protective snapshots,
+    # while flagging missing trusted dir_datasets mapping (requiring `seed-map`) and skipping cleanup!
+    assert res.returncode != 0
     status = read_json(status_path)
     assert status["datasets_known"] == ["rpool/DATA", "rpool/USERDATA/home_j9vkcm"]
-    assert status["frequent"]["ok"] is True
+    assert "dir_datasets" not in status
+    assert any("seed-map" in e for e in status["frequent"]["errors"])
+    st = fakezfs.load_state(str(state_path))
+    assert len(st["datasets"]["rpool/DATA"]["snapshots"]) == 1
+    assert len(st["datasets"]["rpool/USERDATA/home_j9vkcm"]["snapshots"]) == 1
 
 
 def test_first_run_migration_idempotent_and_ignores_manual(tmp_path: Path) -> None:
@@ -173,6 +184,7 @@ def test_first_run_migration_idempotent_and_ignores_manual(tmp_path: Path) -> No
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
         },
     )
@@ -228,6 +240,7 @@ def test_count_cleanup_preserves_other_labels_and_manual(tmp_path: Path) -> None
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 96, "hourly": 3, "daily": 90, "weekly": 52},
         },
     )
@@ -327,6 +340,7 @@ def test_removed_dataset_time_cleanup_and_never_delete_newest(tmp_path: Path) ->
         config_path,
         {
             "dirs": [str(active_dir)],
+            "dir_datasets": {str(active_dir): "rpool/ACTIVE"},
             "keep": {"frequent": 96, "hourly": 4, "daily": 90, "weekly": 52},
             "retired": {
                 "rpool/OLD": "2026-12-01T00:00:00+00:00",
@@ -340,7 +354,6 @@ def test_removed_dataset_time_cleanup_and_never_delete_newest(tmp_path: Path) ->
         {
             "datasets_known": ["rpool/ACTIVE", "rpool/OLD", "rpool/OLD2"],
             "migrated_datasets": ["rpool/ACTIVE", "rpool/OLD", "rpool/OLD2"],
-            "dir_datasets": {str(active_dir): "rpool/ACTIVE"},
         },
     )
     log_path = tmp_path / "logger.jsonl"
@@ -395,6 +408,7 @@ def test_vault_hold_skipped_without_error_and_autosnap_not_readded(tmp_path: Pat
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 96, "hourly": 2, "daily": 90, "weekly": 52},
         },
     )
@@ -462,6 +476,7 @@ def test_errors_not_swallowed_snapshot_failure_and_non_zfs_dir(tmp_path: Path) -
         config_path,
         {
             "dirs": [str(data_dir), str(non_zfs_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
         },
     )
@@ -512,6 +527,7 @@ def test_destroy_non_hold_failure_is_recorded_as_error(tmp_path: Path) -> None:
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 2},
         },
     )
@@ -546,6 +562,7 @@ def test_status_preserves_other_labels(tmp_path: Path) -> None:
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
         },
     )
@@ -625,6 +642,7 @@ def test_p1_5_unmounted_subdataset_fallback_to_parent_blocks_all_cleanup(tmp_pat
         config_path,
         {
             "dirs": [str(sub_dir), str(home_dir)],
+            "dir_datasets": {str(sub_dir): "rpool/DATA", str(home_dir): "rpool/HOME"},
             "keep": {"frequent": 96, "hourly": 2, "daily": 90, "weekly": 52},
             "retired": {},
         },
@@ -632,12 +650,11 @@ def test_p1_5_unmounted_subdataset_fallback_to_parent_blocks_all_cleanup(tmp_pat
     status_path = tmp_path / "status.json"
     log_path = tmp_path / "logger.jsonl"
 
-    # Run 1 (healthy): records trusted dir -> dataset mapping in status.json.
+    # Run 1 (healthy): verifies trusted mapping from config.json and NEVER writes dir_datasets to status.json!
     r1 = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=t0 + 4 * 3600)
     assert r1.returncode == 0, r1.stderr
     st_json = read_json(status_path)
-    assert st_json["dir_datasets"][str(sub_dir)] == "rpool/DATA"
-    assert st_json["dir_datasets"][str(home_dir)] == "rpool/HOME"
+    assert "dir_datasets" not in st_json
 
     # Temporarily unmount rpool/DATA -> sub_dir now matches parent rpool/PARENT!
     zfs_st = fakezfs.load_state(str(state_path))
@@ -796,6 +813,7 @@ def test_p1_6_sorts_by_createtxg_not_creation(tmp_path: Path) -> None:
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 96, "hourly": 2, "daily": 90, "weekly": 52},
             "retired": {},
         },
@@ -840,6 +858,7 @@ def test_keep_min_one_supported(tmp_path: Path) -> None:
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
             "retired": {},
         },
@@ -938,6 +957,7 @@ def test_p1_5_repro_case2_corrupt_status_backs_up_preserves_mapping_and_skips_cl
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
             "retired": {},
         },
@@ -955,18 +975,18 @@ def test_p1_5_repro_case2_corrupt_status_backs_up_preserves_mapping_and_skips_cl
     assert bak.exists()
     assert bak.read_text(encoding="utf-8") == "{corrupt-json-bytes"
 
-    # Trusted mapping was NOT populated from current resolution, and ZERO snapshots released/destroyed!
+    # Trusted mapping is NEVER written to status.json, and ZERO snapshots released/destroyed!
     status = read_json(status_path)
     assert status["hourly"]["ok"] is False
     assert status["mapping_untrusted"] is True
-    assert status["dir_datasets"] == {}
+    assert "dir_datasets" not in status
     st = fakezfs.load_state(str(state_path))
     assert not any(c[0] in ("release", "destroy") for c in st["history"])
 
-    # Subsequent run STILL refuses cleanup and does NOT overwrite dir_datasets while mapping_untrusted is set!
+    # Subsequent run STILL refuses cleanup while mapping_untrusted is set!
     res2 = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=now_ts + 3600)
     assert res2.returncode != 0
-    assert read_json(status_path)["dir_datasets"] == {}
+    assert "dir_datasets" not in read_json(status_path)
     st2 = fakezfs.load_state(str(state_path))
     assert not any(c[0] in ("release", "destroy") for c in st2["history"])
 
@@ -998,6 +1018,7 @@ def test_p1_5_repro_case3_clock_check_query_failure_skips_all_cleanup(tmp_path: 
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
             "retired": {},
         },
@@ -1046,6 +1067,7 @@ def test_p1_5_repro_case4_new_snapshot_hold_failure_skips_all_cleanup(tmp_path: 
         config_path,
         {
             "dirs": [str(data_dir)],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
             "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
             "retired": {},
         },
@@ -1198,6 +1220,107 @@ def test_p1_5_cleanup_stops_immediately_on_holds_or_destroy_failure(tmp_path: Pa
     destroys = [c for c in st_b_after["history"] if c[0] == "destroy"]
     assert destroys == [["destroy", "rpool/D1@auto-hourly-20261210-0000"]]
     assert len(st_b_after["datasets"]["rpool/D2"]["snapshots"]) == 4
+
+
+def test_p1_5_repro_other_hold_skipped_before_destroy_and_destroy_error_never_masked(
+    tmp_path: Path,
+) -> None:
+    """Repro review-snap4 P1-5:
+    1) Snapshot with another hold (`vault`) is recognized BEFORE destroy and skipped without invoking destroy.
+    2) If an actual destroy fails (even if an unexpected hold appears or I/O fails), stop ALL cleanup immediately!
+    """
+    d1 = tmp_path / "d1"
+    d1.mkdir()
+    base_ts = 1797000000
+
+    # Part 1: snap0 holds {autosnap, vault} + inject destroy fail rule on snap0 ->
+    # pre-check recognizes `vault` hold, skips snap0 WITHOUT calling destroy, and cleans snap1!
+    state1 = tmp_path / "zfs1.json"
+    st1 = fakezfs.init_state(str(state1))
+    fakezfs.add_dataset(st1, "rpool/D1", mountpoint=str(d1), mounted="yes")
+    fakezfs.add_snapshot(
+        st1, "rpool/D1", "auto-hourly-20261210-0000", creation=base_ts, holds={"autosnap": base_ts, "vault": base_ts}
+    )
+    fakezfs.add_snapshot(
+        st1, "rpool/D1", "auto-hourly-20261210-0100", creation=base_ts + 3600, holds={"autosnap": base_ts + 3600}
+    )
+    fakezfs.add_snapshot(
+        st1, "rpool/D1", "auto-hourly-20261210-0200", creation=base_ts + 7200, holds={"autosnap": base_ts + 7200}
+    )
+    st1["fail_rules"].append(
+        {"cmd": "destroy", "target": "auto-hourly-20261210-0000", "rc": 1, "stderr": "I/O error"}
+    )
+    fakezfs.save_state(str(state1), st1)
+
+    cfg1 = tmp_path / "cfg1.json"
+    write_json(
+        cfg1,
+        {
+            "dirs": [str(d1)],
+            "dir_datasets": {str(d1): "rpool/D1"},
+            "keep": {"frequent": 96, "hourly": 1, "daily": 90, "weekly": 52},
+            "retired": {},
+        },
+    )
+    status1 = tmp_path / "status1.json"
+    write_json(status1, {"datasets_known": ["rpool/D1"], "migrated_datasets": ["rpool/D1"]})
+    r1 = _run_autosnap("hourly", state1, cfg1, status1, tmp_path / "log1.jsonl", now_ts=base_ts + 10800)
+    assert r1.returncode == 0, r1.stderr
+    hist1 = fakezfs.load_state(str(state1))["history"]
+    # Destroy was NEVER called on vault-held snap0; snap1 and snap2 were cleanly destroyed!
+    assert not any(c[0] == "destroy" and "20261210-0000" in c[1] for c in hist1)
+    assert any(c[0] == "destroy" and "20261210-0100" in c[1] for c in hist1)
+
+    # Part 2: snap0 has NO other hold at pre-check, destroy returns error -> MUST NOT continue to snap1!
+    state2 = tmp_path / "zfs2.json"
+    st2 = fakezfs.init_state(str(state2))
+    fakezfs.add_dataset(st2, "rpool/D1", mountpoint=str(d1), mounted="yes")
+    for i in range(3):
+        fakezfs.add_snapshot(
+            st2, "rpool/D1", f"auto-hourly-20261210-0{i}00", creation=base_ts + i * 3600, holds={"autosnap": base_ts}
+        )
+    st2["fail_rules"].append(
+        {"cmd": "destroy", "target": "auto-hourly-20261210-0000", "rc": 1, "stderr": "simulated destroy I/O error"}
+    )
+    fakezfs.save_state(str(state2), st2)
+    status2 = tmp_path / "status2.json"
+    write_json(status2, {"datasets_known": ["rpool/D1"], "migrated_datasets": ["rpool/D1"]})
+    r2 = _run_autosnap("hourly", state2, cfg1, status2, tmp_path / "log2.jsonl", now_ts=base_ts + 10800)
+    assert r2.returncode != 0
+    assert read_json(status2)["hourly"]["ok"] is False
+    st2_after = fakezfs.load_state(str(state2))
+    assert [c for c in st2_after["history"] if c[0] == "destroy"] == [
+        ["destroy", "rpool/D1@auto-hourly-20261210-0000"]
+    ]
+    assert len(st2_after["datasets"]["rpool/D1"]["snapshots"]) == 4
+
+
+def test_p1_6_repro_autosnap_never_writes_or_promotes_untrusted_mapping_on_unmount(
+    tmp_path: Path,
+) -> None:
+    """Repro review-snap4 P1-6: unmounted subdataset resolves to parent -> autosnap errors, NEVER writes dir_datasets."""
+    parent_dir = tmp_path / "parent"
+    sub_dir = parent_dir / "sub"
+    sub_dir.mkdir(parents=True)
+    state_path = tmp_path / "zfs.json"
+    st = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(st, "rpool/PARENT", mountpoint=str(parent_dir), mounted="yes")
+    fakezfs.add_dataset(st, "rpool/SUB", mountpoint=str(sub_dir), mounted="no")
+    fakezfs.save_state(str(state_path), st)
+
+    config_path = tmp_path / "config.json"
+    orig_cfg = {
+        "dirs": [str(sub_dir)],
+        "keep": {"frequent": 96, "hourly": 1, "daily": 90, "weekly": 52},
+        "retired": {},
+    }
+    write_json(config_path, orig_cfg)
+    status_path = tmp_path / "status.json"
+    res = _run_autosnap("hourly", state_path, config_path, status_path, tmp_path / "log.jsonl", now_ts=1797100800)
+    assert res.returncode != 0
+    # Neither config.json nor status.json has any promoted parent mapping!
+    assert read_json(config_path) == orig_cfg
+    assert "dir_datasets" not in read_json(status_path)
 
 
 

@@ -4,12 +4,17 @@
 
 ## 一、架构与交付文件清单
 
-- **本机整集快照（`zfs-autosnap`）**：对配置目录所在整个 ZFS 数据集拍快照并加 `autosnap` 锁，按 `createtxg` 排序；本轮出现任何映射/状态/时钟/拍摄/加锁错误时跳过全部清理；状态文件损坏时保留 `.corrupt.<ts>` 备份且不覆盖可信映射。
+- **本机整集快照（`zfs-autosnap`）**：对配置目录所在整个 ZFS 数据集拍快照并加 `autosnap` 锁，按 `createtxg` 排序；可信「目录 → 数据集」映射仅由 `zfs-autosnap-admin`（`seed-map` / `add-dir` / `replace-dir`）写入 `config.json`，`zfs-autosnap` 只读不写；解析结果与映射不一致或本轮出现任何错误时跳过全部清理；删除前先识别其他锁并跳过，实际 `destroy` 出错立即停止全部清理。
 - **PVE 代码保险库（`code-vault-pull`）**：
-  - 配置通道与汇报通道复用本机受限账号 `zfsbackup` 的 forced command `zfs-vault-agent`（仅支持 `config` 输出 ≤64KB 已校验 `vault` 段与 `report` 接收 ≤256KB 状态 JSON，其余一律退出码 2 拒绝）。
-  - 代码读取通道使用本机 `root` 专用只读密钥，限制为 `command="/usr/bin/rrsync -ro /data",from="10.0.0.5",restrict`，读取范围严格收窄至 `/data`（所有 `vault.dirs` 必须位于 `/data/` 下且互不包含）。
+  - 配置通道与汇报通道复用本机受限账号 `zfsbackup` 的 forced command `zfs-vault-agent`（仅支持 `config` 输出 ≤64KB 已校验 `vault` 段与可选 `request_nonce`，以及 `report` 接收 ≤256KB 状态 JSON，其余一律退出码 2 拒绝）。
+  - 代码读取通道使用本机 `root` 专用只读密钥，限制为 `command="/usr/bin/rrsync -ro /data",from="10.0.0.5",restrict`，读取范围严格收窄至 `/data`（所有 `vault.dirs` 必须位于 `/data/` 下、无符号链接与 `..`、互不包含）。
+  - 支持每目录单独排除（`vault.dir_excludes`，过滤顺序：`keep_env` `+` → 目录 `-` → 全局 `-` → `:- .gitignore`）及免密码立即备份（桌面用户原子写入 `/var/lib/zfs-autosnap/vault-request/request` 随机 nonce，≤64 字节）。
   - PVE 写入前强校验 `zfs get mounted,mountpoint,quota`（`quota > 0`）、`findmnt` 与底层 LVM `thinpool` 使用率；目标目录创建、符号链接检查与 `rsync` 全程以非特权 `vaultsync` 执行，root 不在同步目录树中做按路径操作。
-  - 异常锚点保护：PVE 本地独立配置 `anchor_days=30`、`delete_alert_min=20`、`delete_alert_ratio=0.10`（源端不可降低）；触发 `max-delete`（下限 50）、删除数或文件数骤降超阈值、源目录不存在或为空时，仍拍本轮快照，给上一正常快照加第二把锁 `vault-anchor` 保护 30 天，本轮跳过全部清理，并汇报 `ok=false` 与醒目告警。
+  - **简化时间保底保留策略**：
+    - PVE 本地配置 `keep_all_days`（默认 7，最小 7）与 `keep_daily_days_floor`（默认 30）；本机配置的 `vault.keep_all_days` / `vault.keep_daily_days` 只能延长（取两者较大值），不可缩短。
+    - 最近 `keep_all_days` 天内的每一个快照**无条件保留不删**（以 PVE 本地时间记录为准）；超过 `keep_all_days` 天且在 `keep_daily_days` 天内的，每个 PVE 本地日历日保留最后一个；最新快照永远保留。
+    - 清理前核对快照列表查询成功、本地记录（`name`/`createtxg`/`guid`/`pve_time`）与 ZFS 一致且无时钟回拨；不满足则跳删、报错、`ok=false`。
+    - 大规模删除、`rsync` 返回 25 或 23/24 部分失败等异常写入报告 `anomalies`（含 `last_snapshot_before` 与 `recoverable_until`）并置 `ok=false`，安全由 `keep_all_days` 保底直接保障。
 
 ### 1. 本机（桌面主机，默认 `10.0.0.176`）
 
@@ -25,17 +30,18 @@
 | 路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | `/etc/zfs-autosnap` | `root:root` | `0755` | 配置目录 |
-| `/etc/zfs-autosnap/config.json` | `root:root` | `0644` | 本机快照与 `vault` 配置（`zfsbackup` 只读） |
+| `/etc/zfs-autosnap/config.json` | `root:root` | `0644` | 本机快照、可信 `dir_datasets` 映射与 `vault` 配置（`zfsbackup` 只读） |
 | `/var/lib/zfs-autosnap` | `root:root` | `0755` | 状态目录 |
-| `/var/lib/zfs-autosnap/status.json` | `root:root` | `0644` | `zfs-autosnap` 状态与可信映射 |
+| `/var/lib/zfs-autosnap/status.json` | `root:root` | `0644` | `zfs-autosnap` 运行状态（不存可信映射） |
 | `/var/lib/zfs-autosnap/vault` | `zfsbackup:zfsbackup` | `0755` | 保险库回传报告目录 |
 | `/var/lib/zfs-autosnap/vault/vault.json` | `zfsbackup:zfsbackup` | `0644` | `zfs-vault-agent report` 原子写入的保险库报告 |
+| `/var/lib/zfs-autosnap/vault-request` | `spp:spp` | `0755` | 立即备份请求目录（桌面用户原子写入 `request` nonce，≤64 字节，`zfsbackup` 只读） |
 
 ### 2. PVE 主机（保险库主机，默认 `10.0.0.5`）
 
 | 仓库路径 | 安装目标路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- | --- |
-| `system/code-vault-pull` | `/usr/local/sbin/code-vault-pull` | `root:root` | `0755` | 拉取代码、校验目标、本地拍快照、维护锚点与清理 |
+| `system/code-vault-pull` | `/usr/local/sbin/code-vault-pull` | `root:root` | `0755` | 拉取代码、校验目标、本地拍快照、按保底策略清理并汇报 |
 | `system/code-vault-pull.service` | `/etc/systemd/system/code-vault-pull.service` | `root:root` | `0644` | `TimeoutStartSec=3600`、`MemoryMax=1G`、`TasksMax=64` |
 | `system/code-vault-pull.timer` | `/etc/systemd/system/code-vault-pull.timer` | `root:root` | `0644` | `OnCalendar=*:0/5`、`Persistent=true` |
 
@@ -44,8 +50,8 @@ PVE 运行时目录、配置与双密钥：
 | 路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | `/vault/desktop-code` | `vaultsync:vaultsync` | `0755` | 数据集 `vault/desktop-code` 挂载点（`quota=180G`） |
-| `/etc/code-vault/config.json` | `root:root` | `0644` | PVE 本地配置（含不可被本机降低的锚点与空间阈值） |
-| `/var/lib/code-vault/state.json` | `root:root` | `0644` | PVE 本地权威快照/锚点/目录计数状态（回退时务必保留） |
+| `/etc/code-vault/config.json` | `root:root` | `0644` | PVE 本地配置（含不可被本机缩短的保底天数与空间阈值） |
+| `/var/lib/code-vault/state.json` | `root:root` | `0644` | PVE 本地权威快照（`name`/`createtxg`/`guid`/`pve_time`）与 nonce 状态（回退时务必保留） |
 | `/var/lib/vaultsync/.ssh/code_vault_pull` | `vaultsync:vaultsync` | `0600` | 拉取专用 SSH 私钥（仅 `vaultsync` 可读） |
 | `/var/lib/vaultsync/.ssh/known_hosts` | `vaultsync:vaultsync` | `0644` | 经人工独立核对的本机 SSH 主机指纹 |
 | `/root/.ssh/code_vault_report` | `root:root` | `0600` | `zfs-vault-agent`（`config`/`report`）专用 SSH 私钥 |
@@ -119,8 +125,8 @@ cat <<'EOF' > /etc/code-vault/config.json
   "run_as": "vaultsync",
   "thinpool": "pve/data",
   "thinpool_stop_percent": 90,
-  "floor_days": 7,
-  "anchor_days": 30,
+  "keep_all_days": 7,
+  "keep_daily_days_floor": 30,
   "delete_alert_min": 20,
   "delete_alert_ratio": 0.10,
   "rsync_timeout": 300,
@@ -187,16 +193,20 @@ cat <<'EOF' > /etc/zfs-autosnap/config.json
       ".turbo/",
       ".cache/"
     ],
+    "dir_excludes": {},
     "keep_env": true,
     "respect_gitignore": true,
     "every_minutes": 20,
-    "keep_last": 2,
-    "keep_daily_days": 7
+    "keep_all_days": 7,
+    "keep_daily_days": 30
   }
 }
 EOF
 chown root:root /etc/zfs-autosnap/config.json
 chmod 0644 /etc/zfs-autosnap/config.json
+
+# 2b) 写入本机可信「目录 -> 数据集」映射（全部目录须已正常挂载在 ZFS 上）
+/usr/local/sbin/zfs-autosnap-admin seed-map
 
 # 3) 创建受限用户 zfsbackup（无 sudo、锁密码，/bin/sh 供 sshd 启动 forced command）
 useradd --system --create-home --home-dir /var/lib/zfsbackup \
@@ -204,6 +214,8 @@ useradd --system --create-home --home-dir /var/lib/zfsbackup \
 passwd -l zfsbackup
 id zfsbackup
 install -d -o zfsbackup -g zfsbackup -m 0755 /var/lib/zfs-autosnap/vault
+# 创建桌面用户免密码立即备份请求目录（界面以 spp 身份原子写入 request 文件）
+install -d -o spp -g spp -m 0755 /var/lib/zfs-autosnap/vault-request
 
 # 4) 配置 zfsbackup 授权（带唯一标记 # snapshot-ui:code-vault，便于精确回退）
 install -d -o zfsbackup -g zfsbackup -m 0700 /var/lib/zfsbackup/.ssh
@@ -329,19 +341,40 @@ systemctl stop zfs-autosnap-frequent.timer zfs-autosnap-hourly.timer zfs-autosna
 
 ### 2. 本机回退授权与脚本
 
+> **安全说明**：
+> - 专用账号 `zfsbackup` 直接用 `userdel -r zfsbackup` 整体删除，不在低权限账户可写的 `.ssh` 目录里以 root 编辑文件。
+> - `/root/.ssh/authorized_keys` 在 root 自有的 `/root/.ssh` 内使用 `mktemp` 处理并拒绝符号链接，按行尾精确匹配移除 ` # snapshot-ui:code-vault`。
+
 ```bash
-# 1) 备份并按行尾精确匹配移除 ` # snapshot-ui:code-vault` 授权行（禁止 || true）
-# BEGIN remove_marked_auth_lines
-remove_marked_auth_lines() {
-  local auth_file="$1"
+# 1) 整体移除专用账号 zfsbackup 及其家目录（自动撤销其 authorized_keys）
+if id zfsbackup >/dev/null 2>&1; then
+  userdel -r zfsbackup
+fi
+
+# 2) 在 /root/.ssh 内安全备份并移除 root 的标记授权行（拒绝符号链接，使用 mktemp，禁止 || true）
+# BEGIN remove_root_marked_auth_lines
+remove_root_marked_auth_lines() {
+  local auth_file="${1:-/root/.ssh/authorized_keys}"
+  local auth_dir
   local tag_re=' # snapshot-ui:code-vault$'
   local ts bak tmp orig_lines match_lines new_lines rc
 
+  auth_dir="$(dirname "$auth_file")"
+  if [[ -L "$auth_dir" || ! -d "$auth_dir" ]]; then
+    echo "ERROR: ssh directory is missing or a symlink: ${auth_dir}" >&2
+    return 1
+  fi
+  if [[ -L "$auth_file" ]]; then
+    echo "ERROR: refusing to operate on symlink: ${auth_file}" >&2
+    return 1
+  fi
   [[ -f "$auth_file" ]] || return 0
+
   ts="$(date +%Y%m%d-%H%M%S)"
-  bak="${auth_file}.pre-rollback.${ts}"
-  cp -a "$auth_file" "$bak"
+  bak="$(mktemp "${auth_dir}/authorized_keys.pre-rollback.${ts}.XXXXXX")"
+  cp -p -- "$auth_file" "$bak"
   cmp -s "$auth_file" "$bak" || {
+    rm -f -- "$bak"
     echo "ERROR: backup verification failed for ${auth_file}" >&2
     return 1
   }
@@ -359,13 +392,13 @@ remove_marked_auth_lines() {
     return 0
   fi
 
-  tmp="${auth_file}.new.$$"
+  tmp="$(mktemp "${auth_dir}/.authorized_keys.new.XXXXXX")"
   set +e
   grep -Ev "$tag_re" "$bak" > "$tmp"
   rc=$?
   set -e
   if [[ "$rc" -gt 1 ]]; then
-    rm -f "$tmp"
+    rm -f -- "$tmp"
     echo "ERROR: grep filter failed (rc=${rc}) for ${bak}; aborting without mv" >&2
     return 1
   fi
@@ -373,42 +406,39 @@ remove_marked_auth_lines() {
   orig_lines="$(wc -l < "$bak")"
   new_lines="$(wc -l < "$tmp")"
   if [[ ! -s "$tmp" ]]; then
-    rm -f "$tmp"
+    rm -f -- "$tmp"
     echo "ERROR: filtered ${auth_file} would be empty (orig=${orig_lines}, matched=${match_lines}); refusing mv (inspect ${bak})" >&2
     return 1
   fi
   if [[ "$new_lines" -ne $(( orig_lines - match_lines )) ]]; then
-    rm -f "$tmp"
+    rm -f -- "$tmp"
     echo "ERROR: line count mismatch for ${auth_file} (orig=${orig_lines}, matched=${match_lines}, new=${new_lines}); aborting" >&2
     return 1
   fi
 
-  chmod --reference="$bak" "$tmp"
+  chmod --reference="$bak" -- "$tmp"
   if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-    chown --reference="$bak" "$tmp"
+    chown --reference="$bak" -- "$tmp"
   fi
-  mv -f "$tmp" "$auth_file"
+  mv -f -- "$tmp" "$auth_file"
 }
-# END remove_marked_auth_lines
+# END remove_root_marked_auth_lines
 
-remove_marked_auth_lines /root/.ssh/authorized_keys
-# 注意：/var/lib/zfsbackup/.ssh/authorized_keys 若仅含这一条专用授权，
-# remove_marked_auth_lines 会因过滤结果为空而拒绝自动清空；确认后可显式备份并移除该专用文件。
-remove_marked_auth_lines /var/lib/zfsbackup/.ssh/authorized_keys
+remove_root_marked_auth_lines /root/.ssh/authorized_keys
 
-# 2) 如需恢复旧版 bash zfs-autosnap 并移除新脚本
+# 3) 如需恢复旧版 bash zfs-autosnap 并移除新脚本
 cp -a /usr/local/sbin/zfs-autosnap.orig /usr/local/sbin/zfs-autosnap
 chmod 0755 /usr/local/sbin/zfs-autosnap
 rm -f /usr/local/sbin/zfs-autosnap-admin \
       /usr/local/sbin/zfs-vault-agent \
       /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy
 
-# 3) 检查本机带锁快照（仅查看，不批量解锁；若后续回退到无锁旧脚本且确认某条快照需清理，再人工逐条检查并处理）
+# 4) 检查本机带锁快照（仅查看，不批量解锁；若后续回退到无锁旧脚本且确认某条快照需清理，再人工逐条检查并处理）
 zfs list -H -t snapshot -o name -d 1 rpool/DATA rpool/USERDATA/home_j9vkcm | while read -r s; do
   zfs holds -H "$s"
 done
 
-# 4) 恢复本机定时器（仅在确认本机脚本状态正常后启动）
+# 5) 恢复本机定时器（仅在确认本机脚本状态正常后启动）
 systemctl start zfs-autosnap-frequent.timer zfs-autosnap-hourly.timer zfs-autosnap-daily.timer zfs-autosnap-weekly.timer
 ```
 

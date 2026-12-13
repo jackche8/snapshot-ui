@@ -473,6 +473,7 @@ def cleanup_dataset(
 
     for snap in to_delete:
         snap_holds = holds_map.get(snap, set())
+        other_holds = snap_holds - {HOLD_TAG}
         if HOLD_TAG in snap_holds:
             rel = run_cmd([zfs_bin, "release", HOLD_TAG, snap])
             if rel.returncode != 0 and "no such tag" not in rel.stderr.lower():
@@ -481,19 +482,16 @@ def cleanup_dataset(
                 )
                 return latest_snap, errors
 
+        if other_holds:
+            tags = ",".join(sorted(other_holds))
+            log_info(
+                logger_bin,
+                f"skip destroy {snap}: held by tags [{tags}] (autosnap hold not re-added)",
+            )
+            continue
+
         dest = run_cmd([zfs_bin, "destroy", snap])
         if dest.returncode != 0:
-            remaining_map, check_errs = get_holds_for_snapshots(zfs_bin, [snap])
-            remaining_holds = remaining_map.get(snap, set())
-            if not check_errs and remaining_holds:
-                tags = ",".join(sorted(remaining_holds))
-                log_info(
-                    logger_bin,
-                    f"skip destroy {snap}: held by tags [{tags}] (autosnap hold not re-added)",
-                )
-                continue
-            if check_errs:
-                errors.extend(check_errs)
             errors.append(
                 f"zfs destroy {snap} failed: {dest.stderr.strip() or dest.returncode}"
             )
@@ -555,11 +553,6 @@ def _run_locked(
     migrated_datasets = {
         d for d in status.get("migrated_datasets", []) if isinstance(d, str) and d
     }
-    status_dir_datasets = {
-        k: v
-        for k, v in status.get("dir_datasets", {}).items()
-        if isinstance(k, str) and k and isinstance(v, str) and v
-    }
 
     config, cfg_err = load_config(config_path, label)
     if cfg_err or config is None:
@@ -573,7 +566,6 @@ def _run_locked(
             snapshots_status,
             existing_known,
             migrated_datasets,
-            status_dir_datasets,
         )
         return 1
 
@@ -589,21 +581,19 @@ def _run_locked(
             snapshots_status,
             existing_known,
             migrated_datasets,
-            status_dir_datasets,
         )
         return 1
 
-    trusted_dir_datasets = dict(status_dir_datasets)
-    trusted_dir_datasets.update(config.get("dir_datasets", {}))
-    updated_dir_datasets = dict(status_dir_datasets)
+    # C.1: trusted dir_datasets mapping is authored ONLY by zfs-autosnap-admin (in config.json);
+    # zfs-autosnap strictly reads it and NEVER writes or promotes live-mount mappings.
+    trusted_dir_datasets: dict[str, str] = dict(config.get("dir_datasets", {}))
 
     active_datasets: list[str] = []
     active_set: set[str] = set()
     mapping_anomaly = False
 
     for dir_path in config["dirs"]:
-        norm_key = os.path.normpath(dir_path)
-        expected_ds = trusted_dir_datasets.get(dir_path) or trusted_dir_datasets.get(norm_key)
+        expected_ds = trusted_dir_datasets.get(dir_path)
 
         ds, res_err = resolve_dataset_for_dir(dir_path, mounted_fs)
         if res_err or ds is None:
@@ -611,7 +601,13 @@ def _run_locked(
             mapping_anomaly = True
             continue
 
-        if expected_ds is not None and ds != expected_ds:
+        if expected_ds is None:
+            errors.append(
+                f"missing trusted dataset mapping for {dir_path}; "
+                "run 'zfs-autosnap-admin seed-map' (skipping cleanup)"
+            )
+            mapping_anomaly = True
+        elif ds != expected_ds:
             errors.append(
                 f"directory {dir_path} resolved to {ds}, expected trusted dataset "
                 f"{expected_ds} (dataset may be unmounted); skipping cleanup"
@@ -619,31 +615,21 @@ def _run_locked(
             mapping_anomaly = True
             continue
 
-        if not mapping_untrusted:
-            updated_dir_datasets[dir_path] = ds
         if ds not in active_set:
             active_set.add(ds)
             active_datasets.append(ds)
 
     retired_set = set(config.get("retired", {}).keys()) - active_set
-    # P1-6: retired cleanup requires a complete saved trusted mapping for all active dirs
-    # (never infer retirement validity from live mounts when trusted mapping is missing/incomplete).
+    # P1-6: retired cleanup requires a complete admin-authored trusted mapping for all active dirs.
     if retired_set:
-        missing_trusted = [
-            d
-            for d in config["dirs"]
-            if d not in trusted_dir_datasets and os.path.normpath(d) not in trusted_dir_datasets
-        ]
+        missing_trusted = [d for d in config["dirs"] if d not in trusted_dir_datasets]
         if missing_trusted:
             errors.append(
                 f"incomplete trusted dir_datasets mapping (missing {missing_trusted}); "
                 "refusing retired dataset cleanup"
             )
         else:
-            trusted_active_ds = {
-                trusted_dir_datasets.get(d) or trusted_dir_datasets.get(os.path.normpath(d))
-                for d in config["dirs"]
-            }
+            trusted_active_ds = {trusted_dir_datasets[d] for d in config["dirs"]}
             conflict_retired = retired_set & trusted_active_ds
             if conflict_retired:
                 errors.append(
@@ -747,7 +733,6 @@ def _run_locked(
         snapshots_status,
         datasets_known,
         migrated_datasets,
-        updated_dir_datasets,
     )
     if write_err:
         return 1
@@ -763,11 +748,10 @@ def _finalize_status(
     snapshots_status: dict[str, str],
     datasets_known: set[str],
     migrated_datasets: set[str],
-    dir_datasets: dict[str, str],
 ) -> str | None:
     status["datasets_known"] = sorted(datasets_known)
     status["migrated_datasets"] = sorted(migrated_datasets)
-    status["dir_datasets"] = dict(sorted(dir_datasets.items()))
+    status.pop("dir_datasets", None)
     status[label] = {
         "last_run": last_run_iso,
         "ok": len(errors) == 0,

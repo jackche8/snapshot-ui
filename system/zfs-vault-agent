@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,9 +22,11 @@ from typing import Any
 
 DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
 DEFAULT_REPORT_PATH = "/var/lib/zfs-autosnap/vault/vault.json"
+DEFAULT_REQUEST_PATH = "/var/lib/zfs-autosnap/vault-request/request"
 
 MAX_CONFIG_OUT_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 256 * 1024
+MAX_REQUEST_NONCE_BYTES = 64
 MAX_JSON_DEPTH = 20
 
 VAULT_ROOT_PREFIX = "/data/"
@@ -31,11 +35,24 @@ VAULT_MAX_EXCLUDES = 200
 VAULT_MAX_PATTERN_LEN = 200
 VAULT_INT_BOUNDS = {
     "every_minutes": (10, 1440),
-    "keep_last": (1, 1000),
+    "keep_all_days": (7, 3650),
     "keep_daily_days": (7, 3650),
 }
 VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
+ALLOWED_VAULT_KEYS = frozenset(
+    {
+        "dirs",
+        "exclude",
+        "dir_excludes",
+        "keep_env",
+        "respect_gitignore",
+        "every_minutes",
+        "keep_all_days",
+        "keep_daily_days",
+    }
+)
 GLOB_CHARS = set("*?[]{}")
+REQUEST_NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 
 def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
@@ -142,14 +159,21 @@ def validate_vault_dir(raw_path: Any) -> tuple[str | None, str | None]:
     if ".." in raw_path.split("/"):
         return None, f"vault directory must not contain '..': {raw_path}"
     norm = posixpath.normpath(raw_path)
-    if not norm.startswith(VAULT_ROOT_PREFIX):
+    if norm != raw_path:
+        return None, f"vault directory must be normalized (got {raw_path!r}, expected {norm!r})"
+    if not raw_path.startswith(VAULT_ROOT_PREFIX):
         return None, f"vault directory must be under {VAULT_ROOT_PREFIX}: {raw_path}"
-    return norm, None
+    return raw_path, None
 
 
-def validate_vault_section(raw_vault: Any) -> tuple[dict[str, Any] | None, str | None]:
+def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Canonical vault config validator (identical across admin, agent, and code-vault-pull)."""
     if not isinstance(raw_vault, dict):
         return None, "vault section must be a JSON object"
+
+    unknown_keys = sorted(set(raw_vault.keys()) - ALLOWED_VAULT_KEYS)
+    if unknown_keys:
+        return None, f"unknown vault config keys: {unknown_keys}"
 
     raw_dirs = raw_vault.get("dirs")
     if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
@@ -163,6 +187,7 @@ def validate_vault_section(raw_vault: Any) -> tuple[dict[str, Any] | None, str |
             if paths_overlap(norm_d, existing):
                 return None, f"vault directories overlap: {norm_d} and {existing}"
         dirs.append(norm_d)
+    dir_set = set(dirs)
 
     raw_excl = raw_vault.get("exclude")
     if not isinstance(raw_excl, list) or len(raw_excl) > VAULT_MAX_EXCLUDES:
@@ -178,7 +203,36 @@ def validate_vault_section(raw_vault: Any) -> tuple[dict[str, Any] | None, str |
         seen_excl.add(pat)
         excludes.append(pat)
 
-    result: dict[str, Any] = {"dirs": dirs, "exclude": excludes}
+    raw_dir_excl = raw_vault.get("dir_excludes", {})
+    if not isinstance(raw_dir_excl, dict):
+        return None, "vault.dir_excludes must be a JSON object"
+    dir_excludes: dict[str, list[str]] = {}
+    for d_key, pat_list in raw_dir_excl.items():
+        if not isinstance(d_key, str) or d_key not in dir_set:
+            return None, f"vault.dir_excludes key is not a configured directory: {d_key!r}"
+        if not isinstance(pat_list, list) or len(pat_list) > VAULT_MAX_EXCLUDES:
+            return (
+                None,
+                f"vault.dir_excludes[{d_key!r}] must be a list of at most {VAULT_MAX_EXCLUDES} patterns",
+            )
+        seen_dp: set[str] = set()
+        clean_dp: list[str] = []
+        for pat in pat_list:
+            err = validate_exclude_pattern(pat)
+            if err:
+                return None, f"vault.dir_excludes[{d_key!r}]: {err}"
+            if pat in seen_dp:
+                return None, f"duplicate exclude pattern for {d_key}: {pat}"
+            seen_dp.add(pat)
+            clean_dp.append(pat)
+        if clean_dp:
+            dir_excludes[d_key] = clean_dp
+
+    result: dict[str, Any] = {
+        "dirs": dirs,
+        "exclude": excludes,
+        "dir_excludes": dir_excludes,
+    }
     for bkey in VAULT_BOOL_KEYS:
         val = raw_vault.get(bkey)
         if not isinstance(val, bool):
@@ -191,10 +245,57 @@ def validate_vault_section(raw_vault: Any) -> tuple[dict[str, Any] | None, str |
             return None, f"vault.{ikey} must be an integer in [{lo}, {hi}]"
         result[ikey] = val
 
+    if result["keep_daily_days"] < result["keep_all_days"]:
+        return (
+            None,
+            f"vault.keep_daily_days ({result['keep_daily_days']}) must be >= "
+            f"vault.keep_all_days ({result['keep_all_days']})",
+        )
+
     return result, None
 
 
-def cmd_config(config_path: str) -> int:
+def validate_request_nonce(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.rstrip("\r\n")
+    if not cleaned or len(cleaned.encode("utf-8")) > MAX_REQUEST_NONCE_BYTES:
+        return None
+    if not REQUEST_NONCE_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def read_request_nonce(request_path: str) -> str | None:
+    """Safely read immediate-backup request nonce (<= 64 bytes, regular file, no symlinks)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(request_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        raw = os.read(fd, MAX_REQUEST_NONCE_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if not raw or len(raw) > MAX_REQUEST_NONCE_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+    return validate_request_nonce(text)
+
+
+def cmd_config(config_path: str, request_path: str) -> int:
     if not os.path.exists(config_path):
         print(f"ERROR: config file not found: {config_path}", file=sys.stderr)
         return 1
@@ -218,12 +319,15 @@ def cmd_config(config_path: str) -> int:
         print("ERROR: config missing vault section", file=sys.stderr)
         return 1
 
-    vault_cfg, err = validate_vault_section(parsed["vault"])
+    vault_cfg, err = validate_vault_config(parsed["vault"])
     if err or vault_cfg is None:
         print(f"ERROR: invalid vault config: {err}", file=sys.stderr)
         return 1
 
-    out_bytes = (json.dumps(vault_cfg, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    out_payload = dict(vault_cfg)
+    out_payload["request_nonce"] = read_request_nonce(request_path)
+
+    out_bytes = (json.dumps(out_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     if len(out_bytes) > MAX_CONFIG_OUT_BYTES:
         print(f"ERROR: vault config exceeds {MAX_CONFIG_OUT_BYTES} bytes", file=sys.stderr)
         return 1
@@ -268,11 +372,12 @@ def main() -> int:
     logger_bin = find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
     config_path = os.environ.get("ZFS_AUTOSNAP_CONFIG", DEFAULT_CONFIG_PATH)
     report_path = os.environ.get("ZFS_VAULT_REPORT", DEFAULT_REPORT_PATH)
+    request_path = os.environ.get("ZFS_VAULT_REQUEST_FILE", DEFAULT_REQUEST_PATH)
 
     raw_cmd = os.environ.get("SSH_ORIGINAL_COMMAND", "")
     cmd = raw_cmd.strip()
     if cmd == "config":
-        return cmd_config(config_path)
+        return cmd_config(config_path, request_path)
     if cmd == "report":
         return cmd_report(logger_bin, report_path)
 

@@ -14,6 +14,8 @@ import pytest
 import fakezfs
 from conftest import (
     ADMIN_BIN,
+    AGENT_BIN,
+    CODE_VAULT_PULL_BIN,
     FAKEZFS_BIN,
     FAKELOGGER_BIN,
     SYSTEM_DIR,
@@ -33,8 +35,11 @@ def _call_admin_as_root(
     config_path: Path,
     log_path: Path,
     pkexec_uid: str = "1000",
+    vault_root_prefix: str | None = None,
 ) -> tuple[int, dict]:
     mod = load_script_module(Path(ADMIN_BIN), "zfs_autosnap_admin_mod")
+    if vault_root_prefix is not None:
+        monkeypatch.setattr(mod, "VAULT_ROOT_PREFIX", vault_root_prefix)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setenv("ZFS_BIN", FAKEZFS_BIN)
     monkeypatch.setenv("FAKEZFS_STATE", str(state_path))
@@ -88,9 +93,11 @@ def test_show_defaults_and_existing(
         "weekly": 52,
     }
     assert payload["config"]["vault"]["dirs"] == ["/data/projects", "/data/desktop", "/data/backup"]
+    assert payload["config"]["vault"]["dir_excludes"] == {}
     assert payload["config"]["vault"]["every_minutes"] == 20
-    assert payload["config"]["vault"]["keep_last"] == 2
-    assert payload["config"]["vault"]["keep_daily_days"] == 7
+    assert payload["config"]["vault"]["keep_all_days"] == 7
+    assert payload["config"]["vault"]["keep_daily_days"] == 30
+    assert "keep_last" not in payload["config"]["vault"]
     assert payload["config"]["vault"]["keep_env"] is True
     assert payload["config"]["vault"]["respect_gitignore"] is True
 
@@ -158,24 +165,40 @@ def test_add_dir_validations_backup_and_audit(
     )
     assert rc != 0 and p["ok"] is False
 
-    # Symlink escaping ZFS to outside tmpfs dir rejected (even though '/' is ZFS, st_dev differs!).
+    # Symlink escaping ZFS rejected with explicit symlink message.
     rc, p = _call_admin_as_root(
         monkeypatch, capsys, ["add-dir", str(symlink_to_outside)], state_path, config_path, log_path
     )
     assert rc != 0 and p["ok"] is False
+    assert "符号链接" in p["error"]
 
-    # Symlink pointing to valid ZFS subdir succeeds and stores realpath.
+    # C.2: Symlink even pointing to a valid ZFS subdir MUST be rejected with realpath hint!
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["add-dir", str(symlink_to_zfs)], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert "符号链接" in p["error"]
+    assert str(zfs_sub.resolve()) in p["error"]
+
+    # C.2: Paths with '..' or trailing slash MUST be rejected!
+    for non_norm in (f"{zfs_sub}/", f"{zfs_root}/proj/../proj", f"{zfs_root}/./proj"):
+        rc, p = _call_admin_as_root(
+            monkeypatch, capsys, ["add-dir", non_norm], state_path, config_path, log_path
+        )
+        assert rc != 0 and p["ok"] is False
+
+    # Exact canonical real path succeeds!
     rc, p = _call_admin_as_root(
         monkeypatch,
         capsys,
-        ["add-dir", str(symlink_to_zfs)],
+        ["add-dir", str(zfs_sub)],
         state_path,
         config_path,
         log_path,
         pkexec_uid="1042",
     )
     assert rc == 0 and p["ok"] is True
-    assert p["path"] == str(zfs_sub.resolve())
+    assert p["path"] == str(zfs_sub)
     assert p["dataset"] == "rpool/DATA"
     assert stat.S_IMODE(config_path.stat().st_mode) == 0o644
 
@@ -190,13 +213,12 @@ def test_add_dir_validations_backup_and_audit(
     assert "-t" in logs[0] and "zfs-autosnap-admin" in logs[0]
     assert any("PKEXEC_UID=1042" in tok for tok in logs[0])
 
-    # Duplicate path (exact, trailing slash, and symlink) rejected!
-    for dup in (str(zfs_sub), f"{zfs_sub}/", str(symlink_to_zfs)):
-        rc, p = _call_admin_as_root(
-            monkeypatch, capsys, ["add-dir", dup], state_path, config_path, log_path
-        )
-        assert rc != 0 and p["ok"] is False
-        assert "already" in p["error"].lower()
+    # Duplicate path rejected!
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["add-dir", str(zfs_sub)], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert "already" in p["error"].lower()
 
 
 def test_remove_dir_and_refuse_last(
@@ -223,9 +245,15 @@ def test_remove_dir_and_refuse_last(
     )
     assert rc != 0 and p["ok"] is False
 
-    # Removing one of two dirs succeeds and writes .bak.
+    # C.2: Trailing slash on OLD is NOT normalized and MUST be rejected!
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["remove-dir", "/home/spp/"], state_path, config_path, log_path, pkexec_uid="1001"
+        monkeypatch, capsys, ["remove-dir", "/home/spp/"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+
+    # Removing one of two dirs by exact string succeeds and writes .bak.
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["remove-dir", "/home/spp"], state_path, config_path, log_path, pkexec_uid="1001"
     )
     assert rc == 0 and p["ok"] is True
     assert p["config"]["dirs"] == ["/data"]
@@ -378,7 +406,7 @@ def test_remove_dir_records_retired_and_readd_clears_it(
     assert p["config"]["dir_datasets"][str(d2.resolve())] == "rpool/HOME"
 
 
-def test_vault_dir_subcommands_and_limits(
+def test_vault_dir_subcommands_dir_excludes_and_limits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     state_path = tmp_path / "zfs.json"
@@ -386,12 +414,7 @@ def test_vault_dir_subcommands_and_limits(
     config_path = tmp_path / "config.json"
     log_path = tmp_path / "logger.jsonl"
 
-    # Relative path, root '/', '/data' itself, paths outside '/data/', globs, '..' all rejected.
-    root_link = tmp_path / "to_root"
-    root_link.symlink_to("/")
-    outside_dir = tmp_path / "outside"
-    outside_dir.mkdir()
-
+    # 1) Default /data/ prefix rejects relative, root, /data, /data/.., outside /data/, globs, non-existent.
     for bad_path in (
         "rel/dir",
         "/",
@@ -402,59 +425,185 @@ def test_vault_dir_subcommands_and_limits(
         "/etc/ssh",
         "/data/proj*",
         "/data/a?b",
-        str(root_link),
-        str(outside_dir),
+        "/data/nonexistent_dir_xyz_999",
     ):
         rc, p = _call_admin_as_root(
             monkeypatch, capsys, ["vault-add-dir", bad_path], state_path, config_path, log_path
         )
         assert rc != 0 and p["ok"] is False, f"should reject {bad_path}"
 
-    # P1-3: child of existing '/data/projects' rejected!
+    # 2) Isolated fake /data root for testing real existing dirs, symlinks, files, --exclude atomicity, dir_excludes!
+    fake_data = tmp_path / "data"
+    p_proj = fake_data / "projects"
+    p_sub = p_proj / "sub"
+    p_work = fake_data / "work"
+    p_repo = p_work / "repo"
+    p_extra = fake_data / "extra"
+    p_star = fake_data / "dir_with_*_star"
+    for d in (p_sub, p_repo, p_extra, p_star):
+        d.mkdir(parents=True)
+    reg_file = fake_data / "file.txt"
+    reg_file.write_text("hi\n", encoding="utf-8")
+    link_to_extra = fake_data / "link_extra"
+    link_to_extra.symlink_to(p_extra)
+    link_to_star = fake_data / "link_star"
+    link_to_star.symlink_to(p_star)
+
+    vprefix = f"{fake_data}/"
+    base_cfg = {
+        "dirs": ["/data"],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "vault": {
+            "dirs": [str(p_proj)],
+            "exclude": ["node_modules/"],
+            "dir_excludes": {},
+            "keep_env": True,
+            "respect_gitignore": True,
+            "every_minutes": 20,
+            "keep_all_days": 7,
+            "keep_daily_days": 30,
+        },
+    }
+    write_json(config_path, base_cfg)
+
+    # Symlinks (including symlink pointing to glob-char target!), regular file, trailing slash, '..' all rejected!
+    for bad_local in (
+        str(link_to_extra),
+        str(link_to_star),
+        str(reg_file),
+        f"{p_extra}/",
+        f"{p_work}/../extra",
+        str(p_sub),  # overlaps existing p_proj!
+    ):
+        rc, p = _call_admin_as_root(
+            monkeypatch,
+            capsys,
+            ["vault-add-dir", bad_local],
+            state_path,
+            config_path,
+            log_path,
+            vault_root_prefix=vprefix,
+        )
+        assert rc != 0 and p["ok"] is False, f"should reject {bad_local}"
+    assert read_json(config_path) == base_cfg
+
+    # B.2: vault-add-dir DIR --exclude P ... atomicity: bad exclude rejects ENTIRE operation (dir NOT added!).
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-add-dir", "/data/projects/sub"], state_path, config_path, log_path
+        monkeypatch,
+        capsys,
+        ["vault-add-dir", str(p_repo), "--exclude", "/.pp/tmp/", "--exclude", "+ .env"],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
+    )
+    assert rc != 0 and p["ok"] is False
+    assert read_json(config_path) == base_cfg
+
+    # Valid atomic vault-add-dir with multiple --exclude patterns (both anchored and unanchored)!
+    rc, p = _call_admin_as_root(
+        monkeypatch,
+        capsys,
+        ["vault-add-dir", str(p_repo), "--exclude", "/.pp/tmp/", "--exclude", "/data/", "--exclude", "*.tmp"],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
+    )
+    assert rc == 0 and p["ok"] is True
+    assert str(p_repo) in p["config"]["vault"]["dirs"]
+    assert p["config"]["vault"]["dir_excludes"][str(p_repo)] == ["/.pp/tmp/", "/data/", "*.tmp"]
+
+    # Parent of existing p_repo rejected due to overlap!
+    rc, p = _call_admin_as_root(
+        monkeypatch,
+        capsys,
+        ["vault-add-dir", str(p_work)],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
     )
     assert rc != 0 and p["ok"] is False
     assert "overlap" in p["error"].lower()
 
-    # Add valid vault dir under /data/ and reject duplicate and parent of it.
+    # B.2: vault-set-dir-excludes replaces, validates, and clears per-dir excludes!
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-add-dir", "/data/work/repo"], state_path, config_path, log_path
+        monkeypatch,
+        capsys,
+        ["vault-set-dir-excludes", str(p_repo), "/cache/", "build/"],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
     )
     assert rc == 0 and p["ok"] is True
-    assert "/data/work/repo" in p["config"]["vault"]["dirs"]
+    assert p["config"]["vault"]["dir_excludes"][str(p_repo)] == ["/cache/", "build/"]
 
-    # Duplicate rejected.
-    rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-add-dir", "/data/work/repo/"], state_path, config_path, log_path
-    )
-    assert rc != 0 and p["ok"] is False
+    # Reject bad pattern or unknown dir or non-exact trailing slash on vault-set-dir-excludes!
+    for bad_sde in (
+        ["vault-set-dir-excludes", f"{p_repo}/", "/cache/"],
+        ["vault-set-dir-excludes", str(p_extra), "/cache/"],
+        ["vault-set-dir-excludes", str(p_repo), "- bad"],
+        ["vault-set-dir-excludes", str(p_repo), "dup/", "dup/"],
+    ):
+        rc, p = _call_admin_as_root(
+            monkeypatch, capsys, bad_sde, state_path, config_path, log_path, vault_root_prefix=vprefix
+        )
+        assert rc != 0 and p["ok"] is False
 
-    # P1-3: parent of existing '/data/work/repo' rejected!
+    # Clear per-dir excludes with empty pattern list.
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-add-dir", "/data/work"], state_path, config_path, log_path
-    )
-    assert rc != 0 and p["ok"] is False
-    assert "overlap" in p["error"].lower()
-
-    # Remove existing dir succeeds; removing unknown dir fails.
-    rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-remove-dir", "/data/work/repo"], state_path, config_path, log_path
+        monkeypatch,
+        capsys,
+        ["vault-set-dir-excludes", str(p_repo)],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
     )
     assert rc == 0 and p["ok"] is True
-    assert "/data/work/repo" not in p["config"]["vault"]["dirs"]
+    assert str(p_repo) not in p["config"]["vault"]["dir_excludes"]
 
-    rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-remove-dir", "/data/no_such_dir"], state_path, config_path, log_path
+    # Re-add exclude on p_repo, then vault-remove-dir removes BOTH dir and its dir_excludes!
+    rc, _ = _call_admin_as_root(
+        monkeypatch,
+        capsys,
+        ["vault-set-dir-excludes", str(p_repo), "/tmp/"],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
     )
-    assert rc != 0 and p["ok"] is False
+    assert rc == 0
+    rc, p = _call_admin_as_root(
+        monkeypatch,
+        capsys,
+        ["vault-remove-dir", str(p_repo)],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
+    )
+    assert rc == 0 and p["ok"] is True
+    assert str(p_repo) not in p["config"]["vault"]["dirs"]
+    assert str(p_repo) not in p["config"]["vault"]["dir_excludes"]
 
     # Max 50 dirs enforced.
     cfg = read_json(config_path)
-    cfg["vault"]["dirs"] = [f"/data/dir_{i}" for i in range(50)]
+    cfg["vault"]["dirs"] = [str(fake_data / f"dir_{i}") for i in range(50)]
     write_json(config_path, cfg)
+    d50 = fake_data / "dir_50"
+    d50.mkdir()
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-add-dir", "/data/dir_50"], state_path, config_path, log_path
+        monkeypatch,
+        capsys,
+        ["vault-add-dir", str(d50)],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
     )
     assert rc != 0 and p["ok"] is False
     assert "50" in p["error"]
@@ -542,10 +691,11 @@ def test_vault_set_subcommand_bounds_and_types(
     valid_cases = [
         ("every_minutes", "10", 10),
         ("every_minutes", "1440", 1440),
-        ("keep_last", "1", 1),
-        ("keep_last", "1000", 1000),
-        ("keep_daily_days", "7", 7),
         ("keep_daily_days", "3650", 3650),
+        ("keep_all_days", "30", 30),
+        ("keep_all_days", "7", 7),
+        ("keep_daily_days", "7", 7),
+        ("keep_daily_days", "30", 30),
         ("keep_env", "false", False),
         ("keep_env", "true", True),
         ("respect_gitignore", "false", False),
@@ -555,17 +705,26 @@ def test_vault_set_subcommand_bounds_and_types(
         rc, p = _call_admin_as_root(
             monkeypatch, capsys, ["vault-set", key, raw], state_path, config_path, log_path
         )
-        assert rc == 0 and p["ok"] is True
+        assert rc == 0 and p["ok"] is True, f"vault-set {key} {raw} failed: {p}"
         assert p["config"]["vault"][key] is expected if isinstance(expected, bool) else p["config"]["vault"][key] == expected
+
+    # Set keep_all_days=14 first so we can verify keep_daily_days < keep_all_days is rejected!
+    rc_ka, _ = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-set", "keep_all_days", "14"], state_path, config_path, log_path
+    )
+    assert rc_ka == 0
 
     invalid_cases = [
         ("every_minutes", "9"),
         ("every_minutes", "1441"),
         ("every_minutes", "abc"),
-        ("keep_last", "0"),
-        ("keep_last", "1001"),
+        ("keep_all_days", "6"),
+        ("keep_all_days", "3651"),
+        ("keep_all_days", "60"),  # > current keep_daily_days (30)!
         ("keep_daily_days", "6"),
+        ("keep_daily_days", "10"),  # < current keep_all_days (14)!
         ("keep_daily_days", "3651"),
+        ("keep_last", "2"),  # REMOVED key!
         ("keep_env", "yes"),
         ("respect_gitignore", "1"),
         ("floor_days", "1"),
@@ -578,16 +737,16 @@ def test_vault_set_subcommand_bounds_and_types(
         assert rc != 0 and p["ok"] is False, f"vault-set {key} {raw} should fail"
 
 
-def test_p1_6_repro_symlink_remove_dir_exact_match_ambiguous_reject_and_trusted_retire(
+def test_p1_6_repro_strict_exact_old_match_and_no_symlink_dotdot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Repro review P1-6: A becomes symlink to B; remove-dir B must remove B & retire DS_B, not A/DS_A."""
+    """Repro review-snap4 replace-dir / remove-dir: OLD must match byte-for-byte with ZERO normpath/realpath."""
     dir_b = tmp_path / "dir_b"
     dir_b.mkdir()
-    # A is listed FIRST in config, and later turned into a symlink pointing to B!
+    dir_c = tmp_path / "dir_c"
+    dir_c.mkdir()
     dir_a = tmp_path / "dir_a"
     dir_a.symlink_to(dir_b)
-    # Third symlink C also points to B -> ambiguous via realpath!
     link_c = tmp_path / "link_c"
     link_c.symlink_to(dir_b)
 
@@ -595,6 +754,7 @@ def test_p1_6_repro_symlink_remove_dir_exact_match_ambiguous_reject_and_trusted_
     state = fakezfs.init_state(str(state_path))
     fakezfs.add_dataset(state, "rpool/DS_A", mountpoint=str(tmp_path / "orig_a"), mounted="yes")
     fakezfs.add_dataset(state, "rpool/DS_B", mountpoint=str(dir_b), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/DS_C", mountpoint=str(dir_c), mounted="yes")
     fakezfs.save_state(str(state_path), state)
 
     config_path = tmp_path / "config.json"
@@ -610,16 +770,19 @@ def test_p1_6_repro_symlink_remove_dir_exact_match_ambiguous_reject_and_trusted_
     write_json(config_path, base_cfg)
     log_path = tmp_path / "logger.jsonl"
 
-    # 1) Ambiguous realpath removal via link_c (matches both dir_a and dir_b) MUST be rejected!
-    rc_amb, p_amb = _call_admin_as_root(
-        monkeypatch, capsys, ["remove-dir", str(link_c)], state_path, config_path, log_path
-    )
-    assert rc_amb != 0 and p_amb["ok"] is False
-    assert "ambiguous" in p_amb["error"].lower()
+    # 1) Symlink + '..' OLD path (e.g., dir_a/../dir_b or link_c or dir_b/) MUST be rejected!
+    for bad_old in (str(link_c), f"{dir_a}/../dir_b", f"{dir_b}/"):
+        rc_r, p_r = _call_admin_as_root(
+            monkeypatch, capsys, ["remove-dir", bad_old], state_path, config_path, log_path
+        )
+        assert rc_r != 0 and p_r["ok"] is False
+        rc_rep, p_rep = _call_admin_as_root(
+            monkeypatch, capsys, ["replace-dir", bad_old, str(dir_c)], state_path, config_path, log_path
+        )
+        assert rc_rep != 0 and p_rep["ok"] is False
     assert read_json(config_path)["dirs"] == [str(dir_a), str(dir_b)]
 
-    # 2) Exact removal of dir_b MUST remove dir_b (NOT dir_a!), retire rpool/DS_B (NOT rpool/DS_A!),
-    #    and preserve dir_datasets[dir_a] == "rpool/DS_A"!
+    # 2) Exact removal of dir_b removes dir_b (NOT dir_a) and retires rpool/DS_B!
     rc_b, p_b = _call_admin_as_root(
         monkeypatch, capsys, ["remove-dir", str(dir_b)], state_path, config_path, log_path
     )
@@ -629,24 +792,77 @@ def test_p1_6_repro_symlink_remove_dir_exact_match_ambiguous_reject_and_trusted_
     assert p_b["config"]["dirs"] == [str(dir_a)]
     assert "rpool/DS_B" in p_b["config"]["retired"]
     assert "rpool/DS_A" not in p_b["config"]["retired"]
-    assert p_b["config"]["dir_datasets"][str(dir_a)] == "rpool/DS_A"
-    assert str(dir_b) not in p_b["config"]["dir_datasets"]
 
-    # 3) Test vault-remove-dir ambiguous realpath rejection & exact match priority too!
-    vault_b = tmp_path / "vb"
-    vault_b.mkdir()
-    vault_a = tmp_path / "va"
-    vault_a.symlink_to(vault_b)
-    vault_c = tmp_path / "vc"
-    vault_c.symlink_to(vault_b)
 
-    # Bypass validate_vault_section on load by using valid /data paths for vault-remove-dir exact match test
-    # and test find_dir_index directly on symlinked paths!
-    mod = load_script_module(Path(ADMIN_BIN), "zfs_autosnap_admin_p16")
-    idx_amb, err_amb = mod.find_dir_index([str(vault_a), str(vault_b)], str(vault_c))
-    assert idx_amb is None and err_amb is not None and "ambiguous" in err_amb.lower()
-    idx_exact, err_exact = mod.find_dir_index([str(vault_a), str(vault_b)], str(vault_b))
-    assert err_exact is None and idx_exact == 1
+def test_seed_map_atomic_success_reject_and_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C.1: seed-map records trusted dir_datasets atomically; rejects on any bad dir; requires --force to overwrite."""
+    d1 = tmp_path / "d1"
+    d2 = tmp_path / "d2"
+    d_bad = tmp_path / "outside"
+    d1.mkdir()
+    d2.mkdir()
+    d_bad.mkdir()
+    d_link = tmp_path / "link_d2"
+    d_link.symlink_to(d2)
+
+    state_path = tmp_path / "zfs.json"
+    st = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(st, "rpool/D1", mountpoint=str(d1), mounted="yes")
+    fakezfs.add_dataset(st, "rpool/D2", mountpoint=str(d2), mounted="yes")
+    fakezfs.save_state(str(state_path), st)
+
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+
+    # 1) If ANY dir is not on ZFS or is a symlink, seed-map rejects atomically with zero writes!
+    for bad_dirs in ([str(d1), str(d_bad)], [str(d1), str(d_link)], [str(d1), f"{d2}/"]):
+        cfg = {
+            "dirs": bad_dirs,
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "retired": {},
+        }
+        write_json(config_path, cfg)
+        rc, p = _call_admin_as_root(
+            monkeypatch, capsys, ["seed-map"], state_path, config_path, log_path
+        )
+        assert rc != 0 and p["ok"] is False
+        assert read_json(config_path) == cfg
+
+    # 2) Valid dirs -> seed-map succeeds and writes exact dir_datasets!
+    good_cfg = {
+        "dirs": [str(d1), str(d2)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+    }
+    write_json(config_path, good_cfg)
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["seed-map"], state_path, config_path, log_path
+    )
+    assert rc == 0 and p["ok"] is True
+    assert p["action"] == "seed-map"
+    assert p["dir_datasets"] == {str(d1): "rpool/D1", str(d2): "rpool/D2"}
+    assert read_json(config_path)["dir_datasets"] == {str(d1): "rpool/D1", str(d2): "rpool/D2"}
+
+    # 3) Running seed-map again without --force MUST be rejected!
+    rc2, p2 = _call_admin_as_root(
+        monkeypatch, capsys, ["seed-map"], state_path, config_path, log_path
+    )
+    assert rc2 != 0 and p2["ok"] is False
+    assert "--force" in p2["error"]
+
+    # 4) Running seed-map --force succeeds and updates mapping!
+    st2 = fakezfs.load_state(str(state_path))
+    st2["datasets"]["rpool/D2"]["mounted"] = "no"
+    fakezfs.add_dataset(st2, "rpool/D2_NEW", mountpoint=str(d2), mounted="yes")
+    fakezfs.save_state(str(state_path), st2)
+
+    rc3, p3 = _call_admin_as_root(
+        monkeypatch, capsys, ["seed-map", "--force"], state_path, config_path, log_path
+    )
+    assert rc3 == 0 and p3["ok"] is True
+    assert p3["dir_datasets"][str(d2)] == "rpool/D2_NEW"
 
 
 def test_p1_6_repro_missing_or_incomplete_trusted_mapping_rejects_retirement(
@@ -809,7 +1025,7 @@ def test_replace_dir_atomic_success_retirement_and_rejection(
     assert read_json(config_path) == missing_map_cfg
 
 
-def test_vault_replace_dir_atomic_success_and_rejection(
+def test_vault_replace_dir_atomic_success_dir_excludes_migration_and_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     state_path = tmp_path / "zfs.json"
@@ -817,69 +1033,147 @@ def test_vault_replace_dir_atomic_success_and_rejection(
     config_path = tmp_path / "config.json"
     log_path = tmp_path / "logger.jsonl"
 
+    fake_data = tmp_path / "data"
+    p_proj = fake_data / "projects"
+    p_proj_sub = p_proj / "sub"
+    p_bak = fake_data / "backup"
+    p_bak_sub = p_bak / "sub"
+    p_code = fake_data / "code"
+    p_repos = fake_data / "repos"
+    p_star = fake_data / "bad*name"
+    for d in (p_proj_sub, p_bak_sub, p_code, p_repos, p_star):
+        d.mkdir(parents=True)
+    link_to_code = fake_data / "link_code"
+    link_to_code.symlink_to(p_code)
+    link_to_star = fake_data / "link_star"
+    link_to_star.symlink_to(p_star)
+
+    vprefix = f"{fake_data}/"
     initial = {
         "dirs": ["/data"],
         "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
         "retired": {},
         "vault": {
-            "dirs": ["/data/projects", "/data/backup"],
+            "dirs": [str(p_proj), str(p_bak)],
             "exclude": ["node_modules/"],
+            "dir_excludes": {str(p_proj): ["/.pp/tmp/", "/data/"]},
             "keep_env": True,
             "respect_gitignore": True,
             "every_minutes": 20,
-            "keep_last": 2,
-            "keep_daily_days": 7,
+            "keep_all_days": 7,
+            "keep_daily_days": 30,
         },
     }
     write_json(config_path, initial)
 
     # Rejections leave config untouched:
-    # outside /data/, /data itself, glob, overlaps another entry, overlaps OLD (child/parent/same), missing OLD
+    # outside root, glob, symlink (incl. symlink to glob!), '..', trailing '/', overlaps other dir, missing OLD, same!
     bad_pairs = [
-        ("/data/projects", "/home/spp"),
-        ("/data/projects", "/data"),
-        ("/data/projects", "/data/work*"),
-        ("/data/projects", "/data/backup"),
-        ("/data/projects", "/data/backup/sub"),
-        ("/data/projects", "/data/projects/sub"),
-        ("/data/projects", "/data/projects"),
-        ("/data/not_present", "/data/newdir"),
+        (str(p_proj), "/home/spp"),
+        (str(p_proj), str(fake_data)),
+        (str(p_proj), str(p_star)),
+        (str(p_proj), str(link_to_star)),
+        (str(p_proj), str(link_to_code)),
+        (str(p_proj), f"{p_code}/"),
+        (str(p_proj), f"{p_proj}/../code"),
+        (str(p_proj), str(fake_data / "does_not_exist")),
+        (str(p_proj), str(p_bak)),
+        (str(p_proj), str(p_bak_sub)),
+        (str(p_proj), str(p_proj)),
+        (f"{p_proj}/", str(p_code)),
+        (str(fake_data / "not_present"), str(p_code)),
     ]
     for old_p, new_p in bad_pairs:
         rc, p = _call_admin_as_root(
-            monkeypatch, capsys, ["vault-replace-dir", old_p, new_p], state_path, config_path, log_path
+            monkeypatch,
+            capsys,
+            ["vault-replace-dir", old_p, new_p],
+            state_path,
+            config_path,
+            log_path,
+            vault_root_prefix=vprefix,
         )
         assert rc != 0 and p["ok"] is False, f"vault-replace-dir {old_p} -> {new_p} should fail"
         assert read_json(config_path) == initial
 
-    # Valid atomic replace preserves list order, writes .bak, and logs PKEXEC_UID!
+    # Valid atomic replace preserves order, MIGRATES dir_excludes, writes .bak, and logs PKEXEC_UID!
     rc, p = _call_admin_as_root(
         monkeypatch,
         capsys,
-        ["vault-replace-dir", "/data/projects", "/data/code"],
+        ["vault-replace-dir", str(p_proj), str(p_code)],
         state_path,
         config_path,
         log_path,
         pkexec_uid="1088",
+        vault_root_prefix=vprefix,
     )
     assert rc == 0 and p["ok"] is True
     assert p["action"] == "vault-replace-dir"
-    assert p["old_path"] == "/data/projects"
-    assert p["new_path"] == "/data/code"
-    assert p["config"]["vault"]["dirs"] == ["/data/code", "/data/backup"]
+    assert p["old_path"] == str(p_proj)
+    assert p["new_path"] == str(p_code)
+    assert p["config"]["vault"]["dirs"] == [str(p_code), str(p_bak)]
+    assert str(p_proj) not in p["config"]["vault"]["dir_excludes"]
+    assert p["config"]["vault"]["dir_excludes"][str(p_code)] == ["/.pp/tmp/", "/data/"]
     assert read_json(Path(f"{config_path}.bak")) == initial
     logs = read_logger_lines(log_path)
     assert any("PKEXEC_UID=1088" in " ".join(l) and "vault-replace-dir" in " ".join(l) for l in logs)
 
-    # Also works when len(vault.dirs) == 1!
+    # Works when len(vault.dirs) == 1 AND allows narrowing/widening relative to OLD itself!
     single_cfg = read_json(config_path)
-    single_cfg["vault"]["dirs"] = ["/data/code"]
+    single_cfg["vault"]["dirs"] = [str(p_proj)]
+    single_cfg["vault"]["dir_excludes"] = {str(p_proj): ["/build/"]}
     write_json(config_path, single_cfg)
     rc2, p2 = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-replace-dir", "/data/code", "/data/repos"], state_path, config_path, log_path
+        monkeypatch,
+        capsys,
+        ["vault-replace-dir", str(p_proj), str(p_proj_sub)],
+        state_path,
+        config_path,
+        log_path,
+        vault_root_prefix=vprefix,
     )
     assert rc2 == 0 and p2["ok"] is True
-    assert p2["config"]["vault"]["dirs"] == ["/data/repos"]
+    assert p2["config"]["vault"]["dirs"] == [str(p_proj_sub)]
+    assert p2["config"]["vault"]["dir_excludes"] == {str(p_proj_sub): ["/build/"]}
+
+
+def test_shared_vault_validator_parity_across_admin_agent_and_pull() -> None:
+    """C.3: admin, agent, and code-vault-pull MUST validate candidate vault configs identically."""
+    admin_mod = load_script_module(Path(ADMIN_BIN), "parity_admin")
+    agent_mod = load_script_module(Path(AGENT_BIN), "parity_agent")
+    pull_mod = load_script_module(Path(CODE_VAULT_PULL_BIN), "parity_pull")
+
+    base = {
+        "dirs": ["/data/projects"],
+        "exclude": ["node_modules/"],
+        "dir_excludes": {"/data/projects": ["/.pp/tmp/", "/data/"]},
+        "keep_env": True,
+        "respect_gitignore": True,
+        "every_minutes": 20,
+        "keep_all_days": 7,
+        "keep_daily_days": 30,
+    }
+    cases = [
+        (base, True),
+        ({**base, "keep_all_days": 14, "keep_daily_days": 14}, True),
+        ({**base, "keep_all_days": 6}, False),
+        ({**base, "keep_all_days": 30, "keep_daily_days": 14}, False),
+        ({**base, "keep_last": 2}, False),
+        ({**base, "dirs": ["/data/projects/"]}, False),
+        ({**base, "dirs": ["/data/a/../b"]}, False),
+        ({**base, "dirs": ["/data/a", "/data/a/sub"]}, False),
+        ({**base, "dirs": ["/home/spp"]}, False),
+        ({**base, "dir_excludes": {"/data/other": ["foo/"]}}, False),
+        ({**base, "dir_excludes": {"/data/projects": ["+ .env"]}}, False),
+    ]
+    for candidate, expect_ok in cases:
+        res_admin, err_admin = admin_mod.validate_vault_config(candidate)
+        res_agent, err_agent = agent_mod.validate_vault_config(candidate)
+        res_pull, err_pull = pull_mod.validate_vault_config(candidate)
+        assert (err_admin is None) is expect_ok, (candidate, err_admin)
+        assert (err_agent is None) is expect_ok, (candidate, err_agent)
+        assert (err_pull is None) is expect_ok, (candidate, err_pull)
+        assert res_admin == res_agent == res_pull
 
 
 
