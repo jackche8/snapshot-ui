@@ -2124,3 +2124,198 @@ def test_r13_host_state_pending_report_limits_and_readme_desktop_user_precheck(
     )
     assert r_ok.returncode == 0, r_ok.stderr
     assert r_ok.stdout.strip() == f"{pw_cur.pw_name}:{expected_grp}"
+
+
+def test_r14_readme_clock_anomaly_recovery_end_to_end(tmp_path: Path) -> None:
+    """Round 14 (non-blocker #2): Verify README Section 8 '时钟异常的恢复' content and end-to-end recovery flow.
+
+    Simulates the exact review-snap11 2126 clock-jump -> fix-to-2026 scenario:
+    1) Normal backup at 2026 -> backed_up;
+    2) Clock jumps to 2126 -> future snapshot + future vault.json created;
+    3) Clock fixed back to 2026 -> code-vault-snap blocks sync (clock rollback detected);
+    4) Extracted README reset_clock_baseline_state refuses while future @code-* exists;
+    5) Apply README steps: zfs rename future @code-* -> @clock-anomaly-* (no destroy, hold intact),
+       run README reset_clock_baseline_state (backup + atomic time reset), backup & move client vault.json;
+    6) Next code-vault-snap succeeds (rc=0): new 2026 snapshot created, ALL prior snapshots + holds intact
+       (0 destroy, 0 release), client vault.json restored to backed_up with 2026 host_time!
+    """
+    readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
+    assert "## 八、时钟异常的恢复" in readme
+    sec8 = readme.split("## 八、时钟异常的恢复", 1)[1]
+    for token in (
+        "timedatectl status",
+        "chronyc tracking",
+        "chronyc sources -v",
+        "zfs rename",
+        "@clock-anomaly-",
+        "last_snapshot_creation",
+        "last_attempt_ts",
+        "last_throttled_at",
+        "pending_report",
+        "unreachable_since_last_report",
+        "vault.json.clock-bak.",
+        '"backed_up"',
+        "systemctl start code-vault-snap.timer",
+    ):
+        assert token in sec8, f"README section 8 missing: {token}"
+
+    reset_fn = sec8.split("# BEGIN reset_clock_baseline_state", 1)[1].split(
+        "# END reset_clock_baseline_state", 1
+    )[0]
+
+    p = setup_single_snap_env(tmp_path / "clock_recover", min_interval_minutes=10)
+    (p["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+
+    t_2026 = 1797150000  # 2026-12-13
+    t_future = t_2026 + 5 * 86400  # +5 days (within 7d floor so orig_2026_snap is kept!)
+    t_fixed = t_2026 + 3600
+    t_recover = t_fixed + 600
+
+    # Round 1: normal 2026 backup
+    r1 = run_snap(p, now_ts=t_2026)
+    assert r1.returncode == 0, r1.stderr
+    snaps_r1 = [s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]]
+    assert len(snaps_r1) == 1
+    orig_2026_snap = snaps_r1[0]
+    assert read_json(p["report_path"])["status"] == "backed_up"
+
+    # Round 2: host clock jumps +5 days -> future snapshot + future vault.json
+    (p["remote_data"] / "projects" / "app.py").write_text("v2_future\n", encoding="utf-8")
+    r2 = run_snap(p, now_ts=t_future)
+    assert r2.returncode == 0, r2.stderr
+    snaps_r2 = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    assert len(snaps_r2) == 2
+    future_snap = next(s["name"] for s in snaps_r2 if s["creation"] > t_fixed)
+    assert read_json(p["report_path"])["host_time"].startswith("2026-12-18")
+
+    # Round 3: clock corrected back -> host refuses sync due to clock rollback!
+    r3 = run_snap(p, now_ts=t_fixed)
+    assert r3.returncode != 0
+    assert "clock rollback" in r3.stderr.lower()
+
+    # README Step 3 safety guard: running reset_clock_baseline_state BEFORE zfs rename MUST fail cleanly!
+    env_reset = {
+        "PATH": "/usr/bin:/bin",
+        "FAKEZFS_STATE": str(p["zfs_state"]),
+        "CODE_VAULT_NOW": str(t_fixed),
+    }
+    r_pre_reset = subprocess.run(
+        [
+            "/usr/bin/bash",
+            "-c",
+            f"set -euo pipefail\n{reset_fn}\nreset_clock_baseline_state desktop \"$1\" \"$2\"\n",
+            "t",
+            str(p["snap_cfg"]),
+            FAKEZFS_BIN,
+        ],
+        env=env_reset,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert r_pre_reset.returncode != 0
+    assert "zfs rename" in r_pre_reset.stderr
+
+    # README Step 2: zfs rename future @code-* -> @clock-anomaly-* (NO destroy, NO release!)
+    renamed_short = "clock-anomaly-" + future_snap[len("code-") :]
+    r_ren = subprocess.run(
+        [FAKEZFS_BIN, "rename", f"vault/sources/desktop@{future_snap}", f"vault/sources/desktop@{renamed_short}"],
+        env=env_reset,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert r_ren.returncode == 0, r_ren.stderr
+
+    # README Step 3: run extracted reset_clock_baseline_state -> backs up & resets time baseline fields!
+    r_reset = subprocess.run(
+        [
+            "/usr/bin/bash",
+            "-c",
+            f"set -euo pipefail\n{reset_fn}\nreset_clock_baseline_state desktop \"$1\" \"$2\"\n",
+            "t",
+            str(p["snap_cfg"]),
+            FAKEZFS_BIN,
+        ],
+        env=env_reset,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert r_reset.returncode == 0, r_reset.stderr
+    baks = list(p["host_state_dir"].glob("desktop.json.clock-bak.*"))
+    assert len(baks) == 1
+    st_after_reset = read_json(p["host_state_dir"] / "desktop.json")
+    assert st_after_reset["last_snapshot_creation"] == t_2026
+    assert st_after_reset["last_attempt_ts"] is None
+    assert st_after_reset["last_throttled_at"] is None
+    assert st_after_reset["pending_report"] is None
+    assert st_after_reset["unreachable_since_last_report"] == {"count": 0, "first": None, "last": None}
+    assert set(st_after_reset["snapshots"].keys()) == {orig_2026_snap}
+
+    # README Step 4: backup & move client vault.json
+    rep_bak = p["report_path"].parent / "vault.json.clock-bak.test"
+    rep_bak.write_bytes(p["report_path"].read_bytes())
+    p["report_path"].unlink()
+
+    # README Step 5: manual run restores full backup flow!
+    (p["remote_data"] / "projects" / "app.py").write_text("v3_recovered\n", encoding="utf-8")
+    r4 = run_snap(p, now_ts=t_recover)
+    assert r4.returncode == 0, r4.stderr
+
+    zfs_after = fakezfs.load_state(str(p["zfs_state"]))
+    snaps_final = zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]
+    names_final = [s["name"] for s in snaps_final]
+    # 3 snapshots total: orig_2026_snap + renamed @clock-anomaly-* + new recovered 2026 snap!
+    assert len(snaps_final) == 3
+    assert orig_2026_snap in names_final
+    assert renamed_short in names_final
+    # ALL 3 snapshots keep their `vault` hold, ZERO destroy/release commands ever executed!
+    for s in snaps_final:
+        assert "vault" in s["holds"], f"snapshot {s['name']} lost vault hold!"
+    assert not any(c[0] in ("destroy", "release") for c in zfs_after["history"])
+
+    # Client vault.json restored to backed_up with 2026-12-13 timestamps!
+    rep_final = read_json(p["report_path"])
+    assert rep_final["status"] == "backed_up" and rep_final["ok"] is True
+    assert rep_final["host_time"].startswith("2026-12-13")
+    assert rep_final["last_success"].startswith("2026-12-13")
+
+    # Case B: Exact 2126 (+100y) jump where only the 2126 snapshot remains -> rename leaves 0 @code-* snaps ->
+    # reset_clock_baseline_state sets last_snapshot_creation=None and next run recovers cleanly to backed_up!
+    p2 = setup_single_snap_env(tmp_path / "clock_recover_2126", min_interval_minutes=10)
+    (p2["remote_data"] / "projects" / "app.py").write_text("v1_2126\n", encoding="utf-8")
+    t_2126 = t_2026 + 100 * 365 * 86400
+    assert run_snap(p2, now_ts=t_2126).returncode == 0
+    snap_2126 = fakezfs.load_state(str(p2["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+    assert read_json(p2["report_path"])["host_time"].startswith("2126-")
+    r_blk = run_snap(p2, now_ts=t_fixed)
+    assert r_blk.returncode != 0 and "clock rollback" in r_blk.stderr.lower()
+
+    env_reset2 = {"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p2["zfs_state"]), "CODE_VAULT_NOW": str(t_fixed)}
+    ren2 = "clock-anomaly-" + snap_2126[len("code-") :]
+    assert subprocess.run(
+        [FAKEZFS_BIN, "rename", f"vault/sources/desktop@{snap_2126}", f"vault/sources/desktop@{ren2}"],
+        env=env_reset2, check=False,
+    ).returncode == 0
+    assert subprocess.run(
+        [
+            "/usr/bin/bash",
+            "-c",
+            f"set -euo pipefail\n{reset_fn}\nreset_clock_baseline_state desktop \"$1\" \"$2\"\n",
+            "t",
+            str(p2["snap_cfg"]),
+            FAKEZFS_BIN,
+        ],
+        env=env_reset2, check=False,
+    ).returncode == 0
+    assert read_json(p2["host_state_dir"] / "desktop.json")["last_snapshot_creation"] is None
+    p2["report_path"].unlink()
+    assert run_snap(p2, now_ts=t_recover).returncode == 0
+    snaps_p2 = fakezfs.load_state(str(p2["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    assert len(snaps_p2) == 2 and any(s["name"] == ren2 and "vault" in s["holds"] for s in snaps_p2)
+    rep_p2 = read_json(p2["report_path"])
+    assert rep_p2["status"] == "backed_up" and rep_p2["ok"] is True and rep_p2["host_time"].startswith("2026-")

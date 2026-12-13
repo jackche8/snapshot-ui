@@ -679,6 +679,31 @@ def _cmd_get(state: dict[str, Any], args: list[str]) -> int:
     return 0
 
 
+def _cmd_rename(state: dict[str, Any], args: list[str]) -> int:
+    if len(args) != 2 or "@" not in args[0] or "@" not in args[1]:
+        print("usage: zfs rename <ds>@<old> <ds>@<new>", file=sys.stderr)
+        return 2
+    old_ds, old_snap = args[0].split("@", 1)
+    new_ds, new_snap = args[1].split("@", 1)
+    if old_ds != new_ds or not old_snap or not new_snap:
+        print("cannot rename snapshot across datasets", file=sys.stderr)
+        return 1
+    ds_obj = state["datasets"].get(old_ds)
+    if ds_obj is None:
+        print(f"cannot open '{args[0]}': dataset does not exist", file=sys.stderr)
+        return 1
+    snaps = ds_obj.get("snapshots", [])
+    if any(s["name"] == new_snap for s in snaps):
+        print(f"cannot rename to '{args[1]}': snapshot already exists", file=sys.stderr)
+        return 1
+    for s in snaps:
+        if s["name"] == old_snap:
+            s["name"] = new_snap
+            return 0
+    print(f"cannot open '{args[0]}': snapshot does not exist", file=sys.stderr)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if not args:
@@ -712,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
             "holds": _cmd_holds,
             "release": _cmd_release,
             "destroy": _cmd_destroy,
+            "rename": _cmd_rename,
             "allow": _cmd_allow,
             "send": _cmd_send,
             "recv": _cmd_recv,

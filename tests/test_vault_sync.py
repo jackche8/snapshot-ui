@@ -1848,3 +1848,137 @@ def test_r13_writer_reader_limits_run_marker_sync_state_and_agent_report_boundar
         )
         raw_fb = fake_stdout2.buffer.getvalue()
     assert used_fb_over is True and len(raw_fb) <= 2048 and emitted_fb["outcome"] == "failed"
+
+
+def test_r14_parse_iso_utc_overflow_returns_none_and_validators_reject_without_raising(
+    tmp_path: Path,
+) -> None:
+    """Round 14 (review-snap11 non-blocker #1):
+    Extreme year + timezone offset strings MUST return None from parse_iso_utc (NO OverflowError!)
+    and MUST be cleanly rejected by validate_vault_report in BOTH zfs-vault-agent and code_vault_common.
+    """
+    agent_mod = load_script_module(Path(AGENT_BIN), "agent_r14_iso_mod")
+    cvc_mod = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_r14_iso_mod")
+
+    overflow_cases = (
+        "9999-12-31T23:59:59-23:59",
+        "0001-01-01T00:00:00+23:59",
+        "9999-12-31T23:59:59-00:01",
+        "0001-01-01T00:00:00+00:01",
+    )
+    invalid_cases = (
+        *overflow_cases,
+        "2026-12-13",
+        "2026-12-13T00:00:00",
+        "not-a-timestamp",
+        "",
+    )
+    for mod in (agent_mod, cvc_mod):
+        for s in invalid_cases:
+            assert mod.parse_iso_utc(s) is None, f"{mod.__name__}.parse_iso_utc({s!r}) should be None"
+        assert mod.parse_iso_utc("2026-12-13T00:00:00Z") is not None
+
+    def base_report() -> dict[str, Any]:
+        return {
+            "schema_version": 2,
+            "source": "desktop",
+            "run_id": "run_r14_iso",
+            "host_time": "2026-12-13T01:00:00Z",
+            "status": "backed_up",
+            "ok": True,
+            "triggered_by_nonce": None,
+            "last_success": "2026-12-13T01:00:00Z",
+            "last_snapshot": "2026-12-13T01:00:00Z",
+            "unreachable_since_last_report": {"count": 0, "first": None, "last": None},
+            "snapshots": [
+                {"name": "code-20261213-010000", "creation": "2026-12-13T01:00:00Z", "complete": True}
+            ],
+            "anomalies": [],
+            "errors": [],
+            "effective_config": {
+                "keep_all_days": 7,
+                "keep_daily_days": 30,
+                "keep_all_days_floor": 7,
+                "keep_daily_days_floor": 30,
+                "every_minutes": 20,
+                "dirs": ["/data/projects"],
+                "using_fallback_config": False,
+            },
+            "truncated": False,
+            "truncated_fields": [],
+        }
+
+    for bad_ts in overflow_cases[:2]:
+        variants: list[tuple[str, dict[str, Any]]] = []
+        r1 = base_report()
+        r1["host_time"] = bad_ts
+        variants.append(("host_time", r1))
+
+        r2 = base_report()
+        r2["last_success"] = bad_ts
+        variants.append(("last_success", r2))
+
+        r3 = base_report()
+        r3["last_snapshot"] = bad_ts
+        variants.append(("last_snapshot", r3))
+
+        r4 = base_report()
+        r4["snapshots"][0]["creation"] = bad_ts
+        variants.append(("snapshot.creation", r4))
+
+        r5 = base_report()
+        r5["status"] = "failed"
+        r5["ok"] = False
+        r5["anomalies"] = [
+            {
+                "dir": "/data/projects",
+                "reason": "本轮删除 50 个文件，超过阈值 20",
+                "last_snapshot_before": bad_ts,
+                "recoverable_until": "2026-12-20T01:00:00Z",
+            }
+        ]
+        variants.append(("anomaly.last_snapshot_before", r5))
+
+        r6 = base_report()
+        r6["unreachable_since_last_report"] = {"count": 1, "first": bad_ts, "last": "2026-12-13T01:00:00Z"}
+        variants.append(("unreachable.first", r6))
+
+        for label, rep in variants:
+            for mod in (agent_mod, cvc_mod):
+                val, err = mod.validate_vault_report(rep, expected_source="desktop")
+                assert val is None and isinstance(err, str) and err, (
+                    f"{mod.__name__} failed to reject {label}={bad_ts!r}"
+                )
+
+    # Subprocess check: real zfs-vault-agent MUST return rc=2 with clean rejection message (NO Python traceback!)
+    cfg_path = tmp_path / "config.json"
+    write_json(
+        cfg_path,
+        {
+            "dirs": ["/data"],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "vault": {**DEFAULT_VAULT_CFG, "source_name": "desktop"},
+        },
+    )
+    bad_rep = base_report()
+    bad_rep["host_time"] = "9999-12-31T23:59:59-23:59"
+    proc = subprocess.run(
+        [AGENT_BIN],
+        input=json.dumps(bad_rep) + "\n",
+        env={
+            "PATH": "/usr/bin:/bin",
+            "SSH_ORIGINAL_COMMAND": "report",
+            "ZFS_AUTOSNAP_CONFIG": str(cfg_path),
+            "ZFS_VAULT_REPORT": str(tmp_path / "vault.json"),
+            "ZFS_VAULT_REQUEST_FILE": str(tmp_path / "req"),
+            "LOGGER_BIN": FAKELOGGER_BIN,
+            "FAKELOGGER_LOG": str(tmp_path / "agent.jsonl"),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "Traceback" not in proc.stderr
+    assert "host_time" in proc.stderr
