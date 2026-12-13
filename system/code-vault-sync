@@ -22,6 +22,7 @@ import re
 import shlex
 import stat
 import sys
+import tempfile
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -387,6 +388,21 @@ def build_pull_ssh_e(
     return shlex.join(_build_ssh_base_args(ssh_bin, pull_key, port, connect_timeout, known_hosts))
 
 
+def _detect_stdout_identity_mismatch(out_b: bytes, expected_source: str) -> str | None:
+    """Ruling #2 (Round 10): Inspect stdout JSON BEFORE rc classification to catch source_name conflict immediately."""
+    if not out_b or len(out_b) > cvc.MAX_REMOTE_CONFIG_BYTES:
+        return None
+    try:
+        parsed = cvc.load_json_no_dup_keys(out_b.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    if isinstance(parsed, dict) and "source_name" in parsed:
+        raw_sn = parsed.get("source_name")
+        if raw_sn != expected_source:
+            return f"remote config source_name mismatch (expected {expected_source!r}, got {raw_sn!r})"
+    return None
+
+
 def fetch_remote_vault_config(
     src: dict[str, Any],
     ssh_bin: str,
@@ -412,6 +428,12 @@ def fetch_remote_vault_config(
         if kind == "unreachable":
             return None, None, "unreachable", f"host unreachable during config fetch: {bound_err}"
         return None, None, "auth_or_protocol", f"remote config fetch failed: {bound_err}"
+
+    # Ruling #2 (Round 10): Even when remote exits non-zero, check stdout for explicit source_name conflict FIRST
+    # so an identity mismatch NEVER falls back to cached config!
+    id_mismatch_err = _detect_stdout_identity_mismatch(out_b, src["name"])
+    if id_mismatch_err is not None:
+        return None, None, "identity_mismatch", id_mismatch_err
 
     if rc != 0:
         kind = classify_ssh_failure(rc, err_txt, timed_out=False)
@@ -497,6 +519,50 @@ def _count_entries(path: str) -> int:
     return total
 
 
+def write_run_marker(mirror_root: str, run_id: str) -> str | None:
+    """Ruling #2 (Round 10): Atomically write and fsync `.code-vault-run` at mirror root to prove dataset write."""
+    try:
+        st_base = os.lstat(mirror_root)
+    except OSError as exc:
+        return f"failed to stat mirror directory {mirror_root}: {exc}"
+    if stat.S_ISLNK(st_base.st_mode) or not stat.S_ISDIR(st_base.st_mode):
+        return f"mirror_dir is not a real directory: {mirror_root}"
+
+    marker_path = os.path.join(mirror_root, cvc.RUN_MARKER_FILENAME)
+    if os.path.islink(marker_path):
+        return f"refusing to replace symlink run marker: {marker_path}"
+
+    tmp_path: str | None = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f"{cvc.RUN_MARKER_FILENAME}.",
+            suffix=".tmp",
+            dir=mirror_root,
+        )
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(f"{run_id}\n".encode("ascii"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, marker_path)
+        tmp_path = None
+
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(mirror_root, dir_flags)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return f"failed to write run marker {marker_path}: {exc}"
+    return None
+
+
 def prep_mirror_dirs(
     mirror_root: str,
     active_dirs: list[str],
@@ -558,10 +624,10 @@ def sync_directory(
     prev_files: int | None,
     rsync_bin: str,
     ssh_bin: str,
-) -> tuple[dict[str, int], list[str], list[str], str | None, bool]:
+) -> tuple[dict[str, int], list[str], list[dict[str, Any]], str | None, bool]:
     """Sync one directory into /mirror/<name>/<rel>/.
 
-    Returns (dir_result, dir_warnings, anomaly_reasons, hard_error_or_none, is_unreachable).
+    Returns (dir_result, dir_warnings, structured_anomalies, hard_error_or_none, is_unreachable).
     """
     rel = src_dir.lstrip("/")
     dst_dir = os.path.join(src_mirror_dir, rel)
@@ -629,7 +695,7 @@ def sync_directory(
             return result, [], [], err_msg, True
 
     dir_warnings: list[str] = []
-    anomalies: list[str] = []
+    anomalies: list[dict[str, Any]] = []
     base_count = prev_files if prev_files is not None else existing_count
     alert_threshold = max(cfg["delete_alert_min"], int(base_count * cfg["delete_alert_ratio"]))
 
@@ -640,18 +706,28 @@ def sync_directory(
     )
 
     if rc == 25:
-        anomalies.append(f"rsync hit --max-delete={max_delete} (rc=25)")
+        anomalies.append(
+            {"dir": src_dir, "code": "max_delete", "params": {"max_delete": max_delete}}
+        )
     if missing_dir:
-        anomalies.append(f"source directory does not exist (rc={rc})")
+        anomalies.append(
+            {"dir": src_dir, "code": "missing_dir", "params": {"rsync_rc": rc}}
+        )
     elif rc == 23:
-        anomalies.append("rsync returned rc=23; partial transfer error, cannot confirm complete state")
+        anomalies.append(
+            {"dir": src_dir, "code": "partial_transfer", "params": {"rsync_rc": rc}}
+        )
     elif rc == 24:
         # B2: rc=24 (vanished source files) is allowed for ok=True unless mass deletion anomaly also triggers.
         dir_warnings.append(f"同步期间部分源文件消失 [{src_dir}] (rsync rc=24)")
 
     if stats["deleted_files"] > alert_threshold:
         anomalies.append(
-            f"deleted_files={stats['deleted_files']} > alert_threshold={alert_threshold}"
+            {
+                "dir": src_dir,
+                "code": "deleted_over_threshold",
+                "params": {"deleted_files": stats["deleted_files"], "threshold": alert_threshold},
+            }
         )
     if (
         prev_files is not None
@@ -659,11 +735,18 @@ def sync_directory(
         and (prev_files - stats["files"]) > alert_threshold
     ):
         anomalies.append(
-            f"file count dropped from {prev_files} to {stats['files']} "
-            f"(drop={prev_files - stats['files']} > alert_threshold={alert_threshold})"
+            {
+                "dir": src_dir,
+                "code": "file_drop_over_threshold",
+                "params": {
+                    "prev_files": prev_files,
+                    "files": stats["files"],
+                    "threshold": alert_threshold,
+                },
+            }
         )
     if rc in (0, 24, 25) and stats["files"] == 0:
-        anomalies.append("source directory is empty")
+        anomalies.append({"dir": src_dir, "code": "empty_dir", "params": {}})
 
     # Ruling #4: Only rc in (0, 24) counts as dir success; EVERY non-(0, 24) dir carries explicit `error`!
     hard_err: str | None = None
@@ -771,17 +854,8 @@ def cmd_sync(
         print(f"ERROR: unknown source in sync.json: {source_name}", file=sys.stderr)
         return 2
 
-    # Ruling #6: Fixed container mirror path `/mirror/<name>` (NOT configurable via sync.json; test override via env only).
-    test_mirror_override = os.environ.get("CODE_VAULT_TEST_MIRROR_DIR")
-    if test_mirror_override:
-        mirror_base, mb_err = _validate_non_root_abs_path(test_mirror_override, "CODE_VAULT_TEST_MIRROR_DIR")
-        if mb_err or mirror_base is None:
-            print(f"ERROR: {mb_err}", file=sys.stderr)
-            return 2
-    else:
-        mirror_base = MIRROR_BASE_DIR
-
-    src_mirror_dir = os.path.join(mirror_base, source_name)
+    # Ruling #2 (Round 10): Fixed container mirror path `/mirror/<name>` (NO production env override!).
+    src_mirror_dir = os.path.join(MIRROR_BASE_DIR, source_name)
     src_state_dir = os.path.join(cfg["state_dir"], source_name)
     sync_state_path = os.path.join(src_state_dir, "sync-state.json")
     lock_path = os.path.join(src_state_dir, ".sync.lock")
@@ -828,7 +902,7 @@ def cmd_sync(
 
         warnings: list[str] = []
         errors: list[str] = []
-        anomalies: list[dict[str, str]] = []
+        anomalies: list[dict[str, Any]] = []
         dirs_report: dict[str, dict[str, int]] = {}
         stale_subtrees: list[str] = []
 
@@ -1024,9 +1098,12 @@ def cmd_sync(
                             break
 
                         if dir_anoms:
-                            reason_text = "; ".join(dir_anoms)
-                            anomalies.append({"dir": src_dir, "reason": reason_text})
-                            warnings.append(f"异常警告 [{src_dir}]: {reason_text}")
+                            anomalies.extend(dir_anoms)
+                            for anom_item in dir_anoms:
+                                warnings.append(
+                                    f"异常警告 [{src_dir}]: "
+                                    f"{cvc.format_anomaly_reason(anom_item['code'], anom_item['params'])}"
+                                )
 
                         if hard_err:
                             hard_errors.append(hard_err)
@@ -1057,38 +1134,56 @@ def cmd_sync(
                         )
 
                         if all_rcs_clean and not hard_errors and not anomalies and not errors:
-                            outcome = "synced"
-                            synced = True
-                            sync_ok = True
-                            if not state_corrupt:
-                                merged_known = sorted(known_from_state | set(active_vault["dirs"]))
-                                if len(merged_known) > cvc.MAX_KNOWN_DIRS:
-                                    merged_known = merged_known[-cvc.MAX_KNOWN_DIRS :]
-                                state["known_dirs"] = merged_known
-                                now_done = cvc.get_now()
-                                state["last_success"] = int(now_done)
-                                state["last_success_start"] = int(run_start_ts)
-                                if triggered_by_nonce is not None:
-                                    state["last_request_nonce"] = triggered_by_nonce
-                                dfc = state.setdefault("dir_file_counts", {})
-                                for d, cnt in new_dir_counts.items():
-                                    dfc[d] = cnt
-                                cvc.atomic_write_json(sync_state_path, state, mode=0o600)
+                            marker_err = write_run_marker(src_mirror_dir, run_id)
+                            if marker_err is not None:
+                                outcome = "failed"
+                                synced = False
+                                sync_ok = False
+                                errors.append(marker_err)
+                                if not state_corrupt:
+                                    cvc.atomic_write_json(sync_state_path, state, mode=0o600)
+                            else:
+                                outcome = "synced"
+                                synced = True
+                                sync_ok = True
+                                if not state_corrupt:
+                                    merged_known = sorted(known_from_state | set(active_vault["dirs"]))
+                                    if len(merged_known) > cvc.MAX_KNOWN_DIRS:
+                                        merged_known = merged_known[-cvc.MAX_KNOWN_DIRS :]
+                                    state["known_dirs"] = merged_known
+                                    now_done = cvc.get_now()
+                                    state["last_success"] = int(now_done)
+                                    state["last_success_start"] = int(run_start_ts)
+                                    if triggered_by_nonce is not None:
+                                        state["last_request_nonce"] = triggered_by_nonce
+                                    dfc = state.setdefault("dir_file_counts", {})
+                                    for d, cnt in new_dir_counts.items():
+                                        dfc[d] = cnt
+                                    cvc.atomic_write_json(sync_state_path, state, mode=0o600)
                         elif all_dirs_present and ok_dir_count >= 1 and non_ok_have_error:
                             # Ruling #4: partial requires >=1 dir with rc in (0, 24) and all other dirs carrying explicit rc + error!
-                            outcome = "partial"
-                            synced = True
-                            sync_ok = False
-                            if not errors and not anomalies:
-                                errors.append("incomplete directory sync")
-                            if not state_corrupt:
-                                merged_known = sorted(known_from_state | set(active_vault["dirs"]))
-                                if len(merged_known) > cvc.MAX_KNOWN_DIRS:
-                                    merged_known = merged_known[-cvc.MAX_KNOWN_DIRS :]
-                                state["known_dirs"] = merged_known
-                                if triggered_by_nonce is not None:
-                                    state["last_request_nonce"] = triggered_by_nonce
-                                cvc.atomic_write_json(sync_state_path, state, mode=0o600)
+                            marker_err = write_run_marker(src_mirror_dir, run_id)
+                            if marker_err is not None:
+                                outcome = "failed"
+                                synced = False
+                                sync_ok = False
+                                errors.append(marker_err)
+                                if not state_corrupt:
+                                    cvc.atomic_write_json(sync_state_path, state, mode=0o600)
+                            else:
+                                outcome = "partial"
+                                synced = True
+                                sync_ok = False
+                                if not errors and not anomalies:
+                                    errors.append("incomplete directory sync")
+                                if not state_corrupt:
+                                    merged_known = sorted(known_from_state | set(active_vault["dirs"]))
+                                    if len(merged_known) > cvc.MAX_KNOWN_DIRS:
+                                        merged_known = merged_known[-cvc.MAX_KNOWN_DIRS :]
+                                    state["known_dirs"] = merged_known
+                                    if triggered_by_nonce is not None:
+                                        state["last_request_nonce"] = triggered_by_nonce
+                                    cvc.atomic_write_json(sync_state_path, state, mode=0o600)
                         else:
                             outcome = "failed"
                             synced = False

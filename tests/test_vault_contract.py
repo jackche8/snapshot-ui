@@ -173,12 +173,81 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
         (make_v2_sync_result("run_b2_rc23", rsync_rc=23), "desktop", "run_b2_rc23", "/data"),
         # Lone surrogate -> REJECTED!
         (make_v2_sync_result("run_b7_surr", warnings=["bad\ud800char"]), "desktop", "run_b7_surr", "/data"),
+        # Round 10 Group 3: free-text-only anomaly (no code/params) -> REJECTED!
+        (
+            make_v2_sync_result(
+                "run_r10_an1",
+                outcome="partial",
+                dirs_override=two_dir_partial_dirs,
+                eff_override=two_dir_partial_eff,
+                anomalies=[{"dir": "/data/projects", "reason": "free text vault/sources/laptop"}],
+            ),
+            "desktop",
+            "run_r10_an1",
+            "/data",
+        ),
+        # Round 10 Group 3: anomaly dir NOT in effective_config.dirs -> REJECTED!
+        (
+            make_v2_sync_result(
+                "run_r10_an2",
+                outcome="partial",
+                dirs_override=two_dir_partial_dirs,
+                eff_override=two_dir_partial_eff,
+                anomalies=[{"dir": "/data/unconfigured", "code": "empty_dir", "params": {}}],
+            ),
+            "desktop",
+            "run_r10_an2",
+            "/data",
+        ),
+        # Round 10 Group 3: truncated_fields outside fixed enum -> REJECTED!
+        (
+            make_v2_sync_result(
+                "run_r10_tf1",
+                outcome="partial",
+                dirs_override=two_dir_partial_dirs,
+                eff_override=two_dir_partial_eff,
+                truncated=True,
+                truncated_fields=["vault/sources/laptop"],
+            ),
+            "desktop",
+            "run_r10_tf1",
+            "/data",
+        ),
     ]
     for bad, exp_src, exp_rid, exp_root in invalid_sync:
         val, err = cvc.validate_sync_result(
             bad, expected_source=exp_src, expected_run_id=exp_rid, expected_root=exp_root
         )
         assert val is None and err is not None, f"should reject: {bad}"
+
+    # Round 10 Group 3: structured anomaly with extraneous `reason` is accepted AND `reason` is stripped!
+    val_strip, err_strip = cvc.validate_sync_result(
+        make_v2_sync_result(
+            "run_r10_strip",
+            outcome="partial",
+            dirs_override=two_dir_partial_dirs,
+            eff_override=two_dir_partial_eff,
+            anomalies=[
+                {
+                    "dir": "/data/projects",
+                    "code": "deleted_over_threshold",
+                    "params": {"deleted_files": 30, "threshold": 20},
+                    "reason": "evil vault/sources/laptop",
+                }
+            ],
+        ),
+        expected_source="desktop",
+        expected_run_id="run_r10_strip",
+        expected_root="/data",
+    )
+    assert err_strip is None and val_strip is not None
+    assert val_strip["anomalies"] == [
+        {"dir": "/data/projects", "code": "deleted_over_threshold", "params": {"deleted_files": 30, "threshold": 20}}
+    ]
+    assert (
+        cvc.format_anomaly_reason("deleted_over_threshold", {"deleted_files": 30, "threshold": 20})
+        == "本轮删除 30 个文件，超过阈值 20"
+    )
 
     # 3) vault-contract-r9.md v2 report contract positive & negative cases
     for st in ("backed_up", "partial", "failed"):
@@ -198,6 +267,19 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
         {k: v for k, v in make_v2_report().items() if k != "last_success"},
         make_v2_report(unreachable_since_last_report={"count": 2, "first": None, "last": None}),
         make_v2_report(unreachable_since_last_report={"count": 0, "first": "2026-12-13T10:00:00Z", "last": None}),
+        make_v2_report(truncated=True, truncated_fields=["vault/sources/laptop"]),
+        make_v2_report(truncated=True, truncated_fields=["warnings"]),
+        make_v2_report(
+            status="partial",
+            anomalies=[
+                {
+                    "dir": "/data/not-configured",
+                    "reason": "源目录为空",
+                    "last_snapshot_before": None,
+                    "recoverable_until": None,
+                }
+            ],
+        ),
     ):
         assert cvc.validate_vault_report(bad_rep, expected_source="desktop")[0] is None, f"should reject: {bad_rep}"
 
@@ -247,6 +329,8 @@ def test_e2e_r9_host_driven_two_hosts_v2_contract_partial_throttle_offline_and_p
     assert cvc.validate_vault_report(rep_l0, expected_source="laptop")[1] is None
     assert rep_d0["schema_version"] == 2 and rep_d0["status"] == "backed_up" and rep_d0["ok"] is True
     assert rep_l0["schema_version"] == 2 and rep_l0["status"] == "backed_up" and rep_l0["ok"] is True
+    assert (desk["mountpoint"] / ".code-vault-run").read_text(encoding="utf-8").strip() == rep_d0["run_id"]
+    assert (lap["mountpoint"] / ".code-vault-run").read_text(encoding="utf-8").strip() == rep_l0["run_id"]
     desk_s0 = rep_d0["snapshots"][0]["name"]
     lap_s0 = rep_l0["snapshots"][0]["name"]
     desk_s0_creation = rep_d0["last_success"]

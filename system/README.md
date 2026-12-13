@@ -20,11 +20,11 @@ PVE 非特权 LXC 容器 code-vault-sync (<CT_IP>，容器内【无任何 system
 PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分钟按电脑顺序执行)
   ├── 父数据集 vault/sources（总 quota 180G），子数据集 vault/sources/<name>（独立 quota，snapdir=hidden）
   ├── 校验 zfs_admin_snapshot == 0、thinpool、父/子配额、挂载/findmnt、0700+UID+LXC mp 三者一致
-  ├── 1) 宿主机先扫描 /proc 清零 host_uid 残留进程并校验 min_interval_minutes 限流（限流时不调用 sync）
-  ├── 2) pct exec ... runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>（mirror 固定为代码常量 /mirror/<name>）
-  ├── 3) 退出后立即再扫 /proc 清零残留进程；pct 非 0 退出码一律判 failed；严格校验 stdout JSON（拒重复键/孤立代理字符、run_id 与全部来源字段一致、目录与统计齐全）
-  ├── 4) 拍快照写入 ZFS 属性 codevault:complete=1|0 与 codevault:run_id=<id>，先落盘 held=false，再加 hold vault 并改为 held=true；每日稀疏化优先保留 complete 版本
-  └── 5) 仅在尝试过同步的轮次经 code-vault-sync report 发回 v2 契约报告（backed_up | partial | failed，紧凑 JSON ≤256KB）
+  ├── 1) 宿主机先按 fail-closed 扫描 /proc（同时匹配 host_uid 与 container_cgroup_prefix cgroup v2 路径），扫不清或发现残留即判 failed（不调用 sync、不拍照、不清理）；随后校验 min_interval_minutes 限流（限流轮次绝不调用 sync，仅可为未送达旧报告重发 report）
+  ├── 2) pct exec <ctid> -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>（mirror 固定为代码常量 /mirror/<name>，无生产环境覆盖开关；同步结束前原子写入并 fsync /mirror/<name>/.code-vault-run）
+  ├── 3) 退出后立即再扫 /proc+cgroup 清零残留进程；pct 非 0 退出码一律判 failed；严格校验 stdout JSON（拒重复键/孤立代理字符、run_id 与全部来源字段一致、结构化异常与固定枚举 truncated_fields、目录与统计齐全）
+  ├── 4) 拍快照前复核零写入进程并核对宿主机 <mountpoint>/.code-vault-run 与本轮 run_id 一致，随后拍快照写入 ZFS 属性 codevault:complete=1|0 与 codevault:run_id=<id>，先落盘 held=false，再加 hold vault 并改为 held=true；每日稀疏化优先保留 complete 版本
+  └── 5) 仅在尝试过同步的轮次经 code-vault-sync report 发回 v2 契约报告（backed_up | partial | failed，异常理由由宿主机按固定模板生成，紧凑 JSON ≤256KB；agent 写盘全程持有 .vault.lock 互斥锁）
 ```
 
 > **残余风险说明（B4 / 报告无签名）**：每台电脑在容器内使用独立的非特权用户 `vs-<name>`、独立的拉取/汇报密钥以及 `0700` 权限的 `/mirror/<name>` 挂载点，且宿主机校验 `host_uid` 属于容器非特权映射区间并不与宿主机 `/etc/passwd` 冲突，普通同步用户彼此无法越权读写；但若容器内部 `root` 被攻破，攻击者仍可跨 `vs-<name>` 用户访问容器内各电脑的镜像与 SSH 密钥，亦可能伪造发回本机的 `vault.json` 报告（本方案不做报告签名，属于已接受的容器 root 风险）。即便如此，**历史 ZFS 快照与 `vault` hold 均由离线宿主机控制**（且 `zfs_admin_snapshot=0`、`snapdir=hidden`、容器无 ZFS 工具），容器内即使拿到 root 也无法删除任何历史快照。
@@ -43,7 +43,7 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | 路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | `/etc/zfs-autosnap/config.json` | `root:root` | `0644` | 本机快照、可信 `dir_datasets` 与 `vault`（含 `source_name`、`root`）配置 |
-| `/var/lib/zfs-autosnap/install-manifest.json` | `root:root` | `0644` | 安装清单（记录本次新建账号、文件、备份和授权行，供精确回退使用） |
+| `/var/lib/zfs-autosnap/install-manifest.json` | `root:root` | `0644` | 客户端安装清单（记录本次新建账号标识、新建文件 SHA256、新建空目录和追加的授权行，供精确回退使用） |
 | `/var/lib/zfs-autosnap/status.json` | `root:root` | `0644` | `zfs-autosnap` 运行状态 |
 | `/var/lib/zfs-autosnap/vault` | `zfsbackup:zfsbackup` | `0755` | 保险库回传报告目录 |
 | `/var/lib/zfs-autosnap/vault/vault.json` | `zfsbackup:zfsbackup` | `0644` | `zfs-vault-agent report` 原子写入的本电脑专属保险库报告 |
@@ -64,8 +64,9 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | --- | --- | --- | --- |
 | `vault/sources` | — | — | 父数据集，`mountpoint=none`，总 `quota=180G` |
 | `/vault/sources/desktop`（`vault/sources/desktop`） | `101001:101001` | `0700` | 主电脑子数据集（独立 `quota` + `snapdir=hidden`），映射给容器 `mp0 -> /mirror/desktop`（对应容器用户 `vs-desktop`，UID `1001`） |
+| `/var/lib/code-vault/install-manifest.json` | `root:root` | `0644` | PVE 宿主机安装清单（记录本次新建程序、unit、配置 SHA256 与新建目录，供精确回退使用） |
 | `/var/lib/code-vault/sources/<name>.json` | `root:root` | `0600` | 宿主机私有权威状态（目录 `0700`，容器完全不可见；回退时务必保留） |
-| `/etc/code-vault/snap.json` | `root:root` | `0644` | 宿主机配置（`ctid`、`pct_config_path`、`sources` 含 `host_uid`/`container_mp`） |
+| `/etc/code-vault/snap.json` | `root:root` | `0644` | 宿主机配置（`ctid`、`pct_config_path`、`container_cgroup_prefix`、`sources` 含 `host_uid`/`container_mp`） |
 
 ### 3. LXC 容器 `code-vault-sync`（非特权容器，占位 IP `<CT_IP>`，无 timer）
 
@@ -100,7 +101,8 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 2. 确认 PVE `lvs pve/data` 剩余数据空间与元数据空间明显低于 90%，且已下载 Debian 12/13 LXC 模板。
 3. 确认 PVE 宿主机 `cat /sys/module/zfs/parameters/zfs_admin_snapshot` 输出为 `0`。
 4. 确认非特权容器的 UID 映射起始值（PVE 默认 `100000`，故容器 UID `1001` 对应宿主机 `101001`；可在宿主机核对 `/etc/subuid`）。
-5. 独立获取主电脑 SSH 主机指纹用于第二步比对：`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`。
+5. 容器启动后核对其真实 cgroup v2 路径：`cat /proc/$(lxc-info -n 120 -p -H)/cgroup`（应输出 `0::/lxc/120` 或以 `/lxc/120/` 开头；若宿主机 cgroup 前缀不同，须同步修改 `/etc/code-vault/snap.json` 中的 `container_cgroup_prefix`）。
+6. 独立获取主电脑 SSH 主机指纹用于第二步比对：`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`。
 
 ---
 
@@ -108,158 +110,128 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 
 > 必须按 **步骤 1（宿主机 + LXC + 本机全部配完，不启 timer） → 步骤 2（独立核对 SSH 指纹） → 步骤 3（手动试跑与恢复验收） → 步骤 4（最后启用宿主机 timer）** 顺序执行。全程 `set -euo pipefail`，任何一步失败立即停止。
 
-### 步骤 1A：PVE 宿主机配置（建 `vault/sources` 与 `vault/sources/desktop`，暂不启用 timer）
+### 通用安全安装辅助函数（PVE 宿主机与客户端共用）
+
+> 首次安装采用**统一目标预检 + 冲突即停**策略：
+> - 宿主机与客户端的每一个目标文件（程序、systemd unit、配置文件、Polkit 策略、`zfsbackup` 的 `authorized_keys`）都先通过 `precheck_install_file` 统一预检，再通过 `safe_install_file` 安装；
+> - 目标已存在且 SHA256 不同时立即停止，**不做「备份后替换」**（后续升级另行编写升级流程）；目标已存在且 SHA256 完全相同时跳过且不记入安装清单；
+> - 创建账号前使用 `check_account_clean_for_install` 检查：账号已存在、家目录已存在或 `authorized_keys` 已存在（即使账号不存在），均立即停止；
+> - 清单记录 `users`（含 `created_by_install` 布尔值）、`created_files`（含 `sha256`）、`created_dirs`（仅本次新建目录）及 `authorized_keys_entries`。
 
 ```bash
-set -euo pipefail
+# BEGIN precheck_install_file
+precheck_install_file() {
+  local src="$1"
+  local dst="$2"
+  local src_sha dst_sha
 
-# 1) 检查 zfs_admin_snapshot 必须为 0（并写入 modprobe 配置防重启漂移）
-[[ "$(cat /sys/module/zfs/parameters/zfs_admin_snapshot)" == "0" ]]
-grep -qs 'zfs_admin_snapshot=0' /etc/modprobe.d/zfs.conf || \
-  echo 'options zfs zfs_admin_snapshot=0' >> /etc/modprobe.d/zfs.conf
-
-# 2) 创建 thin LV、ZFS 池、总配额父数据集 vault/sources 与主电脑子数据集 vault/sources/desktop
-lvs pve/data
-lvcreate -V 200G -T pve/data -n vault-zfs
-zpool create -o ashift=12 -O compression=lz4 -O atime=off -O mountpoint=none \
-  vault /dev/pve/vault-zfs
-zfs create -o mountpoint=none -o quota=180G vault/sources
-zfs create -o mountpoint=/vault/sources/desktop -o quota=120G -o snapdir=hidden \
-  vault/sources/desktop
-
-# 3) 创建宿主机隔离目录：desktop 挂载点属主 101001:101001，权限严格 0700！
-install -d -o root -g root -m 0755 /etc/code-vault /var/lib/code-vault
-install -d -o root -g root -m 0700 /var/lib/code-vault/sources
-chown 101001:101001 /vault/sources/desktop
-chmod 0700 /vault/sources/desktop
-
-# 4) 安装宿主机驱动编排器与 unit（先检查配置文件冲突，暂不启 timer！）
-if [[ -e /etc/code-vault/snap.json ]]; then
-  echo "ERROR: /etc/code-vault/snap.json already exists; back up and remove before fresh install" >&2
-  exit 1
-fi
-install -o root -g root -m 0644 system/code_vault_common.py /usr/local/sbin/code_vault_common.py
-install -o root -g root -m 0755 system/code-vault-snap /usr/local/sbin/code-vault-snap
-
-cat <<'EOF' > /etc/code-vault/snap.json
-{
-  "ctid": 120,
-  "pct_config_path": "/etc/pve/lxc/120.conf",
-  "container_sync_bin": "/usr/local/bin/code-vault-sync",
-  "sync_timeout_seconds": 900,
-  "report_timeout_seconds": 60,
-  "parent_dataset": "vault/sources",
-  "thinpool": "pve/data",
-  "thinpool_stop_percent": 90,
-  "pool_stop_percent": 95,
-  "quota_stop_percent": 95,
-  "keep_all_days": 7,
-  "keep_daily_days_floor": 30,
-  "min_interval_minutes": 10,
-  "host_state_dir": "/var/lib/code-vault/sources",
-  "sources": {
-    "desktop": {
-      "dataset": "vault/sources/desktop",
-      "mountpoint": "/vault/sources/desktop",
-      "container_user": "vs-desktop",
-      "host_uid": 101001,
-      "container_mp": "mp0",
-      "quota_stop_percent": 95
-    }
-  }
+  if [[ -L "$dst" ]]; then
+    echo "ERROR: refusing to install over symlink: ${dst}" >&2
+    return 1
+  fi
+  if [[ ! -f "$src" ]]; then
+    echo "ERROR: missing install source file: ${src}" >&2
+    return 1
+  fi
+  if [[ -e "$dst" ]]; then
+    if [[ ! -f "$dst" ]]; then
+      echo "ERROR: target exists and is not a regular file: ${dst}" >&2
+      return 1
+    fi
+    src_sha="$(sha256sum "$src" | awk '{print $1}')"
+    dst_sha="$(sha256sum "$dst" | awk '{print $1}')"
+    if [[ "$src_sha" != "$dst_sha" ]]; then
+      echo "ERROR: target file already exists with different content: ${dst}; aborting fresh install" >&2
+      return 1
+    fi
+  fi
+  return 0
 }
-EOF
-chown root:root /etc/code-vault/snap.json
-chmod 0644 /etc/code-vault/snap.json
+# END precheck_install_file
 
-install -o root -g root -m 0644 system/code-vault-snap.service /etc/systemd/system/code-vault-snap.service
-install -o root -g root -m 0644 system/code-vault-snap.timer /etc/systemd/system/code-vault-snap.timer
-systemctl daemon-reload
-```
+# BEGIN safe_install_file
+safe_install_file() {
+  local src="$1"
+  local dst="$2"
+  local mode="$3"
+  local created_log="$4"
+  local owner="${5:-root}"
+  local group="${6:-root}"
+  local src_sha dst_sha
 
-### 步骤 1B：在 PVE 创建非特权 LXC 容器 `code-vault-sync`（无容器 timer，每机独立 `vs-<name>`）
-
-```bash
-set -euo pipefail
-CTID=120
-TEMPLATE="local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst"
-
-pct create "${CTID}" "${TEMPLATE}" \
-  --hostname code-vault-sync \
-  --unprivileged 1 \
-  --cores 1 \
-  --memory 512 \
-  --swap 256 \
-  --rootfs local-lvm:4 \
-  --net0 "name=eth0,bridge=vmbr0,ip=<CT_IP>/24,gw=<GW_IP>" \
-  --features nesting=0 \
-  --onboot 1
-
-# 仅挂载镜像目录（每台电脑单独 mpN，不再需要 /state 或 /hoststatus bind mount！）
-pct set "${CTID}" -mp0 /vault/sources/desktop,mp=/mirror/desktop
-pct start "${CTID}"
-
-# 拷贝程序到容器 /usr/local/bin（容器内不安装任何 systemd service/timer）
-pct push "${CTID}" system/code_vault_common.py /usr/local/bin/code_vault_common.py --perms 0644
-pct push "${CTID}" system/code-vault-sync /usr/local/bin/code-vault-sync --perms 0755
-
-# 进入容器安装依赖、为 desktop 创建独立用户 vs-desktop (UID 1001) 与专属密钥
-pct exec "${CTID}" -- bash -euo pipefail -c '
-apt-get update
-apt-get install -y --no-install-recommends rsync openssh-client python3 ca-certificates
-
-groupadd -g 1001 vs-desktop
-useradd -u 1001 -g 1001 --create-home --home-dir /var/lib/code-vault-sync/desktop \
-  --shell /usr/sbin/nologin --comment "Isolated vault sync user for desktop" vs-desktop
-chmod 0700 /var/lib/code-vault-sync/desktop
-id vs-desktop  # 确认 uid=1001(vs-desktop) gid=1001(vs-desktop)，对应宿主机 101001:101001
-
-install -d -o vs-desktop -g vs-desktop -m 0700 /var/lib/code-vault-sync/desktop/.ssh
-runuser -u vs-desktop -- ssh-keygen -t ed25519 -N "" -f /var/lib/code-vault-sync/desktop/.ssh/pull_key -C "code-vault-pull:desktop@ct"
-runuser -u vs-desktop -- ssh-keygen -t ed25519 -N "" -f /var/lib/code-vault-sync/desktop/.ssh/report_key -C "code-vault-report:desktop@ct"
-touch /var/lib/code-vault-sync/desktop/.ssh/known_hosts
-chown vs-desktop:vs-desktop /var/lib/code-vault-sync/desktop/.ssh/known_hosts
-chmod 0644 /var/lib/code-vault-sync/desktop/.ssh/known_hosts
-
-install -d -o root -g root -m 0755 /etc/code-vault
-# 注意：容器镜像根目录固定为代码常量 /mirror/<name>，sync.json 禁止配置 mirror_dir
-cat <<EOF > /etc/code-vault/sync.json
-{
-  "state_dir": "/var/lib/code-vault-sync",
-  "delete_alert_min": 20,
-  "delete_alert_ratio": 0.10,
-  "rsync_timeout": 300,
-  "max_delete_ratio": 0.2,
-  "ssh_connect_timeout": 15,
-  "sources": [
-    {
-      "name": "desktop",
-      "host": "10.0.0.176",
-      "port": 22,
-      "rrsync_root": "/data",
-      "pull_key": "/var/lib/code-vault-sync/desktop/.ssh/pull_key",
-      "report_key": "/var/lib/code-vault-sync/desktop/.ssh/report_key",
-      "known_hosts": "/var/lib/code-vault-sync/desktop/.ssh/known_hosts"
-    }
-  ]
+  precheck_install_file "$src" "$dst" || return 1
+  src_sha="$(sha256sum "$src" | awk '{print $1}')"
+  if [[ -e "$dst" ]]; then
+    echo "INFO: ${dst} already identical (sha256=${src_sha}); skipping without recording in manifest"
+    return 0
+  fi
+  install -m "$mode" "$src" "$dst"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown "${owner}:${group}" "$dst"
+  fi
+  dst_sha="$(sha256sum "$dst" | awk '{print $1}')"
+  printf '%s\t%s\n' "$dst" "$dst_sha" >> "$created_log"
 }
-EOF
-chown root:root /etc/code-vault/sync.json
-chmod 0644 /etc/code-vault/sync.json
+# END safe_install_file
 
-echo "=== desktop PULL PUBKEY (配置到 desktop /root/.ssh/authorized_keys，from=<CT_IP>) ==="
-cat /var/lib/code-vault-sync/desktop/.ssh/pull_key.pub
-echo "=== desktop REPORT PUBKEY (配置到 desktop /var/lib/zfsbackup/.ssh/authorized_keys，from=<CT_IP>) ==="
-cat /var/lib/code-vault-sync/desktop/.ssh/report_key.pub
-'
-```
+# BEGIN safe_mkdir_tracked
+safe_mkdir_tracked() {
+  local dir="$1"
+  local mode="$2"
+  local owner="$3"
+  local group="$4"
+  local dirs_log="$5"
+  local parent
 
-### 步骤 1C：主电脑 `desktop` 安全安装（冲突检查、备份、安全换行追加、写入安装清单）
+  if [[ -L "$dir" ]]; then
+    echo "ERROR: refusing to use symlink directory: ${dir}" >&2
+    return 1
+  fi
+  if [[ -e "$dir" ]]; then
+    if [[ ! -d "$dir" ]]; then
+      echo "ERROR: path exists and is not a directory: ${dir}" >&2
+      return 1
+    fi
+    return 0
+  fi
+  parent="$(dirname "$dir")"
+  if [[ "$parent" != "$dir" && ! -d "$parent" ]]; then
+    safe_mkdir_tracked "$parent" 0755 root root "$dirs_log"
+  fi
+  mkdir -m "$mode" "$dir"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown "${owner}:${group}" "$dir"
+  fi
+  printf '%s\n' "$dir" >> "$dirs_log"
+}
+# END safe_mkdir_tracked
 
-> 以下安全辅助函数保证：① 安装前检查配置与账号冲突；② 追加 `authorized_keys` 前先确保文件以换行符结尾，绝不拼接到管理员原有密钥行；③ 将本次新建账号、新建文件、备份映射和追加的授权行写入 `/var/lib/zfs-autosnap/install-manifest.json`，供回退时精确撤销。
+# BEGIN check_account_clean_for_install
+check_account_clean_for_install() {
+  local username="$1"
+  local home_dir="$2"
+  local auth_keys_path="${3:-${home_dir}/.ssh/authorized_keys}"
+  local id_cmd="${4:-id}"
 
-```bash
-set -euo pipefail
+  if "$id_cmd" "$username" >/dev/null 2>&1; then
+    echo "ERROR: user '${username}' already exists; aborting fresh install" >&2
+    return 1
+  fi
+  if [[ -e "$home_dir" || -L "$home_dir" ]]; then
+    echo "ERROR: home directory '${home_dir}' already exists (even if user '${username}' does not); aborting install" >&2
+    return 1
+  fi
+  if [[ -e "${home_dir}/.ssh" || -L "${home_dir}/.ssh" ]]; then
+    echo "ERROR: leftover SSH directory '${home_dir}/.ssh' already exists; aborting install" >&2
+    return 1
+  fi
+  if [[ -e "$auth_keys_path" || -L "$auth_keys_path" ]]; then
+    echo "ERROR: leftover authorized_keys '${auth_keys_path}' already exists; aborting install" >&2
+    return 1
+  fi
+  return 0
+}
+# END check_account_clean_for_install
 
 # BEGIN safe_append_marked_auth_line
 safe_append_marked_auth_line() {
@@ -334,114 +306,276 @@ safe_append_marked_auth_line() {
 }
 # END safe_append_marked_auth_line
 
-# BEGIN safe_install_file
-safe_install_file() {
-  local src="$1"
-  local dst="$2"
-  local mode="$3"
-  local created_log="$4"
-  local src_sha dst_sha
+# BEGIN write_install_manifest
+write_install_manifest() {
+  local manifest_path="$1"
+  local users_log="$2"
+  local created_files_log="$3"
+  local created_dirs_log="$4"
+  local auth_entries_log="$5"
 
-  if [[ -L "$dst" ]]; then
-    echo "ERROR: refusing to install over symlink: ${dst}" >&2
-    return 1
-  fi
-  src_sha="$(sha256sum "$src" | awk '{print $1}')"
-  if [[ -e "$dst" ]]; then
-    if [[ ! -f "$dst" ]]; then
-      echo "ERROR: target exists and is not a regular file: ${dst}" >&2
-      return 1
-    fi
-    dst_sha="$(sha256sum "$dst" | awk '{print $1}')"
-    if [[ "$src_sha" == "$dst_sha" ]]; then
-      echo "INFO: ${dst} already identical (sha256=${dst_sha}); skipping without recording in manifest"
-      return 0
-    fi
-    echo "ERROR: target file already exists with different content: ${dst}; aborting install" >&2
-    return 1
-  fi
-  install -m "$mode" "$src" "$dst"
-  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-    chown root:root "$dst"
-  fi
-  dst_sha="$(sha256sum "$dst" | awk '{print $1}')"
-  printf '%s\t%s\n' "$dst" "$dst_sha" >> "$created_log"
+  python3 - "$manifest_path" "$users_log" "$created_files_log" "$created_dirs_log" "$auth_entries_log" <<'PY'
+import datetime, json, os, sys
+
+manifest_path, users_log, files_log, dirs_log, auth_log = sys.argv[1:6]
+users = []
+with open(users_log, encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.rstrip("\n")
+        if not line:
+            continue
+        uname, created_flag = line.split("\t", 1)
+        users.append({"name": uname, "created_by_install": created_flag == "true"})
+
+created_files = []
+with open(files_log, encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.rstrip("\n")
+        if not line:
+            continue
+        path, sha = line.split("\t", 1)
+        created_files.append({"path": path, "sha256": sha})
+
+created_dirs = []
+with open(dirs_log, encoding="utf-8") as fh:
+    for raw in fh:
+        d = raw.rstrip("\n")
+        if d and d not in created_dirs:
+            created_dirs.append(d)
+
+auth_entries = []
+with open(auth_log, encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.rstrip("\n")
+        if not line:
+            continue
+        af, marker = line.split("\t", 1)
+        auth_entries.append({"file": af, "marker": marker})
+
+manifest = {
+    "schema_version": 3,
+    "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "users": users,
+    "created_files": created_files,
+    "created_dirs": created_dirs,
+    "authorized_keys_entries": auth_entries,
 }
-# END safe_install_file
-
-# BEGIN safe_backup_and_replace
-safe_backup_and_replace() {
-  local src="$1"
-  local dst="$2"
-  local mode="$3"
-  local backup_log="$4"
-  local ts bak new_sha
-
-  if [[ -L "$dst" ]]; then
-    echo "ERROR: refusing to replace symlink: ${dst}" >&2
-    return 1
-  fi
-  if [[ ! -f "$dst" ]]; then
-    echo "ERROR: expected existing file to back up before replace: ${dst}" >&2
-    return 1
-  fi
-  ts="$(date +%Y%m%d-%H%M%S)"
-  bak="$(mktemp "${dst}.pre-install.${ts}.XXXXXX")"
-  cp -a -- "$dst" "$bak"
-  cmp -s "$dst" "$bak" || {
-    rm -f -- "$bak"
-    echo "ERROR: backup verification failed for ${dst}" >&2
-    return 1
-  }
-  install -m "$mode" "$src" "$dst"
-  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-    chown root:root "$dst"
-  fi
-  new_sha="$(sha256sum "$dst" | awk '{print $1}')"
-  printf '%s\t%s\t%s\n' "$dst" "$bak" "$new_sha" >> "$backup_log"
+parent = os.path.dirname(os.path.abspath(manifest_path))
+os.makedirs(parent, exist_ok=True)
+tmp = os.path.join(parent, "." + os.path.basename(manifest_path) + ".tmp")
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+    fh.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, manifest_path)
+PY
 }
-# END safe_backup_and_replace
+# END write_install_manifest
+```
 
-# 1) 冲突检查：若 config.json 或 install-manifest.json 已存在，立即停止（防止无备份覆盖）
-if [[ -e /etc/zfs-autosnap/config.json ]]; then
-  echo "ERROR: /etc/zfs-autosnap/config.json already exists; back up and resolve conflict before installing" >&2
+### 步骤 1A：PVE 宿主机配置（建 `vault/sources` 与 `vault/sources/desktop`，统一冲突预检，暂不启用 timer）
+
+```bash
+set -euo pipefail
+# 先加载上方「通用安全安装辅助函数」后再执行本节
+
+# 1) 检查宿主机安装清单是否已存在 + 检查 zfs_admin_snapshot 必须为 0
+if [[ -e /var/lib/code-vault/install-manifest.json || -L /var/lib/code-vault/install-manifest.json ]]; then
+  echo "ERROR: /var/lib/code-vault/install-manifest.json already exists; roll back or inspect previous install" >&2
   exit 1
 fi
-if [[ -e /var/lib/zfs-autosnap/install-manifest.json ]]; then
+[[ "$(cat /sys/module/zfs/parameters/zfs_admin_snapshot)" == "0" ]]
+grep -qs 'zfs_admin_snapshot=0' /etc/modprobe.d/zfs.conf || \
+  echo 'options zfs zfs_admin_snapshot=0' >> /etc/modprobe.d/zfs.conf
+
+# 2) 先生成暂存 snap.json 并对全部 5 个宿主机安装目标统一预检（任何冲突先报错停止，不改任何文件！）
+HOST_STAGE="$(mktemp -d /tmp/snapui-host-stage.XXXXXX)"
+HOST_USERS_LOG="${HOST_STAGE}/users.log"
+HOST_FILES_LOG="${HOST_STAGE}/files.log"
+HOST_DIRS_LOG="${HOST_STAGE}/dirs.log"
+HOST_AUTH_LOG="${HOST_STAGE}/auth.log"
+: > "$HOST_USERS_LOG"
+: > "$HOST_FILES_LOG"
+: > "$HOST_DIRS_LOG"
+: > "$HOST_AUTH_LOG"
+trap 'rm -rf -- "$HOST_STAGE"' EXIT
+
+cat <<'EOF' > "${HOST_STAGE}/snap.json"
+{
+  "ctid": 120,
+  "pct_config_path": "/etc/pve/lxc/120.conf",
+  "container_cgroup_prefix": "/lxc/120",
+  "container_sync_bin": "/usr/local/bin/code-vault-sync",
+  "sync_timeout_seconds": 900,
+  "report_timeout_seconds": 60,
+  "parent_dataset": "vault/sources",
+  "thinpool": "pve/data",
+  "thinpool_stop_percent": 90,
+  "pool_stop_percent": 95,
+  "quota_stop_percent": 95,
+  "keep_all_days": 7,
+  "keep_daily_days_floor": 30,
+  "min_interval_minutes": 10,
+  "host_state_dir": "/var/lib/code-vault/sources",
+  "sources": {
+    "desktop": {
+      "dataset": "vault/sources/desktop",
+      "mountpoint": "/vault/sources/desktop",
+      "container_user": "vs-desktop",
+      "host_uid": 101001,
+      "container_mp": "mp0",
+      "quota_stop_percent": 95
+    }
+  }
+}
+EOF
+
+precheck_install_file system/code_vault_common.py /usr/local/sbin/code_vault_common.py
+precheck_install_file system/code-vault-snap /usr/local/sbin/code-vault-snap
+precheck_install_file "${HOST_STAGE}/snap.json" /etc/code-vault/snap.json
+precheck_install_file system/code-vault-snap.service /etc/systemd/system/code-vault-snap.service
+precheck_install_file system/code-vault-snap.timer /etc/systemd/system/code-vault-snap.timer
+
+# 3) 创建 thin LV、ZFS 池、总配额父数据集 vault/sources 与主电脑子数据集 vault/sources/desktop
+lvs pve/data
+lvcreate -V 200G -T pve/data -n vault-zfs
+zpool create -o ashift=12 -O compression=lz4 -O atime=off -O mountpoint=none \
+  vault /dev/pve/vault-zfs
+zfs create -o mountpoint=none -o quota=180G vault/sources
+zfs create -o mountpoint=/vault/sources/desktop -o quota=120G -o snapdir=hidden \
+  vault/sources/desktop
+
+# 4) 创建宿主机隔离目录：desktop 挂载点属主 101001:101001，权限严格 0700！
+safe_mkdir_tracked /etc/code-vault 0755 root root "$HOST_DIRS_LOG"
+install -d -o root -g root -m 0755 /var/lib/code-vault
+install -d -o root -g root -m 0700 /var/lib/code-vault/sources
+chown 101001:101001 /vault/sources/desktop
+chmod 0700 /vault/sources/desktop
+
+# 5) 统一通过 safe_install_file 安装宿主机程序、配置与 systemd unit（仅记录本次实际新建文件与 SHA256，暂不启 timer！）
+safe_install_file system/code_vault_common.py /usr/local/sbin/code_vault_common.py 0644 "$HOST_FILES_LOG"
+safe_install_file system/code-vault-snap /usr/local/sbin/code-vault-snap 0755 "$HOST_FILES_LOG"
+safe_install_file "${HOST_STAGE}/snap.json" /etc/code-vault/snap.json 0644 "$HOST_FILES_LOG"
+safe_install_file system/code-vault-snap.service /etc/systemd/system/code-vault-snap.service 0644 "$HOST_FILES_LOG"
+safe_install_file system/code-vault-snap.timer /etc/systemd/system/code-vault-snap.timer 0644 "$HOST_FILES_LOG"
+
+write_install_manifest /var/lib/code-vault/install-manifest.json \
+  "$HOST_USERS_LOG" "$HOST_FILES_LOG" "$HOST_DIRS_LOG" "$HOST_AUTH_LOG"
+systemctl daemon-reload
+```
+
+### 步骤 1B：在 PVE 创建非特权 LXC 容器 `code-vault-sync`（无容器 timer，每机独立 `vs-<name>`）
+
+```bash
+set -euo pipefail
+CTID=120
+TEMPLATE="local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst"
+
+pct create "${CTID}" "${TEMPLATE}" \
+  --hostname code-vault-sync \
+  --unprivileged 1 \
+  --cores 1 \
+  --memory 512 \
+  --swap 256 \
+  --rootfs local-lvm:4 \
+  --net0 "name=eth0,bridge=vmbr0,ip=<CT_IP>/24,gw=<GW_IP>" \
+  --features nesting=0 \
+  --onboot 1
+
+# 仅挂载镜像目录（每台电脑单独 mpN，不再需要 /state 或 /hoststatus bind mount！）
+pct set "${CTID}" -mp0 /vault/sources/desktop,mp=/mirror/desktop
+pct start "${CTID}"
+
+# 核对运行中容器的真实 cgroup v2 路径，并确认与 /etc/code-vault/snap.json 的 container_cgroup_prefix 一致！
+# 典型输出为 0::/lxc/120 或 0::/lxc/120/init.scope（若为其他前缀如 /lxc.payload.120，须在 snap.json 中显式设置 container_cgroup_prefix）
+cat "/proc/$(lxc-info -n "${CTID}" -p -H)/cgroup"
+
+# 拷贝程序到容器 /usr/local/bin（容器内不安装任何 systemd service/timer）
+pct push "${CTID}" system/code_vault_common.py /usr/local/bin/code_vault_common.py --perms 0644
+pct push "${CTID}" system/code-vault-sync /usr/local/bin/code-vault-sync --perms 0755
+
+# 进入容器安装依赖、为 desktop 创建独立用户 vs-desktop (UID 1001) 与专属密钥
+pct exec "${CTID}" -- bash -euo pipefail -c '
+apt-get update
+apt-get install -y --no-install-recommends rsync openssh-client python3 ca-certificates
+
+groupadd -g 1001 vs-desktop
+useradd -u 1001 -g 1001 --create-home --home-dir /var/lib/code-vault-sync/desktop \
+  --shell /usr/sbin/nologin --comment "Isolated vault sync user for desktop" vs-desktop
+chmod 0700 /var/lib/code-vault-sync/desktop
+id vs-desktop  # 确认 uid=1001(vs-desktop) gid=1001(vs-desktop)，对应宿主机 101001:101001
+
+install -d -o vs-desktop -g vs-desktop -m 0700 /var/lib/code-vault-sync/desktop/.ssh
+runuser -u vs-desktop -- ssh-keygen -t ed25519 -N "" -f /var/lib/code-vault-sync/desktop/.ssh/pull_key -C "code-vault-pull:desktop@ct"
+runuser -u vs-desktop -- ssh-keygen -t ed25519 -N "" -f /var/lib/code-vault-sync/desktop/.ssh/report_key -C "code-vault-report:desktop@ct"
+touch /var/lib/code-vault-sync/desktop/.ssh/known_hosts
+chown vs-desktop:vs-desktop /var/lib/code-vault-sync/desktop/.ssh/known_hosts
+chmod 0644 /var/lib/code-vault-sync/desktop/.ssh/known_hosts
+
+install -d -o root -g root -m 0755 /etc/code-vault
+# 注意：容器镜像根目录固定为代码常量 /mirror/<name>，sync.json 禁止配置 mirror_dir
+cat <<EOF > /etc/code-vault/sync.json
+{
+  "state_dir": "/var/lib/code-vault-sync",
+  "delete_alert_min": 20,
+  "delete_alert_ratio": 0.10,
+  "rsync_timeout": 300,
+  "max_delete_ratio": 0.2,
+  "ssh_connect_timeout": 15,
+  "sources": [
+    {
+      "name": "desktop",
+      "host": "10.0.0.176",
+      "port": 22,
+      "rrsync_root": "/data",
+      "pull_key": "/var/lib/code-vault-sync/desktop/.ssh/pull_key",
+      "report_key": "/var/lib/code-vault-sync/desktop/.ssh/report_key",
+      "known_hosts": "/var/lib/code-vault-sync/desktop/.ssh/known_hosts"
+    }
+  ]
+}
+EOF
+chown root:root /etc/code-vault/sync.json
+chmod 0644 /etc/code-vault/sync.json
+
+echo "=== desktop PULL PUBKEY (配置到 desktop /root/.ssh/authorized_keys，from=<CT_IP>) ==="
+cat /var/lib/code-vault-sync/desktop/.ssh/pull_key.pub
+echo "=== desktop REPORT PUBKEY (配置到 desktop /var/lib/zfsbackup/.ssh/authorized_keys，from=<CT_IP>) ==="
+cat /var/lib/code-vault-sync/desktop/.ssh/report_key.pub
+'
+```
+
+### 步骤 1C：主电脑 `desktop` 安全安装（统一冲突预检、账号与家目录检查、安全换行追加、写入安装清单）
+
+> - 先加载上方「通用安全安装辅助函数」；
+> - 先检查 `install-manifest.json`、检查 `zfsbackup` 账号及 `/var/lib/zfsbackup` 家目录/授权文件均不存在、并对**全部目标文件**统一执行 `precheck_install_file`；若任何目标文件（含旧版 `/usr/local/sbin/zfs-autosnap`、配置或 Polkit）已存在且内容不同，立即停止，由管理员手工确认/移走旧文件后再执行首次安装（不做备份替换）；
+> - 追加 `/root/.ssh/authorized_keys` 前先确保文件以换行符结尾，绝不拼接到管理员原有密钥行；
+> - 清单 `/var/lib/zfs-autosnap/install-manifest.json` 记录 `users`（含 `created_by_install: true`）、本次实际新建文件的 `sha256`、本次新建目录以及追加的授权行。
+
+```bash
+set -euo pipefail
+# 先加载上方「通用安全安装辅助函数」后再执行本节
+
+# 1) 预检清单文件与 zfsbackup 账号/遗留家目录/遗留 authorized_keys（任一存在即停止！）
+if [[ -e /var/lib/zfs-autosnap/install-manifest.json || -L /var/lib/zfs-autosnap/install-manifest.json ]]; then
   echo "ERROR: /var/lib/zfs-autosnap/install-manifest.json already exists; roll back or inspect previous install" >&2
   exit 1
 fi
+check_account_clean_for_install zfsbackup /var/lib/zfsbackup /var/lib/zfsbackup/.ssh/authorized_keys
 
-# 2) 检查 zfsbackup 账号是否事先已存在（若已存在则不纳入 created_users，且校验冲突）
-CREATED_ZFSBACKUP="false"
-if id zfsbackup >/dev/null 2>&1; then
-  echo "ERROR: user 'zfsbackup' already exists; inspect before installing (if intentionally reusing, confirm manually)" >&2
-  exit 1
-else
-  useradd --system --create-home --home-dir /var/lib/zfsbackup \
-    --shell /bin/sh --comment "Restricted ZFS vault config/report agent" zfsbackup
-  passwd -l zfsbackup
-  CREATED_ZFSBACKUP="true"
-fi
+# 2) 在临时暂存目录准备配置文件与授权文件，并对全部目标统一执行 precheck_install_file（先检查再修改！）
+CLIENT_STAGE="$(mktemp -d /tmp/snapui-client-stage.XXXXXX)"
+CLIENT_USERS_LOG="${CLIENT_STAGE}/users.log"
+CLIENT_FILES_LOG="${CLIENT_STAGE}/files.log"
+CLIENT_DIRS_LOG="${CLIENT_STAGE}/dirs.log"
+CLIENT_AUTH_LOG="${CLIENT_STAGE}/auth.log"
+: > "$CLIENT_USERS_LOG"
+: > "$CLIENT_FILES_LOG"
+: > "$CLIENT_DIRS_LOG"
+: > "$CLIENT_AUTH_LOG"
+trap 'rm -rf -- "$CLIENT_STAGE"' EXIT
 
-# 3) 带时间戳备份旧脚本，并按冲突保护安装新文件（仅记录本次实际新建文件及其 sha256）
-CREATED_LOG="$(mktemp /tmp/snapui-created.XXXXXX)"
-BACKUP_LOG="$(mktemp /tmp/snapui-backup.XXXXXX)"
-trap 'rm -f -- "$CREATED_LOG" "$BACKUP_LOG"' EXIT
-
-if [[ -f /usr/local/sbin/zfs-autosnap ]]; then
-  safe_backup_and_replace system/zfs-autosnap /usr/local/sbin/zfs-autosnap 0755 "$BACKUP_LOG"
-else
-  safe_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap 0755 "$CREATED_LOG"
-fi
-safe_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin 0755 "$CREATED_LOG"
-safe_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent 0755 "$CREATED_LOG"
-safe_install_file system/org.ppbox.zfs-autosnap.policy \
-  /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy 0644 "$CREATED_LOG"
-
-# 4) 初始化配置与状态目录（明确写入 source_name: "desktop" 和 root: "/data"）
-install -d -o root -g root -m 0755 /etc/zfs-autosnap /var/lib/zfs-autosnap
-cat <<'EOF' > /etc/zfs-autosnap/config.json
+cat <<'EOF' > "${CLIENT_STAGE}/config.json"
 {
   "dirs": [
     "/data",
@@ -485,63 +619,53 @@ cat <<'EOF' > /etc/zfs-autosnap/config.json
   }
 }
 EOF
-chown root:root /etc/zfs-autosnap/config.json
-chmod 0644 /etc/zfs-autosnap/config.json
 
-# 5) 写入本机可信「目录 -> 数据集」映射（会拒绝未挂载子数据集并校验 findmnt）
-/usr/local/sbin/zfs-autosnap-admin seed-map
-
-# 6) 配置目录与 authorized_keys（使用 safe_append_marked_auth_line 确保独立成行）
-install -d -o zfsbackup -g zfsbackup -m 0755 /var/lib/zfs-autosnap/vault
-install -d -o spp -g spp -m 0755 /var/lib/zfs-autosnap/vault-request
-install -d -o zfsbackup -g zfsbackup -m 0700 /var/lib/zfsbackup/.ssh
-cat <<'EOF' > /var/lib/zfsbackup/.ssh/authorized_keys
+cat <<'EOF' > "${CLIENT_STAGE}/zfsbackup_authorized_keys"
 from="<CT_IP>",command="/usr/local/sbin/zfs-vault-agent",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,restrict <粘贴 desktop report_key.pub 整行> # snapshot-ui:code-vault
 EOF
-chown zfsbackup:zfsbackup /var/lib/zfsbackup/.ssh/authorized_keys
-chmod 0600 /var/lib/zfsbackup/.ssh/authorized_keys
 
+precheck_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap
+precheck_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin
+precheck_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent
+precheck_install_file system/org.ppbox.zfs-autosnap.policy /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy
+precheck_install_file "${CLIENT_STAGE}/config.json" /etc/zfs-autosnap/config.json
+precheck_install_file "${CLIENT_STAGE}/zfsbackup_authorized_keys" /var/lib/zfsbackup/.ssh/authorized_keys
+
+# 3) 创建 zfsbackup 系统账号（不自动建家目录，家目录由 safe_mkdir_tracked 显式建并记入清单）
+useradd --system --no-create-home --home-dir /var/lib/zfsbackup \
+  --shell /bin/sh --comment "Restricted ZFS vault config/report agent" zfsbackup
+passwd -l zfsbackup
+printf 'zfsbackup\ttrue\n' >> "$CLIENT_USERS_LOG"
+
+# 4) 创建本次新建目录（仅记录本次实际新建目录，供回退时按空目录 rmdir）
+safe_mkdir_tracked /etc/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
+safe_mkdir_tracked /var/lib/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
+safe_mkdir_tracked /var/lib/zfs-autosnap/vault 0755 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
+safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 spp spp "$CLIENT_DIRS_LOG"
+safe_mkdir_tracked /var/lib/zfsbackup 0750 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
+safe_mkdir_tracked /var/lib/zfsbackup/.ssh 0700 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
+
+# 5) 全部安装目标统一通过 safe_install_file 落盘（相同内容跳过且不入清单，不同内容已在步骤 2 拦截）
+safe_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap 0755 "$CLIENT_FILES_LOG"
+safe_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin 0755 "$CLIENT_FILES_LOG"
+safe_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent 0755 "$CLIENT_FILES_LOG"
+safe_install_file system/org.ppbox.zfs-autosnap.policy \
+  /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy 0644 "$CLIENT_FILES_LOG"
+safe_install_file "${CLIENT_STAGE}/config.json" /etc/zfs-autosnap/config.json 0644 "$CLIENT_FILES_LOG"
+safe_install_file "${CLIENT_STAGE}/zfsbackup_authorized_keys" \
+  /var/lib/zfsbackup/.ssh/authorized_keys 0600 "$CLIENT_FILES_LOG" zfsbackup zfsbackup
+
+# 6) 写入本机可信「目录 -> 数据集」映射（会拒绝未挂载子数据集并校验 findmnt）
+/usr/local/sbin/zfs-autosnap-admin seed-map
+
+# 7) 追加 root 拉取授权行（确保独立成行）并写入客户端安装清单
 install -d -o root -g root -m 0700 /root/.ssh
 ROOT_AUTH_LINE='command="/usr/bin/rrsync -ro /data",from="<CT_IP>",restrict <粘贴 desktop pull_key.pub 整行> # snapshot-ui:code-vault'
 safe_append_marked_auth_line /root/.ssh/authorized_keys "$ROOT_AUTH_LINE"
+printf '/root/.ssh/authorized_keys\t # snapshot-ui:code-vault\n' >> "$CLIENT_AUTH_LOG"
 
-# 7) 写入安装清单 /var/lib/zfs-autosnap/install-manifest.json（只记录本次实际创建文件及其 sha256 与带时间戳备份）
-python3 - "$CREATED_ZFSBACKUP" "$CREATED_LOG" "$BACKUP_LOG" <<'PY'
-import datetime, json, os, sys
-created_users = ["zfsbackup"] if sys.argv[1] == "true" else []
-created_files = []
-with open(sys.argv[2], encoding="utf-8") as fh:
-    for line in fh:
-        line = line.rstrip("\n")
-        if not line:
-            continue
-        path, sha = line.split("\t", 1)
-        created_files.append({"path": path, "sha256": sha})
-backed_up_files = []
-with open(sys.argv[3], encoding="utf-8") as fh:
-    for line in fh:
-        line = line.rstrip("\n")
-        if not line:
-            continue
-        path, bak, new_sha = line.split("\t", 2)
-        backed_up_files.append({"path": path, "backup": bak, "installed_sha256": new_sha})
-manifest = {
-    "schema_version": 2,
-    "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "created_users": created_users,
-    "created_files": created_files,
-    "backed_up_files": backed_up_files,
-    "authorized_keys_entries": [
-        {"file": "/root/.ssh/authorized_keys", "marker": " # snapshot-ui:code-vault"}
-    ],
-}
-tmp = "/var/lib/zfs-autosnap/.install-manifest.json.tmp"
-with open(tmp, "w", encoding="utf-8") as fh:
-    json.dump(manifest, fh, indent=2)
-    fh.write("\n")
-os.chmod(tmp, 0o644)
-os.replace(tmp, "/var/lib/zfs-autosnap/install-manifest.json")
-PY
+write_install_manifest /var/lib/zfs-autosnap/install-manifest.json \
+  "$CLIENT_USERS_LOG" "$CLIENT_FILES_LOG" "$CLIENT_DIRS_LOG" "$CLIENT_AUTH_LOG"
 ```
 
 ### 步骤 2：独立核对 SSH 主机指纹（写入该电脑专属 known_hosts）
@@ -675,6 +799,8 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
 ## 六、从宿主机 `.zfs/snapshot` 手动找回文件
 
 > **安全原则**：在 **PVE 宿主机**直接读取只读快照目录（不要从容器内推回），且不要直接覆盖客户端现网目录；恢复前先确认目标目录不是指向外部的符号链接。
+>
+> **说明**：快照根目录下的 `.code-vault-run`（例如 `/vault/sources/<name>/.zfs/snapshot/<SNAP>/.code-vault-run`）是宿主机用于校验同步结果确实写入备份数据集的内部标记文件，找回文件时可以直接忽略，不要拷回业务目录。
 
 1. **在 PVE 宿主机**查看快照并检查符号链接：
    ```bash
@@ -709,7 +835,10 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
 
 > **重要约束**：
 > - 先停止宿主机和本机定时器再操作；
-> - 严格按 `/var/lib/zfs-autosnap/install-manifest.json` 撤销：只有清单 `created_users` 里记录为本次新建的账号才会 `userdel -r`，**事先已存在的账号绝不删除**；
+> - 宿主机与客户端均严格按各自安装清单（`/var/lib/code-vault/install-manifest.json`、`/var/lib/zfs-autosnap/install-manifest.json`）通过 `rollback_from_manifest` 精确撤销：
+>   - 仅删除清单 `created_files` 中**SHA256 与安装时一致**的文件，已被人工修改的文件予以保留并给出提示；
+>   - 仅删除清单 `users` 中标记为 `created_by_install: true` 的账号，且使用 `userdel`（**绝不带 `-r`**），**事先已存在的账号绝不删除**；
+>   - 仅对清单 `created_dirs` 中的**空目录**按由深到浅顺序执行 `rmdir`，非空目录保留；
 > - `/root/.ssh/authorized_keys` 在 `/root/.ssh` 内拒绝符号链接、先备份校验、用 `mktemp` 移除精确标记行，绝不清空原有管理员密钥；
 > - **保留宿主机 `/var/lib/code-vault/sources/` 下各电脑状态文件**与 `vault/sources` ZFS 快照，不要批量释放锁，也不要吞错（禁止 `|| true`）。
 
@@ -824,36 +953,7 @@ for e in m.get("authorized_keys_entries", []):
 PY
   )
 
-  # 2) Restore backed-up files listed in manifest (verify timestamped backup exists and is non-symlink)
-  while IFS=$'\t' read -r target_f bak_f exp_sha; do
-    [[ -n "$target_f" ]] || continue
-    if [[ -L "$target_f" || -L "$bak_f" || ! -f "$bak_f" ]]; then
-      echo "ERROR: invalid backup restore entry: ${target_f} <- ${bak_f}" >&2
-      return 1
-    fi
-    if [[ -n "$exp_sha" && -f "$target_f" ]]; then
-      local cur_sha
-      cur_sha="$(sha256sum "$target_f" | awk '{print $1}')"
-      if [[ "$cur_sha" != "$exp_sha" ]]; then
-        echo "WARNING: preserving modified ${target_f} (sha256 mismatch: expected ${exp_sha}, actual ${cur_sha}); backup remains at ${bak_f}" >&2
-        continue
-      fi
-    fi
-    cp -a -- "$bak_f" "$target_f"
-  done < <(python3 - "$manifest_path" <<'PY'
-import json, sys
-m = json.load(open(sys.argv[1], encoding="utf-8"))
-bu = m.get("backed_up_files", [])
-if isinstance(bu, dict):
-    for k, v in bu.items():
-        print(f"{k}\t{v}\t")
-elif isinstance(bu, list):
-    for e in bu:
-        print(f"{e['path']}\t{e['backup']}\t{e.get('installed_sha256', '')}")
-PY
-  )
-
-  # 3) Remove ONLY files created by this install AND whose sha256 still matches (preserve modified files with notice!)
+  # 2) Remove ONLY files created by this install AND whose sha256 still matches (preserve modified files with notice!)
   while IFS=$'\t' read -r created_f expected_sha; do
     [[ -n "$created_f" ]] || continue
     if [[ -L "$created_f" ]]; then
@@ -885,15 +985,42 @@ for item in m.get("created_files", []):
 PY
   )
 
-  # 4) Remove ONLY users explicitly created during this install (NEVER delete pre-existing accounts!)
+  # 3) Remove ONLY users explicitly marked created_by_install=true using plain `userdel` (NEVER `-r`!)
   while IFS= read -r created_u; do
     [[ -n "$created_u" ]] || continue
-    "$userdel_cmd" -r "$created_u"
+    "$userdel_cmd" "$created_u"
   done < <(python3 - "$manifest_path" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
-for u in m.get("created_users", []):
-    print(u)
+for entry in m.get("users", []):
+    if isinstance(entry, dict) and entry.get("created_by_install") is True:
+        name = entry.get("name", "")
+        if name:
+            print(name)
+PY
+  )
+
+  # 4) Remove ONLY empty directories recorded in created_dirs (deepest first; NEVER recursive delete!)
+  while IFS= read -r created_d; do
+    [[ -n "$created_d" ]] || continue
+    if [[ -L "$created_d" ]]; then
+      echo "ERROR: refusing to remove symlink directory listed in manifest: ${created_d}" >&2
+      return 1
+    fi
+    if [[ ! -d "$created_d" ]]; then
+      continue
+    fi
+    if [[ -z "$(ls -A "$created_d")" ]]; then
+      rmdir -- "$created_d"
+    else
+      echo "INFO: preserving non-empty directory ${created_d}" >&2
+    fi
+  done < <(python3 - "$manifest_path" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+dirs = [d for d in m.get("created_dirs", []) if isinstance(d, str) and d]
+for d in sorted(set(dirs), key=lambda p: (p.count("/"), len(p)), reverse=True):
+    print(d)
 PY
   )
 }
@@ -910,17 +1037,17 @@ done
 systemctl start zfs-autosnap-frequent.timer zfs-autosnap-hourly.timer zfs-autosnap-daily.timer zfs-autosnap-weekly.timer
 ```
 
-### 3. PVE 宿主机与容器回退（保留宿主机各电脑状态文件与保险库快照）
+### 3. PVE 宿主机与容器按清单回退（保留宿主机各电脑状态文件与保险库快照）
 
 ```bash
+set -euo pipefail
+# 先加载上方 remove_root_marked_auth_lines 与 rollback_from_manifest
+
 # 停机并按需销毁容器（bind mount 的宿主机目录与 ZFS 数据集不受影响）
 pct stop "${CTID}"
 # 如确认不再需要容器可再手动执行：pct destroy "${CTID}"
 
-# 移除宿主机程序与 unit（保留 /var/lib/code-vault/sources/ 与 /vault/sources/）
-rm -f /etc/systemd/system/code-vault-snap.timer \
-      /etc/systemd/system/code-vault-snap.service \
-      /usr/local/sbin/code-vault-snap \
-      /usr/local/sbin/code_vault_common.py
+# 按宿主机安装清单精确撤销（仅删 SHA256 一致的程序、unit、配置和新建空目录；保留 /var/lib/code-vault/sources/ 与 /vault/sources/）
+rollback_from_manifest /var/lib/code-vault/install-manifest.json
 systemctl daemon-reload
 ```

@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Real OpenZFS + real findmnt + real rsync + real rrsync + real /proc host-driven multi-source integration drill.
 # Pool names strictly start with `snapui-it-` and backing files live under `/var/tmp/snapui-it/`.
-# Simulates Round 9 host-driven sequential LXC architecture with TWO child datasets (desktop + laptop)
+# Simulates Round 10 host-driven sequential LXC architecture with TWO child datasets (desktop + laptop)
 # and TWO distinct unused container-mapped numeric UIDs (in 100001..165535, NOT in /etc/passwd):
 #   - `vault/sources` parent dataset with total quota; child datasets `vault/sources/{desktop,laptop}` mode 0700
-#   - `code-vault-snap` (host root) drives `pct exec` -> `setpriv` (distinct numeric UIDs) -> `code-vault-sync sync|report`
-#   - covers B1/R9-5 (`codevault:complete=1|0`, same-day complete preferred over partial at Day 8),
+#   - `code-vault-snap` (host root) drives `pct exec -- env -i ... runuser -u vs-<name>` -> `tests/sync_test_shim.py` -> real `code-vault-sync`
+#   - covers R10-1 (fail-closed /proc + cgroup v2 scoping: same-UID process in sibling cgroup NOT killed; pre-sync residual fails round),
+#     R10-2 (`.code-vault-run` dataset proof positive + wrong-mirror negative with 0 snapshots; fixed env -i; shim without prod env override),
+#     R10-3 (structured anomalies rendered by host; no free-text passthrough),
+#     B1/R9-5 (`codevault:complete=1|0`, same-day complete preferred over partial at Day 8),
 #     R9-1 (pre-sync min_interval throttle skips sync with ZERO pct calls),
-#     R9-2 (REAL /proc scan SIGKILLs detached `setsid` writer process running as UID_DESK),
 #     B4 (0700 + distinct UIDs + real /etc/passwd & lxc.idmap check + source_name),
-#     R9-8 (zfs-vault-agent v2 contract check rejecting failed+ok=true),
+#     R9-8/R10-4 (zfs-vault-agent v2 contract check rejecting failed+ok=true + `.vault.lock`),
 #     B9 (seed-map unmounted child rejection + vault-preview complete=false),
 #     B11 (`env` override + rc=1 + reason/state/snapshot count assertions).
 # Run as root by supervisor: `sudo bash tests/zfs_it.sh`
@@ -33,6 +35,8 @@ SRC_POOL="snapui-it-src-${RUN_ID}"
 VAULT_POOL="snapui-it-vault-${RUN_ID}"
 WORK_DIR="/var/tmp/snapui-it/run-${RUN_ID}"
 RESID_PID=""
+OTHER_CG_PID=""
+OTHER_CG_DIR=""
 
 # Pick two distinct unused numeric UIDs inside standard PVE unprivileged mapping (100001..165535)
 # that do NOT exist in /etc/passwd and have ZERO running processes on the host!
@@ -64,6 +68,15 @@ cleanup() {
   if [[ -n "${RESID_PID:-}" ]]; then
     kill -9 "$RESID_PID" 2>/dev/null || true
   fi
+  if [[ -n "${OTHER_CG_PID:-}" ]]; then
+    kill -9 "$OTHER_CG_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${OTHER_CG_DIR:-}" && "$OTHER_CG_DIR" == /sys/fs/cgroup/snapui-it-other-* && -d "$OTHER_CG_DIR" ]]; then
+    for _ in $(seq 1 40); do
+      rmdir "$OTHER_CG_DIR" 2>/dev/null && break
+      sleep 0.05
+    done
+  fi
   for pool in "$VAULT_POOL" "$SRC_POOL"; do
     if [[ "$pool" == snapui-it-* ]] && zpool list -H -o name "$pool" >/dev/null 2>&1; then
       zpool destroy -f "$pool"
@@ -73,7 +86,7 @@ cleanup() {
     rm -rf "$WORK_DIR"
   fi
   if [[ "$rc" -eq 0 ]]; then
-    echo "=== ALL REAL-ZFS + REAL-RSYNC + REAL-/PROC (ROUND 9 HOST-DRIVEN) INTEGRATION CHECKS PASSED ==="
+    echo "=== ALL REAL-ZFS + REAL-RSYNC + REAL-/PROC+CGROUP (ROUND 10 HOST-DRIVEN) INTEGRATION CHECKS PASSED ==="
   else
     echo "=== INTEGRATION DRILL FAILED (rc=${rc}) ===" >&2
   fi
@@ -133,17 +146,26 @@ chmod 0700 "${WORK_DIR}/ct/state/desktop" "${WORK_DIR}/ct/state/laptop" \
 chmod 0755 "${WORK_DIR}/var/vault/desktop" "${WORK_DIR}/var/vault/laptop"
 
 cp -a "${ORIG_SYS_DIR}/." "${WORK_DIR}/sys/"
+cp "${SCRIPT_DIR}/sync_test_shim.py" "${WORK_DIR}/bin/sync_test_shim.py"
 chmod 0755 "${WORK_DIR}/sys/zfs-autosnap" \
            "${WORK_DIR}/sys/zfs-autosnap-admin" \
            "${WORK_DIR}/sys/zfs-vault-agent" \
            "${WORK_DIR}/sys/code-vault-sync" \
-           "${WORK_DIR}/sys/code-vault-snap"
+           "${WORK_DIR}/sys/code-vault-snap" \
+           "${WORK_DIR}/bin/sync_test_shim.py"
 chmod 0644 "${WORK_DIR}/sys/code_vault_common.py"
 SYS_DIR="${WORK_DIR}/sys"
+SYNC_SHIM="${WORK_DIR}/bin/sync_test_shim.py"
+
+SELF_CGROUP="$(awk -F: '$1=="0"{print $3; exit}' /proc/self/cgroup)"
+if [[ -z "$SELF_CGROUP" || "$SELF_CGROUP" != /* || "$SELF_CGROUP" == "/" ]]; then
+  echo "ERROR: could not determine non-root cgroup v2 path for test process (got '${SELF_CGROUP}')" >&2
+  exit 1
+fi
 
 truncate -s 160M "${WORK_DIR}/src.img" "${WORK_DIR}/vault.img"
 
-echo "[1/11] Creating temporary file-backed ZFS pools with vault/sources + 2 distinct-UID 0700 child datasets (${UID_DESK}, ${UID_LAP})"
+echo "[1/12] Creating temporary file-backed ZFS pools with vault/sources + 2 distinct-UID 0700 child datasets (${UID_DESK}, ${UID_LAP})"
 zpool create -f -o ashift=12 -R "${WORK_DIR}/mnt-src" "$SRC_POOL" "${WORK_DIR}/src.img"
 zfs create -o mountpoint=/data "${SRC_POOL}/data"
 zfs create -o mountpoint=/home "${SRC_POOL}/home"
@@ -267,7 +289,7 @@ cat > "$SRC_CONFIG_LAP" <<EOF
 EOF
 chmod 0644 "$SRC_CONFIG_DESK" "$SRC_CONFIG_LAP"
 
-echo "[2/11] Testing zfs-autosnap-admin (seed-map, B9 unmounted child rejection, strict paths, dir_excludes)"
+echo "[2/12] Testing zfs-autosnap-admin (seed-map, B9 unmounted child rejection, strict paths, dir_excludes)"
 zfs create -o mountpoint=/data/unmchild "${SRC_POOL}/data/unmchild"
 zfs unmount "${SRC_POOL}/data/unmchild"
 set +e
@@ -303,7 +325,7 @@ PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${SYS_DIR}/zfs-autosnap-admin" vault-set keep_daily_days 30 >/dev/null
 echo "PASS: zfs-autosnap-admin privileged config operations & B9 seed-map"
 
-echo "[3/11] Testing unprivileged vault-check-dir & vault-preview (incl. B9 complete=false on rc=23)"
+echo "[3/12] Testing unprivileged vault-check-dir & vault-preview (incl. B9 complete=false on rc=23)"
 if [[ -d /data ]]; then
   PREVIEW_NS_SH="${WORK_DIR}/bin/run_preview_ns.sh"
   cat > "$PREVIEW_NS_SH" <<'EOF'
@@ -363,7 +385,7 @@ else
   echo "WARN: /data mountpoint not present on host; skipping unshare -m vault-preview check"
 fi
 
-echo "[4/11] Testing zfs-autosnap (migration, P1-5 unmount guard, P1-6 clock rollback) and replace-dir"
+echo "[4/12] Testing zfs-autosnap (migration, P1-5 unmount guard, P1-6 clock rollback) and replace-dir"
 zfs snapshot "${SRC_POOL}/data@auto-hourly-20261201-0000"
 sleep 1
 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_AUTOSNAP_STATUS="$SRC_STATUS" \
@@ -399,7 +421,7 @@ PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${SYS_DIR}/zfs-autosnap-admin" replace-dir "${WORK_DIR}/mnt-src/home/spp" "${WORK_DIR}/mnt-src/alt/sub" >/dev/null
 echo "PASS: zfs-autosnap and replace-dir"
 
-echo "[5/11] Testing zfs-vault-agent config, B4 source_name, and R9-8 failed+ok=true rejection"
+echo "[5/12] Testing zfs-vault-agent config, B4 source_name, and R9-8 failed+ok=true rejection"
 SSH_ORIGINAL_COMMAND="config" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_VAULT_REPORT="$SRC_REPORT_DESK" \
   ZFS_VAULT_REQUEST_FILE="$SRC_REQUEST_DESK" \
   "${SYS_DIR}/zfs-vault-agent" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["source_name"] == "desktop" and d["root"] == "/data"'
@@ -417,7 +439,7 @@ set -e
 [[ "$rc_cmd" -eq 2 ]] || { echo "FAIL: agent must exit 2 for disallowed command" >&2; exit 1; }
 echo "PASS: zfs-vault-agent"
 
-echo "[6/11] Setting up host-driven pct wrapper, real /etc/passwd + lxc.idmap, and testing B11 zfs_admin_snapshot guard"
+echo "[6/12] Setting up host-driven pct wrapper (env -i + shim), real cgroup v2 (${SELF_CGROUP}), and testing B11 zfs_admin_snapshot guard"
 FAKE_LVS="${WORK_DIR}/bin/fake-lvs"
 cat > "$FAKE_LVS" <<'EOF'
 #!/usr/bin/env bash
@@ -529,29 +551,43 @@ FAKE_PCT="${WORK_DIR}/bin/fake-pct"
 cat > "$FAKE_PCT" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "\$#" -lt 9 || "\$1" != "exec" || "\$3" != "--" || "\$4" != "runuser" || "\$5" != "-u" || "\$7" != "--" ]]; then
-  echo "fake-pct: invalid args: \$*" >&2
+if [[ "\$#" -lt 15 || "\$1" != "exec" || "\$3" != "--" || "\$4" != "env" || "\$5" != "-i" \
+  || "\$6" != "PATH=/usr/sbin:/usr/bin:/sbin:/bin" || "\$7" != "LANG=C.UTF-8" \
+  || "\$8" != "runuser" || "\$9" != "-u" || "\${11}" != "--" ]]; then
+  echo "fake-pct: invalid fixed-env args: \$*" >&2
   exit 90
 fi
-ct_user="\$6"
-shift 7
-printf '%s %s\n' "\$ct_user" "\$2" >> "${PCT_CALL_LOG}"
+ct_user="\${10}"
+shift 11
+sync_bin="\$1"
+subcmd="\$2"
+shift 2
+printf '%s %s\n' "\$ct_user" "\$subcmd" >> "${PCT_CALL_LOG}"
 case "\$ct_user" in
   vs-desktop)
-    exec setpriv --reuid="${UID_DESK}" --regid="${GID_DESK}" --clear-groups -- \
-      env HOME=/tmp SSH_BIN="${LOCAL_SSH}" CODE_VAULT_SYNC_CONFIG="${SYNC_CONFIG}" \
-      CODE_VAULT_TEST_MIRROR_DIR="${VAULT_MNT_BASE}" "\$@"
+    run_uid="${UID_DESK}"
+    run_gid="${GID_DESK}"
     ;;
   vs-laptop)
-    exec setpriv --reuid="${UID_LAP}" --regid="${GID_LAP}" --clear-groups -- \
-      env HOME=/tmp SSH_BIN="${LOCAL_SSH}" CODE_VAULT_SYNC_CONFIG="${SYNC_CONFIG}" \
-      CODE_VAULT_TEST_MIRROR_DIR="${VAULT_MNT_BASE}" "\$@"
+    run_uid="${UID_LAP}"
+    run_gid="${GID_LAP}"
     ;;
   *)
     echo "fake-pct: unknown container user: \${ct_user}" >&2
     exit 91
     ;;
 esac
+if [[ "\$subcmd" == "sync" ]]; then
+  mirror_base="\${IT_MIRROR_BASE_OVERRIDE:-${VAULT_MNT_BASE}}"
+  exec setpriv --reuid="\$run_uid" --regid="\$run_gid" --clear-groups -- \
+    env HOME=/tmp SSH_BIN="${LOCAL_SSH}" CODE_VAULT_SYNC_CONFIG="${SYNC_CONFIG}" \
+    TEST_CODE_VAULT_SYNC_PATH="\$sync_bin" TEST_MIRROR_BASE_DIR="\$mirror_base" \
+    "${SYNC_SHIM}" "\$subcmd" "\$@"
+else
+  exec setpriv --reuid="\$run_uid" --regid="\$run_gid" --clear-groups -- \
+    env HOME=/tmp SSH_BIN="${LOCAL_SSH}" CODE_VAULT_SYNC_CONFIG="${SYNC_CONFIG}" \
+    "\$sync_bin" "\$subcmd" "\$@"
+fi
 EOF
 chmod 0755 "$FAKE_PCT"
 
@@ -592,6 +628,7 @@ cat > "$SNAP_CONFIG" <<EOF
 {
   "ctid": 120,
   "pct_config_path": "${PCT_CONF}",
+  "container_cgroup_prefix": "${SELF_CGROUP}",
   "container_sync_bin": "${SYS_DIR}/code-vault-sync",
   "sync_timeout_seconds": 120,
   "report_timeout_seconds": 30,
@@ -651,13 +688,41 @@ grep -q "zfs_admin_snapshot" "$ADM_ERR_LOG" || { echo "FAIL: B11 stderr missing 
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 0 ]]
 echo "PASS: B11 zfs_admin_snapshot=1 rejected cleanly (rc=1, reason verified, state & snapshots unchanged)"
 
-echo "[7/11] Running host-driven 2-source sync+snap+report (codevault:complete=1, v2 contract, privacy isolation)"
+echo "[7/12] Testing R10-2 negative case: sync shim writing to wrong directory -> missing .code-vault-run -> failed, ZERO snapshots"
+WRONG_MIRROR="${WORK_DIR}/wrong-mirror"
+mkdir -p "${WRONG_MIRROR}/desktop" "${WRONG_MIRROR}/laptop"
+chown "${UID_DESK}:${GID_DESK}" "${WRONG_MIRROR}/desktop"
+chown "${UID_LAP}:${GID_LAP}" "${WRONG_MIRROR}/laptop"
+chmod 0700 "${WRONG_MIRROR}/desktop" "${WRONG_MIRROR}/laptop"
+T_WRONG="$(( T_DAY0 - 3600 ))"
+set +e
+run_snap_as_root "$T_WRONG" IT_MIRROR_BASE_OVERRIDE="$WRONG_MIRROR" >/dev/null 2>&1
+rc_wrong=$?
+set -e
+[[ "$rc_wrong" -ne 0 ]] || { echo "FAIL: R10-2 wrong-mirror sync must exit non-zero" >&2; exit 1; }
+[[ -f "${WRONG_MIRROR}/desktop/.code-vault-run" ]] || { echo "FAIL: expected decoy .code-vault-run in wrong mirror" >&2; exit 1; }
+[[ ! -e "${VAULT_MNT_DESK}/.code-vault-run" && ! -e "${VAULT_MNT_LAP}/.code-vault-run" ]] \
+  || { echo "FAIL: real dataset should not have .code-vault-run after wrong-mirror run" >&2; exit 1; }
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 0 ]]
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 0 ]]
+python3 - "$SRC_REPORT_DESK" "$SRC_REPORT_LAP" <<'PY'
+import json, sys
+for p in sys.argv[1:]:
+    rep = json.load(open(p))
+    assert rep["status"] == "failed" and rep["ok"] is False, rep
+    assert any("同步结果未写入备份数据集" in e for e in rep["errors"]), rep
+PY
+echo "PASS: R10-2 wrong-mirror sync cleanly rejected with status=failed and ZERO snapshots"
+
+echo "[8/12] Running host-driven 2-source sync+snap+report (.code-vault-run verified, codevault:complete=1, v2 contract, privacy isolation)"
 run_snap_as_root "$T_DAY0"
 
 DST_DESK_PROJ="${VAULT_MNT_DESK}/data/projects"
 DST_DESK_DEMO="${DST_DESK_PROJ}/demo"
 DST_LAP_CODE="${VAULT_MNT_LAP}/home/alice/code"
 
+[[ -f "${VAULT_MNT_DESK}/.code-vault-run" && ! -L "${VAULT_MNT_DESK}/.code-vault-run" ]]
+[[ -f "${VAULT_MNT_LAP}/.code-vault-run" && ! -L "${VAULT_MNT_LAP}/.code-vault-run" ]]
 [[ -f "${DST_DESK_DEMO}/app.py" ]]
 [[ -f "${DST_DESK_DEMO}/.env" ]]
 [[ -f "${DST_DESK_DEMO}/data/fixture.json" ]]
@@ -676,8 +741,10 @@ zfs holds -H "$DESK_SNAP1" | grep -q $'\tvault\t'
 zfs holds -H "$LAP_SNAP1" | grep -q $'\tvault\t'
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$DESK_SNAP1")" == "1" ]]
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$LAP_SNAP1")" == "1" ]]
+[[ "$(cat "${VAULT_MNT_DESK}/.code-vault-run")" == "$(zfs list -H -t snapshot -o codevault:run_id "$DESK_SNAP1")" ]]
+[[ "$(cat "${VAULT_MNT_LAP}/.code-vault-run")" == "$(zfs list -H -t snapshot -o codevault:run_id "$LAP_SNAP1")" ]]
 
-python3 - "$SRC_REPORT_DESK" "$SRC_REPORT_LAP" <<'PY'
+python3 - "$SRC_REPORT_DESK" "$SRC_REPORT_LAP" "${VAULT_MNT_DESK}/.code-vault-run" "${VAULT_MNT_LAP}/.code-vault-run" <<'PY'
 import json, sys
 desk_txt = open(sys.argv[1]).read()
 lap_txt = open(sys.argv[2]).read()
@@ -686,12 +753,14 @@ assert "desktop" not in lap_txt and "/data/projects" not in lap_txt, lap_txt
 d = json.loads(desk_txt)
 l = json.loads(lap_txt)
 assert d["schema_version"] == 2 and d["source"] == "desktop" and d["status"] == "backed_up" and d["ok"] is True, d
+assert d["run_id"] == open(sys.argv[3]).read().strip(), d
 assert d["snapshots"][0]["complete"] is True and d["last_success"] == d["last_snapshot"], d
 assert l["schema_version"] == 2 and l["source"] == "laptop" and l["status"] == "backed_up" and l["ok"] is True, l
+assert l["run_id"] == open(sys.argv[4]).read().strip(), l
 PY
-echo "PASS: host-driven 2-source sync+snap+report (codevault:complete=1, v2 contract, privacy isolation)"
+echo "PASS: host-driven 2-source sync+snap+report (.code-vault-run, codevault:complete=1, v2 contract, privacy isolation)"
 
-echo "[8/11] Testing R9-1 pre-sync min_interval throttle (sync NOT invoked, ZERO pct calls, no new report)"
+echo "[9/12] Testing R9-1 pre-sync min_interval throttle (sync NOT invoked, ZERO pct calls, no new report)"
 PCT_BEFORE_TH="$(wc -l < "$PCT_CALL_LOG")"
 printf 'it-desk-nonce-throttled\n' > "$SRC_REQUEST_DESK"
 chmod 0644 "$SRC_REQUEST_DESK"
@@ -707,7 +776,7 @@ assert "awaiting_snapshot" not in st, st
 PY
 echo "PASS: R9-1 pre-sync throttling skipped sync cleanly with zero pct calls"
 
-echo "[9/11] Testing R9-5 partial snapshot (codevault:complete=0) and same-day complete-first retention at Day 8"
+echo "[10/12] Testing R9-5 partial snapshot (codevault:complete=0, host template anomaly reason) and same-day complete-first retention at Day 8"
 sleep 2
 # Create an unreadable file in /data/backup so /data/projects succeeds (rc=0) while /data/backup fails (rc=23) -> PARTIAL!
 printf 'locked\n' > "${BACKUP_ROOT}/zzz_locked.txt"
@@ -730,6 +799,7 @@ assert d["snapshots"][0]["name"] == sys.argv[3] and d["snapshots"][0]["complete"
 assert d["snapshots"][1]["name"] == sys.argv[2] and d["snapshots"][1]["complete"] is True, d["snapshots"]
 assert d["last_success"] == d["snapshots"][1]["creation"], d
 assert d["last_snapshot"] == d["snapshots"][0]["creation"], d
+assert any(a["dir"] == "/data/backup" and "部分文件传输失败（rsync rc=23）" == a["reason"] for a in d["anomalies"]), d
 PY
 
 # Day 8: take another PARTIAL snapshot on desktop while laptop stays OFFLINE!
@@ -755,28 +825,69 @@ LAP_CNT_D8="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop
 [[ "$LAP_CNT_D8" -eq 1 ]]
 echo "PASS: R9-5 same-day complete snapshot preserved over partial at Day 8 (and offline laptop untouched)"
 
-echo "[10/11] Testing Day 35 expiry + R9-2 REAL /proc cleanup of detached setsid writer process (uid=${UID_DESK})"
-# Spawn a REAL detached `setsid` background process running under UID_DESK!
+echo "[11/12] Testing R10-1 real cgroup v2 scoping (same-UID process in sibling cgroup NOT killed; pre-sync residual fails round) + Day 35 pruning"
+# Create a transient sibling cgroup v2 directly via kernel cgroupfs (ZERO X/display/dbus sessions!).
+OTHER_CG_DIR="/sys/fs/cgroup/snapui-it-other-${RUN_ID}"
+mkdir "$OTHER_CG_DIR"
+
+# Spawn TWO real detached `setsid` background processes BOTH running under UID_DESK:
+#   1) RESID_PID in SELF_CGROUP (matches container_cgroup_prefix -> MUST be SIGKILLed and fail this round!)
+#   2) OTHER_CG_PID moved into /snapui-it-other-${RUN_ID} (different cgroup, same UID -> MUST NOT be killed!)
 RESID_PID="$(setpriv --reuid="$UID_DESK" --regid="$GID_DESK" --clear-groups -- \
   /usr/bin/python3 -c 'import subprocess; p = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(120)"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)')"
-kill -0 "$RESID_PID" 2>/dev/null || { echo "FAIL: residual setsid probe process failed to start" >&2; exit 1; }
+OTHER_CG_PID="$(setpriv --reuid="$UID_DESK" --regid="$GID_DESK" --clear-groups -- \
+  /usr/bin/python3 -c 'import subprocess; p = subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(120)"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)')"
+printf '%s\n' "$OTHER_CG_PID" > "${OTHER_CG_DIR}/cgroup.procs"
 
+kill -0 "$RESID_PID" 2>/dev/null || { echo "FAIL: residual probe process failed to start" >&2; exit 1; }
+kill -0 "$OTHER_CG_PID" 2>/dev/null || { echo "FAIL: sibling-cgroup probe process failed to start" >&2; exit 1; }
+[[ "$(awk -F: '$1=="0"{print $3; exit}' "/proc/${OTHER_CG_PID}/cgroup")" == "/snapui-it-other-${RUN_ID}" ]] \
+  || { echo "FAIL: failed to place OTHER_CG_PID into sibling cgroup v2" >&2; exit 1; }
+
+# Round 11a: Pre-sync finds RESID_PID in SELF_CGROUP -> kills RESID_PID, leaves OTHER_CG_PID ALIVE,
+# fails THIS round with report '上一轮同步进程仍在运行', takes ZERO snapshots, skips cleanup!
 T_DAY35="$(( T_DAY0 + 35 * 86400 + 10800 ))"
-run_snap_as_root "$T_DAY35" IT_OFFLINE_HOSTS="laptop.it"
-
+T_DAY35_PRE="$(( T_DAY35 - 1800 ))"
+set +e
+run_snap_as_root "$T_DAY35_PRE" IT_OFFLINE_HOSTS="laptop.it" >/dev/null 2>&1
+rc_pre_resid=$?
+set -e
+[[ "$rc_pre_resid" -ne 0 ]] || { echo "FAIL: R10-1 pre-sync residual process must fail round" >&2; exit 1; }
 if kill -0 "$RESID_PID" 2>/dev/null; then
-  echo "FAIL: R9-2 residual setsid process ${RESID_PID} (uid=${UID_DESK}) survived host /proc scan!" >&2
+  echo "FAIL: R10-1 residual setsid process ${RESID_PID} in target cgroup survived host scan!" >&2
   exit 1
 fi
 RESID_PID=""
+kill -0 "$OTHER_CG_PID" 2>/dev/null \
+  || { echo "FAIL: R10-1 sibling-cgroup process ${OTHER_CG_PID} (same UID, different cgroup) was wrongly killed!" >&2; exit 1; }
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 2 ]]
+python3 - "$SRC_REPORT_DESK" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["status"] == "failed" and rep["ok"] is False, rep
+assert any("上一轮同步进程仍在运行" in e for e in rep["errors"]), rep
+PY
+
+# Round 11b (clean Day 35 run while OTHER_CG_PID is STILL running in sibling cgroup):
+# succeeds, keeps OTHER_CG_PID alive across pre-sync / post-sync / pre-snapshot scans, and prunes >30d snapshots!
+run_snap_as_root "$T_DAY35" IT_OFFLINE_HOSTS="laptop.it"
+kill -0 "$OTHER_CG_PID" 2>/dev/null \
+  || { echo "FAIL: R10-1 sibling-cgroup process ${OTHER_CG_PID} was wrongly killed on clean round!" >&2; exit 1; }
+kill -9 "$OTHER_CG_PID" 2>/dev/null || true
+OTHER_CG_PID=""
+for _ in $(seq 1 40); do
+  rmdir "$OTHER_CG_DIR" 2>/dev/null && break
+  sleep 0.05
+done
+OTHER_CG_DIR=""
 
 # Day 35: desktop expired (>30d) snapshots pruned leaving 1 fresh complete snapshot; offline laptop still untouched!
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 1 ]]
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 1 ]]
 zfs list -H -t snapshot -o name "$LAP_SNAP1" >/dev/null
-echo "PASS: R9-2 detached setsid writer SIGKILLed via real /proc, and Day 35 pruning verified"
+echo "PASS: R10-1 real cgroup v2 scoping verified (target-cgroup killed & failed round; sibling-cgroup survived), and Day 35 pruning verified"
 
-echo "[11/11] Testing laptop reconnect recovery (unreachable_since_last_report + isolated v2 report)"
+echo "[12/12] Testing laptop reconnect recovery (unreachable_since_last_report.count=3 + isolated v2 report)"
 run_snap_as_root "$(( T_DAY35 + 1800 ))"
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 1 ]]
 python3 - "$SRC_REPORT_LAP" <<'PY'
@@ -785,8 +896,8 @@ rep_txt = open(sys.argv[1]).read()
 assert "desktop" not in rep_txt and "/data/projects" not in rep_txt, rep_txt
 rep = json.loads(rep_txt)
 assert rep["schema_version"] == 2 and rep["source"] == "laptop" and rep["status"] == "backed_up" and rep["ok"] is True, rep
-assert rep["unreachable_since_last_report"]["count"] == 2, rep["unreachable_since_last_report"]
+assert rep["unreachable_since_last_report"]["count"] == 3, rep["unreachable_since_last_report"]
 assert rep["unreachable_since_last_report"]["first"] and rep["unreachable_since_last_report"]["last"], rep
 assert len(rep["snapshots"]) == 1 and rep["snapshots"][0]["complete"] is True, rep
 PY
-echo "PASS: laptop recovery delivered isolated v2 report with unreachable_since_last_report.count=2"
+echo "PASS: laptop recovery delivered isolated v2 report with unreachable_since_last_report.count=3"

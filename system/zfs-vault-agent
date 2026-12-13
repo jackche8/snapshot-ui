@@ -11,6 +11,7 @@ Any other command or invalid input exits with code 2 and logs via logger.
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
 import os
 import posixpath
@@ -34,6 +35,7 @@ MAX_JSON_DEPTH = 20
 
 REPORT_SCHEMA_VERSION = 2
 REPORT_STATUSES = frozenset({"backed_up", "partial", "failed"})
+ALLOWED_REPORT_TRUNCATED_FIELDS = frozenset({"snapshots", "anomalies", "errors", "payload"})
 ALLOWED_REPORT_KEYS = frozenset(
     {
         "schema_version",
@@ -352,28 +354,69 @@ def validate_vault_report(
     if not isinstance(raw.get("truncated"), bool):
         return None, "report truncated must be a boolean"
     tf = raw.get("truncated_fields")
-    if not isinstance(tf, list) or len(tf) > 20 or not all(isinstance(x, str) and len(x) <= 64 for x in tf):
-        return None, "report truncated_fields must be a list of short strings"
+    if (
+        not isinstance(tf, list)
+        or len(tf) > 20
+        or not all(isinstance(x, str) and x in ALLOWED_REPORT_TRUNCATED_FIELDS for x in tf)
+    ):
+        return None, f"report truncated_fields must contain only values in {sorted(ALLOWED_REPORT_TRUNCATED_FIELDS)}"
+
+    eff_dir_set = set(eff["dirs"])
+    for a in anoms:
+        if eff_dir_set:
+            if a["dir"] not in eff_dir_set:
+                return None, f"report anomaly dir {a['dir']!r} is not in effective_config.dirs"
+        else:
+            return None, "report cannot include anomalies when effective_config.dirs is empty"
+
+    # 契约第十轮补充：backed_up 必有完整快照，last_success 等于最新 complete 快照的创建时间。
+    if status == "backed_up":
+        complete_times = [parse_iso_utc(s["creation"]) for s in snaps if s["complete"]]
+        last_success_dt = parse_iso_utc(raw.get("last_success"))
+        if last_success_dt is None or not complete_times:
+            return None, "report status=backed_up requires last_success and a complete snapshot"
+        if last_success_dt != max(complete_times):
+            return None, "report last_success does not match the newest complete snapshot"
 
     return raw, None
 
 
-def _read_prev_report_meta(report_path: str) -> tuple[datetime.datetime | None, str | None]:
-    if not os.path.exists(report_path) or os.path.islink(report_path):
-        return None, None
+def _read_prev_report_meta(report_path: str) -> tuple[datetime.datetime | None, str | None, str | None]:
+    """Read existing report under lock; fail closed (return error) if file exists but cannot be read/parsed."""
+    if not os.path.lexists(report_path):
+        return None, None, None
+    if os.path.islink(report_path):
+        return None, None, f"refusing to overwrite symlink report: {report_path}"
     try:
-        with open(report_path, "rb") as fh:
-            raw = fh.read(MAX_REPORT_BYTES + 1)
-        if not raw or len(raw) > MAX_REPORT_BYTES:
-            return None, None
+        fd = os.open(report_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None, None, f"existing report path is not a regular file: {report_path}"
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_REPORT_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except OSError as exc:
+        return None, None, f"failed to read existing report {report_path}: {exc}"
+
+    if not raw:
+        return None, None, f"existing report {report_path} is empty; refusing overwrite"
+    if len(raw) > MAX_REPORT_BYTES:
+        return None, None, f"existing report {report_path} exceeds {MAX_REPORT_BYTES} bytes; refusing overwrite"
+    try:
         prev = load_json_strict(raw.decode("utf-8", errors="strict"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return None, None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return None, None, f"existing report {report_path} is corrupt JSON: {exc}"
     if not isinstance(prev, dict):
-        return None, None
+        return None, None, f"existing report {report_path} root is not a JSON object"
     prev_dt = parse_iso_utc(prev.get("host_time"))
+    if prev_dt is None:
+        return None, None, f"existing report {report_path} has missing or invalid host_time; refusing overwrite"
     prev_rid = prev.get("run_id") if isinstance(prev.get("run_id"), str) else None
-    return prev_dt, prev_rid
+    return prev_dt, prev_rid, None
 
 
 def validate_source_name(raw_name: Any) -> tuple[str | None, str | None]:
@@ -717,22 +760,8 @@ def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
 
     new_dt = parse_iso_utc(validated["host_time"])
     assert new_dt is not None
-    prev_dt, prev_rid = _read_prev_report_meta(report_path)
-    if prev_dt is not None:
-        if new_dt < prev_dt:
-            log_reject(
-                logger_bin,
-                f"report host_time regression ({validated['host_time']} < previous report)",
-            )
-            return 2
-        if new_dt == prev_dt and validated["run_id"] != prev_rid:
-            log_reject(
-                logger_bin,
-                f"report host_time equals previous report with different run_id ({validated['run_id']})",
-            )
-            return 2
 
-    # Write compact JSON and verify final on-disk size <= MAX_REPORT_BYTES!
+    # Encode compact JSON and verify final on-disk size <= MAX_REPORT_BYTES BEFORE acquiring lock!
     compact_bytes = (
         json.dumps(validated, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
     ).encode("utf-8", errors="strict")
@@ -743,12 +772,59 @@ def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
         )
         return 2
 
+    parent = os.path.dirname(os.path.abspath(report_path))
     try:
-        atomic_write_bytes(report_path, compact_bytes, mode=0o644)
-    except (OSError, ValueError) as exc:
-        print(f"ERROR: failed to write report {report_path}: {exc}", file=sys.stderr)
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        print(f"ERROR: failed to create report directory {parent}: {exc}", file=sys.stderr)
         return 1
-    return 0
+
+    # Ruling #4 (Round 10): Serialize read-old-report -> monotonic time check -> atomic replace under stable `.vault.lock`!
+    lock_path = os.path.join(parent, ".vault.lock")
+    if os.path.islink(lock_path):
+        log_reject(logger_bin, f"refusing to use symlink lock file: {lock_path}")
+        return 2
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        print(f"ERROR: failed to open report lock {lock_path}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        prev_dt, prev_rid, prev_err = _read_prev_report_meta(report_path)
+        if prev_err is not None:
+            log_reject(logger_bin, prev_err)
+            return 2
+        if prev_dt is not None:
+            if new_dt < prev_dt:
+                log_reject(
+                    logger_bin,
+                    f"report host_time regression ({validated['host_time']} < previous report)",
+                )
+                return 2
+            if new_dt == prev_dt and validated["run_id"] != prev_rid:
+                log_reject(
+                    logger_bin,
+                    f"report host_time equals previous report with different run_id ({validated['run_id']})",
+                )
+                return 2
+
+        try:
+            atomic_write_bytes(report_path, compact_bytes, mode=0o644)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: failed to write report {report_path}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 
 def main() -> int:

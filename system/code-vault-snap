@@ -62,6 +62,7 @@ ALLOWED_SNAP_CONFIG_KEYS = frozenset(
     {
         "ctid",
         "pct_config_path",
+        "container_cgroup_prefix",
         "container_sync_bin",
         "sync_timeout_seconds",
         "report_timeout_seconds",
@@ -125,6 +126,23 @@ def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
     if not isinstance(pct_cfg_path, str) or not os.path.isabs(pct_cfg_path) or posixpath.normpath(pct_cfg_path) == "/":
         return None, f"invalid snap config: pct_config_path must be a non-root absolute path: {pct_cfg_path!r}"
     cfg["pct_config_path"] = posixpath.normpath(pct_cfg_path)
+
+    raw_cg_prefix = raw.get("container_cgroup_prefix", f"/lxc/{ctid}")
+    if (
+        not isinstance(raw_cg_prefix, str)
+        or not raw_cg_prefix
+        or cvc.has_surrogate_or_unencodable(raw_cg_prefix)
+        or any(ord(c) < 32 or ord(c) == 127 for c in raw_cg_prefix)
+        or not raw_cg_prefix.startswith("/")
+        or ".." in raw_cg_prefix.split("/")
+        or posixpath.normpath(raw_cg_prefix) != raw_cg_prefix
+        or raw_cg_prefix == "/"
+    ):
+        return (
+            None,
+            f"invalid snap config: container_cgroup_prefix must be a normalized non-root absolute path: {raw_cg_prefix!r}",
+        )
+    cfg["container_cgroup_prefix"] = raw_cg_prefix
 
     sync_bin = raw.get("container_sync_bin", DEFAULT_CONTAINER_SYNC_BIN)
     if not isinstance(sync_bin, str) or not os.path.isabs(sync_bin) or posixpath.normpath(sync_bin) == "/":
@@ -509,14 +527,28 @@ def verify_source_isolation(
     return errors
 
 
-def find_pids_by_uid(target_uid: int, *, proc_root: str = DEFAULT_PROC_ROOT) -> list[int]:
-    """Ruling #3: Scan procfs for live (non-zombie) processes whose real/eff/saved/fs UID equals target_uid."""
+def _cgroup_matches_prefix(cg_path: str, prefix: str) -> bool:
+    return cg_path == prefix or cg_path.startswith(prefix + "/")
+
+
+def find_pids_by_uid_and_cgroup(
+    target_uid: int,
+    cgroup_prefix: str,
+    *,
+    proc_root: str = DEFAULT_PROC_ROOT,
+) -> tuple[list[int], str | None]:
+    """Ruling #1 (Round 10): Fail-closed procfs scan matching BOTH target_uid AND cgroup v2 prefix.
+
+    Only FileNotFoundError / ProcessLookupError for an already-exited PID may be ignored.
+    Any other error reading proc_root, status, or cgroup (including PermissionError or missing 0:: line)
+    returns a non-None error string so the host fails closed.
+    """
     matched: list[int] = []
     self_pid = os.getpid()
     try:
         entries = os.listdir(proc_root)
-    except OSError:
-        return matched
+    except OSError as exc:
+        return [], f"failed to list {proc_root}: {exc}"
 
     for name in entries:
         if not name.isdigit():
@@ -524,11 +556,13 @@ def find_pids_by_uid(target_uid: int, *, proc_root: str = DEFAULT_PROC_ROOT) -> 
         pid = int(name)
         if pid == self_pid or pid <= 1:
             continue
-        status_path = os.path.join(proc_root, name, "status")
+        pid_dir = os.path.join(proc_root, name)
+        status_path = os.path.join(pid_dir, "status")
         try:
             with open(status_path, "r", encoding="utf-8", errors="replace") as fh:
                 is_zombie = False
                 uid_hit = False
+                seen_uid = False
                 for line in fh:
                     if line.startswith("State:"):
                         val = line.split(":", 1)[1].strip()
@@ -536,46 +570,142 @@ def find_pids_by_uid(target_uid: int, *, proc_root: str = DEFAULT_PROC_ROOT) -> 
                             is_zombie = True
                             break
                     elif line.startswith("Uid:"):
+                        seen_uid = True
                         parts = line.split(":", 1)[1].split()
                         for tok in parts[:4]:
                             if tok.isdigit() and int(tok) == target_uid:
                                 uid_hit = True
                                 break
-                if uid_hit and not is_zombie:
-                    matched.append(pid)
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
-    return sorted(matched)
+        except OSError as exc:
+            return [], f"failed to read {status_path}: {exc}"
+
+        if is_zombie:
+            continue
+        if not seen_uid:
+            return [], f"missing Uid line in {status_path}"
+
+        cgroup_path = os.path.join(pid_dir, "cgroup")
+        try:
+            with open(cgroup_path, "r", encoding="utf-8", errors="replace") as fh:
+                cg_v2_path: str | None = None
+                for raw_line in fh:
+                    line = raw_line.rstrip("\r\n")
+                    if line.startswith("0::"):
+                        cg_v2_path = line[3:]
+                        break
+        except (FileNotFoundError, ProcessLookupError):
+            if not os.path.exists(status_path):
+                continue
+            return [], f"missing cgroup file for live process {pid}: {cgroup_path}"
+        except OSError as exc:
+            return [], f"failed to read {cgroup_path}: {exc}"
+
+        if cg_v2_path is None or not cg_v2_path.startswith("/"):
+            return [], f"missing or invalid cgroup v2 entry in {cgroup_path}"
+
+        if uid_hit and _cgroup_matches_prefix(cg_v2_path, cgroup_prefix):
+            matched.append(pid)
+
+    return sorted(matched), None
 
 
 def ensure_no_writer_processes(
     target_uid: int,
+    cgroup_prefix: str,
     *,
     proc_root: str = DEFAULT_PROC_ROOT,
     wait_seconds: float = WRITER_KILL_WAIT_SECONDS,
-) -> tuple[bool, list[int]]:
-    """Ruling #3: Ensure zero live host_uid processes exist; SIGKILL any found, wait up to 10s, re-verify."""
-    pids = find_pids_by_uid(target_uid, proc_root=proc_root)
+) -> tuple[bool, list[int], str | None]:
+    """Ruling #1 (Round 10): Ensure zero live target_uid processes in cgroup_prefix; fail closed on scan errors."""
+    pids, scan_err = find_pids_by_uid_and_cgroup(target_uid, cgroup_prefix, proc_root=proc_root)
+    if scan_err is not None:
+        return False, [], scan_err
     if not pids:
-        return True, []
+        return True, [], None
 
     deadline = time.monotonic() + wait_seconds
     while True:
         for pid in pids:
             try:
                 os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
+            except ProcessLookupError:
                 pass
+            except OSError as exc:
+                return False, pids, f"failed to SIGKILL pid {pid}: {exc}"
         time.sleep(0.05)
-        pids = find_pids_by_uid(target_uid, proc_root=proc_root)
+        pids, scan_err = find_pids_by_uid_and_cgroup(target_uid, cgroup_prefix, proc_root=proc_root)
+        if scan_err is not None:
+            return False, [], scan_err
         if not pids:
-            return True, []
+            return True, [], None
         if time.monotonic() >= deadline:
             break
 
     # Final verification scan after deadline.
-    remaining = find_pids_by_uid(target_uid, proc_root=proc_root)
-    return (len(remaining) == 0), remaining
+    remaining, scan_err = find_pids_by_uid_and_cgroup(target_uid, cgroup_prefix, proc_root=proc_root)
+    if scan_err is not None:
+        return False, [], scan_err
+    return (len(remaining) == 0), remaining, None
+
+
+def verify_run_marker(mountpoint: str, expected_run_id: str) -> str | None:
+    """Ruling #2 (Round 10): Verify `<mountpoint>/.code-vault-run` exists (O_NOFOLLOW, regular) and matches run_id."""
+    try:
+        st_mp = os.lstat(mountpoint)
+    except OSError as exc:
+        return f"failed to stat dataset mountpoint {mountpoint}: {exc}"
+    if stat.S_ISLNK(st_mp.st_mode) or not stat.S_ISDIR(st_mp.st_mode):
+        return f"dataset mountpoint is not a real directory: {mountpoint}"
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(mountpoint, dir_flags)
+    except OSError as exc:
+        return f"failed to open dataset mountpoint {mountpoint}: {exc}"
+
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        try:
+            fd = os.open(cvc.RUN_MARKER_FILENAME, file_flags, dir_fd=dir_fd)
+        except OSError as exc:
+            return f"missing or unreadable run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME}: {exc}"
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} is not a regular file"
+        if st.st_size > 256:
+            return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} exceeds 256 bytes ({st.st_size})"
+        raw = os.read(fd, 257)
+    except OSError as exc:
+        return f"failed to read run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME}: {exc}"
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if len(raw) > 256:
+        return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} exceeds 256 bytes"
+    try:
+        actual_id = raw.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} is not valid UTF-8: {exc}"
+
+    if actual_id != expected_run_id:
+        return (
+            f"run marker mismatch in {mountpoint}/{cvc.RUN_MARKER_FILENAME}: "
+            f"expected {expected_run_id!r}, got {actual_id!r}"
+        )
+    return None
 
 
 def check_zfs_admin_snapshot_disabled(param_path: str) -> str | None:
@@ -1136,13 +1266,17 @@ def run_container_sync(
     src_cfg: dict[str, Any],
     run_id: str,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    """Invoke `pct exec <ctid> -- runuser -u vs-<name> -- code-vault-sync sync` and strictly enforce rc==0 & schema."""
+    """Invoke `pct exec <ctid> -- env -i ... runuser -u vs-<name> -- code-vault-sync sync` and strictly enforce rc==0 & schema."""
     name = src_cfg["name"]
     cmd = [
         pct_bin,
         "exec",
         str(cfg["ctid"]),
         "--",
+        "env",
+        "-i",
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG=C.UTF-8",
         "runuser",
         "-u",
         src_cfg["container_user"],
@@ -1234,6 +1368,10 @@ def send_report_via_container(
         "exec",
         str(cfg["ctid"]),
         "--",
+        "env",
+        "-i",
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG=C.UTF-8",
         "runuser",
         "-u",
         src_cfg["container_user"],
@@ -1371,6 +1509,7 @@ def _process_one_source(
     dataset = src_cfg["dataset"]
     mountpoint = src_cfg["mountpoint"]
     host_uid = src_cfg["host_uid"]
+    cgroup_prefix = cfg["container_cgroup_prefix"]
     pool_name = dataset.split("/", 1)[0]
     state_path = os.path.join(cfg["host_state_dir"], f"{source_name}.json")
 
@@ -1380,7 +1519,9 @@ def _process_one_source(
 
     host_warnings: list[str] = []
     host_errors: list[str] = list(global_errors)
-    client_errors: list[str] = list(global_errors)
+    client_errors: list[str] = (
+        ["host pre-check failed (see PVE host logs for details)"] if global_errors else []
+    )
 
     state: dict[str, Any] = {}
     state_corrupt = False
@@ -1470,17 +1611,44 @@ def _process_one_source(
 
         pre_check_errors = bool(host_errors)
 
-        # 3) Ruling #3: Ensure zero residual host_uid writer processes BEFORE sync!
+        # 3) Ruling #1 + Non-blocker (Round 10): Fail-closed procfs+cgroup scan BEFORE sync!
+        #    If scan fails -> failed ("无法确认同步进程状态"), no sync/snapshot/cleanup.
+        #    If residual writer found -> kill it AND still fail THIS round ("上一轮同步进程仍在运行"), emit report!
         pre_writers_ok = True
         if not pre_check_errors:
-            pre_writers_ok, stuck_pre = ensure_no_writer_processes(host_uid, proc_root=proc_root)
-            if not pre_writers_ok:
+            pre_pids, pre_scan_err = find_pids_by_uid_and_cgroup(
+                host_uid, cgroup_prefix, proc_root=proc_root
+            )
+            if pre_scan_err is not None:
+                pre_writers_ok = False
                 sync_attempted = True
                 host_errors.append(
-                    f"residual writer processes for {source_name} (uid={host_uid}) survived SIGKILL before sync: {stuck_pre}"
+                    f"failed to scan writer processes for {source_name} before sync: {pre_scan_err}"
                 )
-                client_errors.append("同步进程未能结束")
+                client_errors.append("无法确认同步进程状态")
                 report_status = "failed"
+            elif pre_pids:
+                pre_writers_ok = False
+                sync_attempted = True
+                host_errors.append(
+                    f"residual writer processes for {source_name} (uid={host_uid}, cgroup={cgroup_prefix}) "
+                    f"still running before sync: {pre_pids}"
+                )
+                client_errors.append("上一轮同步进程仍在运行")
+                report_status = "failed"
+                killed_ok, stuck_pre, kill_scan_err = ensure_no_writer_processes(
+                    host_uid, cgroup_prefix, proc_root=proc_root
+                )
+                if kill_scan_err is not None:
+                    host_errors.append(
+                        f"failed to confirm writer termination for {source_name} before sync: {kill_scan_err}"
+                    )
+                    client_errors.append("无法确认同步进程状态")
+                elif not killed_ok:
+                    host_errors.append(
+                        f"residual writer processes for {source_name} (uid={host_uid}) survived SIGKILL before sync: {stuck_pre}"
+                    )
+                    client_errors.append("同步进程未能结束")
 
         # 4) Ruling #1: Pre-sync `min_interval_minutes` throttling & clock rollback check!
         throttled = False
@@ -1531,9 +1699,19 @@ def _process_one_source(
                 run_id=run_id,
             )
 
-            # Ruling #3: ALWAYS scan & terminate residual host_uid processes right after sync returns!
-            post_writers_ok, stuck_post = ensure_no_writer_processes(host_uid, proc_root=proc_root)
-            if not post_writers_ok:
+            # Ruling #1 (Round 10): ALWAYS fail-closed scan & terminate residual writers right after sync returns!
+            post_writers_ok, stuck_post, post_scan_err = ensure_no_writer_processes(
+                host_uid, cgroup_prefix, proc_root=proc_root
+            )
+            if post_scan_err is not None:
+                post_writers_ok = False
+                sync_attempted = True
+                host_errors.append(
+                    f"failed to scan writer processes for {source_name} after sync: {post_scan_err}"
+                )
+                client_errors.append("无法确认同步进程状态")
+                report_status = "failed"
+            elif not post_writers_ok:
                 sync_attempted = True
                 host_errors.append(
                     f"residual writer processes for {source_name} (uid={host_uid}) survived SIGKILL after sync: {stuck_post}"
@@ -1546,17 +1724,17 @@ def _process_one_source(
                 client_errors.append(safe_err or "container sync failed")
                 report_status = "failed"
 
-        # 6) Interpret validated sync result (Rulings #1, #2, #4, #5).
+        # 6) Interpret validated sync result (Rulings #1, #2, #3, #4, #5).
         want_snapshot = False
         snap_complete = False
         if sync_res is not None and post_writers_ok:
             outcome = sync_res["outcome"]
             triggered_nonce = sync_res["triggered_by_nonce"]
-            if sync_res.get("truncated"):
-                was_truncated = True
-                for tf in sync_res.get("truncated_fields", []):
-                    if tf not in truncated_fields:
-                        truncated_fields.append(tf)
+            # Ruling #3 (Round 10): ONLY allow fixed contract enum values in report `truncated_fields`!
+            for tf in sync_res.get("truncated_fields", []):
+                if tf in cvc.ALLOWED_REPORT_TRUNCATED_FIELDS and tf not in truncated_fields:
+                    truncated_fields.append(tf)
+                    was_truncated = True
 
             host_warnings.extend(sync_res["warnings"])
             if sync_res["keep_all_days"] is not None:
@@ -1599,15 +1777,19 @@ def _process_one_source(
                 sync_attempted = False
             elif outcome in ("synced", "partial"):
                 sync_attempted = True
+                # Ruling #3 (Round 10): Never pass untrusted container free text into client_errors;
+                # keep raw container errors in host_errors (host logs only) and render fixed templates for client!
                 if sync_res["errors"]:
                     host_errors.extend(sync_res["errors"])
-                    client_errors.extend(sync_res["errors"])
-                # Also surface any per-dir error for partial runs!
                 if outcome == "partial":
                     for d_key, d_res in sync_res["dirs"].items():
                         d_err = d_res.get("error")
-                        if d_err and d_err not in client_errors:
-                            client_errors.append(d_err)
+                        if d_err and d_err not in host_errors:
+                            host_errors.append(d_err)
+                        if d_res["rsync_rc"] not in (0, 24):
+                            tmpl_err = f"目录 {d_key} 同步未完成（rsync rc={d_res['rsync_rc']}）"
+                            if tmpl_err not in client_errors:
+                                client_errors.append(tmpl_err)
 
                 if sync_res["anomalies"]:
                     # Prefer previous complete snapshot creation for last_snapshot_before; fallback to latest prior snap.
@@ -1619,15 +1801,21 @@ def _process_one_source(
                         if ref_snap is not None
                         else None
                     )
+                    eff_dir_set = set(eff_dirs)
                     for a in sync_res["anomalies"]:
+                        if a["dir"] not in eff_dir_set:
+                            continue
                         enriched_anomalies.append(
                             {
                                 "dir": a["dir"],
-                                "reason": a["reason"],
+                                "reason": cvc.format_anomaly_reason(a["code"], a["params"]),
                                 "last_snapshot_before": prev_iso,
                                 "recoverable_until": rec_until,
                             }
                         )
+
+                if outcome == "partial" and not client_errors and not enriched_anomalies:
+                    client_errors.append("部分目录同步未完成，请查看 PVE 宿主机日志")
 
                 want_snapshot = True
                 snap_complete = outcome == "synced"
@@ -1636,67 +1824,83 @@ def _process_one_source(
                 sync_attempted = True
                 if sync_res["errors"]:
                     host_errors.extend(sync_res["errors"])
-                    client_errors.extend(sync_res["errors"])
+                client_errors.append("同步任务失败，请查看 PVE 宿主机日志")
                 report_status = "failed"
 
-        # 7) Re-verify zero writers right before snapshot, then Snapshot -> State(held=False) -> Hold -> State(held=True) -> Cleanup!
+        # 7) Re-verify zero writers + verify `.code-vault-run` dataset proof, then Snapshot -> State(held=False) -> Hold -> Cleanup!
         if want_snapshot and not state_corrupt:
-            snap_writers_ok, stuck_snap = ensure_no_writer_processes(host_uid, proc_root=proc_root)
-            if not snap_writers_ok:
+            snap_writers_ok, stuck_snap, snap_scan_err = ensure_no_writer_processes(
+                host_uid, cgroup_prefix, proc_root=proc_root
+            )
+            if snap_scan_err is not None:
+                host_errors.append(
+                    f"failed to scan writer processes for {source_name} before snapshot: {snap_scan_err}"
+                )
+                client_errors.append("无法确认同步进程状态")
+                report_status = "failed"
+            elif not snap_writers_ok:
                 host_errors.append(
                     f"residual writer processes for {source_name} (uid={host_uid}) before snapshot: {stuck_snap}"
                 )
                 client_errors.append("同步进程未能结束")
                 report_status = "failed"
             else:
-                snap_rec, snap_err = create_snapshot_only(
-                    zfs_bin, dataset, cvc.get_now(), run_id, complete=snap_complete
-                )
-                if snap_err or snap_rec is None:
-                    host_errors.append(snap_err or "failed to create ZFS snapshot")
-                    client_errors.append("failed to create backup snapshot on host")
+                marker_err = verify_run_marker(mountpoint, run_id)
+                if marker_err is not None:
+                    host_errors.append(marker_err)
+                    client_errors.append("同步结果未写入备份数据集")
                     report_status = "failed"
                 else:
-                    snapshot_taken = True
-                    # Ruling #7: Persist snapshot in state with held=False BEFORE calling zfs hold!
-                    state.setdefault("snapshots", {})[snap_rec["name"]] = snap_rec
-                    state["last_run_id"] = run_id
-                    state["last_snapshot_creation"] = snap_rec["creation"]
-                    cvc.atomic_write_json(state_path, state, mode=0o600)
-
-                    h_err = add_hold_and_verify(zfs_bin, f"{dataset}@{snap_rec['name']}", cvc.VAULT_HOLD_TAG)
-                    if h_err:
-                        host_errors.append(h_err)
-                        client_errors.append("failed to lock backup snapshot on host")
+                    snap_rec, snap_err = create_snapshot_only(
+                        zfs_bin, dataset, cvc.get_now(), run_id, complete=snap_complete
+                    )
+                    if snap_err or snap_rec is None:
+                        host_errors.append(snap_err or "failed to create ZFS snapshot")
+                        client_errors.append("failed to create backup snapshot on host")
                         report_status = "failed"
                     else:
-                        snapshot_held = True
-                        state["snapshots"][snap_rec["name"]]["held"] = True
+                        snapshot_taken = True
+                        # Ruling #7: Persist snapshot in state with held=False BEFORE calling zfs hold!
+                        state.setdefault("snapshots", {})[snap_rec["name"]] = snap_rec
+                        state["last_run_id"] = run_id
+                        state["last_snapshot_creation"] = snap_rec["creation"]
                         cvc.atomic_write_json(state_path, state, mode=0o600)
 
-                        # Ruling #5: Cleanup runs after ANY new confirmed snapshot (complete OR partial),
-                        # as long as hold & state checks have no host-level errors!
-                        cleanup_errs = cleanup_code_snapshots(
-                            zfs_bin=zfs_bin,
-                            logger_bin=logger_bin,
-                            dataset=dataset,
-                            state=state,
-                            state_path=state_path,
-                            state_corrupt=state_corrupt,
-                            now_ts=cvc.get_now(),
-                            effective_keep_all_days=effective_keep_all,
-                            effective_daily_days=effective_keep_daily,
+                        h_err = add_hold_and_verify(
+                            zfs_bin, f"{dataset}@{snap_rec['name']}", cvc.VAULT_HOLD_TAG
                         )
-                        if cleanup_errs:
-                            host_errors.extend(cleanup_errs)
-                            client_errors.append("snapshot retention check encountered an error on host")
+                        if h_err:
+                            host_errors.append(h_err)
+                            client_errors.append("failed to lock backup snapshot on host")
                             report_status = "failed"
-                        elif snap_complete and not host_errors and not enriched_anomalies:
-                            report_status = "backed_up"
-                        elif not snap_complete and not cleanup_errs:
-                            report_status = "partial"
                         else:
-                            report_status = "failed"
+                            snapshot_held = True
+                            state["snapshots"][snap_rec["name"]]["held"] = True
+                            cvc.atomic_write_json(state_path, state, mode=0o600)
+
+                            # Ruling #5: Cleanup runs after ANY new confirmed snapshot (complete OR partial),
+                            # as long as hold & state checks have no host-level errors!
+                            cleanup_errs = cleanup_code_snapshots(
+                                zfs_bin=zfs_bin,
+                                logger_bin=logger_bin,
+                                dataset=dataset,
+                                state=state,
+                                state_path=state_path,
+                                state_corrupt=state_corrupt,
+                                now_ts=cvc.get_now(),
+                                effective_keep_all_days=effective_keep_all,
+                                effective_daily_days=effective_keep_daily,
+                            )
+                            if cleanup_errs:
+                                host_errors.extend(cleanup_errs)
+                                client_errors.append("snapshot retention check encountered an error on host")
+                                report_status = "failed"
+                            elif snap_complete and not host_errors and not enriched_anomalies:
+                                report_status = "backed_up"
+                            elif not snap_complete and not cleanup_errs:
+                                report_status = "partial"
+                            else:
+                                report_status = "failed"
 
         # 8) Build and deliver v2 contract report ONLY on sync-attempt rounds (vault-contract-r9.md)!
         if sync_attempted:

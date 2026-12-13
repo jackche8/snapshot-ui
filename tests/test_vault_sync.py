@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import json
 import os
 import stat
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +20,7 @@ from conftest import (
     CODE_VAULT_COMMON_PATH,
     CODE_VAULT_SYNC_BIN,
     FAKELOGGER_BIN,
+    SYNC_TEST_SHIM_BIN,
     SYSTEM_DIR,
     base_env,
     load_script_module,
@@ -88,7 +92,7 @@ def make_v2_report(
         "snapshots": (
             snapshots
             if snapshots is not None
-            else [{"name": "code-20261213-100000", "creation": host_time, "complete": True}]
+            else [{"name": "code-20261213-100000", "creation": last_success or host_time, "complete": True}]
         ),
         "anomalies": list(anomalies or []),
         "errors": list(errors or []),
@@ -195,10 +199,13 @@ if user == "zfsbackup":
         except BrokenPipeError:
             pass
         sys.exit(0)
-    if remote_cmd.strip() == "config" and hcfg.get("raw_config_json"):
+    if remote_cmd.strip() == "config" and hcfg.get("raw_config_json") is not None:
         sys.stdout.write(hcfg["raw_config_json"])
         sys.stdout.flush()
-        sys.exit(0)
+        if hcfg.get("raw_config_stderr"):
+            sys.stderr.write(hcfg["raw_config_stderr"])
+            sys.stderr.flush()
+        sys.exit(int(hcfg.get("raw_config_rc", 0)))
     env = dict(os.environ)
     env["ZFS_AUTOSNAP_CONFIG"] = hcfg["config_path"]
     env["ZFS_VAULT_REPORT"] = hcfg["report_path"]
@@ -411,7 +418,7 @@ def run_sync_cmd(
     env = base_env(
         {
             "CODE_VAULT_SYNC_CONFIG": str(env_ctx["sync_cfg"]),
-            "CODE_VAULT_TEST_MIRROR_DIR": str(env_ctx["mirror_base"]),
+            "TEST_MIRROR_BASE_DIR": str(env_ctx["mirror_base"]),
             "CODE_VAULT_NOW": str(now_ts),
             "SSH_BIN": str(env_ctx["ssh_wrapper"]),
             "LOGGER_BIN": FAKELOGGER_BIN,
@@ -425,7 +432,7 @@ def run_sync_cmd(
     if extra_env:
         env.update(extra_env)
     proc = subprocess.run(
-        [CODE_VAULT_SYNC_BIN, "sync", "--source", source, "--run-id", run_id],
+        [SYNC_TEST_SHIM_BIN, "sync", "--source", source, "--run-id", run_id],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -711,7 +718,7 @@ def test_r9_item4_remote_wrong_source_name_aborts_without_cache_fallback(tmp_pat
     assert any("source_name" in e for e in sr1["errors"])
     assert not (paths["mirror_dir"] / "data" / "projects" / "should_not_sync.py").exists()
 
-    # Case 2: Remote omits source_name altogether -> ABORT, NO fallback!
+    # 2) Case 2: Remote omits source_name altogether -> ABORT, NO fallback!
     missing_sn = json.dumps({**DEFAULT_VAULT_CFG, "dirs": ["/data/projects"]})
     p2, sr2 = run_sync_cmd(
         paths,
@@ -722,6 +729,237 @@ def test_r9_item4_remote_wrong_source_name_aborts_without_cache_fallback(tmp_pat
     assert p2.returncode != 0
     assert sr2["outcome"] == "failed" and sr2["synced"] is False
     assert not (paths["mirror_dir"] / "data" / "projects" / "should_not_sync.py").exists()
+
+    # Case 3 (Round 10 Group 2 counterexample): Remote exits NON-ZERO (rc=1, rc=2, rc=255)
+    # while stdout carries another source_name ("laptop") -> MUST immediately abort WITHOUT cache fallback!
+    for bad_rc, bad_err in ((1, "remote error"), (2, "disallowed"), (255, "connection closed")):
+        p3, sr3 = run_sync_cmd(
+            paths,
+            now_ts=t0 + 75 * 60,
+            run_id=f"run_sn_rc{bad_rc:03d}",
+            host_overrides={
+                "desktop": {
+                    "raw_config_json": wrong_sn,
+                    "raw_config_rc": bad_rc,
+                    "raw_config_stderr": bad_err,
+                }
+            },
+        )
+        assert p3.returncode != 0
+        assert sr3["outcome"] == "failed" and sr3["synced"] is False and sr3["ok"] is False
+        assert any("source_name" in e for e in sr3["errors"])
+        assert not (paths["mirror_dir"] / "data" / "projects" / "should_not_sync.py").exists()
+
+
+def test_r10_group2_prod_sync_ignores_mirror_env_and_writes_run_marker(tmp_path: Path) -> None:
+    """Round 10 Group 2: production code-vault-sync has NO CODE_VAULT_TEST_MIRROR_DIR switch; shim writes .code-vault-run."""
+    prod_src = Path(CODE_VAULT_SYNC_BIN).read_text(encoding="utf-8")
+    assert "CODE_VAULT_TEST_MIRROR_DIR" not in prod_src
+
+    paths = setup_sync_env(tmp_path / "marker", vault_dirs=["/data/projects"])
+    (paths["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    (paths["remote_data"] / "projects" / "b.py").write_text("v2\n", encoding="utf-8")
+    t0 = 1797150000
+
+    # Calling PRODUCTION binary with CODE_VAULT_TEST_MIRROR_DIR pointing at a writable temp dir MUST NOT write there!
+    decoy_mirror = tmp_path / "decoy_mirror"
+    (decoy_mirror / "desktop").mkdir(parents=True)
+    env_prod = base_env(
+        {
+            "CODE_VAULT_SYNC_CONFIG": str(paths["sync_cfg"]),
+            "CODE_VAULT_TEST_MIRROR_DIR": str(decoy_mirror),
+            "CODE_VAULT_NOW": str(t0),
+            "SSH_BIN": str(paths["ssh_wrapper"]),
+            "LOGGER_BIN": FAKELOGGER_BIN,
+            "FAKELOGGER_LOG": str(paths["sync_log"]),
+            "TEST_AGENT_BIN": AGENT_BIN,
+            "TEST_HOSTS_MAP_JSON": json.dumps(paths["hosts_map"]),
+        }
+    )
+    p_prod = subprocess.run(
+        [CODE_VAULT_SYNC_BIN, "sync", "--source", "desktop", "--run-id", "run_prod_env_01"],
+        env=env_prod,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    # Production tries fixed `/mirror/desktop` (missing in unprivileged test) -> fails cleanly, decoy stays empty!
+    assert p_prod.returncode != 0
+    assert list((decoy_mirror / "desktop").iterdir()) == []
+
+    # Via test shim: `.code-vault-run` is written atomically at mirror root and survives rsync --delete!
+    p1, sr1 = run_sync_cmd(paths, now_ts=t0, run_id="run_mark_0001")
+    assert p1.returncode == 0 and sr1["outcome"] == "synced"
+    marker = paths["mirror_dir"] / ".code-vault-run"
+    assert marker.is_file() and not marker.is_symlink()
+    assert marker.read_text(encoding="utf-8").strip() == "run_mark_0001"
+
+    # Delete a file in source so rsync --delete runs -> `.code-vault-run` updates to new run_id & is NOT deleted!
+    (paths["remote_data"] / "projects" / "b.py").unlink()
+    p2, sr2 = run_sync_cmd(paths, now_ts=t0 + 25 * 60, run_id="run_mark_0002")
+    assert p2.returncode == 0 and sr2["outcome"] == "synced"
+    assert not (paths["mirror_dir"] / "data" / "projects" / "b.py").exists()
+    assert marker.read_text(encoding="utf-8").strip() == "run_mark_0002"
+
+
+def test_r10_group4_agent_flock_interleaving_and_fail_closed_prev_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 10 Group 4 counterexample: concurrent older backed_up vs newer failed CANNOT interleave; corrupt/unreadable existing report -> rc=2!"""
+    cfg_path = tmp_path / "config.json"
+    report_path = tmp_path / "vault" / "vault.json"
+    request_file = tmp_path / "vault-request" / "request"
+    request_file.parent.mkdir(parents=True)
+    log_path = tmp_path / "agent.log"
+
+    write_json(
+        cfg_path,
+        {
+            "dirs": ["/data"],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "vault": {**DEFAULT_VAULT_CFG, "source_name": "desktop"},
+        },
+    )
+
+    def run_agent_proc(payload: dict[str, Any]) -> subprocess.CompletedProcess[bytes]:
+        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        return subprocess.run(
+            [AGENT_BIN],
+            input=raw,
+            env=base_env(
+                {
+                    "SSH_ORIGINAL_COMMAND": "report",
+                    "ZFS_AUTOSNAP_CONFIG": str(cfg_path),
+                    "ZFS_VAULT_REPORT": str(report_path),
+                    "ZFS_VAULT_REQUEST_FILE": str(request_file),
+                    "FAKELOGGER_LOG": str(log_path),
+                }
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+    # 1) Deterministic interleaving counterexample (fails WITHOUT `.vault.lock`, passes WITH `.vault.lock`):
+    #    - Thread 1 submits OLDER backed_up (10:00) and pauses inside atomic_write_bytes for 0.35s.
+    #    - While Thread 1 is paused, real subprocess submits NEWER failed (10:05).
+    #    - WITH `.vault.lock`: subprocess blocks until Thread 1 finishes writing 10:00, THEN writes 10:05 failed!
+    #      Final on-disk vault.json MUST be 10:05 failed (older backed_up MUST NOT overwrite newer failed!).
+    agent_mod = load_script_module(Path(AGENT_BIN), "agent_r10_lock_mod")
+    entered_write = threading.Event()
+    orig_atomic = agent_mod.atomic_write_bytes
+
+    def slow_atomic(path: str, raw_bytes: bytes, mode: int = 0o644) -> None:
+        entered_write.set()
+        time.sleep(0.35)
+        orig_atomic(path, raw_bytes, mode=mode)
+
+    monkeypatch.setattr(agent_mod, "atomic_write_bytes", slow_atomic)
+
+    older_ok = make_v2_report(
+        source="desktop", run_id="run_race_old01", host_time="2026-12-13T10:00:00Z", status="backed_up"
+    )
+    newer_fail = make_v2_report(
+        source="desktop", run_id="run_race_new02", host_time="2026-12-13T10:05:00Z", status="failed", errors=["failed"]
+    )
+    older_bytes = (json.dumps(older_ok, separators=(",", ":")) + "\n").encode("utf-8")
+
+    t1_rc: list[int] = []
+
+    def _run_t1() -> None:
+        fake_stdin = type("FakeStdin", (), {"buffer": io.BytesIO(older_bytes)})()
+        monkeypatch.setattr(agent_mod.sys, "stdin", fake_stdin)
+        t1_rc.append(agent_mod.cmd_report(FAKELOGGER_BIN, str(cfg_path), str(report_path)))
+
+    th = threading.Thread(target=_run_t1)
+    th.start()
+    assert entered_write.wait(timeout=5.0), "thread 1 never entered atomic_write_bytes"
+    # Spawn real agent subprocess with NEWER failed report while Thread 1 is paused inside lock!
+    proc_new = run_agent_proc(newer_fail)
+    th.join(timeout=5.0)
+    assert t1_rc == [0]
+    assert proc_new.returncode == 0, proc_new.stderr.decode()
+    assert (report_path.parent / ".vault.lock").exists()
+    final_disk = read_json(report_path)
+    assert final_disk["run_id"] == "run_race_new02"
+    assert final_disk["status"] == "failed" and final_disk["ok"] is False
+
+    # Reverse direction: Thread 1 holds lock writing 10:10 failed; concurrent older 10:08 backed_up MUST exit 2!
+    entered_write.clear()
+    newest_fail = make_v2_report(
+        source="desktop", run_id="run_race_new03", host_time="2026-12-13T10:10:00Z", status="failed", errors=["failed2"]
+    )
+    stale_ok = make_v2_report(
+        source="desktop", run_id="run_race_old04", host_time="2026-12-13T10:08:00Z", status="backed_up"
+    )
+    newest_bytes = (json.dumps(newest_fail, separators=(",", ":")) + "\n").encode("utf-8")
+    t2_rc: list[int] = []
+
+    def _run_t2() -> None:
+        fake_stdin = type("FakeStdin", (), {"buffer": io.BytesIO(newest_bytes)})()
+        monkeypatch.setattr(agent_mod.sys, "stdin", fake_stdin)
+        t2_rc.append(agent_mod.cmd_report(FAKELOGGER_BIN, str(cfg_path), str(report_path)))
+
+    th2 = threading.Thread(target=_run_t2)
+    th2.start()
+    assert entered_write.wait(timeout=5.0)
+    proc_stale = run_agent_proc(stale_ok)
+    th2.join(timeout=5.0)
+    assert t2_rc == [0]
+    assert proc_stale.returncode == 2
+    assert read_json(report_path)["run_id"] == "run_race_new03"
+
+    # 2) Existing report exists but is corrupt, empty, missing host_time, or unreadable -> MUST refuse overwrite (rc=2)!
+    next_ok = make_v2_report(
+        source="desktop", run_id="run_after_bad1", host_time="2026-12-13T10:20:00Z", status="backed_up"
+    )
+    for label, content in (
+        ("corrupt_json", b"{not valid json"),
+        ("empty_file", b""),
+        ("missing_host_time", b'{"schema_version":2,"source":"desktop"}'),
+    ):
+        report_path.write_bytes(content)
+        r_bad = run_agent_proc(next_ok)
+        assert r_bad.returncode == 2, f"{label} should refuse overwrite with rc=2"
+        assert report_path.read_bytes() == content
+
+    # Unreadable existing report (chmod 000) -> refuse overwrite (rc=2)!
+    report_path.write_text(json.dumps(newest_fail), encoding="utf-8")
+    report_path.chmod(0o000)
+    try:
+        r_perm = run_agent_proc(next_ok)
+        assert r_perm.returncode == 2
+    finally:
+        report_path.chmod(0o644)
+    assert read_json(report_path)["run_id"] == "run_race_new03"
+
+    # 3) Round 10 Group 3: agent rejects invalid truncated_fields enum and unconfigured anomaly dir (rc=2)!
+    bad_tf = make_v2_report(
+        source="desktop",
+        run_id="run_bad_tf01",
+        host_time="2026-12-13T10:25:00Z",
+        status="partial",
+        truncated=True,
+        truncated_fields=["vault/sources/laptop"],
+    )
+    assert run_agent_proc(bad_tf).returncode == 2
+
+    bad_anom_dir = make_v2_report(
+        source="desktop",
+        run_id="run_bad_ad01",
+        host_time="2026-12-13T10:25:00Z",
+        status="partial",
+        anomalies=[
+            {
+                "dir": "/data/not-configured",
+                "reason": "源目录为空",
+                "last_snapshot_before": None,
+                "recoverable_until": None,
+            }
+        ],
+    )
+    assert run_agent_proc(bad_anom_dir).returncode == 2
 
 
 def test_sync_multi_host_per_source_keys_cli_schedule_and_report_delivery(tmp_path: Path) -> None:

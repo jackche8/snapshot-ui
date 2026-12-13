@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 VAULT_HOLD_TAG = "vault"
 SNAP_PREFIX = "code-"
+RUN_MARKER_FILENAME = ".code-vault-run"
 ZFS_PROP_COMPLETE = "codevault:complete"
 ZFS_PROP_RUN_ID = "codevault:run_id"
 REPORT_SCHEMA_VERSION = 2
@@ -86,6 +87,31 @@ REPORT_STATUSES = frozenset(
         "failed",
     }
 )
+ALLOWED_REPORT_TRUNCATED_FIELDS = frozenset(
+    {
+        "snapshots",
+        "anomalies",
+        "errors",
+        "payload",
+    }
+)
+ALLOWED_SYNC_TRUNCATED_FIELDS = frozenset(
+    {
+        "stale_subtrees",
+        "warnings",
+        "errors",
+        "anomalies",
+        "payload",
+    }
+)
+ANOMALY_PARAM_SPECS: dict[str, tuple[str, ...]] = {
+    "max_delete": ("max_delete",),
+    "missing_dir": ("rsync_rc",),
+    "partial_transfer": ("rsync_rc",),
+    "deleted_over_threshold": ("deleted_files", "threshold"),
+    "file_drop_over_threshold": ("prev_files", "files", "threshold"),
+    "empty_dir": (),
+}
 ALLOWED_REPORT_KEYS = frozenset(
     {
         "schema_version",
@@ -830,6 +856,26 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def format_anomaly_reason(code: str, params: dict[str, int]) -> str:
+    """Ruling #3 / vault-contract-r9.md Round 10: Render anomaly reason strictly from host fixed templates."""
+    if code == "max_delete":
+        return f"触发单次删除上限（max_delete={params['max_delete']}，rsync rc=25）"
+    if code == "missing_dir":
+        return f"源目录不存在或无法访问（rsync rc={params['rsync_rc']}）"
+    if code == "partial_transfer":
+        return f"部分文件传输失败（rsync rc={params['rsync_rc']}）"
+    if code == "deleted_over_threshold":
+        return f"本轮删除 {params['deleted_files']} 个文件，超过阈值 {params['threshold']}"
+    if code == "file_drop_over_threshold":
+        return (
+            f"文件总数由 {params['prev_files']} 降至 {params['files']}，"
+            f"降幅超过阈值 {params['threshold']}"
+        )
+    if code == "empty_dir":
+        return "源目录为空"
+    return "检测到同步异常"
+
+
 def validate_sync_result(
     raw: Any,
     *,
@@ -945,17 +991,36 @@ def validate_sync_result(
     raw_anoms = raw.get("anomalies")
     if not isinstance(raw_anoms, list) or len(raw_anoms) > 100:
         return None, "sync-result anomalies must be a list of at most 100 items"
-    anomalies: list[dict[str, str]] = []
+    anomalies: list[dict[str, Any]] = []
     for item in raw_anoms:
-        if not isinstance(item, dict) or set(item.keys()) != {"dir", "reason"}:
-            return None, "sync-result anomaly entry must have exact keys {'dir', 'reason'}"
+        if not isinstance(item, dict):
+            return None, "sync-result anomaly entry must be a JSON object"
+        extra_ak = set(item.keys()) - {"dir", "code", "params", "reason"}
+        if extra_ak or "dir" not in item or "code" not in item or "params" not in item:
+            return None, "sync-result anomaly entry must contain structured {'dir', 'code', 'params'}"
         norm_ad, ad_err = validate_vault_dir(item["dir"], vault_root=expected_root)
         if ad_err or norm_ad is None:
             return None, f"sync-result invalid anomaly dir: {ad_err}"
-        reason = item["reason"]
-        if not isinstance(reason, str) or not reason or len(reason) > 500:
-            return None, "sync-result invalid anomaly reason"
-        anomalies.append({"dir": norm_ad, "reason": reason})
+        code = item["code"]
+        if not isinstance(code, str) or code not in ANOMALY_PARAM_SPECS:
+            return None, f"sync-result invalid anomaly code: {code!r}"
+        raw_params = item["params"]
+        req_keys = ANOMALY_PARAM_SPECS[code]
+        if not isinstance(raw_params, dict) or set(raw_params.keys()) != set(req_keys):
+            return None, f"sync-result anomaly params mismatch for code {code!r}"
+        clean_params: dict[str, int] = {}
+        for pk in req_keys:
+            pv = raw_params[pk]
+            if not _is_strict_int(pv):
+                return None, f"sync-result anomaly param {pk!r} must be integer"
+            if pk == "rsync_rc":
+                if pv < -1 or pv > 255:
+                    return None, f"sync-result anomaly param rsync_rc out of range: {pv!r}"
+            elif pv < 0 or pv > 10_000_000_000:
+                return None, f"sync-result anomaly param {pk!r} out of range: {pv!r}"
+            clean_params[pk] = pv
+        # Any container-supplied free-text `reason` is intentionally stripped (host renders fixed template)!
+        anomalies.append({"dir": norm_ad, "code": code, "params": clean_params})
 
     raw_stale = raw.get("stale_subtrees", [])
     if not isinstance(raw_stale, list) or len(raw_stale) > 200:
@@ -1034,9 +1099,22 @@ def validate_sync_result(
     if not isinstance(truncated, bool):
         return None, "sync-result truncated must be a boolean"
     raw_tf = raw.get("truncated_fields", [])
-    if not isinstance(raw_tf, list) or len(raw_tf) > 20 or not all(isinstance(x, str) and len(x) <= 64 for x in raw_tf):
-        return None, "sync-result truncated_fields must be a list of short strings"
+    if (
+        not isinstance(raw_tf, list)
+        or len(raw_tf) > 20
+        or not all(isinstance(x, str) and x in ALLOWED_SYNC_TRUNCATED_FIELDS for x in raw_tf)
+    ):
+        return None, f"sync-result truncated_fields must contain only values in {sorted(ALLOWED_SYNC_TRUNCATED_FIELDS)}"
     truncated_fields = list(raw_tf)
+
+    if effective_config is not None:
+        cfg_dirs_check = set(effective_config["dirs"])
+        for a_item in anomalies:
+            if a_item["dir"] not in cfg_dirs_check:
+                return (
+                    None,
+                    f"sync-result anomaly dir {a_item['dir']!r} is not in effective_config.dirs",
+                )
 
     # B2: Strict cross-field self-consistency checks by outcome!
     if outcome == "synced":
@@ -1275,8 +1353,29 @@ def validate_vault_report(
     if not isinstance(raw.get("truncated"), bool):
         return None, "report truncated must be a boolean"
     tf = raw.get("truncated_fields")
-    if not isinstance(tf, list) or len(tf) > 20 or not all(isinstance(x, str) and len(x) <= 64 for x in tf):
-        return None, "report truncated_fields must be a list of short strings"
+    if (
+        not isinstance(tf, list)
+        or len(tf) > 20
+        or not all(isinstance(x, str) and x in ALLOWED_REPORT_TRUNCATED_FIELDS for x in tf)
+    ):
+        return None, f"report truncated_fields must contain only values in {sorted(ALLOWED_REPORT_TRUNCATED_FIELDS)}"
+
+    eff_dir_set = set(eff["dirs"])
+    for a in anoms:
+        if eff_dir_set:
+            if a["dir"] not in eff_dir_set:
+                return None, f"report anomaly dir {a['dir']!r} is not in effective_config.dirs"
+        else:
+            return None, "report cannot include anomalies when effective_config.dirs is empty"
+
+    # 契约第十轮补充：backed_up 必有完整快照，last_success 等于最新 complete 快照的创建时间。
+    if status == "backed_up":
+        complete_times = [parse_iso_utc(s["creation"]) for s in snaps if s["complete"]]
+        last_success_dt = parse_iso_utc(raw.get("last_success"))
+        if last_success_dt is None or not complete_times:
+            return None, "report status=backed_up requires last_success and a complete snapshot"
+        if last_success_dt != max(complete_times):
+            return None, "report last_success does not match the newest complete snapshot"
 
     return raw, None
 
@@ -1399,6 +1498,9 @@ def sanitize_client_messages(
         "/var/lib/code-vault/",
         "/etc/pve/lxc/",
         "/etc/code-vault/",
+        "vault/sources/",
+        "/vault/",
+        "/mirror/",
     ]
     out: list[str] = []
     for raw_msg in messages:

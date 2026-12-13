@@ -20,6 +20,7 @@ AGENT_BIN = str(SYSTEM_DIR / "zfs-vault-agent")
 CODE_VAULT_COMMON_PATH = SYSTEM_DIR / "code_vault_common.py"
 CODE_VAULT_SYNC_BIN = str(SYSTEM_DIR / "code-vault-sync")
 CODE_VAULT_SNAP_BIN = str(SYSTEM_DIR / "code-vault-snap")
+SYNC_TEST_SHIM_BIN = str(TESTS_DIR / "sync_test_shim.py")
 
 FAKEZFS_BIN = str(TESTS_DIR / "fakezfs.py")
 FAKEZPOOL_BIN = str(TESTS_DIR / "fakezpool.py")

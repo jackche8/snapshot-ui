@@ -20,6 +20,7 @@ from conftest import (
     CODE_VAULT_SNAP_BIN,
     CODE_VAULT_SYNC_BIN,
     FAKELOGGER_BIN,
+    SYNC_TEST_SHIM_BIN,
     SYSTEM_DIR,
     base_env,
     load_script_module,
@@ -42,7 +43,7 @@ def make_v2_sync_result(
     rsync_rc: int = 0,
     dir_error: str | None = None,
     unreachable: dict[str, Any] | None = None,
-    anomalies: list[dict[str, str]] | None = None,
+    anomalies: list[dict[str, Any]] | None = None,
     warnings: list[str] | None = None,
     errors: list[str] | None = None,
     keep_all_days: int | None = 7,
@@ -51,6 +52,8 @@ def make_v2_sync_result(
     eff_source_name: str | None = None,
     eff_override: dict[str, Any] | None = None,
     omit_eff: bool = False,
+    truncated: bool = False,
+    truncated_fields: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a schema_version=1 sync-result JSON object matching Round 9 code-vault-sync stdout."""
     ts_iso = datetime.datetime.fromtimestamp(int(now_ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -120,30 +123,44 @@ def make_v2_sync_result(
         "effective_config": eff,
         "warnings": warns,
         "errors": errs,
-        "truncated": False,
-        "truncated_fields": [],
+        "truncated": truncated,
+        "truncated_fields": list(truncated_fields or []),
     }
 
 
 def create_pct_wrapper(wrapper_path: Path) -> Path:
-    """Mock `pct exec <ctid> -- runuser -u vs-<name> -- <sync_bin> <sync|report> --source <name> --run-id <id>`.
+    """Mock `pct exec <ctid> -- env -i PATH=... LANG=C.UTF-8 runuser -u vs-<name> -- <sync_bin> <sync|report> ...`.
 
-    Validates exact invocation structure, logs calls, supports fault injection (including nested `setsid`
-    grandchild processes registered in scoped kernel procfs!), and otherwise execs REAL `code-vault-sync`.
+    Validates exact fixed-env invocation structure, logs calls, supports fault injection (including nested `setsid`
+    grandchild processes registered in scoped procfs with cgroup v2!), and otherwise execs `tests/sync_test_shim.py`.
     """
     script = """#!/usr/bin/python3
 import json, os, subprocess, sys, time
 
 args = sys.argv[1:]
-if len(args) < 13 or args[0] != "exec" or args[2] != "--" or args[3] != "runuser" or args[4] != "-u" or args[6] != "--":
+expected_fixed = [
+    "env",
+    "-i",
+    "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG=C.UTF-8",
+    "runuser",
+    "-u",
+]
+if (
+    len(args) < 17
+    or args[0] != "exec"
+    or args[2] != "--"
+    or args[3:9] != expected_fixed
+    or args[10] != "--"
+):
     print(f"fake-pct: invalid invocation: {args!r}", file=sys.stderr)
     sys.exit(90)
 
 ctid = args[1]
-ct_user = args[5]
-sync_bin = args[7]
-subcmd = args[8]
-sub_args = args[9:]
+ct_user = args[9]
+sync_bin = args[11]
+subcmd = args[12]
+sub_args = args[13:]
 
 src_name = None
 run_id = None
@@ -189,13 +206,25 @@ if subcmd == "sync":
                 pfh.write(str(child.pid))
             proc_root = os.environ.get("CODE_VAULT_PROC_ROOT")
             if proc_root and os.path.isdir(proc_root):
-                link_path = os.path.join(proc_root, str(child.pid))
+                pdir = os.path.join(proc_root, str(child.pid))
+                os.makedirs(pdir, exist_ok=True)
+                status_link = os.path.join(pdir, "status")
                 try:
-                    os.symlink(f"/proc/{child.pid}", link_path)
+                    os.symlink(f"/proc/{child.pid}/status", status_link)
                 except FileExistsError:
                     pass
+                cg_val = fault.get("setsid_cgroup", f"/lxc/{ctid}/ns/sync")
+                with open(os.path.join(pdir, "cgroup"), "w", encoding="utf-8") as cfh:
+                    cfh.write(f"0::{cg_val}\\n")
         time.sleep(float(fault["sync_sleep"]))
         sys.exit(0)
+    if fault.get("write_run_marker") and src_name and run_id:
+        mbase = os.environ.get("TEST_CT_MIRROR_BASE", "")
+        if mbase:
+            mdir = os.path.join(mbase, src_name)
+            os.makedirs(mdir, exist_ok=True)
+            with open(os.path.join(mdir, ".code-vault-run"), "w", encoding="utf-8") as mfh:
+                mfh.write(f"{run_id}\\n")
     if "raw_stdout" in fault:
         raw_out = fault["raw_stdout"]
         if isinstance(raw_out, str):
@@ -220,9 +249,14 @@ if subcmd == "report":
         sys.exit(int(fault["report_rc"]))
 
 env = dict(os.environ)
-if os.environ.get("TEST_CT_MIRROR_BASE"):
-    env["CODE_VAULT_TEST_MIRROR_DIR"] = os.environ["TEST_CT_MIRROR_BASE"]
-proc = subprocess.run([sync_bin, subcmd, *sub_args], env=env, check=False)
+shim_bin = os.environ.get("TEST_SYNC_SHIM_BIN")
+if subcmd == "sync" and shim_bin:
+    if os.environ.get("TEST_CT_MIRROR_BASE"):
+        env["TEST_MIRROR_BASE_DIR"] = os.environ["TEST_CT_MIRROR_BASE"]
+    env["TEST_CODE_VAULT_SYNC_PATH"] = sync_bin
+    proc = subprocess.run([shim_bin, subcmd, *sub_args], env=env, check=False)
+else:
+    proc = subprocess.run([sync_bin, subcmd, *sub_args], env=env, check=False)
 sys.exit(proc.returncode)
 """
     wrapper_path.write_text(script, encoding="utf-8")
@@ -418,6 +452,7 @@ def _build_snap_env(
             "CODE_VAULT_SNAP_LOCK": str(env_ctx["snap_lock"]),
             "CODE_VAULT_SYNC_CONFIG": str(sync_ctx["sync_cfg"]),
             "TEST_CT_MIRROR_BASE": str(sync_ctx["mirror_base"]),
+            "TEST_SYNC_SHIM_BIN": SYNC_TEST_SHIM_BIN,
             "CODE_VAULT_NOW": str(now_ts),
             "PCT_BIN": str(env_ctx["pct_wrapper"]),
             "TEST_PCT_LOG": str(env_ctx["pct_log"]),
@@ -612,7 +647,8 @@ def test_r9_item2_nested_setsid_writer_killed_via_proc_and_uid_range_checks(
         monkeypatch.setenv(k, v)
     monkeypatch.delenv("TEST_PCT_FAULTS_JSON", raising=False)
     snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_stuck_mod")
-    monkeypatch.setattr(snap_mod, "ensure_no_writer_processes", lambda _uid, **kw: (False, [424242]))
+    monkeypatch.setattr(snap_mod, "find_pids_by_uid_and_cgroup", lambda _uid, _cg, **kw: ([], None))
+    monkeypatch.setattr(snap_mod, "ensure_no_writer_processes", lambda _uid, _cg, **kw: (False, [424242], None))
     rc_st = snap_mod.main()
     _ = capsys.readouterr()
     assert rc_st != 0
@@ -696,8 +732,18 @@ def test_r9_item3_pre_sync_throttling_no_awaiting_and_pending_report_retry(tmp_p
     assert saved_rep["status"] == "backed_up"
     saved_rid = saved_rep["run_id"]
 
-    # 3 minutes later (throttled!): sync NOT called, pending_report IS delivered with SAME run_id!
+    # 3 minutes later (throttled!): ONLY `report` for pending_report retry (same run_id), NEVER `sync`!
+    pct_before_retry = len(p_pr["pct_log"].read_text(encoding="utf-8").splitlines())
     assert run_snap(p_pr, now_ts=t0 + 180).returncode == 0
+    pct_after_lines = [
+        json.loads(line)
+        for line in p_pr["pct_log"].read_text(encoding="utf-8").splitlines()[pct_before_retry:]
+        if line.strip()
+    ]
+    assert len(pct_after_lines) == 1
+    assert pct_after_lines[0]["subcmd"] == "report"
+    assert pct_after_lines[0]["run_id"] == saved_rid
+    assert not any(c["subcmd"] == "sync" for c in pct_after_lines)
     delivered = read_json(p_pr["report_path"])
     assert delivered["run_id"] == saved_rid and delivered["status"] == "backed_up"
     assert read_json(p_pr["host_state"])["pending_report"] is None
@@ -1086,24 +1132,352 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
     assert "vault" in rem_d["code-20261102-100000"]["holds"]
 
 
-def test_b10_readme_r9_install_conflict_sha256_manifest_and_rollback(tmp_path: Path) -> None:
-    """Review-snap6 #7 counterexample (Ruling #9): install refuses existing diff file, skips identical, timestamped backup, rollback checks sha256!"""
+def test_r10_group1_proc_scan_fail_closed_cgroup_scoping_and_presync_residual(tmp_path: Path) -> None:
+    """Round 10 Group 1 + Non-blocker #1 counterexamples:
+    - 3 scan failure modes (listdir, status, cgroup PermissionError / missing) -> all failed, 0 sync, 0 snapshots;
+    - 2 real processes with same UID in /lxc/120 vs /lxc/121 (+ /lxc/1200 trap) -> ONLY /lxc/120 killed, others alive;
+    - Pre-sync residual process -> killed AND THIS round still fails with report '上一轮同步进程仍在运行', 0 snapshots.
+    """
+    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r10_g1_mod")
+    t0 = 1797150000
+
+    # Config validation for optional container_cgroup_prefix (default `/lxc/<ctid>`).
+    cfg_cg = tmp_path / "snap_cg.json"
+    base_cfg = {
+        "ctid": 120,
+        "sources": {
+            "desktop": {
+                "dataset": "vault/sources/desktop",
+                "mountpoint": "/vault/sources/desktop",
+                "container_user": "vs-desktop",
+                "host_uid": 101001,
+                "container_mp": "mp0",
+            }
+        },
+    }
+    write_json(cfg_cg, base_cfg)
+    parsed_def, err_def = snap_mod.load_snap_config(str(cfg_cg))
+    assert err_def is None and parsed_def is not None and parsed_def["container_cgroup_prefix"] == "/lxc/120"
+    for bad_cg in ("/", "/lxc/120/", "lxc/120", "/lxc/../etc", ""):
+        write_json(cfg_cg, {**base_cfg, "container_cgroup_prefix": bad_cg})
+        assert snap_mod.load_snap_config(str(cfg_cg))[0] is None
+
+    # 1) Three /proc scan failure modes -> ALL fail closed (0 syncs, 0 snapshots, failed report)!
+    # 1a: os.listdir(proc_root) PermissionError
+    p_ls = setup_single_snap_env(tmp_path / "scan_listdir_err")
+    (p_ls["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    p_ls["scoped_proc"].chmod(0o000)
+    try:
+        r_ls = run_snap(p_ls, now_ts=t0)
+    finally:
+        p_ls["scoped_proc"].chmod(0o755)
+    assert r_ls.returncode != 0
+    assert fakezfs.load_state(str(p_ls["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    pct_ls = [json.loads(l) for l in p_ls["pct_log"].read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert not any(c["subcmd"] == "sync" for c in pct_ls)
+    rep_ls = read_json(p_ls["report_path"])
+    assert rep_ls["status"] == "failed" and rep_ls["ok"] is False
+    assert any("无法确认同步进程状态" in e for e in rep_ls["errors"])
+
+    # 1b: /proc/<pid>/status PermissionError
+    p_st = setup_single_snap_env(tmp_path / "scan_status_err")
+    (p_st["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    fake_pid_st = p_st["scoped_proc"] / "99991"
+    fake_pid_st.mkdir()
+    st_file = fake_pid_st / "status"
+    st_file.write_text(f"State:\tS (sleeping)\nUid:\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\n", encoding="utf-8")
+    (fake_pid_st / "cgroup").write_text("0::/lxc/120\n", encoding="utf-8")
+    st_file.chmod(0o000)
+    try:
+        r_st = run_snap(p_st, now_ts=t0)
+    finally:
+        st_file.chmod(0o644)
+    assert r_st.returncode != 0
+    assert fakezfs.load_state(str(p_st["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    rep_st = read_json(p_st["report_path"])
+    assert rep_st["status"] == "failed" and any("无法确认同步进程状态" in e for e in rep_st["errors"])
+
+    # 1c: /proc/<pid>/cgroup PermissionError AND missing cgroup file AND missing `0::` line!
+    for mode in ("perm", "missing", "no_v2"):
+        p_cg = setup_single_snap_env(tmp_path / f"scan_cgroup_{mode}")
+        (p_cg["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+        fp = p_cg["scoped_proc"] / "99992"
+        fp.mkdir()
+        (fp / "status").write_text(
+            f"State:\tS (sleeping)\nUid:\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\n",
+            encoding="utf-8",
+        )
+        cg_f = fp / "cgroup"
+        if mode == "perm":
+            cg_f.write_text("0::/lxc/120\n", encoding="utf-8")
+            cg_f.chmod(0o000)
+        elif mode == "no_v2":
+            cg_f.write_text("1:name=systemd:/lxc/120\n", encoding="utf-8")
+        try:
+            r_cg = run_snap(p_cg, now_ts=t0)
+        finally:
+            if cg_f.exists():
+                cg_f.chmod(0o644)
+        assert r_cg.returncode != 0, f"cgroup {mode} must fail closed"
+        assert fakezfs.load_state(str(p_cg["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+        rep_cg = read_json(p_cg["report_path"])
+        assert rep_cg["status"] == "failed" and any("无法确认同步进程状态" in e for e in rep_cg["errors"])
+
+    # 2) Real 2-process (+ prefix-trap 3rd process) cgroup isolation + pre-sync residual failure!
+    p_iso = setup_single_snap_env(tmp_path / "cgroup_isolation")
+    (p_iso["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    proc_in = subprocess.Popen(
+        ["/usr/bin/python3", "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    proc_other = subprocess.Popen(
+        ["/usr/bin/python3", "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    proc_trap = subprocess.Popen(
+        ["/usr/bin/python3", "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for child, cg_str in (
+            (proc_in, "0::/lxc/120/ns/sync\n"),
+            (proc_other, "0::/lxc/121/ns/sync\n"),
+            (proc_trap, "0::/lxc/1200\n"),
+        ):
+            pd = p_iso["scoped_proc"] / str(child.pid)
+            pd.mkdir()
+            (pd / "status").symlink_to(f"/proc/{child.pid}/status")
+            (pd / "cgroup").write_text(cg_str, encoding="utf-8")
+
+        # Round 1: pre-sync finds proc_in in /lxc/120 -> kills ONLY proc_in, leaves /lxc/121 & /lxc/1200 ALIVE,
+        # skips sync/snapshot/cleanup, and emits failed report with '上一轮同步进程仍在运行'!
+        r_pre = run_snap(p_iso, now_ts=t0)
+        assert r_pre.returncode != 0
+        # Wait/reap proc_in (child of this test process so wait() reaps zombie cleanly!).
+        rc_in = proc_in.wait(timeout=5)
+        assert rc_in != 0  # killed by SIGKILL (-9)!
+        # Other cgroup processes with SAME UID MUST still be alive!
+        assert proc_other.poll() is None
+        assert proc_trap.poll() is None
+        os.kill(proc_other.pid, 0)
+        os.kill(proc_trap.pid, 0)
+
+        assert fakezfs.load_state(str(p_iso["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+        pct_pre = [json.loads(l) for l in p_iso["pct_log"].read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert not any(c["subcmd"] == "sync" for c in pct_pre)
+        rep_pre = read_json(p_iso["report_path"])
+        assert rep_pre["status"] == "failed" and rep_pre["ok"] is False
+        assert any("上一轮同步进程仍在运行" in e for e in rep_pre["errors"])
+
+        # Round 2 (proc_in is now dead, proc_other & proc_trap STILL running in other cgroups):
+        # succeeds cleanly with backed_up AND still leaves proc_other & proc_trap alive!
+        r_ok = run_snap(p_iso, now_ts=t0 + 1800)
+        assert r_ok.returncode == 0, r_ok.stderr
+        assert proc_other.poll() is None and proc_trap.poll() is None
+        assert read_json(p_iso["report_path"])["status"] == "backed_up"
+    finally:
+        for ch in (proc_in, proc_other, proc_trap):
+            if ch.poll() is None:
+                ch.kill()
+                ch.wait(timeout=5)
+
+
+def test_r10_group2_wrong_mirror_or_missing_run_marker_fails_zero_snaps(tmp_path: Path) -> None:
+    """Round 10 Group 2 counterexample: sync writes to a different dir -> missing/stale/symlink .code-vault-run -> failed, 0 snaps!"""
+    p = setup_single_snap_env(tmp_path / "wrong_mirror")
+    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    t0 = 1797150000
+
+    # 1) Redirect sync shim to a different writable dir -> dataset mountpoint has NO .code-vault-run!
+    wrong_base = tmp_path / "other_writable_dir"
+    (wrong_base / "desktop").mkdir(parents=True)
+    r_wrong = run_snap(p, now_ts=t0, extra_env={"TEST_CT_MIRROR_BASE": str(wrong_base)})
+    assert r_wrong.returncode != 0
+    assert (wrong_base / "desktop" / ".code-vault-run").exists()
+    assert not (p["mountpoint"] / ".code-vault-run").exists()
+    assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    rep_w = read_json(p["report_path"])
+    assert rep_w["status"] == "failed" and rep_w["ok"] is False
+    assert any("同步结果未写入备份数据集" in e for e in rep_w["errors"])
+
+    # 2) Stale `.code-vault-run` with wrong run_id in dataset mountpoint -> still rejected!
+    (p["mountpoint"] / ".code-vault-run").write_text("stale_old_run_id_999\n", encoding="utf-8")
+    r_stale = run_snap(
+        p,
+        now_ts=t0 + 1800,
+        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0 + 1800), "sync_rc": 0}},
+    )
+    assert r_stale.returncode != 0
+    assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    assert any("同步结果未写入备份数据集" in e for e in read_json(p["report_path"])["errors"])
+
+    # 3) Symlink `.code-vault-run` -> rejected via O_NOFOLLOW!
+    (p["mountpoint"] / ".code-vault-run").unlink()
+    sym_target = tmp_path / "sym_run_target"
+    sym_target.write_text("anything\n", encoding="utf-8")
+    (p["mountpoint"] / ".code-vault-run").symlink_to(sym_target)
+    r_sym = run_snap(
+        p,
+        now_ts=t0 + 3600,
+        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0 + 3600), "sync_rc": 0}},
+    )
+    assert r_sym.returncode != 0
+    assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    assert any("同步结果未写入备份数据集" in e for e in read_json(p["report_path"])["errors"])
+
+
+def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(tmp_path: Path) -> None:
+    """Round 10 Group 3 counterexample: poisoned anomaly reason / dir errors / truncated_fields carrying 'vault/sources/laptop' NEVER leak into vault.json!"""
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_r10_g3")
+    p = setup_single_snap_env(tmp_path / "no_passthrough", vault_dirs=["/data/projects", "/data/backup"])
+    t0 = 1797150000
+
+    two_eff = {
+        "root": "/data",
+        "source_name": "desktop",
+        "dirs": ["/data/projects", "/data/backup"],
+        "exclude": ["node_modules/"],
+        "dir_excludes": {},
+        "keep_env": True,
+        "respect_gitignore": True,
+        "every_minutes": 20,
+        "keep_all_days": 7,
+        "keep_daily_days": 30,
+        "using_fallback_config": False,
+    }
+    two_dirs = {
+        "/data/projects": {
+            "files": 10,
+            "deleted_files": 30,
+            "files_transferred": 1,
+            "bytes_transferred": 100,
+            "bytes_received": 120,
+            "rsync_rc": 0,
+        },
+        "/data/backup": {
+            "files": 5,
+            "deleted_files": 0,
+            "files_transferred": 0,
+            "bytes_transferred": 0,
+            "bytes_received": 0,
+            "rsync_rc": 23,
+            "error": "leaked path vault/sources/laptop in dir error",
+        },
+    }
+
+    # Case 1: Malicious partial sync-result puts "vault/sources/laptop" into truncated_fields -> REJECTED outright, 0 snaps, ZERO leak!
+    bad_tf_sync = make_v2_sync_result(
+        "__RUN_ID__",
+        source="desktop",
+        outcome="partial",
+        dirs_override=two_dirs,
+        eff_override=two_eff,
+        anomalies=[
+            {
+                "dir": "/data/projects",
+                "code": "deleted_over_threshold",
+                "params": {"deleted_files": 30, "threshold": 20},
+                "reason": "leaked vault/sources/laptop in reason",
+            }
+        ],
+        errors=["leaked vault/sources/laptop in errors"],
+        truncated=True,
+        truncated_fields=["vault/sources/laptop"],
+        now_ts=t0,
+    )
+    r1 = run_snap(
+        p,
+        now_ts=t0,
+        pct_faults={"desktop": {"sync_json": bad_tf_sync, "sync_rc": 0, "write_run_marker": True}},
+    )
+    assert r1.returncode != 0
+    assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+    rep1_raw = p["report_path"].read_text(encoding="utf-8")
+    assert "vault/sources/laptop" not in rep1_raw and "laptop" not in rep1_raw
+    rep1 = json.loads(rep1_raw)
+    assert cvc.validate_vault_report(rep1, expected_source="desktop")[1] is None
+    assert rep1["status"] == "failed"
+
+    # Case 2: Valid structured partial carrying poisoned free-text `reason`, poisoned `errors`, poisoned dir `error`,
+    #         and sync-only `"warnings"` in `truncated_fields` -> host renders fixed Chinese template, strips free text,
+    #         filters `truncated_fields` to report enum, and ZERO `"vault/sources/laptop"` appears anywhere in vault.json!
+    poisoned_partial = make_v2_sync_result(
+        "__RUN_ID__",
+        source="desktop",
+        outcome="partial",
+        dirs_override=two_dirs,
+        eff_override=two_eff,
+        anomalies=[
+            {
+                "dir": "/data/projects",
+                "code": "deleted_over_threshold",
+                "params": {"deleted_files": 30, "threshold": 20},
+                "reason": "SECRET LEAK vault/sources/laptop",
+            }
+        ],
+        errors=["SECRET LEAK vault/sources/laptop"],
+        truncated=True,
+        truncated_fields=["warnings", "anomalies"],
+        now_ts=t0 + 1800,
+    )
+    r2 = run_snap(
+        p,
+        now_ts=t0 + 1800,
+        pct_faults={"desktop": {"sync_json": poisoned_partial, "sync_rc": 0, "write_run_marker": True}},
+    )
+    assert r2.returncode != 0  # partial returns non-zero
+    rep2_raw = p["report_path"].read_text(encoding="utf-8")
+    assert "vault/sources/laptop" not in rep2_raw
+    assert "laptop" not in rep2_raw
+    assert "SECRET LEAK" not in rep2_raw
+    rep2 = json.loads(rep2_raw)
+    assert cvc.validate_vault_report(rep2, expected_source="desktop")[1] is None
+    assert rep2["status"] == "partial" and rep2["ok"] is False
+    assert rep2["anomalies"][0]["dir"] == "/data/projects"
+    assert rep2["anomalies"][0]["reason"] == "本轮删除 30 个文件，超过阈值 20"
+    assert rep2["truncated_fields"] == ["anomalies"]
+    assert any("目录 /data/backup 同步未完成（rsync rc=23）" == e for e in rep2["errors"])
+
+
+def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(tmp_path: Path) -> None:
+    """Round 10 Group 5 counterexamples: uniform safe_install_file (host & client), NO safe_backup_and_replace,
+    leftover home/authorized_keys rejection, rollback uses plain `userdel` (NO -r) + sha256 check + empty dir rmdir!
+    """
     readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
     assert '"mirror_dir": "/mirror"' not in readme
     assert "synced_awaiting_snapshot" not in readme
+    assert "safe_backup_and_replace" not in readme
+    assert "userdel -r" not in readme
     for required in (
         "vault/sources",
         "vault/sources/desktop",
         "mp=/mirror/desktop",
         "vs-desktop",
         "pct exec",
+        "container_cgroup_prefix",
+        "lxc-info",
+        ".code-vault-run",
         "不做报告签名",
         "TimeoutStartSec=2400",
         '"sync_timeout_seconds": 900',
         "codevault:complete",
-        "install-manifest.json",
+        "/var/lib/code-vault/install-manifest.json",
+        "/var/lib/zfs-autosnap/install-manifest.json",
+        "precheck_install_file",
         "safe_install_file",
-        "safe_backup_and_replace",
+        "safe_mkdir_tracked",
+        "check_account_clean_for_install",
+        "write_install_manifest",
+        "rollback_from_manifest",
         "sha256sum",
     ):
         assert required in readme, f"README missing: {required}"
@@ -1114,9 +1488,12 @@ def test_b10_readme_r9_install_conflict_sha256_manifest_and_rollback(tmp_path: P
     all_fns = "\n".join(
         [
             "set -euo pipefail",
+            extract_block("precheck_install_file"),
             extract_block("safe_install_file"),
-            extract_block("safe_backup_and_replace"),
+            extract_block("safe_mkdir_tracked"),
+            extract_block("check_account_clean_for_install"),
             extract_block("safe_append_marked_auth_line"),
+            extract_block("write_install_manifest"),
             extract_block("remove_root_marked_auth_lines"),
             extract_block("rollback_from_manifest"),
         ]
@@ -1131,52 +1508,151 @@ def test_b10_readme_r9_install_conflict_sha256_manifest_and_rollback(tmp_path: P
             check=False,
         )
 
-    src_new = tmp_path / "src_new.sh"
-    src_new.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
-    src_other = tmp_path / "src_other.sh"
-    src_other.write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
-    created_log = tmp_path / "created.log"
-    created_log.write_text("", encoding="utf-8")
-    backup_log = tmp_path / "backup.log"
-    backup_log.write_text("", encoding="utf-8")
+    # 1) Host-side install conflict counterexample (code-vault-snap / unit / snap.json):
+    #    Pre-existing different systemd service -> precheck_install_file STOPS BEFORE touching any file!
+    host_stage = tmp_path / "host_stage"
+    host_dst = tmp_path / "host_dst"
+    host_stage.mkdir()
+    (host_dst / "sbin").mkdir(parents=True)
+    (host_dst / "systemd").mkdir(parents=True)
+    (host_dst / "etc").mkdir(parents=True)
 
-    # 1) Counterexample: target file ALREADY exists with DIFFERENT content -> safe_install_file MUST STOP!
-    existing_diff = tmp_path / "existing_diff.sh"
-    existing_diff.write_text("user custom script\n", encoding="utf-8")
-    r_conf = run_bash('safe_install_file "$1" "$2" 0755 "$3"', str(src_new), str(existing_diff), str(created_log))
-    assert r_conf.returncode != 0 and "already exists" in r_conf.stderr.lower()
-    assert existing_diff.read_text(encoding="utf-8") == "user custom script\n"
-    assert created_log.read_text(encoding="utf-8") == ""
+    src_snap = host_stage / "code-vault-snap"
+    src_svc = host_stage / "code-vault-snap.service"
+    src_cfg = host_stage / "snap.json"
+    src_snap.write_text("#!/usr/bin/python3 -I\n# snap v1\n", encoding="utf-8")
+    src_svc.write_text("[Unit]\nDescription=snap\n", encoding="utf-8")
+    src_cfg.write_text('{"ctid":120}\n', encoding="utf-8")
 
-    # 2) Target file ALREADY exists with IDENTICAL sha256 -> skips cleanly AND does NOT record in manifest!
-    existing_same = tmp_path / "existing_same.sh"
-    existing_same.write_text(src_new.read_text(encoding="utf-8"), encoding="utf-8")
-    r_same = run_bash('safe_install_file "$1" "$2" 0755 "$3"', str(src_new), str(existing_same), str(created_log))
-    assert r_same.returncode == 0 and "identical" in r_same.stdout.lower()
-    assert created_log.read_text(encoding="utf-8") == ""
+    # Pre-existing conflicting service file on PVE host!
+    dst_svc = host_dst / "systemd" / "code-vault-snap.service"
+    dst_svc.write_text("[Unit]\nDescription=custom_admin_unit\n", encoding="utf-8")
+    r_host_conf = run_bash(
+        """
+        precheck_install_file "$1" "$4"
+        precheck_install_file "$2" "$5"
+        precheck_install_file "$3" "$6"
+        """,
+        str(src_snap),
+        str(src_svc),
+        str(src_cfg),
+        str(host_dst / "sbin" / "code-vault-snap"),
+        str(dst_svc),
+        str(host_dst / "etc" / "snap.json"),
+    )
+    assert r_host_conf.returncode != 0 and "different content" in r_host_conf.stderr.lower()
+    assert not (host_dst / "sbin" / "code-vault-snap").exists()
+    assert dst_svc.read_text(encoding="utf-8") == "[Unit]\nDescription=custom_admin_unit\n"
 
-    # 3) Fresh target files -> installed and recorded with sha256!
-    fresh_unmod = tmp_path / "fresh_unmod.sh"
-    fresh_mod = tmp_path / "fresh_mod.sh"
-    assert run_bash('safe_install_file "$1" "$2" 0755 "$3"', str(src_new), str(fresh_unmod), str(created_log)).returncode == 0
-    assert run_bash('safe_install_file "$1" "$2" 0755 "$3"', str(src_new), str(fresh_mod), str(created_log)).returncode == 0
+    # Remove conflict, put identical pre-existing file for snap.json -> skipped cleanly without recording in manifest!
+    dst_svc.unlink()
+    dst_cfg = host_dst / "etc" / "snap.json"
+    dst_cfg.write_text(src_cfg.read_text(encoding="utf-8"), encoding="utf-8")
+    h_users = tmp_path / "h_users.log"
+    h_files = tmp_path / "h_files.log"
+    h_dirs = tmp_path / "h_dirs.log"
+    h_auth = tmp_path / "h_auth.log"
+    for lf in (h_users, h_files, h_dirs, h_auth):
+        lf.write_text("", encoding="utf-8")
+    h_new_dir = host_dst / "fresh_host_dir"
+    h_manifest = tmp_path / "host-manifest.json"
+    r_h_inst = run_bash(
+        """
+        safe_mkdir_tracked "$1" 0755 root root "$6"
+        safe_install_file "$2" "$3" 0755 "$5"
+        safe_install_file "$4" "$7" 0644 "$5"
+        safe_install_file "$8" "$9" 0644 "$5"
+        write_install_manifest "${10}" "${11}" "$5" "$6" "${12}"
+        """,
+        str(h_new_dir),
+        str(src_snap),
+        str(h_new_dir / "code-vault-snap"),
+        str(src_svc),
+        str(h_files),
+        str(h_dirs),
+        str(dst_svc),
+        str(src_cfg),
+        str(dst_cfg),
+        str(h_manifest),
+        str(h_users),
+        str(h_auth),
+    )
+    assert r_h_inst.returncode == 0, r_h_inst.stderr
+    hm = read_json(h_manifest)
+    assert hm["schema_version"] == 3
+    recorded_host_paths = [e["path"] for e in hm["created_files"]]
+    assert str(h_new_dir / "code-vault-snap") in recorded_host_paths
+    assert str(dst_svc) in recorded_host_paths
+    assert str(dst_cfg) not in recorded_host_paths  # identical pre-existing file NOT recorded!
 
-    # 4) Timestamped backups never overwrite prior backups!
-    orig_script = tmp_path / "autosnap_old"
-    orig_script.write_text("original bash\n", encoding="utf-8")
-    assert run_bash('safe_backup_and_replace "$1" "$2" 0755 "$3"', str(src_new), str(orig_script), str(backup_log)).returncode == 0
-    assert run_bash('safe_backup_and_replace "$1" "$2" 0755 "$3"', str(src_other), str(orig_script), str(backup_log)).returncode == 0
-    bak_lines = [l.split("\t") for l in backup_log.read_text(encoding="utf-8").splitlines() if l.strip()]
-    assert len(bak_lines) == 2 and bak_lines[0][1] != bak_lines[1][1]
-    assert Path(bak_lines[0][1]).read_text(encoding="utf-8") == "original bash\n"
+    # Modify dst_svc on host, then rollback host manifest -> unmodified deleted, modified preserved, identical preserved, empty dir removed!
+    dst_svc.write_text("[Unit]\nDescription=admin_edited_after_install\n", encoding="utf-8")
+    fake_userdel_log = tmp_path / "userdel.log"
+    fake_userdel = tmp_path / "fake_userdel.sh"
+    fake_userdel.write_text(f'#!/bin/sh\necho "$@" >> "{fake_userdel_log}"\n', encoding="utf-8")
+    fake_userdel.chmod(0o755)
+    r_h_rb = run_bash('rollback_from_manifest "$1" "$2"', str(h_manifest), str(fake_userdel))
+    assert r_h_rb.returncode == 0, r_h_rb.stderr
+    assert not (h_new_dir / "code-vault-snap").exists()
+    assert not h_new_dir.exists()  # became empty -> rmdir!
+    assert dst_svc.exists() and "sha256 mismatch" in r_h_rb.stderr.lower()
+    assert dst_cfg.exists()
+    assert not fake_userdel_log.exists()
 
-    # 5) Modify `fresh_mod.sh` after install; build manifest v2; run rollback_from_manifest:
-    #    - `fresh_unmod.sh` (sha256 matches) -> DELETED!
-    #    - `fresh_mod.sh` (sha256 MISMATCH) -> PRESERVED with warning!
-    #    - `existing_same.sh` (not in manifest) -> PRESERVED!
-    #    - `orig_script` -> restored from backup!
-    #    - `authorized_keys` (no trailing LF) -> admin key preserved!
-    fresh_mod.write_text("#!/bin/sh\necho user_edited\n", encoding="utf-8")
+    # 2) Client account / leftover home dir / leftover authorized_keys checks (EVEN when user does NOT exist!):
+    fake_id_missing = tmp_path / "id_missing.sh"
+    fake_id_missing.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_id_missing.chmod(0o755)
+    fake_id_exists = tmp_path / "id_exists.sh"
+    fake_id_exists.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_id_exists.chmod(0o755)
+
+    leftover_home = tmp_path / "leftover_zfsbackup"
+    leftover_home.mkdir()
+    r_lh = run_bash(
+        'check_account_clean_for_install zfsbackup "$1" "$1/.ssh/authorized_keys" "$2"',
+        str(leftover_home),
+        str(fake_id_missing),
+    )
+    assert r_lh.returncode != 0 and "home directory" in r_lh.stderr.lower()
+
+    clean_home = tmp_path / "clean_zfsbackup"
+    leftover_ak = tmp_path / "orphan_authorized_keys"
+    leftover_ak.write_text("ssh-ed25519 AAAA old@key\n", encoding="utf-8")
+    r_lak = run_bash(
+        'check_account_clean_for_install zfsbackup "$1" "$2" "$3"',
+        str(clean_home),
+        str(leftover_ak),
+        str(fake_id_missing),
+    )
+    assert r_lak.returncode != 0 and "authorized_keys" in r_lak.stderr.lower()
+
+    r_eu = run_bash(
+        'check_account_clean_for_install zfsbackup "$1" "$1/.ssh/authorized_keys" "$2"',
+        str(clean_home),
+        str(fake_id_exists),
+    )
+    assert r_eu.returncode != 0 and "already exists" in r_eu.stderr.lower()
+
+    assert (
+        run_bash(
+            'check_account_clean_for_install zfsbackup "$1" "$1/.ssh/authorized_keys" "$2"',
+            str(clean_home),
+            str(fake_id_missing),
+        ).returncode
+        == 0
+    )
+
+    # 3) Client manifest v3 rollback: plain `userdel` (NO `-r`!), only created_by_install=true deleted,
+    #    sha256 mismatch preserves modified file AND its non-empty parent dir, authorized_keys keeps admin key!
+    c_users = tmp_path / "c_users.log"
+    c_files = tmp_path / "c_files.log"
+    c_dirs = tmp_path / "c_dirs.log"
+    c_auth = tmp_path / "c_auth.log"
+    c_users.write_text("zfsbackup\ttrue\npreexisting\tfalse\n", encoding="utf-8")
+    c_files.write_text("", encoding="utf-8")
+    c_dirs.write_text("", encoding="utf-8")
+
     ssh_dir = tmp_path / "root_ssh"
     ssh_dir.mkdir(mode=0o700)
     auth = ssh_dir / "authorized_keys"
@@ -1186,35 +1662,45 @@ def test_b10_readme_r9_install_conflict_sha256_manifest_and_rollback(tmp_path: P
     vault_line = 'command="/usr/bin/rrsync -ro /data",from="10.0.0.55",restrict ssh-ed25519 AAAA_V x@ct # snapshot-ui:code-vault'
     assert run_bash('safe_append_marked_auth_line "$1" "$2"', str(auth), vault_line).returncode == 0
     assert auth.read_text(encoding="utf-8").splitlines() == [admin_key, vault_line]
+    c_auth.write_text(f"{auth}\t # snapshot-ui:code-vault\n", encoding="utf-8")
 
-    created_entries = [
-        {"path": line.split("\t")[0], "sha256": line.split("\t")[1]}
-        for line in created_log.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    manifest_p = tmp_path / "manifest_v2.json"
-    write_json(
-        manifest_p,
-        {
-            "schema_version": 2,
-            "created_users": [],
-            "created_files": created_entries,
-            "backed_up_files": [
-                {"path": str(orig_script), "backup": bak_lines[0][1], "installed_sha256": bak_lines[1][2]}
-            ],
-            "authorized_keys_entries": [{"file": str(auth), "marker": " # snapshot-ui:code-vault"}],
-        },
+    c_manifest = tmp_path / "client-manifest.json"
+    ak_src = host_stage / "zfsbackup_ak"
+    ak_src.write_text("restrict ssh-ed25519 AAAA_REP\n", encoding="utf-8")
+    r_c_inst = run_bash(
+        """
+        safe_mkdir_tracked "$1/.ssh" 0700 root root "$4"
+        safe_mkdir_tracked "$2" 0755 root root "$4"
+        safe_install_file "$3" "$1/.ssh/authorized_keys" 0600 "$5"
+        safe_install_file "$6" "$2/kept_after_edit.sh" 0755 "$5"
+        write_install_manifest "$7" "$8" "$5" "$4" "$9"
+        """,
+        str(clean_home),
+        str(tmp_path / "nonempty_dir"),
+        str(ak_src),
+        str(c_dirs),
+        str(c_files),
+        str(src_snap),
+        str(c_manifest),
+        str(c_users),
+        str(c_auth),
     )
-    fake_userdel_log = tmp_path / "userdel.log"
-    fake_userdel = tmp_path / "fake_userdel.sh"
-    fake_userdel.write_text(f'#!/bin/sh\necho "$@" >> "{fake_userdel_log}"\n', encoding="utf-8")
-    fake_userdel.chmod(0o755)
+    assert r_c_inst.returncode == 0, r_c_inst.stderr
 
-    r_rb = run_bash('rollback_from_manifest "$1" "$2"', str(manifest_p), str(fake_userdel))
-    assert r_rb.returncode == 0, r_rb.stderr
-    assert not fresh_unmod.exists()
-    assert fresh_mod.exists() and "sha256 mismatch" in r_rb.stderr.lower()
-    assert existing_same.exists()
-    assert orig_script.read_text(encoding="utf-8") == "original bash\n"
+    # Edit kept_after_edit.sh so rollback MUST preserve both the file and its parent directory!
+    (tmp_path / "nonempty_dir" / "kept_after_edit.sh").write_text("# modified by admin\n", encoding="utf-8")
+
+    r_c_rb = run_bash('rollback_from_manifest "$1" "$2"', str(c_manifest), str(fake_userdel))
+    assert r_c_rb.returncode == 0, r_c_rb.stderr
+    # authorized_keys matched sha256 -> removed, so clean_home/.ssh and clean_home became empty -> rmdir'd!
+    assert not (clean_home / ".ssh" / "authorized_keys").exists()
+    assert not clean_home.exists()
+    # Modified file & its non-empty dir preserved!
+    assert (tmp_path / "nonempty_dir" / "kept_after_edit.sh").exists()
+    assert (tmp_path / "nonempty_dir").exists()
+    # Root authorized_keys restored to admin key only!
     assert auth.read_text(encoding="utf-8").splitlines() == [admin_key]
-    assert not fake_userdel_log.exists()
+    # userdel called ONLY for zfsbackup (NOT preexisting) and WITHOUT `-r`!
+    ud_calls = fake_userdel_log.read_text(encoding="utf-8").splitlines()
+    assert ud_calls == ["zfsbackup"]
+    assert all("-r" not in line for line in ud_calls)
