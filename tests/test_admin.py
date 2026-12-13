@@ -16,6 +16,7 @@ from conftest import (
     ADMIN_BIN,
     AGENT_BIN,
     CODE_VAULT_COMMON_PATH,
+    FAKEFINDMNT_BIN,
     FAKEZFS_BIN,
     FAKELOGGER_BIN,
     SYSTEM_DIR,
@@ -35,10 +36,12 @@ def _call_admin_as_root(
     config_path: Path,
     log_path: Path,
     pkexec_uid: str = "1000",
+    findmnt_bin: str = FAKEFINDMNT_BIN,
 ) -> tuple[int, dict]:
     mod = load_script_module(Path(ADMIN_BIN), "zfs_autosnap_admin_mod")
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setenv("ZFS_BIN", FAKEZFS_BIN)
+    monkeypatch.setenv("FINDMNT_BIN", findmnt_bin)
     monkeypatch.setenv("FAKEZFS_STATE", str(state_path))
     monkeypatch.setenv("LOGGER_BIN", FAKELOGGER_BIN)
     monkeypatch.setenv("FAKELOGGER_LOG", str(log_path))
@@ -1155,6 +1158,10 @@ def test_shared_vault_validator_parity_across_admin_agent_and_common() -> None:
         ({**base, "dirs": ["/data/a/../b"]}, False, None),
         ({**base, "dirs": ["/data/a", "/data/a/sub"]}, False, None),
         ({**base, "dirs": ["/home/spp"]}, False, None),
+        ({**base, "source_name": "desktop"}, True, None),
+        ({**base, "source_name": "work-laptop-01"}, True, None),
+        ({**base, "source_name": "Desktop"}, False, None),
+        ({**base, "source_name": "../evil"}, False, None),
         ({**base, "dir_excludes": {"/data/other": ["foo/"]}}, False, None),
         ({**base, "dir_excludes": {"/data/projects": ["+ .env"]}}, False, None),
     ]
@@ -1343,6 +1350,7 @@ def test_vault_preview_unprivileged_real_rsync_rules_parent_and_timeout(
     # 1) Preview brand-new dir with candidate anchored `--exclude /data/` (parent is None).
     rc1, p1 = run_preview([str(brand_new), "--depth", "2", "--timeout", "8", "--exclude", "/data/"])
     assert rc1 == 0 and p1["ok"] is True
+    assert p1["complete"] is True and p1["incomplete_reason"] is None
     assert p1["parent"] is None
     assert p1["name"] == "newproj"
     assert p1["excluded_by"] is None
@@ -1481,6 +1489,176 @@ def test_vault_custom_root_non_data_for_other_hosts(
         monkeypatch, capsys, ["vault-add-dir", str(bob_code)], state_path, config_path, log_path
     )
     assert rc_out != 0 and res_out["ok"] is False
+
+
+def test_b9_repro_seed_map_and_add_dir_reject_unmounted_child_and_non_zfs_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """B9 repro: seed-map and add-dir MUST reject unmounted child datasets (shadowed or beneath) and non-ZFS mounts."""
+    data_dir = tmp_path / "data"
+    sub_dir = data_dir / "projects"
+    sub_inner = sub_dir / "app"
+    other_dir = tmp_path / "other"
+    sub_inner.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+
+    state_path = tmp_path / "zfs.json"
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+
+    # Case 1: Target dir /data/projects (and /data/projects/app) has unmounted child dataset rpool/DATA/projects,
+    # shadowed by mounted parent rpool/DATA at /data. Both seed-map and add-dir MUST refuse!
+    st = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(st, "rpool/DATA", mountpoint=str(data_dir), mounted="yes")
+    fakezfs.add_dataset(st, "rpool/DATA/projects", mountpoint=str(sub_dir), mounted="no", canmount="on")
+    fakezfs.add_dataset(st, "rpool/OTHER", mountpoint=str(other_dir), mounted="yes")
+    fakezfs.save_state(str(state_path), st)
+
+    for target in (sub_dir, sub_inner):
+        cfg = {
+            "dirs": [str(target)],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "retired": {},
+        }
+        write_json(config_path, cfg)
+        rc_s, p_s = _call_admin_as_root(
+            monkeypatch, capsys, ["seed-map"], state_path, config_path, log_path
+        )
+        assert rc_s != 0 and p_s["ok"] is False
+        assert "未挂载" in p_s["error"] and "rpool/DATA/projects" in p_s["error"]
+        assert read_json(config_path) == cfg
+
+    # add-dir on shadowed sub_dir also refused!
+    base_other = {
+        "dirs": [str(other_dir)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "dir_datasets": {str(other_dir): "rpool/OTHER"},
+    }
+    write_json(config_path, base_other)
+    rc_a, p_a = _call_admin_as_root(
+        monkeypatch, capsys, ["add-dir", str(sub_dir)], state_path, config_path, log_path
+    )
+    assert rc_a != 0 and p_a["ok"] is False
+    assert "未挂载" in p_a["error"]
+    assert read_json(config_path) == base_other
+
+    # Case 2: Target dir is parent /data while child dataset rpool/DATA/projects beneath it is unmounted -> seed-map refuses!
+    cfg_parent = {
+        "dirs": [str(data_dir)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+    }
+    write_json(config_path, cfg_parent)
+    rc_p, p_p = _call_admin_as_root(
+        monkeypatch, capsys, ["seed-map"], state_path, config_path, log_path
+    )
+    assert rc_p != 0 and p_p["ok"] is False
+    assert "未挂载" in p_p["error"] and "rpool/DATA/projects" in p_p["error"]
+    assert read_json(config_path) == cfg_parent
+
+    # Once child dataset is mounted, seed-map succeeds!
+    st2 = fakezfs.load_state(str(state_path))
+    st2["datasets"]["rpool/DATA/projects"]["mounted"] = "yes"
+    fakezfs.save_state(str(state_path), st2)
+    rc_ok, p_ok = _call_admin_as_root(
+        monkeypatch, capsys, ["seed-map"], state_path, config_path, log_path
+    )
+    assert rc_ok == 0 and p_ok["ok"] is True
+    assert p_ok["dir_datasets"] == {str(data_dir): "rpool/DATA"}
+
+    # Case 3: Non-ZFS filesystem mounted over target dir (findmnt reports ext4) -> refused!
+    ext4_findmnt = tmp_path / "fakefindmnt_ext4.sh"
+    ext4_findmnt.write_text("#!/bin/sh\necho '/dev/nvme0n1p3 ext4'\n", encoding="utf-8")
+    ext4_findmnt.chmod(0o755)
+    cfg_ext4 = {
+        "dirs": [str(sub_dir)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+    }
+    write_json(config_path, cfg_ext4)
+    rc_e, p_e = _call_admin_as_root(
+        monkeypatch,
+        capsys,
+        ["seed-map"],
+        state_path,
+        config_path,
+        log_path,
+        findmnt_bin=str(ext4_findmnt),
+    )
+    assert rc_e != 0 and p_e["ok"] is False
+    assert "ext4" in p_e["error"]
+
+
+def test_b9_repro_vault_preview_marks_incomplete_on_rsync_23_and_24(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """B9 repro: vault-preview MUST return complete=False + incomplete_reason when rsync returns 23 or 24."""
+    fake_data = tmp_path / "data"
+    proj = fake_data / "proj"
+    locked = proj / "secret_dir"
+    locked.mkdir(parents=True)
+    (proj / "ok.py").write_bytes(b"A" * 50)
+    (locked / "hidden.txt").write_bytes(b"B" * 30)
+
+    cfg_path = tmp_path / "config.json"
+    write_json(
+        cfg_path,
+        {
+            "dirs": ["/data"],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "vault": {
+                "root": str(fake_data),
+                "dirs": [str(proj)],
+                "exclude": [],
+                "dir_excludes": {},
+                "keep_env": True,
+                "respect_gitignore": True,
+                "every_minutes": 20,
+                "keep_all_days": 7,
+                "keep_daily_days": 30,
+            },
+        },
+    )
+
+    # Case 1: Real rsync rc=23 via chmod 0o000 unreadable subdir (non-root user).
+    if os.geteuid() != 0:
+        locked.chmod(0o000)
+        try:
+            proc = subprocess.run(
+                [ADMIN_BIN, "vault-preview", str(proj), "--depth", "2"],
+                env=base_env({"ZFS_AUTOSNAP_CONFIG": str(cfg_path)}),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+        finally:
+            locked.chmod(0o755)
+        assert proc.returncode == 0
+        out23 = json.loads(proc.stdout)
+        assert out23["ok"] is True
+        assert out23["complete"] is False
+        assert out23["incomplete_reason"] and "23" in out23["incomplete_reason"]
+
+    # Case 2: Simulated rsync returning rc=24 (vanished source files) -> complete=False with code 24 reason!
+    fake_rsync24 = tmp_path / "rsync24.sh"
+    fake_rsync24.write_text(
+        "#!/bin/sh\n/usr/bin/rsync \"$@\"\nexit 24\n",
+        encoding="utf-8",
+    )
+    fake_rsync24.chmod(0o755)
+    mod = load_script_module(Path(ADMIN_BIN), "admin_preview_rc24_mod")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("ZFS_AUTOSNAP_CONFIG", str(cfg_path))
+    monkeypatch.setenv("RSYNC_BIN", str(fake_rsync24))
+    rc24 = mod.main(["vault-preview", str(proj), "--depth", "2"])
+    out24 = json.loads(capsys.readouterr().out)
+    assert rc24 == 0
+    assert out24["ok"] is True
+    assert out24["complete"] is False
+    assert out24["incomplete_reason"] and "24" in out24["incomplete_reason"]
+
 
 
 

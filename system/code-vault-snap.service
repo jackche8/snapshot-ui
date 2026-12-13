@@ -1,13 +1,12 @@
 [Unit]
-Description=PVE host ZFS snapshot and retention manager for LXC code-vault
-After=zfs-mount.service
+Description=PVE host-driven code-vault orchestrator (pct exec sync, ZFS snapshot, retention, report)
+After=zfs-mount.service pve-container.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/code-vault-snap
-TimeoutStartSec=600
-MemoryMax=256M
-TasksMax=32
-PrivateNetwork=yes
+TimeoutStartSec=3600
+MemoryMax=512M
+TasksMax=64
 StandardOutput=journal
 StandardError=journal

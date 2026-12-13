@@ -1,79 +1,74 @@
-"""Multi-source contract and end-to-end handoff tests between code-vault-sync (container) and code-vault-snap (host)."""
+"""Multi-source contract and full host-driven E2E tests between code-vault-snap (PVE host) and code-vault-sync (LXC)."""
 
 from __future__ import annotations
 
 import datetime
 import json
 from pathlib import Path
-from typing import Any
+
+import pytest
 
 import fakezfs
-from conftest import CODE_VAULT_COMMON_PATH, load_script_module, read_json, write_json
-from test_vault_snap import make_sync_result, run_snap, setup_multi_snap_env
-from test_vault_sync import run_sync, setup_multi_sync_env
-
-
-def _wire_multi_shared_mounts(
-    tmp_path: Path, source_specs: list[dict[str, Any]]
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Connect multi-source container sync's mirror/state/hoststatus directly to host snap's directories."""
-    sync_ctx = setup_multi_sync_env(tmp_path / "sync", source_specs)
-    snap_ctx = setup_multi_snap_env(
-        tmp_path / "snap",
-        [{"name": s["name"]} for s in source_specs],
-    )
-
-    sync_cfg = read_json(sync_ctx["sync_cfg"])
-    sync_cfg["mirror_dir"] = str(snap_ctx["mnt_base"])
-    sync_cfg["state_dir"] = str(snap_ctx["ct_state_dir"])
-    sync_cfg["hoststatus_dir"] = str(snap_ctx["ct_hoststatus_dir"])
-    write_json(sync_ctx["sync_cfg"], sync_cfg)
-
-    sync_ctx["mirror_base"] = snap_ctx["mnt_base"]
-    sync_ctx["state_base"] = snap_ctx["ct_state_dir"]
-    sync_ctx["hoststatus_base"] = snap_ctx["ct_hoststatus_dir"]
-    sync_ctx["sync_lock"] = snap_ctx["ct_state_dir"] / ".code-vault-sync.lock"
-    for s in source_specs:
-        name = s["name"]
-        sync_ctx["sources"][name]["mirror_dir"] = snap_ctx["sources"][name]["mountpoint"]
-        sync_ctx["sources"][name]["state_dir"] = snap_ctx["ct_state_dir"] / name
-        sync_ctx["sources"][name]["sync_state"] = snap_ctx["ct_state_dir"] / name / "sync-state.json"
-        sync_ctx["sources"][name]["sync_result"] = snap_ctx["sources"][name]["sync_result"]
-        sync_ctx["sources"][name]["host_status"] = snap_ctx["sources"][name]["host_status"]
-
-    return sync_ctx, snap_ctx
+from conftest import CODE_VAULT_COMMON_PATH, load_script_module, read_json
+from test_vault_snap import make_v2_sync_result, run_snap_multi, setup_host_driven_env
 
 
 def test_sync_result_schema_contract_positive_and_negative() -> None:
+    """Verify B2/B7 schema contract of code-vault-sync stdout JSON enforced by code-vault-snap."""
     cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_contract_test")
 
     valid_cases = [
-        (make_sync_result("run_ok_000001", source="desktop", vault_root="/data"), "desktop", "/data"),
         (
-            make_sync_result(
-                "run_lap_00001", source="laptop-1", vault_root="/home/alice", vault_dir="/home/alice/code"
-            ),
-            "laptop-1",
-            "/home/alice",
-        ),
-        (
-            make_sync_result(
-                "run_anom_0002",
-                source="desktop",
-                synced=True,
-                ok=False,
-                anomalies=[{"dir": "/data/projects", "reason": "deleted_files=30 > 20"}],
-            ),
+            make_v2_sync_result("run_ok_000001", source="desktop", outcome="synced", vault_root="/data", rsync_rc=0),
             "desktop",
+            "run_ok_000001",
             "/data",
         ),
         (
-            make_sync_result(
-                "run_unreach_03",
-                source="laptop",
+            # B2: rsync rc=24 (vanished source files) is allowed for outcome="synced"!
+            make_v2_sync_result(
+                "run_v24_00002",
+                source="laptop-1",
+                outcome="synced",
                 vault_root="/home/alice",
-                synced=False,
-                ok=True,
+                vault_dir="/home/alice/code",
+                rsync_rc=24,
+                warnings=["rsync rc=24 vanished files"],
+            ),
+            "laptop-1",
+            "run_v24_00002",
+            "/home/alice",
+        ),
+        (
+            make_v2_sync_result(
+                "run_part_0003",
+                source="desktop",
+                outcome="synced_partial",
+                rsync_rc=23,
+                anomalies=[{"dir": "/data/projects", "reason": "rsync rc=23, deleted_files=30"}],
+            ),
+            "desktop",
+            "run_part_0003",
+            "/data",
+        ),
+        (
+            make_v2_sync_result(
+                "run_skip_0004",
+                source="desktop",
+                outcome="skipped_not_due",
+                keep_all_days=7,
+                keep_daily_days=30,
+            ),
+            "desktop",
+            "run_skip_0004",
+            "/data",
+        ),
+        (
+            make_v2_sync_result(
+                "run_unreach_5",
+                source="laptop",
+                outcome="unreachable",
+                vault_root="/home/alice",
                 unreachable={
                     "since": "2026-12-13T00:00:00+00:00",
                     "count": 3,
@@ -83,76 +78,103 @@ def test_sync_result_schema_contract_positive_and_negative() -> None:
                 keep_daily_days=None,
             ),
             "laptop",
+            "run_unreach_5",
             "/home/alice",
         ),
         (
-            make_sync_result(
-                "run_err_00004",
+            make_v2_sync_result(
+                "run_fail_0006",
                 source="desktop",
-                synced=False,
-                ok=False,
+                outcome="failed",
                 errors=["SSH authentication failed"],
                 keep_all_days=None,
                 keep_daily_days=None,
             ),
             "desktop",
+            "run_fail_0006",
             "/data",
         ),
     ]
-    for payload, exp_src, exp_root in valid_cases:
-        val, err = cvc.validate_sync_result(payload, expected_source=exp_src, expected_root=exp_root)
+    for payload, exp_src, exp_rid, exp_root in valid_cases:
+        val, err = cvc.validate_sync_result(
+            payload, expected_source=exp_src, expected_run_id=exp_rid, expected_root=exp_root
+        )
         assert err is None and val is not None, (payload, err)
-        # Host-side validation (expected_root=None, expected_source=exp_src) also accepts!
-        val_h, err_h = cvc.validate_sync_result(payload, expected_source=exp_src)
+        val_h, err_h = cvc.validate_sync_result(payload, expected_source=exp_src, expected_run_id=exp_rid)
         assert err_h is None and val_h is not None, (payload, err_h)
 
     invalid_cases = [
-        ("not-a-dict", None, None),
-        ({**make_sync_result("run_bad_01"), "schema_version": 2}, "desktop", None),
-        ({**make_sync_result("run_bad_src"), "source": "Bad_Name"}, None, None),
-        (make_sync_result("run_forge_a", source="desktop"), "laptop", None),  # forged A's name!
-        (make_sync_result("run_wrong_rt", source="laptop", vault_root="/data"), "laptop", "/home/alice"),
-        (make_sync_result("short"), "desktop", None),
-        ({**make_sync_result("run_bad_02"), "unknown_key": 1}, "desktop", None),
-        ({**make_sync_result("run_bad_03"), "keep_all_days": 6}, "desktop", None),
-        ({**make_sync_result("run_bad_04"), "keep_all_days": 30, "keep_daily_days": 14}, "desktop", None),
-        ({**make_sync_result("run_bad_05"), "keep_all_days": None, "keep_daily_days": None, "synced": True}, "desktop", None),
-        ({**make_sync_result("run_bad_06"), "ok": True, "errors": ["err"]}, "desktop", None),
+        ("not-a-dict", None, None, None),
+        ({**make_v2_sync_result("run_bad_01"), "schema_version": 2}, "desktop", "run_bad_01", None),
+        ({**make_v2_sync_result("run_bad_src"), "source": "Bad_Name"}, None, "run_bad_src", None),
+        # Forged source name & mismatched run_id
+        (make_v2_sync_result("run_forge_a", source="desktop"), "laptop", "run_forge_a", None),
+        (make_v2_sync_result("run_wrong_id", source="desktop"), "desktop", "run_expected_id", None),
+        (make_v2_sync_result("run_wrong_rt", source="laptop", vault_root="/data"), "laptop", "run_wrong_rt", "/home/alice"),
+        (make_v2_sync_result("short"), "desktop", "short", None),
+        ({**make_v2_sync_result("run_bad_02"), "unknown_key": 1}, "desktop", "run_bad_02", None),
+        ({**make_v2_sync_result("run_bad_out"), "outcome": "backed_up"}, "desktop", "run_bad_out", None),
+        # B2: Self-contradictory `synced` outcomes
+        (make_v2_sync_result("run_b2_empty", dirs_override={}), "desktop", "run_b2_empty", "/data"),
+        (make_v2_sync_result("run_b2_rc23", rsync_rc=23), "desktop", "run_b2_rc23", "/data"),
+        (make_v2_sync_result("run_b2_rc25", rsync_rc=25), "desktop", "run_b2_rc25", "/data"),
+        (make_v2_sync_result("run_b2_noeff", omit_eff=True), "desktop", "run_b2_noeff", "/data"),
+        (make_v2_sync_result("run_b2_okf", outcome="synced", ok=False), "desktop", "run_b2_okf", "/data"),
+        (
+            make_v2_sync_result("run_b2_anom", outcome="synced", anomalies=[{"dir": "/data/projects", "reason": "bad"}]),
+            "desktop",
+            "run_b2_anom",
+            "/data",
+        ),
+        (
+            make_v2_sync_result("run_b2_partok", outcome="synced_partial", ok=True, rsync_rc=23),
+            "desktop",
+            "run_b2_partok",
+            "/data",
+        ),
+        # Retention bounds & bad paths
+        ({**make_v2_sync_result("run_bad_03"), "keep_all_days": 6}, "desktop", "run_bad_03", None),
+        ({**make_v2_sync_result("run_bad_04"), "keep_all_days": 30, "keep_daily_days": 14}, "desktop", "run_bad_04", None),
+        ({**make_v2_sync_result("run_bad_06"), "ok": True, "errors": ["err"]}, "desktop", "run_bad_06", None),
         (
             {
-                **make_sync_result("run_bad_07"),
-                "synced": True,
-                "unreachable": {"since": "2026-12-13T00:00:00+00:00", "count": 1, "last_attempt": "2026-12-13T00:00:00+00:00"},
+                **make_v2_sync_result("run_bad_07"),
+                "unreachable": {
+                    "since": "2026-12-13T00:00:00+00:00",
+                    "count": 1,
+                    "last_attempt": "2026-12-13T00:00:00+00:00",
+                },
             },
             "desktop",
+            "run_bad_07",
             None,
         ),
-        ({**make_sync_result("run_bad_08"), "anomalies": [{"dir": "/etc", "reason": "bad dir"}]}, "desktop", "/data"),
-        ({**make_sync_result("run_bad_09"), "dirs": {"/data/projects": {"files": -1, "rsync_rc": 0}}}, "desktop", "/data"),
+        # B7: Lone surrogate rejected at schema boundary!
+        (
+            make_v2_sync_result("run_b7_surr", warnings=["bad\ud800char"]),
+            "desktop",
+            "run_b7_surr",
+            "/data",
+        ),
+        (
+            {**make_v2_sync_result("run_bad_09"), "dirs": {"/data/projects": {"files": -1, "rsync_rc": 0}}},
+            "desktop",
+            "run_bad_09",
+            "/data",
+        ),
     ]
-    for bad, exp_src, exp_root in invalid_cases:
-        val, err = cvc.validate_sync_result(bad, expected_source=exp_src, expected_root=exp_root)
+    for bad, exp_src, exp_rid, exp_root in invalid_cases:
+        val, err = cvc.validate_sync_result(
+            bad, expected_source=exp_src, expected_run_id=exp_rid, expected_root=exp_root
+        )
         assert val is None and err is not None, f"should reject: {bad}"
 
-    # Host-status source mismatch rejected!
-    good_hs = {
-        "schema_version": 1,
-        "source": "desktop",
-        "ok": True,
-        "finished_at": "2026-12-13T00:00:00+00:00",
-        "snapshots": [],
-        "anomalies": [],
-        "warnings": [],
-        "errors": [],
-    }
-    assert cvc.validate_host_status(good_hs, expected_source="desktop")[1] is None
-    assert cvc.validate_host_status(good_hs, expected_source="laptop")[0] is None
 
-
-def test_e2e_multi_host_sync_to_snap_contract_offline_anomaly_and_privacy(tmp_path: Path) -> None:
-    """Full 2-host contract E2E: real rsync sync -> host snap -> isolated per-host vault.json reports."""
-    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_e2e_test")
-    sync_ctx, snap_ctx = _wire_multi_shared_mounts(
+def test_e2e_host_driven_two_hosts_full_lifecycle_awaiting_partial_offline_and_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Full host-driven 2-host E2E: code-vault-snap -> pct exec -> real code-vault-sync -> real rsync/rrsync -> agent."""
+    ctx = setup_host_driven_env(
         tmp_path,
         [
             {
@@ -170,14 +192,10 @@ def test_e2e_multi_host_sync_to_snap_contract_offline_anomaly_and_privacy(tmp_pa
                 "vault_dirs": ["/home/alice/code"],
             },
         ],
+        min_interval_minutes=10,
     )
-    desk = sync_ctx["sources"]["desktop"]
-    lap = sync_ctx["sources"]["laptop"]
-
-    # Plant unregistered directory under state_dir; host snap must ignore it throughout!
-    rogue_dir = snap_ctx["ct_state_dir"] / "rogue"
-    rogue_dir.mkdir(parents=True)
-    write_json(rogue_dir / "sync-result.json", make_sync_result("run_rogue_e2e", source="rogue"))
+    desk = ctx["sources"]["desktop"]
+    lap = ctx["sources"]["laptop"]
 
     src_desk = desk["remote_data"] / "projects"
     for i in range(40):
@@ -185,83 +203,96 @@ def test_e2e_multi_host_sync_to_snap_contract_offline_anomaly_and_privacy(tmp_pa
     src_lap = lap["remote_data"] / "code"
     (src_lap / "lap_app.py").write_text("laptop_v1\n", encoding="utf-8")
 
-    # Round 0: both online -> sync -> validate -> snap -> validate host-status!
+    # Round 0 (Day 0 09:00): Both online -> sequential sync -> snapshot+hold -> backed_up reports!
     t0 = int(datetime.datetime(2026, 12, 1, 9, 0, 0).timestamp())
-    assert run_sync(sync_ctx, now_ts=t0).returncode == 0
-    for name, root in (("desktop", "/data"), ("laptop", "/home/alice")):
-        sr, err = cvc.validate_sync_result(
-            read_json(sync_ctx["sources"][name]["sync_result"]),
-            expected_source=name,
-            expected_root=root,
-        )
-        assert err is None and sr is not None and sr["synced"] is True
+    rc0, _o0, e0 = run_snap_multi(monkeypatch, capsys, ctx, now_ts=t0)
+    assert rc0 == 0, e0
 
-    assert run_snap(snap_ctx, now_ts=t0).returncode == 0
-    hs_d0, err_d0 = cvc.validate_host_status(read_json(desk["host_status"]), expected_source="desktop")
-    hs_l0, err_l0 = cvc.validate_host_status(read_json(lap["host_status"]), expected_source="laptop")
-    assert err_d0 is None and hs_d0 is not None and hs_d0["snapshot_taken"] is True
-    assert err_l0 is None and hs_l0 is not None and hs_l0["snapshot_taken"] is True
-    desk_s1 = hs_d0["latest_snapshot"]
-    lap_s1 = hs_l0["latest_snapshot"]
+    # Verify pct call order: desktop sync -> desktop report -> laptop sync -> laptop report under vs-<name>!
+    pct_calls = [json.loads(line) for line in ctx["pct_log"].read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [(c["source"], c["user"], c["subcmd"]) for c in pct_calls] == [
+        ("desktop", "vs-desktop", "sync"),
+        ("desktop", "vs-desktop", "report"),
+        ("laptop", "vs-laptop", "sync"),
+        ("laptop", "vs-laptop", "report"),
+    ]
+    assert pct_calls[0]["run_id"] == pct_calls[1]["run_id"]
+    assert pct_calls[2]["run_id"] == pct_calls[3]["run_id"]
 
-    # Round 1: desktop hits real rsync rc=23 + deleted=30 anomaly; laptop stays clean and takes a 2nd snapshot!
+    rep_d0 = read_json(desk["report_path"])
+    rep_l0 = read_json(lap["report_path"])
+    assert rep_d0["status"] == "backed_up" and rep_d0["ok"] is True and len(rep_d0["snapshots"]) == 1
+    assert rep_l0["status"] == "backed_up" and rep_l0["ok"] is True and len(rep_l0["snapshots"]) == 1
+    desk_s0 = rep_d0["snapshots"][0]["name"]
+    lap_s0 = rep_l0["snapshots"][0]["name"]
+
+    # Round 1 (Day 0 09:02): desktop immediate nonce within min_interval -> synced_awaiting_snapshot (ok=False)!
+    desk["request_file"].write_text("nonce-e2e-01", encoding="utf-8")
+    (src_desk / "fresh.py").write_text("v2\n", encoding="utf-8")
+    t1 = t0 + 120
+    rc1, _o1, e1 = run_snap_multi(monkeypatch, capsys, ctx, now_ts=t1)
+    assert rc1 == 0, e1
+    rep_d1 = read_json(desk["report_path"])
+    assert rep_d1["status"] == "synced_awaiting_snapshot" and rep_d1["ok"] is False
+
+    # Round 2 (Day 0 09:12): container skipped_not_due, host follows up awaiting_snapshot -> backed_up (ok=True)!
+    t2 = t0 + 12 * 60
+    rc2, _o2, e2 = run_snap_multi(monkeypatch, capsys, ctx, now_ts=t2)
+    assert rc2 == 0, e2
+    rep_d2 = read_json(desk["report_path"])
+    assert rep_d2["status"] == "backed_up" and rep_d2["ok"] is True and len(rep_d2["snapshots"]) == 2
+    desk_s1 = rep_d2["snapshots"][-1]["name"]
+
+    # Round 3 (Day 0 09:40): desktop hits real rsync rc=23 + deleted=30; laptop syncs cleanly ->
+    # desktop preserves partial data with snapshot, reports status=failed + anomalies; laptop backed_up!
     for i in range(30):
         (src_desk / f"orig_{i:02d}.py").unlink()
         (src_desk / f"new_{i:02d}.py").write_text(f"new={i}\n", encoding="utf-8")
     unreadable = src_desk / "zzz_locked.py"
     unreadable.write_text("locked\n", encoding="utf-8")
     unreadable.chmod(0o000)
+    t3 = t0 + 40 * 60
     try:
-        t1 = t0 + 25 * 60
-        r1 = run_sync(sync_ctx, now_ts=t1)
-        assert r1.returncode != 0  # desktop failed; laptop still synced cleanly!
+        rc3, _o3, _e3 = run_snap_multi(monkeypatch, capsys, ctx, now_ts=t3)
     finally:
         unreadable.chmod(0o644)
+    assert rc3 != 0
 
-    assert run_snap(snap_ctx, now_ts=t1).returncode == 0
-    hs_d1 = read_json(desk["host_status"])
-    hs_l1 = read_json(lap["host_status"])
-    assert hs_d1["snapshot_taken"] is False and len(hs_d1["anomalies"]) == 1
-    assert hs_d1["anomalies"][0]["last_snapshot_before"] == desk_s1
-    expected_until = datetime.datetime.fromtimestamp(t0 + 7 * 86400, datetime.timezone.utc).isoformat()
-    assert hs_d1["anomalies"][0]["recoverable_until"] == expected_until
-    assert hs_l1["snapshot_taken"] is True and hs_l1["ok"] is True
+    rep_d3_raw = desk["report_path"].read_text(encoding="utf-8")
+    rep_l3_raw = lap["report_path"].read_text(encoding="utf-8")
+    assert "laptop" not in rep_d3_raw and "alice" not in rep_d3_raw
+    assert "desktop" not in rep_l3_raw and "/data/projects" not in rep_l3_raw
+    rep_d3 = json.loads(rep_d3_raw)
+    rep_l3 = json.loads(rep_l3_raw)
+    assert rep_d3["status"] == "failed" and rep_d3["ok"] is False
+    assert len(rep_d3["snapshots"]) == 3  # partial sync preserved by snapshot!
+    assert len(rep_d3["anomalies"]) == 1
+    assert rep_d3["anomalies"][0]["last_snapshot_before"] == desk_s1
+    assert rep_d3["anomalies"][0]["recoverable_until"] is not None
+    assert rep_l3["status"] == "backed_up" and rep_l3["ok"] is True and len(rep_l3["snapshots"]) == 2
 
-    # Verify strict report isolation on both hosts!
-    rep_d1_txt = desk["report_path"].read_text(encoding="utf-8")
-    rep_l1_txt = lap["report_path"].read_text(encoding="utf-8")
-    assert "laptop" not in rep_d1_txt and "alice" not in rep_d1_txt
-    assert "desktop" not in rep_l1_txt and "/data/projects" not in rep_l1_txt
-    rep_d1 = json.loads(rep_d1_txt)
-    rep_l1 = json.loads(rep_l1_txt)
-    assert rep_d1["ok"] is False and rep_d1["anomalies"][0]["recoverable_until"] == expected_until
-    assert rep_l1["ok"] is True and rep_l1["anomalies"] == []
-
-    # Round 2 (Day 0 + 50m): desktop recovers; laptop goes offline -> both exit 0!
-    t2 = t1 + 25 * 60
-    assert run_sync(sync_ctx, now_ts=t2, host_overrides={"laptop": {"unreachable": "No route to host"}}).returncode == 0
-    assert run_snap(snap_ctx, now_ts=t2).returncode == 0
-
-    # Round 3 (Day 40): desktop stays online and prunes expired snaps; laptop STILL offline 40 days ->
-    # laptop keeps BOTH Day 0 snapshots untouched!
+    # Round 4 (Day 40): desktop recovers & prunes >30d Day 0 snaps; laptop unreachable -> ALL laptop snaps preserved!
     t_d40 = t0 + 40 * 86400
-    assert run_sync(sync_ctx, now_ts=t_d40, host_overrides={"laptop": {"unreachable": "No route to host"}}).returncode == 0
-    assert run_snap(snap_ctx, now_ts=t_d40).returncode == 0
+    rc4, _o4, e4 = run_snap_multi(
+        monkeypatch,
+        capsys,
+        ctx,
+        now_ts=t_d40,
+        host_overrides={"laptop": {"unreachable": "No route to host"}},
+    )
+    assert rc4 == 0, e4
+    zfs_d40 = fakezfs.load_state(str(ctx["zfs_state"]))
+    desk_snaps_40 = [s["name"] for s in zfs_d40["datasets"]["vault/sources/desktop"]["snapshots"]]
+    lap_snaps_40 = [s["name"] for s in zfs_d40["datasets"]["vault/sources/laptop"]["snapshots"]]
+    assert len(desk_snaps_40) == 1 and desk_s0 not in desk_snaps_40
+    assert len(lap_snaps_40) == 2 and lap_s0 in lap_snaps_40
 
-    zfs_st = fakezfs.load_state(str(snap_ctx["zfs_state"]))
-    lap_snaps = [s["name"] for s in zfs_st["datasets"]["vault/sources/laptop"]["snapshots"]]
-    desk_snaps = [s["name"] for s in zfs_st["datasets"]["vault/sources/desktop"]["snapshots"]]
-    assert len(lap_snaps) == 2 and lap_s1 in lap_snaps
-    assert len(desk_snaps) == 1  # Day 0 snaps >30d expired on desktop after Day 40 new snapshot!
-
-    # Round 4 (Day 40 + 5m): laptop reconnects -> clears unreachable, receives isolated laptop vault.json!
-    assert run_sync(sync_ctx, now_ts=t_d40 + 300).returncode == 0
-    rep_l4_txt = lap["report_path"].read_text(encoding="utf-8")
-    assert "desktop" not in rep_l4_txt and "/data/projects" not in rep_l4_txt
-    rep_l4 = json.loads(rep_l4_txt)
-    assert rep_l4["source"] == "laptop" and rep_l4["ok"] is True and rep_l4["unreachable"] is None
-    assert len(rep_l4["snapshots"]) == 2
-
-    # Unregistered 'rogue' remained completely ignored!
-    assert not (snap_ctx["host_state_dir"] / "rogue.json").exists()
-    assert not (snap_ctx["ct_hoststatus_dir"] / "rogue" / "host-status.json").exists()
+    # Round 5 (Day 40 + 30m): laptop reconnects -> clears unreachable, snapshots, prunes expired Day 0 snaps, isolated report!
+    rc5, _o5, e5 = run_snap_multi(monkeypatch, capsys, ctx, now_ts=t_d40 + 30 * 60)
+    assert rc5 == 0, e5
+    rep_l5_raw = lap["report_path"].read_text(encoding="utf-8")
+    assert "desktop" not in rep_l5_raw and "/data/projects" not in rep_l5_raw
+    rep_l5 = json.loads(rep_l5_raw)
+    assert rep_l5["source"] == "laptop" and rep_l5["status"] == "backed_up" and rep_l5["ok"] is True
+    assert rep_l5["unreachable"] is None
+    assert len(rep_l5["snapshots"]) == 1

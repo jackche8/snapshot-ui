@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Real OpenZFS + real findmnt + real rsync + real rrsync multi-source integration drill using temporary file-backed pools.
+# Real OpenZFS + real findmnt + real rsync + real rrsync host-driven multi-source integration drill.
 # Pool names strictly start with `snapui-it-` and backing files live under `/var/tmp/snapui-it/`.
-# Simulates the multi-host LXC split architecture with TWO child datasets (desktop + laptop) and TWO simulated sources:
-#   - `vault/sources` parent dataset with total quota, child datasets `vault/sources/desktop` & `vault/sources/laptop`
-#   - `code-vault-sync` runs unprivileged as `nobody`, writing per-source mirror & /state/<name>/sync-result.json
-#   - `code-vault-snap` runs offline as `root`, snapping/holding/pruning per source & writing /hoststatus/<name>/host-status.json
-#   - covers one source online & pruning while the second source stays offline (zero new snaps, zero deletions),
-#     plus unregistered directory ignore, per-host report isolation, and unprivileged vault-preview.
+# Simulates the Round 8 host-driven sequential LXC architecture with TWO child datasets (desktop + laptop)
+# and TWO distinct unprivileged UIDs (simulating container users vs-desktop & vs-laptop):
+#   - `vault/sources` parent dataset with total quota; child datasets `vault/sources/{desktop,laptop}` mode 0700
+#   - `code-vault-snap` (host root) drives `pct exec` -> `setpriv` (distinct UIDs) -> `code-vault-sync sync|report`
+#   - covers B1 (ZFS creation retention), B4 (0700 + distinct UIDs + LXC mpN + source_name), B6 (awaiting follow-up),
+#     B9 (seed-map unmounted child rejection + vault-preview complete=false), B11 (env override + rc=1 + reason assert),
+#     offline laptop preservation while desktop sparsifies, and per-host report privacy.
 # Run as root by supervisor: `sudo bash tests/zfs_it.sh`
 set -euo pipefail
 
@@ -27,10 +28,30 @@ RUN_ID="$(date +%s)-$$"
 SRC_POOL="snapui-it-src-${RUN_ID}"
 VAULT_POOL="snapui-it-vault-${RUN_ID}"
 WORK_DIR="/var/tmp/snapui-it/run-${RUN_ID}"
-RUN_AS_USER="nobody"
-RUN_AS_UID="$(id -u "$RUN_AS_USER")"
-RUN_AS_GID="$(id -g "$RUN_AS_USER")"
-RUN_AS_GROUP="$(id -gn "$RUN_AS_USER")"
+
+# Pick two distinct non-root system accounts to simulate vs-desktop and vs-laptop UID isolation (B4).
+USER_DESK="nobody"
+UID_DESK="$(id -u "$USER_DESK")"
+GID_DESK="$(id -g "$USER_DESK")"
+GROUP_DESK="$(id -gn "$USER_DESK")"
+
+USER_LAP=""
+for cand in daemon bin sys games mail sync; do
+  if id -u "$cand" >/dev/null 2>&1; then
+    cid="$(id -u "$cand")"
+    if [[ "$cid" -gt 0 && "$cid" -ne "$UID_DESK" ]]; then
+      USER_LAP="$cand"
+      break
+    fi
+  fi
+done
+if [[ -z "$USER_LAP" ]]; then
+  echo "ERROR: could not find a second distinct non-root system user" >&2
+  exit 1
+fi
+UID_LAP="$(id -u "$USER_LAP")"
+GID_LAP="$(id -g "$USER_LAP")"
+GROUP_LAP="$(id -gn "$USER_LAP")"
 
 cleanup() {
   local rc=$?
@@ -44,7 +65,7 @@ cleanup() {
     rm -rf "$WORK_DIR"
   fi
   if [[ "$rc" -eq 0 ]]; then
-    echo "=== ALL REAL-ZFS + REAL-RSYNC (MULTI-SOURCE LXC SYNC/SNAP) INTEGRATION CHECKS PASSED ==="
+    echo "=== ALL REAL-ZFS + REAL-RSYNC (HOST-DRIVEN MULTI-SOURCE) INTEGRATION CHECKS PASSED ==="
   else
     echo "=== INTEGRATION DRILL FAILED (rc=${rc}) ===" >&2
   fi
@@ -69,8 +90,8 @@ mkdir -p \
   "${WORK_DIR}/var/host-sources" \
   "${WORK_DIR}/ct/state/desktop" \
   "${WORK_DIR}/ct/state/laptop" \
-  "${WORK_DIR}/ct/hoststatus/desktop" \
-  "${WORK_DIR}/ct/hoststatus/laptop" \
+  "${WORK_DIR}/ct/keys/desktop" \
+  "${WORK_DIR}/ct/keys/laptop" \
   "${WORK_DIR}/bin"
 
 chmod 0755 \
@@ -90,17 +111,20 @@ chmod 0755 \
   "${WORK_DIR}/var/vault-request/desktop" \
   "${WORK_DIR}/var/vault-request/laptop" \
   "${WORK_DIR}/ct" \
-  "${WORK_DIR}/ct/hoststatus" \
-  "${WORK_DIR}/ct/hoststatus/desktop" \
-  "${WORK_DIR}/ct/hoststatus/laptop" \
+  "${WORK_DIR}/ct/state" \
+  "${WORK_DIR}/ct/keys" \
   "${WORK_DIR}/bin"
 chmod 0700 "${WORK_DIR}/var/host-sources"
-chown -R "${RUN_AS_USER}:${RUN_AS_GROUP}" "${WORK_DIR}/ct/state" "${WORK_DIR}/var/vault/desktop" "${WORK_DIR}/var/vault/laptop"
-chmod 0755 "${WORK_DIR}/ct/state" "${WORK_DIR}/ct/state/desktop" "${WORK_DIR}/ct/state/laptop" \
-           "${WORK_DIR}/var/vault/desktop" "${WORK_DIR}/var/vault/laptop"
 
-# Copy system/ scripts into WORK_DIR/sys so `nobody` can traverse/execute them
-# even if PROJECT_DIR lives under a restricted path or under /data (during unshare -m preview test).
+chown "${USER_DESK}:${GROUP_DESK}" \
+  "${WORK_DIR}/ct/state/desktop" "${WORK_DIR}/ct/keys/desktop" "${WORK_DIR}/var/vault/desktop"
+chown "${USER_LAP}:${GROUP_LAP}" \
+  "${WORK_DIR}/ct/state/laptop" "${WORK_DIR}/ct/keys/laptop" "${WORK_DIR}/var/vault/laptop"
+chmod 0700 "${WORK_DIR}/ct/state/desktop" "${WORK_DIR}/ct/state/laptop" \
+           "${WORK_DIR}/ct/keys/desktop" "${WORK_DIR}/ct/keys/laptop"
+chmod 0755 "${WORK_DIR}/var/vault/desktop" "${WORK_DIR}/var/vault/laptop"
+
+# Copy system/ scripts into WORK_DIR/sys so unprivileged users can execute them cleanly.
 cp -a "${ORIG_SYS_DIR}/." "${WORK_DIR}/sys/"
 chmod 0755 "${WORK_DIR}/sys/zfs-autosnap" \
            "${WORK_DIR}/sys/zfs-autosnap-admin" \
@@ -112,7 +136,7 @@ SYS_DIR="${WORK_DIR}/sys"
 
 truncate -s 160M "${WORK_DIR}/src.img" "${WORK_DIR}/vault.img"
 
-echo "[1/10] Creating temporary file-backed ZFS pools with vault/sources + 2 child datasets (desktop, laptop)"
+echo "[1/11] Creating temporary file-backed ZFS pools with vault/sources + 2 distinct-UID 0700 child datasets"
 zpool create -f -o ashift=12 -R "${WORK_DIR}/mnt-src" "$SRC_POOL" "${WORK_DIR}/src.img"
 zfs create -o mountpoint=/data "${SRC_POOL}/data"
 zfs create -o mountpoint=/home "${SRC_POOL}/home"
@@ -160,7 +184,7 @@ printf 'LAP_SECRET=1\n' > "${LAP_CODE}/.env"
 printf 'exclude me\n' > "${LAP_CODE}/node_modules/pkg/index.js"
 chmod -R a+rX "${WORK_DIR}/mnt-src"
 
-# Vault pool with parent dataset `sources` (total quota) and 2 per-source child datasets!
+# Vault pool with parent dataset `sources` (total quota) and 2 per-source 0700 child datasets with distinct UIDs (B4)!
 zpool create -f -o ashift=12 -O compression=lz4 -O mountpoint=none "$VAULT_POOL" "${WORK_DIR}/vault.img"
 VAULT_MNT_BASE="${WORK_DIR}/mnt-vault/sources"
 VAULT_MNT_DESK="${VAULT_MNT_BASE}/desktop"
@@ -168,8 +192,17 @@ VAULT_MNT_LAP="${VAULT_MNT_BASE}/laptop"
 zfs create -o mountpoint=none -o quota=130M "${VAULT_POOL}/sources"
 zfs create -o mountpoint="${VAULT_MNT_DESK}" -o quota=90M -o snapdir=hidden "${VAULT_POOL}/sources/desktop"
 zfs create -o mountpoint="${VAULT_MNT_LAP}" -o quota=60M -o snapdir=hidden "${VAULT_POOL}/sources/laptop"
-chown "${RUN_AS_USER}:${RUN_AS_GROUP}" "${VAULT_MNT_DESK}" "${VAULT_MNT_LAP}"
-chmod 0755 "${VAULT_MNT_DESK}" "${VAULT_MNT_LAP}"
+chown "${USER_DESK}:${GROUP_DESK}" "${VAULT_MNT_DESK}"
+chown "${USER_LAP}:${GROUP_LAP}" "${VAULT_MNT_LAP}"
+chmod 0700 "${VAULT_MNT_DESK}" "${VAULT_MNT_LAP}"
+
+# B4 real OS permission isolation verification: USER_DESK must NOT be able to write into USER_LAP's 0700 mirror!
+if setpriv --reuid="$UID_DESK" --regid="$GID_DESK" --init-groups -- \
+  touch "${VAULT_MNT_LAP}/cross_write_probe" 2>/dev/null; then
+  echo "FAIL: B4 isolation broken — ${USER_DESK} wrote into ${USER_LAP} mirror" >&2
+  exit 1
+fi
+echo "PASS: B4 0700 cross-UID mirror isolation (${USER_DESK}=${UID_DESK} cannot write ${USER_LAP}=${UID_LAP})"
 
 SRC_CONFIG_DESK="${WORK_DIR}/etc-src/desktop/config.json"
 SRC_CONFIG_LAP="${WORK_DIR}/etc-src/laptop/config.json"
@@ -180,9 +213,9 @@ SRC_REQUEST_DESK="${WORK_DIR}/var/vault-request/desktop/request"
 SRC_REQUEST_LAP="${WORK_DIR}/var/vault-request/laptop/request"
 
 CT_STATE_DIR="${WORK_DIR}/ct/state"
-CT_HOSTSTATUS_DIR="${WORK_DIR}/ct/hoststatus"
 SYNC_CONFIG="${WORK_DIR}/etc-ct/sync.json"
 SNAP_CONFIG="${WORK_DIR}/etc-host/snap.json"
+PCT_CONF="${WORK_DIR}/etc-host/120.conf"
 HOST_STATE_DIR="${WORK_DIR}/var/host-sources"
 HOST_LOCK="${HOST_STATE_DIR}/snap.lock"
 
@@ -192,6 +225,7 @@ cat > "$SRC_CONFIG_DESK" <<EOF
   "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
   "retired": {},
   "vault": {
+    "source_name": "desktop",
     "root": "/data",
     "dirs": ["/data/projects"],
     "exclude": [".pp/tmp/", "node_modules/", ".venv*/"],
@@ -210,6 +244,7 @@ cat > "$SRC_CONFIG_LAP" <<EOF
   "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
   "retired": {},
   "vault": {
+    "source_name": "laptop",
     "root": "/home/alice",
     "dirs": ["/home/alice/code"],
     "exclude": [".pp/tmp/", "node_modules/"],
@@ -224,7 +259,18 @@ cat > "$SRC_CONFIG_LAP" <<EOF
 EOF
 chmod 0644 "$SRC_CONFIG_DESK" "$SRC_CONFIG_LAP"
 
-echo "[2/10] Testing zfs-autosnap-admin (seed-map, strict paths, vault.root, dir_excludes, vault-set)"
+echo "[2/11] Testing zfs-autosnap-admin (seed-map, B9 unmounted child rejection, strict paths, dir_excludes)"
+# B9: Unmounted child dataset under /data MUST cause seed-map to refuse!
+zfs create -o mountpoint=/data/unmchild "${SRC_POOL}/data/unmchild"
+zfs unmount "${SRC_POOL}/data/unmchild"
+set +e
+seed_unm_out="$(PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" "${SYS_DIR}/zfs-autosnap-admin" seed-map 2>&1)"
+rc_seed_unm=$?
+set -e
+[[ "$rc_seed_unm" -ne 0 ]] || { echo "FAIL: B9 seed-map should reject unmounted child dataset" >&2; exit 1; }
+printf '%s' "$seed_unm_out" | grep -q "unmchild" || { echo "FAIL: B9 seed-map output did not name unmchild: $seed_unm_out" >&2; exit 1; }
+zfs destroy "${SRC_POOL}/data/unmchild"
+
 PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${SYS_DIR}/zfs-autosnap-admin" seed-map >/dev/null
 [[ -f "${SRC_CONFIG_DESK}.bak" ]] || { echo "FAIL: config.json.bak missing after seed-map" >&2; exit 1; }
@@ -257,9 +303,9 @@ if PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${SYS_DIR}/zfs-autosnap-admin" vault-add-dir /home/spp >/dev/null 2>&1; then
   echo "FAIL: admin should reject vault dir outside vault.root (/data)" >&2; exit 1
 fi
-echo "PASS: zfs-autosnap-admin privileged config operations"
+echo "PASS: zfs-autosnap-admin privileged config operations & B9 seed-map"
 
-echo "[3/10] Testing unprivileged vault-check-dir & vault-preview as ${RUN_AS_USER} (isolated mount ns over real ZFS)"
+echo "[3/11] Testing unprivileged vault-check-dir & vault-preview (incl. B9 complete=false on rc=23)"
 if [[ -d /data ]]; then
   PREVIEW_NS_SH="${WORK_DIR}/bin/run_preview_ns.sh"
   cat > "$PREVIEW_NS_SH" <<'EOF'
@@ -293,7 +339,8 @@ prev_root="$(setpriv --reuid="$uid" --regid="$gid" --init-groups -- \
 python3 - "$prev_root" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["parent"] == "/data/projects", d
+assert d["ok"] is True and d["complete"] is True and d["incomplete_reason"] is None, d
+assert d["parent"] == "/data/projects", d
 assert d["included_bytes"] > 0 and isinstance(d["total_bytes"], int) and d["included_bytes"] < d["total_bytes"], d
 by_name = {c["name"]: c for c in d["children"]}
 assert by_name["data"]["excluded_by"] == "本目录 /data/", by_name["data"]
@@ -303,16 +350,30 @@ assert demo_ch["node_modules"]["excluded_by"] == "全局 node_modules/", demo_ch
 assert demo_ch["scratch"]["excluded_by"] == "本目录 scratch/", demo_ch["scratch"]
 assert demo_ch["data"]["excluded_by"] is None and demo_ch["data"]["included_bytes"] > 0, demo_ch["data"]
 PY
+
+# B9: Unreadable dir triggers real rsync rc=23 -> vault-preview MUST return complete=false!
+mkdir -p /data/projects/demo/unreadable_dir
+printf 'secret\n' > /data/projects/demo/unreadable_dir/f.txt
+chmod 000 /data/projects/demo/unreadable_dir
+prev_rc23="$(setpriv --reuid="$uid" --regid="$gid" --init-groups -- \
+  env HOME=/tmp ZFS_AUTOSNAP_CONFIG="$cfg" "$admin" vault-preview /data/projects --depth 2 --timeout 8)"
+chmod 755 /data/projects/demo/unreadable_dir
+rm -rf /data/projects/demo/unreadable_dir
+python3 - "$prev_rc23" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["complete"] is False and "23" in (d["incomplete_reason"] or ""), d
+PY
 EOF
   chmod 0755 "$PREVIEW_NS_SH"
   unshare -m --propagation private bash "$PREVIEW_NS_SH" \
-    "${WORK_DIR}/mnt-src/data" "$RUN_AS_UID" "$RUN_AS_GID" "${SYS_DIR}/zfs-autosnap-admin" "$SRC_CONFIG_DESK"
-  echo "PASS: unprivileged vault-check-dir & vault-preview on real ZFS"
+    "${WORK_DIR}/mnt-src/data" "$UID_DESK" "$GID_DESK" "${SYS_DIR}/zfs-autosnap-admin" "$SRC_CONFIG_DESK"
+  echo "PASS: unprivileged vault-check-dir & vault-preview (including B9 complete=false)"
 else
   echo "WARN: /data mountpoint not present on host; skipping unshare -m vault-preview check"
 fi
 
-echo "[4/10] Testing zfs-autosnap (migration, P1-5 unmount guard, P1-6 clock rollback) and replace-dir"
+echo "[4/11] Testing zfs-autosnap (migration, P1-5 unmount guard, P1-6 clock rollback) and replace-dir"
 zfs snapshot "${SRC_POOL}/data@auto-hourly-20261201-0000"
 sleep 1
 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_AUTOSNAP_STATUS="$SRC_STATUS" \
@@ -348,24 +409,29 @@ PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${SYS_DIR}/zfs-autosnap-admin" replace-dir "${WORK_DIR}/mnt-src/home/spp" "${WORK_DIR}/mnt-src/alt/sub" >/dev/null
 echo "PASS: zfs-autosnap and replace-dir"
 
-echo "[5/10] Testing zfs-vault-agent for both desktop (/data) and laptop (/home/alice)"
+echo "[5/11] Testing zfs-vault-agent config, B4 source_name report enforcement, and rejection"
 SSH_ORIGINAL_COMMAND="config" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_VAULT_REPORT="$SRC_REPORT_DESK" \
   ZFS_VAULT_REQUEST_FILE="$SRC_REQUEST_DESK" \
-  "${SYS_DIR}/zfs-vault-agent" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["root"] == "/data" and d["dirs"] == ["/data/projects"]'
+  "${SYS_DIR}/zfs-vault-agent" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["source_name"] == "desktop" and d["root"] == "/data"'
 
 SSH_ORIGINAL_COMMAND="config" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_LAP" ZFS_VAULT_REPORT="$SRC_REPORT_LAP" \
   ZFS_VAULT_REQUEST_FILE="$SRC_REQUEST_LAP" \
-  "${SYS_DIR}/zfs-vault-agent" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["root"] == "/home/alice" and d["dirs"] == ["/home/alice/code"]'
+  "${SYS_DIR}/zfs-vault-agent" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["source_name"] == "laptop" and d["root"] == "/home/alice"'
 
 set +e
+printf '{"source":"laptop","status":"backed_up","ok":true}\n' | \
+  SSH_ORIGINAL_COMMAND="report" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_VAULT_REPORT="$SRC_REPORT_DESK" \
+  "${SYS_DIR}/zfs-vault-agent" >/dev/null 2>&1
+rc_wrong_src=$?
 SSH_ORIGINAL_COMMAND="id" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_VAULT_REPORT="$SRC_REPORT_DESK" \
   "${SYS_DIR}/zfs-vault-agent" >/dev/null 2>&1
 rc_cmd=$?
 set -e
-[[ "$rc_cmd" -eq 2 ]] || { echo "FAIL: zfs-vault-agent should exit 2 for disallowed command" >&2; exit 1; }
+[[ "$rc_wrong_src" -eq 2 ]] || { echo "FAIL: B4 zfs-vault-agent must reject mismatched source (rc=${rc_wrong_src})" >&2; exit 1; }
+[[ "$rc_cmd" -eq 2 ]] || { echo "FAIL: zfs-vault-agent must exit 2 for disallowed command" >&2; exit 1; }
 echo "PASS: zfs-vault-agent"
 
-echo "[6/10] Preparing multi-source sync.json, snap.json, SSH wrapper, and verifying zfs_admin_snapshot guard"
+echo "[6/11] Setting up host-driven pct wrapper, per-source keys, 120.conf, and testing B11 zfs_admin_snapshot guard"
 FAKE_LVS="${WORK_DIR}/bin/fake-lvs"
 cat > "$FAKE_LVS" <<'EOF'
 #!/usr/bin/env bash
@@ -373,9 +439,25 @@ echo "  20.00  10.00"
 EOF
 chmod 0755 "$FAKE_LVS"
 
-KNOWN_HOSTS="${WORK_DIR}/etc-ct/known_hosts"
-touch "$KNOWN_HOSTS"
-chmod 0644 "$KNOWN_HOSTS"
+for src in desktop laptop; do
+  printf 'FAKE_PULL_%s\n' "$src" > "${WORK_DIR}/ct/keys/${src}/id_pull"
+  printf 'FAKE_REP_%s\n' "$src" > "${WORK_DIR}/ct/keys/${src}/id_report"
+  : > "${WORK_DIR}/ct/keys/${src}/known_hosts"
+  chmod 0600 "${WORK_DIR}/ct/keys/${src}/id_pull" "${WORK_DIR}/ct/keys/${src}/id_report"
+  chmod 0644 "${WORK_DIR}/ct/keys/${src}/known_hosts"
+done
+chown -R "${USER_DESK}:${GROUP_DESK}" "${WORK_DIR}/ct/keys/desktop"
+chown -R "${USER_LAP}:${GROUP_LAP}" "${WORK_DIR}/ct/keys/laptop"
+
+cat > "$PCT_CONF" <<EOF
+arch: amd64
+cores: 1
+memory: 512
+unprivileged: 1
+mp0: ${VAULT_MNT_DESK},mp=/mirror/desktop
+mp1: ${VAULT_MNT_LAP},mp=/mirror/laptop
+EOF
+chmod 0644 "$PCT_CONF"
 
 LOCAL_SSH="${WORK_DIR}/bin/local-ssh"
 cat > "$LOCAL_SSH" <<EOF
@@ -385,6 +467,7 @@ import os, subprocess, sys
 args = sys.argv[1:]
 port = 22
 login = None
+identity = None
 i = 0
 while i < len(args):
     if args[i] == "-p" and i + 1 < len(args):
@@ -393,7 +476,10 @@ while i < len(args):
     elif args[i] == "-l" and i + 1 < len(args):
         login = args[i + 1]
         i += 2
-    elif args[i] in ("-i", "-o") and i + 1 < len(args):
+    elif args[i] == "-i" and i + 1 < len(args):
+        identity = args[i + 1]
+        i += 2
+    elif args[i] == "-o" and i + 1 < len(args):
         i += 2
     elif args[i].startswith("-"):
         i += 1
@@ -418,17 +504,26 @@ hosts = {
         "rep": "${SRC_REPORT_DESK}",
         "req": "${SRC_REQUEST_DESK}",
         "rr": "${WORK_DIR}/mnt-src/data",
+        "pull_key": "${WORK_DIR}/ct/keys/desktop/id_pull",
+        "report_key": "${WORK_DIR}/ct/keys/desktop/id_report",
     },
     ("laptop.it", 2222): {
         "cfg": "${SRC_CONFIG_LAP}",
         "rep": "${SRC_REPORT_LAP}",
         "req": "${SRC_REQUEST_LAP}",
         "rr": "${WORK_DIR}/mnt-src/home/alice",
+        "pull_key": "${WORK_DIR}/ct/keys/laptop/id_pull",
+        "report_key": "${WORK_DIR}/ct/keys/laptop/id_report",
     },
 }
 h = hosts.get((host, port))
 if not h:
     sys.stderr.write(f"ssh: unknown host {host}:{port}\n")
+    sys.exit(255)
+
+expected_key = h["report_key"] if user == "zfsbackup" else h["pull_key"]
+if identity != expected_key:
+    sys.stderr.write(f"Permission denied (publickey): wrong key {identity} != {expected_key}\n")
     sys.exit(255)
 
 env = dict(os.environ)
@@ -443,14 +538,39 @@ sys.exit(subprocess.run(["/usr/bin/rrsync", "-ro", h["rr"]], env=env, check=Fals
 EOF
 chmod 0755 "$LOCAL_SSH"
 
+# Simulated `pct exec 120 -- runuser -u vs-<name> -- code-vault-sync ...` dropping privileges to distinct UIDs!
+FAKE_PCT="${WORK_DIR}/bin/fake-pct"
+cat > "$FAKE_PCT" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+# Expected: exec <ctid> -- runuser -u <ct_user> -- <sync_bin> <args...>
+if [[ "\$#" -lt 9 || "\$1" != "exec" || "\$3" != "--" || "\$4" != "runuser" || "\$5" != "-u" || "\$7" != "--" ]]; then
+  echo "fake-pct: invalid args: \$*" >&2
+  exit 90
+fi
+ct_user="\$6"
+shift 7
+case "\$ct_user" in
+  vs-desktop)
+    exec setpriv --reuid="${UID_DESK}" --regid="${GID_DESK}" --init-groups -- \
+      env HOME=/tmp SSH_BIN="${LOCAL_SSH}" CODE_VAULT_SYNC_CONFIG="${SYNC_CONFIG}" "\$@"
+    ;;
+  vs-laptop)
+    exec setpriv --reuid="${UID_LAP}" --regid="${GID_LAP}" --init-groups -- \
+      env HOME=/tmp SSH_BIN="${LOCAL_SSH}" CODE_VAULT_SYNC_CONFIG="${SYNC_CONFIG}" "\$@"
+    ;;
+  *)
+    echo "fake-pct: unknown container user: \${ct_user}" >&2
+    exit 91
+    ;;
+esac
+EOF
+chmod 0755 "$FAKE_PCT"
+
 cat > "$SYNC_CONFIG" <<EOF
 {
-  "pull_key": "/dev/null",
-  "report_key": "/dev/null",
-  "known_hosts": "${KNOWN_HOSTS}",
   "mirror_dir": "${VAULT_MNT_BASE}",
   "state_dir": "${CT_STATE_DIR}",
-  "hoststatus_dir": "${CT_HOSTSTATUS_DIR}",
   "delete_alert_min": 20,
   "delete_alert_ratio": 0.10,
   "rsync_timeout": 60,
@@ -461,13 +581,19 @@ cat > "$SYNC_CONFIG" <<EOF
       "name": "desktop",
       "host": "desktop.it",
       "port": 22,
-      "rrsync_root": "/data"
+      "rrsync_root": "/data",
+      "pull_key": "${WORK_DIR}/ct/keys/desktop/id_pull",
+      "report_key": "${WORK_DIR}/ct/keys/desktop/id_report",
+      "known_hosts": "${WORK_DIR}/ct/keys/desktop/known_hosts"
     },
     {
       "name": "laptop",
       "host": "laptop.it",
       "port": 2222,
-      "rrsync_root": "/home/alice"
+      "rrsync_root": "/home/alice",
+      "pull_key": "${WORK_DIR}/ct/keys/laptop/id_pull",
+      "report_key": "${WORK_DIR}/ct/keys/laptop/id_report",
+      "known_hosts": "${WORK_DIR}/ct/keys/laptop/known_hosts"
     }
   ]
 }
@@ -476,11 +602,14 @@ chmod 0644 "$SYNC_CONFIG"
 
 cat > "$SNAP_CONFIG" <<EOF
 {
+  "ctid": 120,
+  "pct_config_path": "${PCT_CONF}",
+  "container_sync_bin": "${SYS_DIR}/code-vault-sync",
+  "sync_timeout_seconds": 120,
+  "report_timeout_seconds": 30,
   "parent_dataset": "${VAULT_POOL}/sources",
   "thinpool": "pve/data",
   "thinpool_stop_percent": 90,
-  "state_dir": "${CT_STATE_DIR}",
-  "hoststatus_dir": "${CT_HOSTSTATUS_DIR}",
   "host_state_dir": "${HOST_STATE_DIR}",
   "keep_all_days": 7,
   "keep_daily_days_floor": 30,
@@ -491,11 +620,17 @@ cat > "$SNAP_CONFIG" <<EOF
     "desktop": {
       "dataset": "${VAULT_POOL}/sources/desktop",
       "mountpoint": "${VAULT_MNT_DESK}",
+      "container_user": "vs-desktop",
+      "host_uid": ${UID_DESK},
+      "container_mp": "mp0",
       "quota_stop_percent": 95
     },
     "laptop": {
       "dataset": "${VAULT_POOL}/sources/laptop",
       "mountpoint": "${VAULT_MNT_LAP}",
+      "container_user": "vs-laptop",
+      "host_uid": ${UID_LAP},
+      "container_mp": "mp1",
       "quota_stop_percent": 95
     }
   }
@@ -503,40 +638,36 @@ cat > "$SNAP_CONFIG" <<EOF
 EOF
 chmod 0644 "$SNAP_CONFIG"
 
-run_sync_as_nobody() {
-  local now_ts="$1"
-  shift
-  setpriv --reuid="$RUN_AS_UID" --regid="$RUN_AS_GID" --init-groups -- \
-    env HOME=/tmp SSH_BIN="$LOCAL_SSH" CODE_VAULT_SYNC_CONFIG="$SYNC_CONFIG" \
-    CODE_VAULT_NOW="$now_ts" "$@" \
-    "${SYS_DIR}/code-vault-sync"
-}
-
+# B11 FIX: Use `env` so caller-supplied KEY=VAL overrides are passed as environment variables (never executed as argv[0])!
 run_snap_as_root() {
   local now_ts="$1"
   shift
-  LVS_BIN="$FAKE_LVS" CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" \
+  env PCT_BIN="$FAKE_PCT" LVS_BIN="$FAKE_LVS" CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" \
     CODE_VAULT_SNAP_LOCK="$HOST_LOCK" CODE_VAULT_NOW="$now_ts" "$@" \
     "${SYS_DIR}/code-vault-snap"
 }
 
+# Start synthetic clock just ahead of current wall-clock time so real ZFS `creation` <= CODE_VAULT_NOW!
+T_DAY0="$(( $(date +%s) + 30 ))"
+
+# B11 verification: assert exact rc=1 (NOT 127!), exact rejection reason, host state unchanged, 0 snapshots created!
 ADMIN_SNAP_ONE="${WORK_DIR}/zfs_admin_snapshot_one"
 printf '1\n' > "$ADMIN_SNAP_ONE"
-T_DAY0="$(python3 -c 'import datetime; print(int(datetime.datetime(2026, 12, 1, 9, 0, 0).timestamp()))')"
+ADM_ERR_LOG="${WORK_DIR}/adm_err.log"
 set +e
-run_snap_as_root "$T_DAY0" ZFS_ADMIN_SNAPSHOT_PARAM_PATH="$ADMIN_SNAP_ONE" >/dev/null 2>&1
+run_snap_as_root "$T_DAY0" ZFS_ADMIN_SNAPSHOT_PARAM_PATH="$ADMIN_SNAP_ONE" > /dev/null 2> "$ADM_ERR_LOG"
 rc_adm=$?
 set -e
-[[ "$rc_adm" -ne 0 ]] || { echo "FAIL: code-vault-snap must fail when zfs_admin_snapshot != 0" >&2; exit 1; }
-echo "PASS: zfs_admin_snapshot=1 rejected"
+[[ "$rc_adm" -eq 1 ]] || { echo "FAIL: B11 expected rc=1 when zfs_admin_snapshot=1, got rc=${rc_adm} (stderr: $(cat "$ADM_ERR_LOG"))" >&2; exit 1; }
+grep -q "zfs_admin_snapshot" "$ADM_ERR_LOG" || { echo "FAIL: B11 stderr missing zfs_admin_snapshot reason: $(cat "$ADM_ERR_LOG")" >&2; exit 1; }
+[[ ! -e "${HOST_STATE_DIR}/desktop.json" && ! -e "${HOST_STATE_DIR}/laptop.json" ]] || { echo "FAIL: B11 host state modified on rejection" >&2; exit 1; }
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 0 ]]
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 0 ]]
+echo "PASS: B11 zfs_admin_snapshot=1 rejected cleanly (rc=1, reason verified, state & snapshots unchanged)"
 
-echo "[7/10] Running 2-source sync (nobody) + snap (root): dir_excludes, isolation, unregistered dir ignore, nonce"
-# Plant an unregistered source dir under ct/state; host snap must ignore it completely!
-mkdir -p "${CT_STATE_DIR}/rogue"
-printf '{"schema_version":1,"source":"rogue"}\n' > "${CT_STATE_DIR}/rogue/sync-result.json"
-chown -R "${RUN_AS_USER}:${RUN_AS_GROUP}" "${CT_STATE_DIR}/rogue"
+echo "[7/11] Running host-driven 2-source sync+snap+report (distinct UIDs, dir_excludes, report isolation)"
+run_snap_as_root "$T_DAY0"
 
-run_sync_as_nobody "$T_DAY0"
 DST_DESK_PROJ="${VAULT_MNT_DESK}/data/projects"
 DST_DESK_DEMO="${DST_DESK_PROJ}/demo"
 DST_LAP_CODE="${VAULT_MNT_LAP}/home/alice/code"
@@ -554,23 +685,11 @@ DST_LAP_CODE="${VAULT_MNT_LAP}/home/alice/code"
 [[ ! -e "${VAULT_MNT_DESK}/home" ]]
 [[ ! -e "${VAULT_MNT_LAP}/data" ]]
 
-run_snap_as_root "$T_DAY0"
 DESK_SNAP1="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
 LAP_SNAP1="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/laptop" | tail -n 1)"
 zfs holds -H "$DESK_SNAP1" | grep -q $'\tvault\t'
 zfs holds -H "$LAP_SNAP1" | grep -q $'\tvault\t'
-[[ ! -e "${HOST_STATE_DIR}/rogue.json" ]]
-[[ ! -e "${CT_HOSTSTATUS_DIR}/rogue/host-status.json" ]]
 
-# Trigger immediate backup ONLY on desktop (11m later) -> desktop gets SNAP2, laptop stays at 1 snapshot;
-# also verify strict report privacy between desktop and laptop!
-printf 'it-desk-nonce-001\n' > "$SRC_REQUEST_DESK"
-chmod 0644 "$SRC_REQUEST_DESK"
-run_sync_as_nobody "$(( T_DAY0 + 660 ))"
-run_snap_as_root "$(( T_DAY0 + 660 ))"
-[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 2 ]]
-[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 1 ]]
-DESK_SNAP2="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
 python3 - "$SRC_REPORT_DESK" "$SRC_REPORT_LAP" <<'PY'
 import json, sys
 desk_txt = open(sys.argv[1]).read()
@@ -578,12 +697,38 @@ lap_txt = open(sys.argv[2]).read()
 assert "laptop" not in desk_txt and "alice" not in desk_txt, desk_txt
 assert "desktop" not in lap_txt and "/data/projects" not in lap_txt, lap_txt
 d = json.loads(desk_txt)
-assert d["source"] == "desktop" and d["triggered_by_nonce"] == "it-desk-nonce-001", d
-assert d["unreachable"] is None and isinstance(d.get("host"), dict), d
+l = json.loads(lap_txt)
+assert d["source"] == "desktop" and d["status"] == "backed_up" and d["ok"] is True, d
+assert l["source"] == "laptop" and l["status"] == "backed_up" and l["ok"] is True, l
 PY
-echo "PASS: 2-source sync(nobody) + snap(root), privacy isolation, unregistered ignore, and per-source nonce"
+echo "PASS: host-driven 2-source sync+snap+report with strict privacy isolation"
 
-echo "[8/10] Testing unconditional 7-day floor on desktop (anomaly + recovery on Day 0)"
+echo "[8/11] Testing B6 synced_awaiting_snapshot (min_interval throttle) and follow-up backed_up on next tick"
+printf 'it-desk-nonce-001\n' > "$SRC_REQUEST_DESK"
+chmod 0644 "$SRC_REQUEST_DESK"
+# 2 minutes later (< 10m min_interval_minutes): desktop syncs, snapshot deferred -> status=synced_awaiting_snapshot, ok=false!
+run_snap_as_root "$(( T_DAY0 + 120 ))"
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 1 ]]
+python3 - "$SRC_REPORT_DESK" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["status"] == "synced_awaiting_snapshot" and d["ok"] is False, d
+assert d["triggered_by_nonce"] == "it-desk-nonce-001", d
+PY
+
+# 11 minutes after T_DAY0: container skipped_not_due, host follows up awaiting_snapshot -> backed_up!
+run_snap_as_root "$(( T_DAY0 + 660 ))"
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 2 ]]
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 1 ]]
+DESK_SNAP2="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
+python3 - "$SRC_REPORT_DESK" <<'PY'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+assert d["status"] == "backed_up" and d["ok"] is True and len(d["snapshots"]) == 2, d
+PY
+echo "PASS: B6 synced_awaiting_snapshot -> backed_up follow-up verified"
+
+echo "[9/11] Testing B2 synced_partial (deleted=30 anomaly preserves snapshot, reports failed) + 7-day floor"
 for i in $(seq -w 1 30); do
   rm -f "${DEMO}/mod_${i}.py"
   printf 'replacement=%s\n' "$i" > "${DEMO}/new_${i}.py"
@@ -591,74 +736,62 @@ done
 chmod -R a+rX "${WORK_DIR}/mnt-src"
 
 set +e
-run_sync_as_nobody "$(( T_DAY0 + 3600 ))"
+run_snap_as_root "$(( T_DAY0 + 3600 ))"
 rc_anom=$?
 set -e
-[[ "$rc_anom" -ne 0 ]] || { echo "FAIL: anomaly sync run must exit non-zero" >&2; exit 1; }
-
-run_snap_as_root "$(( T_DAY0 + 3600 ))"
-python3 - "${CT_HOSTSTATUS_DIR}/desktop/host-status.json" "${DESK_SNAP2##*@}" <<'PY'
+[[ "$rc_anom" -ne 0 ]] || { echo "FAIL: anomaly run must exit non-zero" >&2; exit 1; }
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 3 ]]
+python3 - "$SRC_REPORT_DESK" "${DESK_SNAP2##*@}" <<'PY'
 import json, sys
-hs = json.load(open(sys.argv[1]))
-assert hs["source"] == "desktop" and hs["snapshot_taken"] is True, hs
-assert len(hs["anomalies"]) == 1 and hs["anomalies"][0]["last_snapshot_before"] == sys.argv[2], hs["anomalies"]
-assert hs["anomalies"][0]["recoverable_until"], hs["anomalies"]
+d = json.loads(open(sys.argv[1]).read())
+assert d["source"] == "desktop" and d["status"] == "failed" and d["ok"] is False, d
+assert len(d["anomalies"]) == 1 and d["anomalies"][0]["last_snapshot_before"] == sys.argv[2], d["anomalies"]
+assert d["anomalies"][0]["recoverable_until"], d["anomalies"]
 PY
 
-# Day 0 11:00 recovery -> desktop now has 4 Day 0 snapshots, laptop has 3 Day 0 snapshots (all within 7-day floor).
-run_sync_as_nobody "$(( T_DAY0 + 7200 ))"
+# Recovery at +2h -> desktop has 4 Day 0 snaps, laptop has 3 Day 0 snaps (all within 7-day floor).
 run_snap_as_root "$(( T_DAY0 + 7200 ))"
 DESK_SNAP4="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 4 ]]
-LAP_CNT_D0="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)"
-[[ "$LAP_CNT_D0" -eq 3 ]]
-echo "PASS: 7-day floor preserved all Day 0 snapshots (desktop=4, laptop=3)"
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 3 ]]
+echo "PASS: B2 partial snapshot preserved & 7-day floor kept all Day 0 snapshots (desktop=4, laptop=3)"
 
-echo "[9/10] Testing Day 8 & Day 35: desktop online & sparsified while laptop stays OFFLINE (zero deletions on laptop!)"
+echo "[10/11] Testing Day 8 & Day 35: desktop online & sparsified while laptop stays OFFLINE (zero deletions on laptop!)"
 T_DAY8="$(( T_DAY0 + 8 * 86400 + 10800 ))"
-run_sync_as_nobody "$T_DAY8" IT_OFFLINE_HOSTS="laptop.it"
-run_snap_as_root "$T_DAY8"
+run_snap_as_root "$T_DAY8" IT_OFFLINE_HOSTS="laptop.it"
 
-[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 2 ]]
-zfs list -H -t snapshot -o name "$DESK_SNAP4" >/dev/null
+DESK_SNAP5="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 1 ]]
 if zfs list -H -t snapshot -o name "$DESK_SNAP1" >/dev/null 2>&1; then
   echo "FAIL: earlier desktop Day 0 snapshot should be pruned at Day 8" >&2; exit 1
 fi
-DESK_SNAP5="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
-# Laptop offline -> all 3 Day 0 snapshots untouched!
+if zfs list -H -t snapshot -o name "$DESK_SNAP4" >/dev/null 2>&1; then
+  echo "FAIL: earlier desktop same-day snapshot should be pruned at Day 8 (replaced by newer same-day DESK_SNAP5)" >&2; exit 1
+fi
+# Offline laptop -> ZERO snapshots created, ZERO snapshots deleted!
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 3 ]]
 
 T_DAY35="$(( T_DAY0 + 35 * 86400 + 10800 ))"
-run_sync_as_nobody "$T_DAY35" IT_OFFLINE_HOSTS="laptop.it"
-run_snap_as_root "$T_DAY35"
-
-[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 2 ]]
-zfs list -H -t snapshot -o name "$DESK_SNAP5" >/dev/null
-if zfs list -H -t snapshot -o name "$DESK_SNAP4" >/dev/null 2>&1; then
-  echo "FAIL: desktop Day 0 snapshot (>30d) should be pruned at Day 35" >&2; exit 1
+run_snap_as_root "$T_DAY35" IT_OFFLINE_HOSTS="laptop.it"
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 1 ]]
+if zfs list -H -t snapshot -o name "$DESK_SNAP5" >/dev/null 2>&1; then
+  echo "FAIL: expired desktop snapshot (>30d) should be pruned at Day 35" >&2; exit 1
 fi
-# Laptop STILL offline at Day 35 (>30d) -> STILL all 3 Day 0 snapshots untouched!
+# Laptop STILL offline at Day 35 -> STILL all 3 Day 0 snapshots untouched!
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 3 ]]
 zfs list -H -t snapshot -o name "$LAP_SNAP1" >/dev/null
-python3 - "${CT_STATE_DIR}/laptop/sync-result.json" "${CT_HOSTSTATUS_DIR}/laptop/host-status.json" <<'PY'
-import json, sys
-sr = json.load(open(sys.argv[1]))
-hs = json.load(open(sys.argv[2]))
-assert sr["source"] == "laptop" and sr["synced"] is False and sr["ok"] is True, sr
-assert sr["unreachable"]["count"] == 2, sr
-assert hs["source"] == "laptop" and hs["ok"] is True and hs["snapshot_taken"] is False, hs
-PY
-echo "PASS: desktop sparsified on Day 8 & Day 35 while offline laptop kept all 3 snapshots untouched"
+echo "PASS: desktop pruned on Day 8 & Day 35 while offline laptop kept all 3 snapshots untouched"
 
-echo "[10/10] Testing laptop reconnect recovery and isolated report delivery"
-run_sync_as_nobody "$(( T_DAY35 + 300 ))"
-python3 - "${CT_STATE_DIR}/laptop/sync-result.json" "$SRC_REPORT_LAP" <<'PY'
+echo "[11/11] Testing laptop reconnect recovery and isolated report delivery"
+run_snap_as_root "$(( T_DAY35 + 1800 ))"
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 1 ]]
+python3 - "$SRC_REPORT_LAP" <<'PY'
 import json, sys
-sr = json.load(open(sys.argv[1]))
-rep_txt = open(sys.argv[2]).read()
+rep_txt = open(sys.argv[1]).read()
 assert "desktop" not in rep_txt and "/data/projects" not in rep_txt, rep_txt
 rep = json.loads(rep_txt)
-assert sr["source"] == "laptop" and sr["synced"] is True and sr["unreachable"] is None, sr
-assert rep["source"] == "laptop" and rep["unreachable"] is None and isinstance(rep.get("host"), dict), rep
+assert rep["source"] == "laptop" and rep["status"] == "backed_up" and rep["ok"] is True, rep
+assert rep["unreachable"] is None and isinstance(rep.get("host"), dict), rep
+assert len(rep["snapshots"]) == 1, rep
 PY
-echo "PASS: laptop recovery cleared unreachable and delivered isolated vault.json"
+echo "PASS: laptop recovery cleared unreachable, pruned expired snaps after new snap, and delivered isolated vault.json"

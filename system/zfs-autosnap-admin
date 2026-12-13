@@ -42,6 +42,7 @@ VAULT_INT_BOUNDS = {
 VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
 ALLOWED_VAULT_KEYS = frozenset(
     {
+        "source_name",
         "root",
         "dirs",
         "exclude",
@@ -53,6 +54,7 @@ ALLOWED_VAULT_KEYS = frozenset(
         "keep_daily_days",
     }
 )
+SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 DEFAULT_VAULT_CONFIG: dict[str, Any] = {
     "root": DEFAULT_VAULT_ROOT,
@@ -146,9 +148,54 @@ def atomic_write_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
         raise
 
 
+def has_surrogate_or_unencodable(obj: Any, *, depth: int = 0) -> str | None:
+    if depth > 24:
+        return "nesting exceeds max depth"
+    if isinstance(obj, str):
+        for ch in obj:
+            code = ord(ch)
+            if 0xD800 <= code <= 0xDFFF:
+                return f"string contains lone Unicode surrogate U+{code:04X}"
+        try:
+            obj.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            return f"string is not valid UTF-8: {exc}"
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            err = has_surrogate_or_unencodable(k, depth=depth + 1)
+            if err:
+                return err
+            err = has_surrogate_or_unencodable(v, depth=depth + 1)
+            if err:
+                return err
+        return None
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            err = has_surrogate_or_unencodable(item, depth=depth + 1)
+            if err:
+                return err
+        return None
+    return None
+
+
+def validate_source_name(raw_name: Any) -> tuple[str | None, str | None]:
+    if not isinstance(raw_name, str) or not raw_name:
+        return None, "source name must be a non-empty string"
+    if not SOURCE_NAME_RE.fullmatch(raw_name):
+        return (
+            None,
+            f"invalid source name {raw_name!r}: must match ^[a-z0-9][a-z0-9-]{{0,31}}$",
+        )
+    return raw_name, None
+
+
 def validate_exclude_pattern(pattern: Any) -> str | None:
     if not isinstance(pattern, str) or not pattern:
         return "exclude pattern must be a non-empty string"
+    surr = has_surrogate_or_unencodable(pattern)
+    if surr:
+        return f"exclude pattern invalid unicode: {surr}"
     if len(pattern) > VAULT_MAX_PATTERN_LEN:
         return f"exclude pattern length exceeds {VAULT_MAX_PATTERN_LEN}"
     if "\x00" in pattern or "\n" in pattern or "\r" in pattern:
@@ -171,6 +218,9 @@ def paths_overlap(a: str, b: str) -> bool:
 def validate_vault_root(raw_root: Any) -> tuple[str | None, str | None]:
     if not isinstance(raw_root, str) or not raw_root:
         return None, "vault root must be a non-empty string"
+    surr = has_surrogate_or_unencodable(raw_root)
+    if surr:
+        return None, f"vault root invalid unicode: {surr}"
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root):
         return None, "vault root must not contain control or NUL characters"
     if any(ch in GLOB_CHARS for ch in raw_root):
@@ -191,6 +241,8 @@ def validate_strict_existing_dir(raw_path: Any, *, vault_root: str | None = None
     """C.2 strict path check: absolute, normalized, no '..' or symlinks, exists and is a directory."""
     if not isinstance(raw_path, str) or not raw_path:
         return "路径不能为空"
+    if has_surrogate_or_unencodable(raw_path):
+        return "路径包含非法 Unicode 字符"
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
         return "路径不能包含控制字符或 NUL"
     if not os.path.isabs(raw_path):
@@ -224,6 +276,9 @@ def validate_vault_dir(
 ) -> tuple[str | None, str | None]:
     if not isinstance(raw_path, str) or not raw_path:
         return None, "vault directory must be a non-empty string"
+    surr = has_surrogate_or_unencodable(raw_path)
+    if surr:
+        return None, f"vault directory invalid unicode: {surr}"
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
         return None, "vault directory must not contain control or NUL characters"
     if any(ch in GLOB_CHARS for ch in raw_path):
@@ -253,10 +308,20 @@ def validate_vault_config(
     """Canonical vault config validator (identical across admin, agent, sync, and snap)."""
     if not isinstance(raw_vault, dict):
         return None, "vault section must be a JSON object"
+    surr_err = has_surrogate_or_unencodable(raw_vault)
+    if surr_err:
+        return None, f"vault config invalid unicode: {surr_err}"
 
     unknown_keys = sorted(set(raw_vault.keys()) - ALLOWED_VAULT_KEYS)
     if unknown_keys:
         return None, f"unknown vault config keys: {unknown_keys}"
+
+    source_name_val: str | None = None
+    if "source_name" in raw_vault and raw_vault["source_name"] is not None:
+        sn, sn_err = validate_source_name(raw_vault["source_name"])
+        if sn_err or sn is None:
+            return None, f"vault.source_name: {sn_err}"
+        source_name_val = sn
 
     raw_root = raw_vault.get("root", DEFAULT_VAULT_ROOT)
     cfg_root, root_err = validate_vault_root(raw_root)
@@ -335,6 +400,9 @@ def validate_vault_config(
         "exclude": excludes,
         "dir_excludes": dir_excludes,
     }
+    if source_name_val is not None:
+        result["source_name"] = source_name_val
+
     for bkey in VAULT_BOOL_KEYS:
         val = raw_vault.get(bkey)
         if not isinstance(val, bool):
@@ -440,11 +508,15 @@ def is_path_prefix(path: str, mountpoint: str) -> bool:
     return path == mountpoint or path.startswith(mountpoint + "/")
 
 
-def list_mounted_zfs(zfs_bin: str) -> tuple[list[tuple[str, str]], str | None]:
-    proc = run_cmd([zfs_bin, "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted"])
+def list_all_zfs_filesystems(
+    zfs_bin: str,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], str | None]:
+    """B9: Return (mounted_fs, unmounted_mountable_fs, err) from ZFS."""
+    proc = run_cmd([zfs_bin, "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted,canmount"])
     if proc.returncode != 0:
-        return [], f"zfs list failed: {proc.stderr.strip() or proc.returncode}"
+        return [], [], f"zfs list failed: {proc.stderr.strip() or proc.returncode}"
     mounted_fs: list[tuple[str, str]] = []
+    unmounted_fs: list[tuple[str, str]] = []
     for line in proc.stdout.splitlines():
         if not line.strip():
             continue
@@ -454,19 +526,33 @@ def list_mounted_zfs(zfs_bin: str) -> tuple[list[tuple[str, str]], str | None]:
         name = parts[0]
         mountpoint = parts[1]
         mounted = parts[2] if len(parts) >= 3 else "yes"
-        if mounted != "yes" or not mountpoint.startswith("/"):
+        canmount = parts[3] if len(parts) >= 4 else "on"
+        if not mountpoint.startswith("/"):
             continue
         norm_mp = (
             os.path.realpath(mountpoint)
             if os.path.exists(mountpoint)
             else os.path.normpath(mountpoint)
         )
-        mounted_fs.append((name, norm_mp))
-    return mounted_fs, None
+        if mounted == "yes":
+            mounted_fs.append((name, norm_mp))
+        elif canmount != "off":
+            unmounted_fs.append((name, norm_mp))
+    return mounted_fs, unmounted_fs, None
+
+
+def list_mounted_zfs(zfs_bin: str) -> tuple[list[tuple[str, str]], str | None]:
+    mounted_fs, _, err = list_all_zfs_filesystems(zfs_bin)
+    return mounted_fs, err
 
 
 def resolve_zfs_dataset_from_list(
-    real_path: str, mounted_fs: list[tuple[str, str]], require_st_dev: bool = True
+    real_path: str,
+    mounted_fs: list[tuple[str, str]],
+    *,
+    unmounted_fs: list[tuple[str, str]] | None = None,
+    findmnt_bin: str | None = None,
+    require_st_dev: bool = True,
 ) -> tuple[str | None, str | None]:
     best_ds: str | None = None
     best_mp: str | None = None
@@ -475,6 +561,21 @@ def resolve_zfs_dataset_from_list(
             if best_mp is None or len(norm_mp) > len(best_mp):
                 best_ds = name
                 best_mp = norm_mp
+
+    # B9: Detect unmounted child datasets that either shadow `real_path` (under parent) or lie beneath `real_path`!
+    if unmounted_fs:
+        best_len = len(best_mp) if best_mp is not None else -1
+        for u_ds, u_mp in unmounted_fs:
+            if is_path_prefix(real_path, u_mp) and len(u_mp) > best_len:
+                return (
+                    None,
+                    f"目录所在子数据集未挂载（已被父数据集遮挡）: {u_ds} (mountpoint={u_mp})",
+                )
+            if is_path_prefix(u_mp, real_path) and u_mp != real_path:
+                return (
+                    None,
+                    f"目录下存在未挂载的子数据集: {u_ds} (mountpoint={u_mp})",
+                )
 
     if best_ds is None or best_mp is None:
         return None, f"path is not on a mounted ZFS filesystem: {real_path}"
@@ -489,14 +590,37 @@ def resolve_zfs_dataset_from_list(
         except OSError as exc:
             return None, f"failed to stat path {real_path}: {exc}"
 
+    if findmnt_bin:
+        fm = run_cmd([findmnt_bin, "-n", "-o", "SOURCE,FSTYPE", "--target", real_path])
+        if fm.returncode != 0:
+            return (
+                None,
+                f"无法通过 findmnt 核实 {real_path} 的实际挂载来源: {fm.stderr.strip() or fm.returncode}",
+            )
+        fm_lines = [l.strip() for l in fm.stdout.splitlines() if l.strip()]
+        if len(fm_lines) != 1 or fm_lines[0].split() != [best_ds, "zfs"]:
+            actual = fm_lines[0] if fm_lines else "<empty>"
+            return (
+                None,
+                f"实际挂载来源与 ZFS 数据集不符 ({real_path}): 期望 '{best_ds} zfs'，实际 '{actual}'",
+            )
+
     return best_ds, None
 
 
-def resolve_zfs_dataset(real_path: str, zfs_bin: str) -> tuple[str | None, str | None]:
-    mounted_fs, err = list_mounted_zfs(zfs_bin)
+def resolve_zfs_dataset(
+    real_path: str, zfs_bin: str, findmnt_bin: str | None = None
+) -> tuple[str | None, str | None]:
+    mounted_fs, unmounted_fs, err = list_all_zfs_filesystems(zfs_bin)
     if err:
         return None, err
-    return resolve_zfs_dataset_from_list(real_path, mounted_fs, require_st_dev=True)
+    return resolve_zfs_dataset_from_list(
+        real_path,
+        mounted_fs,
+        unmounted_fs=unmounted_fs,
+        findmnt_bin=findmnt_bin,
+        require_st_dev=True,
+    )
 
 
 def cmd_show(config_path: str) -> int:
@@ -516,8 +640,14 @@ def cmd_show(config_path: str) -> int:
     return 0
 
 
-def cmd_seed_map(config_path: str, zfs_bin: str, logger_bin: str, force: bool = False) -> int:
-    """C.1: seed trusted config.dir_datasets for all configured dirs after strict path & ZFS checks."""
+def cmd_seed_map(
+    config_path: str,
+    zfs_bin: str,
+    logger_bin: str,
+    force: bool = False,
+    findmnt_bin: str | None = None,
+) -> int:
+    """C.1 + B9: seed trusted config.dir_datasets after strict path, unmounted-child, and findmnt checks."""
     config, _, err = load_config(config_path)
     if err or config is None:
         emit_json({"ok": False, "error": err or "failed to load config"})
@@ -533,7 +663,7 @@ def cmd_seed_map(config_path: str, zfs_bin: str, logger_bin: str, force: bool = 
         )
         return 1
 
-    mounted_fs, fs_err = list_mounted_zfs(zfs_bin)
+    mounted_fs, unmounted_fs, fs_err = list_all_zfs_filesystems(zfs_bin)
     if fs_err:
         emit_json({"ok": False, "error": fs_err})
         return 1
@@ -544,7 +674,13 @@ def cmd_seed_map(config_path: str, zfs_bin: str, logger_bin: str, force: bool = 
         if p_err:
             emit_json({"ok": False, "error": f"seed-map 失败 ({d}): {p_err}"})
             return 1
-        ds, zfs_err = resolve_zfs_dataset_from_list(d, mounted_fs, require_st_dev=True)
+        ds, zfs_err = resolve_zfs_dataset_from_list(
+            d,
+            mounted_fs,
+            unmounted_fs=unmounted_fs,
+            findmnt_bin=findmnt_bin,
+            require_st_dev=True,
+        )
         if zfs_err or ds is None:
             emit_json({"ok": False, "error": f"seed-map 失败 ({d}): {zfs_err or 'path is not on ZFS'}"})
             return 1
@@ -576,13 +712,19 @@ def cmd_seed_map(config_path: str, zfs_bin: str, logger_bin: str, force: bool = 
     return 0
 
 
-def cmd_add_dir(config_path: str, zfs_bin: str, logger_bin: str, raw_path: str) -> int:
+def cmd_add_dir(
+    config_path: str,
+    zfs_bin: str,
+    logger_bin: str,
+    raw_path: str,
+    findmnt_bin: str | None = None,
+) -> int:
     p_err = validate_strict_existing_dir(raw_path, vault_root=None)
     if p_err:
         emit_json({"ok": False, "error": p_err})
         return 1
 
-    ds, zfs_err = resolve_zfs_dataset(raw_path, zfs_bin)
+    ds, zfs_err = resolve_zfs_dataset(raw_path, zfs_bin, findmnt_bin=findmnt_bin)
     if zfs_err or ds is None:
         emit_json({"ok": False, "error": zfs_err or f"path is not on ZFS: {raw_path}"})
         return 1
@@ -716,6 +858,7 @@ def cmd_replace_dir(
     logger_bin: str,
     raw_old: str,
     raw_new: str,
+    findmnt_bin: str | None = None,
 ) -> int:
     if not raw_old or not raw_new:
         emit_json({"ok": False, "error": "both OLD and NEW paths are required"})
@@ -727,7 +870,7 @@ def cmd_replace_dir(
         emit_json({"ok": False, "error": p_err})
         return 1
 
-    new_ds, zfs_err = resolve_zfs_dataset(raw_new, zfs_bin)
+    new_ds, zfs_err = resolve_zfs_dataset(raw_new, zfs_bin, findmnt_bin=findmnt_bin)
     if zfs_err or new_ds is None:
         emit_json({"ok": False, "error": zfs_err or f"new path is not on ZFS: {raw_new}"})
         return 1
@@ -1603,10 +1746,21 @@ def cmd_vault_preview(config_path: str, rsync_bin: str, rest: list[str]) -> int:
         emit_json(
             {
                 "ok": False,
+                "complete": False,
+                "incomplete_reason": f"rsync preview failed (rc={proc.returncode})",
                 "error": f"rsync preview failed (rc={proc.returncode}): {stderr_txt.strip()}",
             }
         )
         return 1
+
+    complete = proc.returncode == 0
+    incomplete_reason: str | None = None
+    if proc.returncode == 23:
+        err_detail = stderr_txt.strip().replace("\n", " ")[:300]
+        incomplete_reason = f"部分文件或目录无法读取，预览结果不完整 (rsync rc=23): {err_detail}" if err_detail else "部分文件或目录无法读取，预览结果不完整 (rsync rc=23)"
+    elif proc.returncode == 24:
+        err_detail = stderr_txt.strip().replace("\n", " ")[:300]
+        incomplete_reason = f"预览期间部分源文件消失，预览结果不完整 (rsync rc=24): {err_detail}" if err_detail else "预览期间部分源文件消失，预览结果不完整 (rsync rc=24)"
 
     included_by_dir: dict[str, int] = {"": 0}
     hidden_dirs: dict[str, str] = {}
@@ -1674,6 +1828,8 @@ def cmd_vault_preview(config_path: str, rsync_bin: str, rest: list[str]) -> int:
     emit_json(
         {
             "ok": True,
+            "complete": complete,
+            "incomplete_reason": incomplete_reason,
             "action": "vault-preview",
             "path": raw_dir,
             "parent": parent,
@@ -1718,6 +1874,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     zfs_bin = find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/usr/bin/zfs", "/sbin/zfs"))
+    findmnt_bin = find_bin("FINDMNT_BIN", "findmnt", ("/usr/bin/findmnt", "/bin/findmnt"))
     logger_bin = find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
 
     if subcmd == "show" and len(args) == 1:
@@ -1732,13 +1889,17 @@ def main(argv: list[str] | None = None) -> int:
             if len(args) == 2 and args[1] != "--force":
                 emit_json({"ok": False, "error": USAGE_MSG})
                 return 2
-            return cmd_seed_map(config_path, zfs_bin, logger_bin, force=(len(args) == 2))
+            return cmd_seed_map(
+                config_path, zfs_bin, logger_bin, force=(len(args) == 2), findmnt_bin=findmnt_bin
+            )
         if subcmd == "add-dir" and len(args) == 2:
-            return cmd_add_dir(config_path, zfs_bin, logger_bin, args[1])
+            return cmd_add_dir(config_path, zfs_bin, logger_bin, args[1], findmnt_bin=findmnt_bin)
         if subcmd == "remove-dir" and len(args) == 2:
             return cmd_remove_dir(config_path, logger_bin, args[1])
         if subcmd == "replace-dir" and len(args) == 3:
-            return cmd_replace_dir(config_path, zfs_bin, logger_bin, args[1], args[2])
+            return cmd_replace_dir(
+                config_path, zfs_bin, logger_bin, args[1], args[2], findmnt_bin=findmnt_bin
+            )
         if subcmd == "set-keep" and len(args) == 3:
             return cmd_set_keep(config_path, logger_bin, args[1], args[2])
         if subcmd == "vault-add-dir" and len(args) >= 2:

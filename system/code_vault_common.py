@@ -1,6 +1,7 @@
 """Shared constants, bounded subprocess runner, atomic I/O, and schema validators for code-vault-sync and code-vault-snap.
 
-Installed identically to `/usr/local/sbin/code_vault_common.py` on both the PVE host and the LXC sync container.
+Installed identically to `/usr/local/sbin/code_vault_common.py` on the PVE host and
+`/usr/local/bin/code_vault_common.py` inside the LXC sync container.
 Pure Python 3.11+ standard library.
 """
 
@@ -18,7 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 VAULT_HOLD_TAG = "vault"
 SNAP_PREFIX = "code-"
@@ -28,16 +29,20 @@ VAULT_ROOT_PREFIX = "/data/"
 MAX_REMOTE_CONFIG_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 256 * 1024
 MAX_SYNC_RESULT_BYTES = 256 * 1024
-MAX_HOST_STATUS_BYTES = 256 * 1024
 MAX_REQUEST_NONCE_BYTES = 64
 MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024
 MAX_REPORT_SNAPSHOTS = 200
 MAX_DELETE_FLOOR = 50
 MAX_JSON_DEPTH = 20
 MAX_SOURCES = 100
+MAX_KNOWN_DIRS = 500
 
-MIN_KEEP_ALL_DAYS = 7
+# B1: Hardcoded non-lowerable host retention floors (config cannot lower below these).
+HOST_FLOOR_KEEP_ALL_DAYS = 7
+HOST_FLOOR_KEEP_DAILY_DAYS = 30
+MIN_KEEP_ALL_DAYS = HOST_FLOOR_KEEP_ALL_DAYS
 MAX_KEEP_DAYS = 3650
+
 VAULT_MAX_DIRS = 50
 VAULT_MAX_EXCLUDES = 200
 VAULT_MAX_PATTERN_LEN = 200
@@ -49,6 +54,7 @@ VAULT_INT_BOUNDS = {
 VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
 ALLOWED_VAULT_KEYS = frozenset(
     {
+        "source_name",
         "root",
         "dirs",
         "exclude",
@@ -60,11 +66,32 @@ ALLOWED_VAULT_KEYS = frozenset(
         "keep_daily_days",
     }
 )
+
+SYNC_OUTCOMES = frozenset(
+    {
+        "synced",
+        "synced_partial",
+        "skipped_not_due",
+        "unreachable",
+        "failed",
+    }
+)
+REPORT_STATUSES = frozenset(
+    {
+        "skipped_not_due",
+        "unreachable",
+        "synced_awaiting_snapshot",
+        "backed_up",
+        "failed",
+    }
+)
+
 ALLOWED_SYNC_RESULT_KEYS = frozenset(
     {
         "schema_version",
         "source",
         "run_id",
+        "outcome",
         "started_at",
         "finished_at",
         "synced",
@@ -79,6 +106,8 @@ ALLOWED_SYNC_RESULT_KEYS = frozenset(
         "effective_config",
         "warnings",
         "errors",
+        "truncated",
+        "truncated_fields",
     }
 )
 ALLOWED_DIR_RESULT_KEYS = frozenset(
@@ -94,6 +123,7 @@ ALLOWED_DIR_RESULT_KEYS = frozenset(
 
 GLOB_CHARS = set("*?[]{}")
 SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+CONTAINER_MP_RE = re.compile(r"^mp[0-9]+$")
 DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 REQUEST_NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
@@ -124,7 +154,8 @@ def iso_utc(ts: float) -> str:
 
 
 def log_msg(logger_bin: str, tag: str, message: str) -> None:
-    clean = message.replace("\n", " ").replace("\r", " ")[:400]
+    clean = message.replace("\n", " ").replace("\r", " ")
+    clean = clean.encode("utf-8", errors="replace").decode("utf-8", errors="replace")[:400]
     try:
         subprocess.run(
             [logger_bin, "-t", tag, "--", clean],
@@ -138,33 +169,36 @@ def log_msg(logger_bin: str, tag: str, message: str) -> None:
         pass
 
 
-def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if os.path.islink(parent):
-        raise OSError(f"refusing to write into symlink directory: {parent}")
-    os.makedirs(parent, exist_ok=True)
-    if os.path.islink(abs_path):
-        raise OSError(f"refusing to replace symlink target: {abs_path}")
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=f".{os.path.basename(abs_path)}.",
-        suffix=".tmp",
-        dir=parent,
-    )
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, ensure_ascii=False, allow_nan=False)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, abs_path)
-    except Exception:
+def has_surrogate_or_unencodable(obj: Any, *, depth: int = 0) -> str | None:
+    """B7: Reject lone Unicode surrogate codepoints (U+D800..U+DFFF) or unencodable strings at input boundary."""
+    if depth > MAX_JSON_DEPTH + 4:
+        return f"nesting exceeds max depth {MAX_JSON_DEPTH}"
+    if isinstance(obj, str):
+        for ch in obj:
+            code = ord(ch)
+            if 0xD800 <= code <= 0xDFFF:
+                return f"string contains lone Unicode surrogate U+{code:04X}"
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+            obj.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            return f"string is not valid UTF-8: {exc}"
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            err = has_surrogate_or_unencodable(k, depth=depth + 1)
+            if err:
+                return err
+            err = has_surrogate_or_unencodable(v, depth=depth + 1)
+            if err:
+                return err
+        return None
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            err = has_surrogate_or_unencodable(item, depth=depth + 1)
+            if err:
+                return err
+        return None
+    return None
 
 
 def _reject_non_finite(token: str) -> Any:
@@ -181,15 +215,69 @@ def check_json_depth(obj: Any, depth: int = 0) -> bool:
     return True
 
 
+def load_json_no_dup_keys(raw_text: str) -> Any:
+    """Parse JSON rejecting duplicate object keys, non-finite constants, excessive depth, and lone surrogates."""
+    pre_err = has_surrogate_or_unencodable(raw_text)
+    if pre_err:
+        raise ValueError(pre_err)
+
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    parsed = json.loads(raw_text, object_pairs_hook=_no_dups, parse_constant=_reject_non_finite)
+    if not check_json_depth(parsed):
+        raise ValueError(f"JSON nesting exceeds max depth {MAX_JSON_DEPTH}")
+    surr_err = has_surrogate_or_unencodable(parsed)
+    if surr_err:
+        raise ValueError(surr_err)
+    return parsed
+
+
+def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
+    surr_err = has_surrogate_or_unencodable(data)
+    if surr_err:
+        raise ValueError(f"refusing to write unencodable JSON to {path}: {surr_err}")
+    raw_bytes = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
+        "utf-8", errors="strict"
+    )
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if os.path.islink(parent):
+        raise OSError(f"refusing to write into symlink directory: {parent}")
+    os.makedirs(parent, exist_ok=True)
+    if os.path.islink(abs_path):
+        raise OSError(f"refusing to replace symlink target: {abs_path}")
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(abs_path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def safe_read_bounded_json(
     path: str,
     *,
     max_bytes: int = MAX_SYNC_RESULT_BYTES,
 ) -> tuple[dict[str, Any] | None, bool, str | None]:
-    """Read a JSON object safely: refuse symlinks on parent & file (using dir_fd + O_NOFOLLOW), enforce max_bytes and depth.
-
-    Returns (parsed_dict_or_none, file_missing_bool, error_or_none).
-    """
+    """Read a JSON object safely: refuse symlinks on parent & file (dir_fd + O_NOFOLLOW), enforce max_bytes, no dup keys, no surrogates."""
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     base = os.path.basename(abs_path)
@@ -248,14 +336,12 @@ def safe_read_bounded_json(
     if not raw:
         return None, False, f"empty JSON file: {path}"
     try:
-        parsed = json.loads(raw.decode("utf-8", errors="strict"), parse_constant=_reject_non_finite)
+        parsed = load_json_no_dup_keys(raw.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         return None, False, f"invalid JSON in {path}: {exc}"
 
     if not isinstance(parsed, dict):
         return None, False, f"JSON root must be an object in {path}"
-    if not check_json_depth(parsed):
-        return None, False, f"JSON nesting exceeds max depth {MAX_JSON_DEPTH} in {path}"
     return parsed, False, None
 
 
@@ -318,9 +404,10 @@ def run_bounded(
     stdin_data: bytes | None = None,
     env: dict[str, str] | None = None,
     max_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+    max_stdout_bytes: int | None = None,
     timeout: float | None = None,
 ) -> tuple[int, bytes, bytes, str | None]:
-    """Run subprocess in new session, bounding combined stdout+stderr to max_bytes and reaping full PGID."""
+    """Run subprocess in new session, bounding stdout+stderr (and optional separate stdout cap) & reaping PGID."""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
@@ -336,28 +423,45 @@ def run_bounded(
     out_buf = bytearray()
     err_buf = bytearray()
     total_bytes = [0]
+    stdout_bytes = [0]
     count_lock = threading.Lock()
     exceeded = threading.Event()
+    exceeded_reason: list[str] = []
     kill_lock = threading.Lock()
 
     def _trigger_kill() -> bool:
         with kill_lock:
             return _ensure_process_group_gone(pgid, proc)
 
-    def _reader(stream: Any, buf: bytearray) -> None:
+    def _reader(stream: Any, buf: bytearray, is_stdout: bool) -> None:
         try:
             while True:
                 chunk = stream.read(16384)
                 if not chunk:
                     break
+                over = False
+                reason = ""
                 with count_lock:
-                    remaining = max_bytes - total_bytes[0]
-                    take = min(len(chunk), max(0, remaining))
-                    if take > 0:
-                        buf.extend(chunk[:take])
-                        total_bytes[0] += take
-                    over = len(chunk) > remaining
+                    rem_total = max_bytes - total_bytes[0]
+                    if is_stdout and max_stdout_bytes is not None:
+                        rem_out = max_stdout_bytes - stdout_bytes[0]
+                        if len(chunk) > rem_out:
+                            over = True
+                            reason = f"subprocess stdout exceeded {max_stdout_bytes} bytes limit"
+                        allowed = min(len(chunk), max(0, rem_total), max(0, rem_out))
+                    else:
+                        allowed = min(len(chunk), max(0, rem_total))
+                    if len(chunk) > rem_total and not over:
+                        over = True
+                        reason = f"subprocess combined output exceeded {max_bytes} bytes limit"
+                    if allowed > 0:
+                        buf.extend(chunk[:allowed])
+                        total_bytes[0] += allowed
+                        if is_stdout:
+                            stdout_bytes[0] += allowed
                 if over:
+                    if not exceeded_reason:
+                        exceeded_reason.append(reason)
                     exceeded.set()
                     _trigger_kill()
                     break
@@ -385,8 +489,8 @@ def run_bounded(
             except OSError:
                 pass
 
-    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_buf), daemon=True)
-    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_buf), daemon=True)
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_buf, True), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_buf, False), daemon=True)
     t_in: threading.Thread | None = None
     t_out.start()
     t_err.start()
@@ -416,24 +520,11 @@ def run_bounded(
     if not pgid_gone:
         return -1, bytes(out_buf), bytes(err_buf), f"process group {pgid} still alive after forced termination"
     if exceeded.is_set():
-        return -1, bytes(out_buf), bytes(err_buf), f"subprocess combined output exceeded {max_bytes} bytes limit"
+        msg = exceeded_reason[0] if exceeded_reason else f"subprocess output exceeded {max_bytes} bytes limit"
+        return -1, bytes(out_buf), bytes(err_buf), msg
     if timed_out:
         return -1, bytes(out_buf), bytes(err_buf), f"subprocess timed out after {timeout}s"
     return rc, bytes(out_buf), bytes(err_buf), None
-
-
-def load_json_no_dup_keys(raw_text: str) -> Any:
-    """Parse JSON rejecting duplicate object keys and non-finite constants."""
-
-    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError(f"duplicate JSON key: {k!r}")
-            out[k] = v
-        return out
-
-    return json.loads(raw_text, object_pairs_hook=_no_dups, parse_constant=_reject_non_finite)
 
 
 def validate_source_name(raw_name: Any) -> tuple[str | None, str | None]:
@@ -462,6 +553,9 @@ def paths_overlap(a: str, b: str) -> bool:
 def validate_exclude_pattern(pattern: Any) -> str | None:
     if not isinstance(pattern, str) or not pattern:
         return "exclude pattern must be a non-empty string"
+    surr = has_surrogate_or_unencodable(pattern)
+    if surr:
+        return f"exclude pattern invalid unicode: {surr}"
     if len(pattern) > VAULT_MAX_PATTERN_LEN:
         return f"exclude pattern length exceeds {VAULT_MAX_PATTERN_LEN}"
     if "\x00" in pattern or "\n" in pattern or "\r" in pattern:
@@ -480,6 +574,9 @@ def validate_exclude_pattern(pattern: Any) -> str | None:
 def validate_vault_root(raw_root: Any) -> tuple[str | None, str | None]:
     if not isinstance(raw_root, str) or not raw_root:
         return None, "vault root must be a non-empty string"
+    surr = has_surrogate_or_unencodable(raw_root)
+    if surr:
+        return None, f"vault root invalid unicode: {surr}"
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root):
         return None, "vault root must not contain control or NUL characters"
     if any(ch in GLOB_CHARS for ch in raw_root):
@@ -501,6 +598,9 @@ def validate_vault_dir(
 ) -> tuple[str | None, str | None]:
     if not isinstance(raw_path, str) or not raw_path:
         return None, "vault directory must be a non-empty string"
+    surr = has_surrogate_or_unencodable(raw_path)
+    if surr:
+        return None, f"vault directory invalid unicode: {surr}"
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
         return None, "vault directory must not contain control or NUL characters"
     if any(ch in GLOB_CHARS for ch in raw_path):
@@ -530,10 +630,20 @@ def validate_vault_config(
     """Canonical vault config validator (identical across admin, agent, sync, and snap)."""
     if not isinstance(raw_vault, dict):
         return None, "vault section must be a JSON object"
+    surr_err = has_surrogate_or_unencodable(raw_vault)
+    if surr_err:
+        return None, f"vault config invalid unicode: {surr_err}"
 
     unknown_keys = sorted(set(raw_vault.keys()) - ALLOWED_VAULT_KEYS)
     if unknown_keys:
         return None, f"unknown vault config keys: {unknown_keys}"
+
+    source_name_val: str | None = None
+    if "source_name" in raw_vault and raw_vault["source_name"] is not None:
+        sn, sn_err = validate_source_name(raw_vault["source_name"])
+        if sn_err or sn is None:
+            return None, f"vault.source_name: {sn_err}"
+        source_name_val = sn
 
     raw_root = raw_vault.get("root", DEFAULT_VAULT_ROOT)
     cfg_root, root_err = validate_vault_root(raw_root)
@@ -612,6 +722,9 @@ def validate_vault_config(
         "exclude": excludes,
         "dir_excludes": dir_excludes,
     }
+    if source_name_val is not None:
+        result["source_name"] = source_name_val
+
     for bkey in VAULT_BOOL_KEYS:
         val = raw_vault.get(bkey)
         if not isinstance(val, bool):
@@ -638,7 +751,7 @@ def validate_request_nonce(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
     cleaned = raw.rstrip("\r\n")
-    if not cleaned or len(cleaned.encode("utf-8")) > MAX_REQUEST_NONCE_BYTES:
+    if not cleaned or len(cleaned.encode("utf-8", errors="ignore")) > MAX_REQUEST_NONCE_BYTES:
         return None
     if not REQUEST_NONCE_RE.fullmatch(cleaned):
         return None
@@ -668,13 +781,17 @@ def validate_sync_result(
     raw: Any,
     *,
     expected_source: str | None = None,
+    expected_run_id: str | None = None,
     expected_root: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Strict contract validator for /state/<name>/sync-result.json shared by code-vault-sync and code-vault-snap."""
+    """Strict B2/B7 contract validator for container stdout JSON from `code-vault-sync sync`."""
     if not isinstance(raw, dict):
         return None, "sync-result must be a JSON object"
     if not check_json_depth(raw):
         return None, "sync-result exceeds max JSON depth"
+    surr_err = has_surrogate_or_unencodable(raw)
+    if surr_err:
+        return None, f"sync-result invalid unicode: {surr_err}"
 
     unknown = sorted(set(raw.keys()) - ALLOWED_SYNC_RESULT_KEYS)
     if unknown:
@@ -695,6 +812,15 @@ def validate_sync_result(
     run_id = raw.get("run_id")
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         return None, f"sync-result invalid run_id: {run_id!r}"
+    if expected_run_id is not None and run_id != expected_run_id:
+        return (
+            None,
+            f"sync-result run_id mismatch: expected {expected_run_id!r}, got {run_id!r}",
+        )
+
+    outcome = raw.get("outcome")
+    if not isinstance(outcome, str) or outcome not in SYNC_OUTCOMES:
+        return None, f"sync-result invalid outcome: {outcome!r}"
 
     started_at = raw.get("started_at")
     finished_at = raw.get("finished_at")
@@ -727,8 +853,6 @@ def validate_sync_result(
             or u_cnt > 10_000_000
         ):
             return None, "sync-result invalid unreachable field values"
-        if synced:
-            return None, "sync-result cannot have synced=true while unreachable is set"
         unreachable = {"since": u_since, "count": u_cnt, "last_attempt": u_last}
 
     raw_dirs = raw.get("dirs")
@@ -837,13 +961,85 @@ def validate_sync_result(
                 return None, f"sync-result invalid item in {field_name}"
             target_list.append(msg)
 
-    if ok and unreachable is None and (errors_out or anomalies):
-        return None, "sync-result inconsistent: ok=true with non-empty errors or anomalies"
+    truncated = raw.get("truncated", False)
+    if not isinstance(truncated, bool):
+        return None, "sync-result truncated must be a boolean"
+    raw_tf = raw.get("truncated_fields", [])
+    if not isinstance(raw_tf, list) or len(raw_tf) > 20 or not all(isinstance(x, str) and len(x) <= 64 for x in raw_tf):
+        return None, "sync-result truncated_fields must be a list of short strings"
+    truncated_fields = list(raw_tf)
+
+    # B2: Strict cross-field self-consistency checks by outcome!
+    if outcome == "synced":
+        if not (synced is True and ok is True):
+            return None, "sync-result inconsistent: outcome='synced' requires synced=true and ok=true"
+        if unreachable is not None:
+            return None, "sync-result inconsistent: outcome='synced' cannot have unreachable"
+        if errors_out or anomalies:
+            return None, "sync-result inconsistent: outcome='synced' cannot have errors or anomalies"
+        if effective_config is None:
+            return None, "sync-result inconsistent: outcome='synced' requires effective_config"
+        if (
+            keep_all_days != effective_config["keep_all_days"]
+            or keep_daily_days != effective_config["keep_daily_days"]
+        ):
+            return None, "sync-result inconsistent: keep days do not match effective_config"
+        cfg_dirs = set(effective_config["dirs"])
+        if not dirs or set(dirs.keys()) != cfg_dirs:
+            return (
+                None,
+                f"sync-result inconsistent: dirs keys ({sorted(dirs.keys())}) must exactly match effective_config.dirs ({sorted(cfg_dirs)})",
+            )
+        for d_key, d_res in dirs.items():
+            if d_res["rsync_rc"] not in (0, 24):
+                return (
+                    None,
+                    f"sync-result inconsistent: outcome='synced' requires rsync_rc in (0, 24) for {d_key}, got {d_res['rsync_rc']}",
+                )
+    elif outcome == "synced_partial":
+        if not (synced is True and ok is False):
+            return None, "sync-result inconsistent: outcome='synced_partial' requires synced=true and ok=false"
+        if unreachable is not None:
+            return None, "sync-result inconsistent: outcome='synced_partial' cannot have unreachable"
+        if effective_config is None:
+            return None, "sync-result inconsistent: outcome='synced_partial' requires effective_config"
+        if (
+            keep_all_days != effective_config["keep_all_days"]
+            or keep_daily_days != effective_config["keep_daily_days"]
+        ):
+            return None, "sync-result inconsistent: keep days do not match effective_config"
+        if not dirs:
+            return None, "sync-result inconsistent: outcome='synced_partial' requires non-empty dirs"
+        cfg_dirs = set(effective_config["dirs"])
+        if not set(dirs.keys()).issubset(cfg_dirs):
+            return None, "sync-result inconsistent: dirs contains directory not in effective_config.dirs"
+        if not errors_out and not anomalies:
+            return None, "sync-result inconsistent: outcome='synced_partial' requires non-empty errors or anomalies"
+    elif outcome == "skipped_not_due":
+        if not (synced is False and ok is True):
+            return None, "sync-result inconsistent: outcome='skipped_not_due' requires synced=false and ok=true"
+        if unreachable is not None or dirs or errors_out or anomalies:
+            return None, "sync-result inconsistent: outcome='skipped_not_due' must have empty dirs/errors/anomalies and unreachable=null"
+    elif outcome == "unreachable":
+        if not (synced is False and ok is True):
+            return None, "sync-result inconsistent: outcome='unreachable' requires synced=false and ok=true"
+        if unreachable is None:
+            return None, "sync-result inconsistent: outcome='unreachable' requires unreachable object"
+        if errors_out or anomalies:
+            return None, "sync-result inconsistent: outcome='unreachable' cannot have errors or anomalies"
+    elif outcome == "failed":
+        if not (synced is False and ok is False):
+            return None, "sync-result inconsistent: outcome='failed' requires synced=false and ok=false"
+        if unreachable is not None:
+            return None, "sync-result inconsistent: outcome='failed' cannot have unreachable"
+        if not errors_out and not anomalies:
+            return None, "sync-result inconsistent: outcome='failed' requires non-empty errors or anomalies"
 
     return {
         "schema_version": 1,
         "source": source_name,
         "run_id": run_id,
+        "outcome": outcome,
         "started_at": started_at,
         "finished_at": finished_at,
         "synced": synced,
@@ -858,33 +1054,146 @@ def validate_sync_result(
         "effective_config": effective_config,
         "warnings": warnings_out,
         "errors": errors_out,
+        "truncated": truncated,
+        "truncated_fields": truncated_fields,
     }, None
 
 
-def validate_host_status(
-    raw: Any, *, expected_source: str | None = None
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate /hoststatus/<name>/host-status.json written by code-vault-snap and read by code-vault-sync."""
-    if not isinstance(raw, dict):
-        return None, "host-status must be a JSON object"
-    if raw.get("schema_version") != 1 or isinstance(raw.get("schema_version"), bool):
-        return None, f"host-status unsupported schema_version: {raw.get('schema_version')!r}"
-    src_name, src_err = validate_source_name(raw.get("source"))
-    if src_err or src_name is None:
-        return None, f"host-status invalid source: {src_err}"
-    if expected_source is not None and src_name != expected_source:
-        return (
-            None,
-            f"host-status source mismatch: expected {expected_source!r}, got {src_name!r}",
+def serialize_bounded_json(
+    payload_obj: dict[str, Any],
+    *,
+    max_bytes: int,
+    fallback_factory: Callable[[int], dict[str, Any]],
+) -> tuple[dict[str, Any], bytes, bool]:
+    """B8: Hard-bound actual serialized UTF-8 byte size <= max_bytes.
+
+    Truncates bounded list fields with `truncated=True` + `truncated_fields`.
+    If even compact serialization exceeds max_bytes, NEVER emits an oversized or false-success object;
+    instead emits a tiny deterministic failure object built by `fallback_factory(actual_bytes)`.
+    Returns (final_dict, utf8_bytes, used_fallback_bool).
+    """
+    obj = dict(payload_obj)
+    trunc_fields: list[str] = list(obj.get("truncated_fields", []))
+
+    def _mark(field: str) -> None:
+        if field not in trunc_fields:
+            trunc_fields.append(field)
+
+    # Initial per-field item caps with truncation tracking.
+    caps = (
+        ("warnings", 100),
+        ("errors", 100),
+        ("anomalies", 100),
+        ("stale_subtrees", 200),
+        ("snapshots", MAX_REPORT_SNAPSHOTS),
+    )
+    for field, cap in caps:
+        if isinstance(obj.get(field), list) and len(obj[field]) > cap:
+            obj[field] = list(obj[field])[-cap:] if field == "snapshots" else list(obj[field])[:cap]
+            _mark(field)
+
+    if isinstance(obj.get("warnings"), list):
+        obj["warnings"] = [str(w)[:500] for w in obj["warnings"]]
+    if isinstance(obj.get("errors"), list):
+        obj["errors"] = [str(e)[:500] for e in obj["errors"]]
+    if isinstance(obj.get("anomalies"), list):
+        cleaned_a = []
+        for a in obj["anomalies"]:
+            if isinstance(a, dict):
+                ca = dict(a)
+                if "reason" in ca:
+                    ca["reason"] = str(ca["reason"])[:500]
+                cleaned_a.append(ca)
+        obj["anomalies"] = cleaned_a
+
+    obj["truncated"] = bool(trunc_fields) or bool(obj.get("truncated", False))
+    obj["truncated_fields"] = trunc_fields
+
+    def _encode(d: dict[str, Any], *, compact: bool = False) -> bytes:
+        if compact:
+            return (json.dumps(d, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode(
+                "utf-8", errors="strict"
+            )
+        return (json.dumps(d, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
+            "utf-8", errors="strict"
         )
-    if not isinstance(raw.get("ok"), bool):
-        return None, "host-status ok must be boolean"
-    if not isinstance(raw.get("finished_at"), str) or not raw["finished_at"]:
-        return None, "host-status finished_at must be a non-empty string"
-    if not isinstance(raw.get("snapshots"), list) or len(raw["snapshots"]) > MAX_REPORT_SNAPSHOTS:
-        return None, "host-status snapshots must be a list of at most 200 entries"
-    if not isinstance(raw.get("anomalies"), list) or len(raw["anomalies"]) > 100:
-        return None, "host-status anomalies must be a list"
-    if not isinstance(raw.get("warnings"), list) or not isinstance(raw.get("errors"), list):
-        return None, "host-status warnings and errors must be lists"
-    return raw, None
+
+    raw = _encode(obj, compact=False)
+    if len(raw) <= max_bytes:
+        return obj, raw, False
+
+    # Progressive truncation of variable-length history/message lists.
+    for field, target_len in (
+        ("snapshots", 50),
+        ("stale_subtrees", 50),
+        ("warnings", 20),
+        ("errors", 20),
+        ("anomalies", 20),
+        ("snapshots", 10),
+        ("stale_subtrees", 0),
+        ("warnings", 5),
+        ("errors", 5),
+        ("anomalies", 5),
+        ("snapshots", 1),
+    ):
+        if isinstance(obj.get(field), list) and len(obj[field]) > target_len:
+            obj[field] = (
+                obj[field][-target_len:]
+                if (field == "snapshots" and target_len > 0)
+                else obj[field][:target_len]
+            )
+            _mark(field)
+            obj["truncated"] = True
+            obj["truncated_fields"] = list(trunc_fields)
+            raw = _encode(obj, compact=True)
+            if len(raw) <= max_bytes:
+                return obj, raw, False
+
+    raw = _encode(obj, compact=True)
+    if len(raw) <= max_bytes:
+        return obj, raw, False
+
+    # Still over hard byte limit -> NEVER emit oversized or ok=True payload; emit tiny failure fallback!
+    fb_obj = fallback_factory(len(raw))
+    fb_bytes = _encode(fb_obj, compact=True)
+    if len(fb_bytes) > max_bytes:
+        raise ValueError(f"fallback failure JSON itself exceeds {max_bytes} bytes ({len(fb_bytes)})")
+    return fb_obj, fb_bytes, True
+
+
+def sanitize_client_messages(
+    messages: list[str],
+    *,
+    own_name: str,
+    other_names: set[str],
+    other_tokens: set[str],
+    generic_replacement: str = "internal backup check error (see PVE host logs for details)",
+) -> list[str]:
+    """B5: Strip/replace any message that might leak another computer's name, dataset, or host path."""
+    name_patterns = [
+        re.compile(rf"(?<![a-z0-9-]){re.escape(other)}(?![a-z0-9-])", re.IGNORECASE)
+        for other in other_names
+        if other and other != own_name
+    ]
+    sensitive_substrings = [tok for tok in other_tokens if tok] + [
+        "/var/lib/code-vault/",
+        "/etc/pve/lxc/",
+        "/etc/code-vault/",
+    ]
+    out: list[str] = []
+    for raw_msg in messages:
+        msg = str(raw_msg)
+        leaked = False
+        for sub in sensitive_substrings:
+            if sub in msg:
+                leaked = True
+                break
+        if not leaked:
+            for pat in name_patterns:
+                if pat.search(msg):
+                    leaked = True
+                    break
+        cleaned = generic_replacement if leaked else msg
+        if cleaned not in out:
+            out.append(cleaned)
+    return out
