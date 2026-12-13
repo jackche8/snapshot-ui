@@ -109,6 +109,7 @@ def test_b4_other_hold_skips_before_release_zero_release_zero_destroy(tmp_path: 
             properties={
                 "codevault:complete": "1",
                 "codevault:run_id": f"aaaa{i:04d}" + "0" * 24,
+                "codevault:age_lo": str(age_i),
                 "codevault:age_clock": str(age_i),
             },
         )
@@ -119,6 +120,7 @@ def test_b4_other_hold_skips_before_release_zero_release_zero_destroy(tmp_path: 
             "guid": f"GB4H{i}",
             "run_id": f"aaaa{i:04d}" + "0" * 24,
             "complete": True,
+            "age_lo": age_i,
             "age_clock": age_i,
             "held": True,
         }
@@ -197,6 +199,7 @@ def test_b4_destroy_failure_reholds_and_reports_failed_with_consistent_state(tmp
             properties={
                 "codevault:complete": "1",
                 "codevault:run_id": f"r{txg}" + "0" * 28,
+                "codevault:age_lo": str(age_v),
                 "codevault:age_clock": str(age_v),
             },
         )
@@ -207,6 +210,7 @@ def test_b4_destroy_failure_reholds_and_reports_failed_with_consistent_state(tmp
             "guid": guid,
             "run_id": f"r{txg}" + "0" * 28,
             "complete": True,
+            "age_lo": age_v,
             "age_clock": age_v,
             "held": True,
         }
@@ -274,6 +278,7 @@ def test_b4_destroy_and_rehold_failure_marks_held_false_and_recovers_next_round(
         properties={
             "codevault:complete": "1",
             "codevault:run_id": "cccc0001" + "0" * 24,
+            "codevault:age_lo": "0",
             "codevault:age_clock": "0",
         },
     )
@@ -294,6 +299,7 @@ def test_b4_destroy_and_rehold_failure_marks_held_false_and_recovers_next_round(
                     "guid": "GDRF1",
                     "run_id": "cccc0001" + "0" * 24,
                     "complete": True,
+                    "age_lo": 0,
                     "age_clock": 0,
                     "held": True,
                 }
@@ -556,7 +562,7 @@ def test_b5_utc_unique_naming_dst_fallback_collision_guard_and_legacy_compat(tmp
             t_edt,
             fixed_rid,
             complete=True,
-            age_clock=0,
+            age_lo=0,
             recorded_snapshots={expected_name: {"name": expected_name, "guid": "KEEP_ME"}},
         )
         assert rec_hit is None and err_hit is not None and "overwrite" in err_hit.lower()
@@ -571,7 +577,7 @@ def test_b5_utc_unique_naming_dst_fallback_collision_guard_and_legacy_compat(tmp
             guid="G_LIVE_EXIST",
             createtxg=999,
             holds={"vault": t_edt},
-            properties={"codevault:complete": "1", "codevault:run_id": fixed_rid, "codevault:age_clock": "0"},
+            properties={"codevault:complete": "1", "codevault:run_id": fixed_rid, "codevault:age_lo": "0", "codevault:age_clock": "0"},
         )
         fakezfs.save_state(str(p["zfs_state"]), z_c)
         rec_z, err_z = snap_mod.create_snapshot_only(
@@ -580,7 +586,7 @@ def test_b5_utc_unique_naming_dst_fallback_collision_guard_and_legacy_compat(tmp
             t_edt,
             fixed_rid,
             complete=True,
-            age_clock=0,
+            age_lo=0,
             recorded_snapshots={},
         )
         assert rec_z is None and err_z is not None and "already exists" in err_z.lower()
@@ -614,6 +620,7 @@ def test_b5_utc_unique_naming_dst_fallback_collision_guard_and_legacy_compat(tmp
             properties={
                 "codevault:complete": "1",
                 "codevault:run_id": f"legacy{txg}" + "0" * 23,
+                "codevault:age_lo": str(age_v),
                 "codevault:age_clock": str(age_v),
             },
         )
@@ -624,6 +631,7 @@ def test_b5_utc_unique_naming_dst_fallback_collision_guard_and_legacy_compat(tmp
             "guid": guid,
             "run_id": f"legacy{txg}" + "0" * 23,
             "complete": True,
+            "age_lo": age_v,
             "age_clock": age_v,
             "held": True,
         }

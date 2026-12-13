@@ -28,6 +28,7 @@ SNAP_NAME_LEGACY_RE = re.compile(r"^code-[0-9]{8}-[0-9]{6}$")
 RUN_MARKER_FILENAME = ".code-vault-run"
 ZFS_PROP_COMPLETE = "codevault:complete"
 ZFS_PROP_RUN_ID = "codevault:run_id"
+ZFS_PROP_AGE_LO = "codevault:age_lo"
 ZFS_PROP_AGE_CLOCK = "codevault:age_clock"
 ZFS_PROP_AGE_HW = "codevault:age_hw"
 ZFS_PROP_REPORT_HW = "codevault:report_hw"

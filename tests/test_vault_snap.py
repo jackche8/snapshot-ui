@@ -930,18 +930,17 @@ def test_b1_retention_hard_floors_zfs_creation_corrupt_state_and_strict_bounds(t
         write_json(cfg_p, {**base_cfg, **bad_floor})
         assert snap_mod.load_snap_config(str(cfg_p))[0] is None
 
-    # Strict > boundary using monotonic age_clock + AGE_ORIGIN_SLACK_SECONDS (ordered strictly by createtxg, NOT creation):
-    # age == 7*86400 + slack KEPT; age == 7*86400 + slack + 1 eligible for daily thinning!
-    slack = snap_mod.AGE_ORIGIN_SLACK_SECONDS
-    now_age = 7 * 86400 + slack + 1000
-    age_exact = now_age - (7 * 86400 + slack)  # 1000 (monotonic day 0)
+    # Strict > boundary using post-creation monotonic age_clock (ordered strictly by createtxg, NOT creation):
+    # age == 7*86400 KEPT; age == 7*86400+1 eligible for daily thinning!
+    now_age = 7 * 86400 + 1000
+    age_exact = now_age - 7 * 86400  # 1000 (monotonic day 0)
     t_now = int(datetime.datetime(2026, 12, 8, 12, 0, 0).timestamp())
     snaps = [
         # Reversed creation timestamps to verify ordering uses createtxg, not creation!
-        {"name": "code-20261201-115959", "creation": t_now + 99999, "createtxg": 100, "age_clock": age_exact - 1, "complete": True},
-        {"name": "code-20261201-120000", "creation": t_now - 99999, "createtxg": 101, "age_clock": age_exact, "complete": True},
-        {"name": "code-20261201-180000", "creation": t_now - 88888, "createtxg": 102, "age_clock": age_exact + 6 * 3600, "complete": True},
-        {"name": "code-20261208-120000", "creation": t_now - 77777, "createtxg": 103, "age_clock": now_age, "complete": True},
+        {"name": "code-20261201-115959", "creation": t_now + 99999, "createtxg": 100, "age_lo": age_exact - 1, "age_clock": age_exact - 1, "complete": True},
+        {"name": "code-20261201-120000", "creation": t_now - 99999, "createtxg": 101, "age_lo": age_exact, "age_clock": age_exact, "complete": True},
+        {"name": "code-20261201-180000", "creation": t_now - 88888, "createtxg": 102, "age_lo": age_exact + 6 * 3600, "age_clock": age_exact + 6 * 3600, "complete": True},
+        {"name": "code-20261208-120000", "creation": t_now - 77777, "createtxg": 103, "age_lo": now_age, "age_clock": now_age, "complete": True},
     ]
     keep = snap_mod.select_snapshots_to_keep(snaps, now_age, effective_keep_all_days=7, effective_daily_days=30)
     assert "code-20261201-120000" in keep and "code-20261201-115959" not in keep
@@ -1051,6 +1050,7 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
             properties={
                 "codevault:complete": "1",
                 "codevault:run_id": f"r_{i:06d}",
+                "codevault:age_lo": str(age_i),
                 "codevault:age_clock": str(age_i),
             },
         )
@@ -1061,6 +1061,7 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
             "guid": f"G{i}",
             "run_id": f"r_{i:06d}",
             "complete": True,
+            "age_lo": age_i,
             "age_clock": age_i,
             "held": True,
         }
@@ -1154,6 +1155,7 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
             properties={
                 "codevault:complete": "1",
                 "codevault:run_id": f"r_{txg}",
+                "codevault:age_lo": str(age_v),
                 "codevault:age_clock": str(age_v),
             },
         )
@@ -1164,6 +1166,7 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
             "guid": guid,
             "run_id": f"r_{txg}",
             "complete": True,
+            "age_lo": age_v,
             "age_clock": age_v,
             "held": True,
         }
@@ -2294,6 +2297,7 @@ def test_r17_max_prune_per_run_6_legacy_state_ignored_and_approve_clock_removed(
             properties={
                 "codevault:complete": "1",
                 "codevault:run_id": f"rcap_{i:02d}",
+                "codevault:age_lo": str(age_old),
                 "codevault:age_clock": str(age_old),
             },
         )
@@ -2304,6 +2308,7 @@ def test_r17_max_prune_per_run_6_legacy_state_ignored_and_approve_clock_removed(
             "guid": f"GCAP{i:02d}",
             "run_id": f"rcap_{i:02d}",
             "complete": True,
+            "age_lo": age_old,
             "age_clock": age_old,
             "held": True,
         }
@@ -2385,6 +2390,7 @@ def test_r15_run_source_no_prune_only_processes_target_and_readme_section8_simpl
             properties={
                 "codevault:complete": "1",
                 "codevault:run_id": f"r_{sname_src}",
+                "codevault:age_lo": "0",
                 "codevault:age_clock": "0",
             },
         )
@@ -2399,6 +2405,7 @@ def test_r15_run_source_no_prune_only_processes_target_and_readme_section8_simpl
                         "guid": f"G_{sname_src}",
                         "run_id": f"r_{sname_src}",
                         "complete": True,
+                        "age_lo": 0,
                         "age_clock": 0,
                         "held": True,
                     }

@@ -850,12 +850,20 @@ zfs holds -H "$LAP_SNAP1" | grep -q $'\tvault\t'
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$LAP_SNAP1")" == "1" ]]
 DESK_AGE1_LINE="$(zfs get -H -p -o value,source codevault:age_clock "$DESK_SNAP1")"
 LAP_AGE1_LINE="$(zfs get -H -p -o value,source codevault:age_clock "$LAP_SNAP1")"
+DESK_LO1_LINE="$(zfs get -H -p -o value,source codevault:age_lo "$DESK_SNAP1")"
+LAP_LO1_LINE="$(zfs get -H -p -o value,source codevault:age_lo "$LAP_SNAP1")"
 IFS=$'\t' read -r DESK_AGE1 DESK_AGE1_SRC <<< "$DESK_AGE1_LINE"
 IFS=$'\t' read -r LAP_AGE1 LAP_AGE1_SRC <<< "$LAP_AGE1_LINE"
+IFS=$'\t' read -r DESK_LO1 DESK_LO1_SRC <<< "$DESK_LO1_LINE"
+IFS=$'\t' read -r LAP_LO1 LAP_LO1_SRC <<< "$LAP_LO1_LINE"
 [[ "$DESK_AGE1" =~ ^[0-9]+$ && "$DESK_AGE1_SRC" == "local" ]] \
   || { echo "FAIL: desktop snapshot codevault:age_clock must be local non-negative int: ${DESK_AGE1_LINE}" >&2; exit 1; }
 [[ "$LAP_AGE1" =~ ^[0-9]+$ && "$LAP_AGE1_SRC" == "local" ]] \
   || { echo "FAIL: laptop snapshot codevault:age_clock must be local non-negative int: ${LAP_AGE1_LINE}" >&2; exit 1; }
+[[ "$DESK_LO1" =~ ^[0-9]+$ && "$DESK_LO1_SRC" == "local" && "$DESK_LO1" -le "$DESK_AGE1" ]] \
+  || { echo "FAIL: desktop snapshot codevault:age_lo must be local int <= age_clock: ${DESK_LO1_LINE} vs ${DESK_AGE1}" >&2; exit 1; }
+[[ "$LAP_LO1" =~ ^[0-9]+$ && "$LAP_LO1_SRC" == "local" && "$LAP_LO1" -le "$LAP_AGE1" ]] \
+  || { echo "FAIL: laptop snapshot codevault:age_lo must be local int <= age_clock: ${LAP_LO1_LINE} vs ${LAP_AGE1}" >&2; exit 1; }
 for _ds in "${VAULT_POOL}/sources/desktop" "${VAULT_POOL}/sources/laptop"; do
   for _hw_prop in codevault:age_hw codevault:report_hw; do
     _hw_line="$(zfs get -H -p -o value,source "$_hw_prop" "$_ds")"
@@ -1124,9 +1132,13 @@ for _ds in "${VAULT_POOL}/sources/desktop" "${VAULT_POOL}/sources/laptop"; do
   done
   zfs list -H -t snapshot -o name -d 1 "$_ds" | while read -r _s; do
     _age_line="$(zfs get -H -p -o value,source codevault:age_clock "$_s")"
+    _lo_line="$(zfs get -H -p -o value,source codevault:age_lo "$_s")"
     IFS=$'\t' read -r _age_val _age_src <<< "$_age_line"
+    IFS=$'\t' read -r _lo_val _lo_src <<< "$_lo_line"
     [[ "$_age_val" =~ ^[0-9]+$ && "$_age_src" == "local" ]] \
       || { echo "FAIL: final snapshot ${_s} codevault:age_clock must be local non-negative int: ${_age_line}" >&2; exit 1; }
+    [[ "$_lo_val" =~ ^[0-9]+$ && "$_lo_src" == "local" && "$_lo_val" -le "$_age_val" ]] \
+      || { echo "FAIL: final snapshot ${_s} codevault:age_lo must be local int <= age_clock: ${_lo_line} vs ${_age_val}" >&2; exit 1; }
   done
 done
 echo "PASS: R17 wall-clock rollback continued syncing, snapshotting with vault hold, and delivering valid v3 host_seq report"

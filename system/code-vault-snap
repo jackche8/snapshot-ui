@@ -60,15 +60,14 @@ DEFAULT_SYNC_TIMEOUT_SECONDS = 900
 WRITER_KILL_WAIT_SECONDS = 10.0
 MAX_CREATION_DRIFT_SECONDS = 300
 WALL_CLOCK_DRIFT_WARN_SECONDS = 600
-# Bounds `zfs snapshot` execution timeout AND retention boundary slack so snapshot-creation
-# duration after the pre-snapshot `advance_age_clock` call can never cause premature pruning.
-AGE_ORIGIN_SLACK_SECONDS = 60
+ZFS_SNAPSHOT_TIMEOUT_SECONDS = 60
 MAX_PRUNE_PER_RUN = 6
 HOLDS_BATCH_SIZE = 100
 MAX_BOOT_ID_BYTES = 128
 AGE_CLOCK_UNREADABLE_CLIENT_ERROR = "宿主机无法读取单调时钟，本轮不清理"
 AGE_CLOCK_SAVE_FAIL_CLIENT_ERROR = "宿主机单调时钟状态写盘失败，本轮不清理"
 AGE_HW_WRITE_FAIL_CLIENT_ERROR = "宿主机更新数据集单调年龄高水位失败，本轮不清理"
+AGE_STAMP_FAIL_CLIENT_ERROR = "宿主机写入快照年龄基准失败，已标记待补写且本轮不清理"
 REPORT_HW_WRITE_FAIL_CLIENT_ERROR = "宿主机更新数据集报告序号高水位失败"
 MAX_SNAP_CONFIG_BYTES = 256 * 1024
 MAX_HOST_STATE_BYTES = 16 * 1024 * 1024
@@ -1276,10 +1275,10 @@ def get_dataset_space(zfs_bin: str, dataset: str) -> tuple[int | None, int | Non
 def list_code_snapshots(
     zfs_bin: str, dataset: str
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """B1 + Ruling #5: Return [{name, creation, createtxg, guid, complete, run_id, age_clock, age_clock_raw}, ...] ordered by (createtxg, name)."""
+    """B1 + Ruling #5 + R17-1: Return [{name, creation, createtxg, guid, complete, run_id, age_clock, age_clock_raw, age_lo, age_lo_raw}, ...] ordered by (createtxg, name)."""
     props = (
         f"name,creation,createtxg,guid,{cvc.ZFS_PROP_COMPLETE},"
-        f"{cvc.ZFS_PROP_RUN_ID},{cvc.ZFS_PROP_AGE_CLOCK}"
+        f"{cvc.ZFS_PROP_RUN_ID},{cvc.ZFS_PROP_AGE_CLOCK},{cvc.ZFS_PROP_AGE_LO}"
     )
     rc, out_b, err_b, bound_err = cvc.run_bounded(
         [
@@ -1327,9 +1326,11 @@ def list_code_snapshots(
         raw_comp = parts[4].strip() if len(parts) >= 5 else "-"
         raw_rid = parts[5].strip() if len(parts) >= 6 else "-"
         raw_age = parts[6].strip() if len(parts) >= 7 else "-"
+        raw_age_lo = parts[7].strip() if len(parts) >= 8 else "-"
         comp_val: bool | None = True if raw_comp == "1" else (False if raw_comp == "0" else None)
         rid_val: str | None = None if raw_rid in ("", "-") else raw_rid
         age_val: int | None = _parse_age_clock_prop(raw_age)
+        age_lo_val: int | None = _parse_age_clock_prop(raw_age_lo)
         snaps.append(
             {
                 "name": short_name,
@@ -1340,6 +1341,8 @@ def list_code_snapshots(
                 "run_id": rid_val,
                 "age_clock": age_val,
                 "age_clock_raw": raw_age,
+                "age_lo": age_lo_val,
+                "age_lo_raw": raw_age_lo,
             }
         )
     snaps.sort(key=lambda item: (item["createtxg"], item["name"]))
@@ -1390,6 +1393,42 @@ def release_hold_if_present(zfs_bin: str, full_snap: str, tag: str) -> str | Non
     return None
 
 
+def set_snapshot_age_clock_and_verify(
+    zfs_bin: str, full_snap: str, age_clock: int
+) -> str | None:
+    """R17-1: Write post-creation `codevault:age_clock=<P>` on a snapshot and verify local read-back."""
+    if isinstance(age_clock, bool) or not isinstance(age_clock, int) or age_clock < 0 or age_clock > 2**62:
+        return f"invalid {cvc.ZFS_PROP_AGE_CLOCK} value for {full_snap}: {age_clock!r}"
+    rc, _out_b, err_b, bound_err = cvc.run_bounded(
+        [zfs_bin, "set", f"{cvc.ZFS_PROP_AGE_CLOCK}={age_clock}", full_snap],
+        timeout=30,
+    )
+    if bound_err or rc != 0:
+        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
+        return f"zfs set {cvc.ZFS_PROP_AGE_CLOCK}={age_clock} {full_snap} failed: {err_txt or rc}"
+    rc_g, out_g, err_g, bound_g = cvc.run_bounded(
+        [zfs_bin, "get", "-H", "-p", "-o", "value,source", cvc.ZFS_PROP_AGE_CLOCK, full_snap],
+        timeout=30,
+    )
+    if bound_g or rc_g != 0:
+        err_txt = bound_g or err_g.decode("utf-8", errors="replace").strip()
+        return f"zfs get {cvc.ZFS_PROP_AGE_CLOCK} verification failed for {full_snap}: {err_txt or rc_g}"
+    lines = [l for l in out_g.decode("utf-8", errors="replace").splitlines() if l.strip()]
+    if len(lines) != 1:
+        return f"unexpected zfs get {cvc.ZFS_PROP_AGE_CLOCK} output for {full_snap}: {lines!r}"
+    parts = lines[0].split("\t")
+    if len(parts) < 2:
+        return f"malformed zfs get {cvc.ZFS_PROP_AGE_CLOCK} output for {full_snap}: {lines[0]!r}"
+    val_s, src_s = parts[0].strip(), parts[1].strip()
+    parsed = _parse_age_clock_prop(val_s) if src_s == "local" else None
+    if parsed != age_clock:
+        return (
+            f"snapshot {full_snap} {cvc.ZFS_PROP_AGE_CLOCK} mismatch: "
+            f"expected {age_clock} (local), got {val_s!r} ({src_s!r})"
+        )
+    return None
+
+
 def create_snapshot_only(
     zfs_bin: str,
     dataset: str,
@@ -1397,11 +1436,14 @@ def create_snapshot_only(
     run_id: str,
     *,
     complete: bool,
-    age_clock: int,
+    age_lo: int,
     recorded_snapshots: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Ruling #5 + #7 + R17 B5: Create unique UTC ZFS snapshot `code-YYYYmmddTHHMMSSZ-<run_id[:8]>`
-    with `codevault:complete`, `codevault:run_id`, and `codevault:age_clock`.
+    """Ruling #5 + #7 + R17 B5 + R17-1: Create unique UTC ZFS snapshot `code-YYYYmmddTHHMMSSZ-<run_id[:8]>`
+    atomically recording `codevault:complete`, `codevault:run_id`, and lower bound `codevault:age_lo`.
+    `codevault:age_clock` (upper bound P) is intentionally NOT written until after snapshot creation is
+    confirmed, so even if the process crashes mid-way the snapshot has no `age_clock` (counts as age 0
+    and is missing from host state, refusing cleanup).
     Refuses to create or overwrite if the target snapshot name already exists in host state or ZFS.
     """
     try:
@@ -1410,9 +1452,9 @@ def create_snapshot_only(
         return None, str(exc)
     full_snap = f"{dataset}@{snap_name}"
     comp_str = "1" if complete else "0"
-    age_int = int(age_clock)
-    if isinstance(age_clock, bool) or age_int < 0:
-        return None, f"invalid age_clock for snapshot {full_snap}: {age_clock!r}"
+    age_lo_int = int(age_lo)
+    if isinstance(age_lo, bool) or age_lo_int < 0:
+        return None, f"invalid age_lo for snapshot {full_snap}: {age_lo!r}"
 
     if recorded_snapshots is not None and snap_name in recorded_snapshots:
         return None, f"refusing to overwrite already-recorded snapshot {snap_name} in host state"
@@ -1432,10 +1474,10 @@ def create_snapshot_only(
             "-o",
             f"{cvc.ZFS_PROP_RUN_ID}={run_id}",
             "-o",
-            f"{cvc.ZFS_PROP_AGE_CLOCK}={age_int}",
+            f"{cvc.ZFS_PROP_AGE_LO}={age_lo_int}",
             full_snap,
         ],
-        timeout=AGE_ORIGIN_SLACK_SECONDS,
+        timeout=ZFS_SNAPSHOT_TIMEOUT_SECONDS,
     )
     if bound_err or rc != 0:
         err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
@@ -1448,11 +1490,11 @@ def create_snapshot_only(
     if not match:
         return None, f"created snapshot {full_snap} not found in zfs list"
     item = match[0]
-    if item["complete"] is not complete or item["run_id"] != run_id or item["age_clock"] != age_int:
+    if item["complete"] is not complete or item["run_id"] != run_id or item["age_lo"] != age_lo_int:
         return (
             None,
             f"snapshot {full_snap} property mismatch (complete={item['complete']!r}, "
-            f"run_id={item['run_id']!r}, age_clock={item['age_clock']!r})",
+            f"run_id={item['run_id']!r}, age_lo={item['age_lo']!r})",
         )
 
     return {
@@ -1462,9 +1504,70 @@ def create_snapshot_only(
         "guid": item["guid"],
         "run_id": run_id,
         "complete": complete,
-        "age_clock": age_int,
+        "age_lo": age_lo_int,
+        "age_clock": None,
+        "stamp_pending": True,
         "held": False,
     }, None
+
+
+def complete_pending_age_stamps(
+    zfs_bin: str,
+    dataset: str,
+    state: dict[str, Any],
+    state_path: str,
+    live_snaps: list[dict[str, Any]],
+    *,
+    current_age_sec: int,
+    age_clock_readable: bool,
+    age_hw_write_err: str | None,
+) -> list[str]:
+    """R17-1: Retry stamping `codevault:age_clock` for any recorded snapshot with `stamp_pending=True`.
+
+    Uses this round's `current_age_sec` (>= original post-creation P, strictly more conservative so
+    computed age only underestimates). Leaves `stamp_pending=True` on failure so the snapshot stays
+    protected (age counts as 0) until stamped and verified.
+    """
+    errs: list[str] = []
+    recorded = state.get("snapshots", {})
+    if not isinstance(recorded, dict):
+        return errs
+    live_names = {s["name"] for s in live_snaps}
+    changed = False
+    max_stamped = -1
+    for short_name, rec in list(recorded.items()):
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("stamp_pending") is True:
+            if short_name not in live_names:
+                errs.append(f"recorded pending-stamp snapshot {short_name} missing from ZFS")
+                continue
+            if not age_clock_readable or age_hw_write_err is not None:
+                errs.append(
+                    f"cannot stamp pending {cvc.ZFS_PROP_AGE_CLOCK} for {short_name}: "
+                    "monotonic age_clock unavailable this round"
+                )
+                continue
+            rec_lo = rec.get("age_lo")
+            lo_floor = rec_lo if (not isinstance(rec_lo, bool) and isinstance(rec_lo, int) and rec_lo >= 0) else 0
+            stamp_val = max(current_age_sec, lo_floor)
+            s_err = set_snapshot_age_clock_and_verify(zfs_bin, f"{dataset}@{short_name}", stamp_val)
+            if s_err:
+                errs.append(f"retry {cvc.ZFS_PROP_AGE_CLOCK} stamp failed for {short_name}: {s_err}")
+            else:
+                rec["age_clock"] = stamp_val
+                rec["stamp_pending"] = False
+                if stamp_val > max_stamped:
+                    max_stamped = stamp_val
+                changed = True
+    if changed:
+        prev_last = state.get("last_snapshot_age_clock")
+        if max_stamped >= 0 and (
+            isinstance(prev_last, bool) or not isinstance(prev_last, int) or max_stamped > prev_last
+        ):
+            state["last_snapshot_age_clock"] = max_stamped
+        save_host_state(state_path, state)
+    return errs
 
 
 def complete_pending_holds(
@@ -1507,15 +1610,22 @@ def select_snapshots_to_keep(
     *,
     logger_bin: str | None = None,
 ) -> set[str]:
-    """B1 + Ruling #5 + R17: Conservative monotonic-age retention ordered strictly by createtxg.
+    """B1 + Ruling #5 + R17-1: Conservative monotonic-age retention ordered strictly by createtxg.
 
-    - Keeps ALL snapshots with monotonic age <= keep_all_days * 86400 + AGE_ORIGIN_SLACK_SECONDS (floor 7d).
-    - For monotonic age <= daily_days * 86400 + AGE_ORIGIN_SLACK_SECONDS (floor 30d), groups by
-      `floor(age_clock / 86400)` and keeps the latest `complete=True` snapshot (by createtxg) per
-      monotonic day, else latest any.
+    - Uses post-creation `codevault:age_clock` (P >= true creation time) directly for retention spans
+      so computed age (now - P) can only underestimate true elapsed uptime:
+      * Keeps ALL snapshots with monotonic age <= keep_all_days * 86400 (floor 7d).
+      * For monotonic age <= daily_days * 86400 (floor 30d), groups non-straddling snapshots by
+        `floor(age_clock / 86400)` and keeps the latest `complete=True` snapshot (by createtxg) per
+        monotonic day, else latest any.
+    - Day-boundary safety: if `age_lo` is missing/invalid/`> age_clock`, OR if
+      `floor(age_lo / 86400) != floor(age_clock / 86400)` (creation straddled a day boundary),
+      attribution is uncertain: within the daily window (and unconditionally for missing/invalid
+      `age_lo`) the snapshot is ALWAYS kept and excluded from per-day selection so it can never
+      displace an unambiguous snapshot from an actual running day.
+    - Pending snapshots (`stamp_pending=True`) or missing/invalid/future (`> current_age_seconds`)
+      `age_clock` are treated as age 0 (never deleted) and logged.
     - Always keeps the newest snapshot by createtxg.
-    - Any snapshot with missing, invalid, or future (> current_age_seconds) `age_clock` is treated as
-      age 0 (never deleted) and logged.
     """
     if not ordered:
         return set()
@@ -1527,12 +1637,16 @@ def select_snapshots_to_keep(
     keep_set: set[str] = {by_txg[-1]["name"]}
 
     now_age = math.floor(current_age_seconds)
-    keep_all_span = eff_all * 86400 + AGE_ORIGIN_SLACK_SECONDS
-    daily_span = eff_daily * 86400 + AGE_ORIGIN_SLACK_SECONDS
+    keep_all_span = eff_all * 86400
+    daily_span = eff_daily * 86400
     day_latest_complete: dict[int, str] = {}
     day_latest_any: dict[int, str] = {}
 
     for item in by_txg:
+        if item.get("stamp_pending") is True:
+            keep_set.add(item["name"])
+            continue
+
         snap_age = item.get("age_clock")
         if (
             isinstance(snap_age, bool)
@@ -1551,14 +1665,39 @@ def select_snapshots_to_keep(
                 )
             continue
 
+        snap_lo = item.get("age_lo")
+        lo_invalid = (
+            isinstance(snap_lo, bool)
+            or not isinstance(snap_lo, int)
+            or snap_lo < 0
+            or snap_lo > snap_age
+        )
+        if lo_invalid:
+            keep_set.add(item["name"])
+            raw_lo = item.get("age_lo_raw", snap_lo)
+            if logger_bin is not None:
+                cvc.log_msg(
+                    logger_bin,
+                    "code-vault-snap",
+                    f"WARNING: snapshot {item['name']} has missing/invalid {cvc.ZFS_PROP_AGE_LO} "
+                    f"({raw_lo!r}, age_clock={snap_age}); treating attribution as uncertain and keeping snapshot",
+                )
+            continue
+
         age_sec = now_age - snap_age
         if age_sec <= keep_all_span:
             keep_set.add(item["name"])
         if age_sec <= daily_span:
-            day_key = snap_age // 86400
-            day_latest_any[day_key] = item["name"]
-            if item.get("complete") is True:
-                day_latest_complete[day_key] = item["name"]
+            assert isinstance(snap_lo, int)
+            if (snap_lo // 86400) != (snap_age // 86400):
+                # Creation straddled a monotonic day boundary: attribution is uncertain, so ALWAYS keep
+                # within the daily window and exclude from per-day selection!
+                keep_set.add(item["name"])
+            else:
+                day_key = snap_age // 86400
+                day_latest_any[day_key] = item["name"]
+                if item.get("complete") is True:
+                    day_latest_complete[day_key] = item["name"]
 
     for day_key, fallback_name in day_latest_any.items():
         keep_set.add(day_latest_complete.get(day_key, fallback_name))
@@ -1704,7 +1843,15 @@ def verify_host_state_matches_zfs(
                 "automatic snapshot deletion disabled"
             ]
 
-        if "age_clock" in rec:
+        is_stamp_pending = rec.get("stamp_pending") is True
+        if is_stamp_pending:
+            if rec.get("age_clock") is not None or s["age_clock"] is not None:
+                return [], [
+                    f"pending-stamp snapshot {short_name} unexpectedly has age_clock "
+                    f"(state={rec.get('age_clock')!r}, zfs_age_clock={s['age_clock']!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
+        elif "age_clock" in rec:
             rec_age = rec["age_clock"]
             if isinstance(rec_age, bool) or not isinstance(rec_age, int) or rec_age < 0:
                 return [], [
@@ -1718,6 +1865,26 @@ def verify_host_state_matches_zfs(
                     "automatic snapshot deletion disabled"
                 ]
 
+        if "age_lo" in rec or s["age_lo"] is not None:
+            rec_lo = rec.get("age_lo")
+            if isinstance(rec_lo, bool) or not isinstance(rec_lo, int) or rec_lo < 0:
+                return [], [
+                    f"corrupt or missing recorded age_lo for {short_name} ({rec_lo!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
+            if s["age_lo"] != rec_lo:
+                return [], [
+                    f"recorded age_lo mismatch for {short_name} "
+                    f"(state={rec_lo}, zfs_age_lo={s['age_lo']!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
+            if s["age_clock"] is not None and rec_lo > s["age_clock"]:
+                return [], [
+                    f"invalid snapshot age bounds for {short_name} "
+                    f"(age_lo={rec_lo} > age_clock={s['age_clock']}); "
+                    "automatic snapshot deletion disabled"
+                ]
+
         ordered.append(
             {
                 "name": short_name,
@@ -1727,6 +1894,9 @@ def verify_host_state_matches_zfs(
                 "complete": actual_complete,
                 "age_clock": s["age_clock"],
                 "age_clock_raw": s["age_clock_raw"],
+                "age_lo": s["age_lo"],
+                "age_lo_raw": s["age_lo_raw"],
+                "stamp_pending": is_stamp_pending,
             }
         )
 
@@ -2352,6 +2522,26 @@ def _process_one_source(
                 host_errors.extend(hold_retry_errs)
                 client_errors.append("failed to lock prior vault snapshot on host")
 
+        # 2a) R17-1: Retry stamping `codevault:age_clock` for any prior snapshot with `stamp_pending=True`
+        #     BEFORE consistency check & cleanup, using this round's counter (>= original P, more conservative).
+        #     Unresolved pending stamps disable cleanup and mark the round failed, but do NOT halt sync/snapshotting
+        #     when the clock is temporarily unreadable (so backups continue uninterrupted).
+        stamp_pending_errs: list[str] = []
+        if not host_errors and not state_corrupt and not pre_list_err:
+            stamp_pending_errs = complete_pending_age_stamps(
+                zfs_bin,
+                dataset,
+                state,
+                state_path,
+                pre_snaps,
+                current_age_sec=current_age_sec,
+                age_clock_readable=age_clock_readable,
+                age_hw_write_err=age_hw_write_err,
+            )
+            if stamp_pending_errs and prune_skip_host_reason is None:
+                prune_skip_host_reason = stamp_pending_errs[0]
+                prune_skip_client_reason = AGE_STAMP_FAIL_CLIENT_ERROR
+
         # 2b) B5: Pre-sync state-vs-ZFS consistency verification on EVERY round (including throttled,
         #     skipped_not_due, and --no-prune), strictly BEFORE throttling and `_flush_pending_report`!
         consistency_failed = False
@@ -2481,6 +2671,11 @@ def _process_one_source(
             last_snap_age: int | None = None
             if pre_snaps:
                 cand_age = pre_snaps[-1].get("age_clock")
+                if isinstance(cand_age, bool) or not isinstance(cand_age, int) or cand_age < 0:
+                    # Previously `stamp_pending` snapshot had no `age_clock` at round start; use its
+                    # creation lower bound `age_lo` rather than the just-stamped `current_age_sec`
+                    # so recovery round is not falsely throttled to elapsed=0.
+                    cand_age = pre_snaps[-1].get("age_lo")
                 if isinstance(cand_age, int) and not isinstance(cand_age, bool) and cand_age >= 0:
                     last_snap_age = cand_age
             elif not state_corrupt:
@@ -2498,7 +2693,7 @@ def _process_one_source(
                     host_warnings.append(
                         f"throttled by min_interval_minutes (monotonic_elapsed={elapsed}s < {cfg['min_interval_minutes']}m); skipping sync"
                     )
-                    if age_hw_write_err is None:
+                    if age_hw_write_err is None and not stamp_pending_errs:
                         _flush_pending_report(
                             pct_bin=pct_bin,
                             cfg=cfg,
@@ -2590,7 +2785,7 @@ def _process_one_source(
                 sync_attempted = False
             elif outcome == "skipped_not_due":
                 # Flush any undelivered pending_report (same run_id & matching dataset report_hw), otherwise emit nothing!
-                if age_hw_write_err is None:
+                if age_hw_write_err is None and not stamp_pending_errs:
                     _flush_pending_report(
                         pct_bin=pct_bin,
                         cfg=cfg,
@@ -2679,24 +2874,22 @@ def _process_one_source(
                     client_errors.append("同步结果未写入备份数据集")
                     report_status = "failed"
                 else:
-                    # R17-1: Re-advance monotonic `age_clock` right before `zfs snapshot` so container sync
-                    # duration is NOT counted into the new snapshot's age; subsequent cleanup, report
-                    # `host_seq`, and next-round throttling all use this updated `current_age_sec`.
-                    # If the clock is unreadable here, `advance_age_clock` clears the `(boot_id, boottime)`
-                    # anchor and disables cleanup for this round, while the snapshot records the last known
-                    # `current_age_sec`. Because the anchor is cleared, the next readable round re-anchors
-                    # without retroactively adding the unreadable interval, so the snapshot's computed age
-                    # can only be underestimated (never overestimated or prematurely pruned).
+                    # R17-1: Read lower bound `age_lo` right before `zfs snapshot`, then advance AGAIN
+                    # after `zfs snapshot` is confirmed to obtain upper bound `P` (`codevault:age_clock`).
+                    # The snapshot's true creation time lies in `[age_lo, P]`, so computing age from `P`
+                    # can ONLY underestimate elapsed uptime (regardless of fsync / ZFS / check latency),
+                    # and any snapshot straddling a day boundary (`floor(age_lo/86400) != floor(P/86400)`)
+                    # is kept within the daily window without displacing unambiguous per-day selections.
                     pre_snap_age_hw = max(
                         dataset_age_hw if dataset_age_hw is not None else 0,
                         current_age_sec,
                     )
                     (
-                        snap_age_sec,
-                        snap_clock_readable,
-                        snap_prune_host_reason,
-                        snap_prune_client_reason,
-                        snap_age_hw_err,
+                        pre_snap_age_sec,
+                        pre_snap_clock_readable,
+                        pre_snap_prune_host_reason,
+                        pre_snap_prune_client_reason,
+                        pre_snap_age_hw_err,
                     ) = advance_age_clock(
                         zfs_bin=zfs_bin,
                         dataset=dataset,
@@ -2708,15 +2901,16 @@ def _process_one_source(
                         logger_bin=logger_bin,
                         source_name=source_name,
                     )
-                    current_age_sec = snap_age_sec
-                    if not snap_clock_readable:
+                    current_age_sec = pre_snap_age_sec
+                    age_lo_val = pre_snap_age_sec
+                    if not pre_snap_clock_readable:
                         age_clock_readable = False
-                    if snap_prune_host_reason is not None and prune_skip_host_reason is None:
-                        prune_skip_host_reason = snap_prune_host_reason
-                        prune_skip_client_reason = snap_prune_client_reason
-                    if snap_age_hw_err is not None and age_hw_write_err is None:
-                        age_hw_write_err = snap_age_hw_err
-                        prune_skip_host_reason = snap_age_hw_err
+                    if pre_snap_prune_host_reason is not None and prune_skip_host_reason is None:
+                        prune_skip_host_reason = pre_snap_prune_host_reason
+                        prune_skip_client_reason = pre_snap_prune_client_reason
+                    if pre_snap_age_hw_err is not None and age_hw_write_err is None:
+                        age_hw_write_err = pre_snap_age_hw_err
+                        prune_skip_host_reason = pre_snap_age_hw_err
                         prune_skip_client_reason = AGE_HW_WRITE_FAIL_CLIENT_ERROR
 
                     snap_rec, snap_err = create_snapshot_only(
@@ -2725,7 +2919,7 @@ def _process_one_source(
                         cvc.get_now(),
                         run_id,
                         complete=snap_complete,
-                        age_clock=current_age_sec,
+                        age_lo=age_lo_val,
                         recorded_snapshots=state.get("snapshots", {}),
                     )
                     if snap_err or snap_rec is None:
@@ -2740,13 +2934,101 @@ def _process_one_source(
                         report_status = "failed"
                     else:
                         snapshot_taken = True
-                        # Ruling #7: Persist snapshot in state with held=False BEFORE calling zfs hold!
+                        # Ruling #7 + R17-1: Persist snapshot with `held=False` AND `stamp_pending=True`
+                        # (`age_clock=None`, `age_lo=age_lo_val`) BEFORE stamping `codevault:age_clock` or
+                        # calling `zfs hold`.
+                        # Crash-safety reasoning:
+                        #   1) Process dies before this save: ZFS has an untracked snapshot with no
+                        #      `codevault:age_clock`; `verify_host_state_matches_zfs` refuses cleanup.
+                        #   2) Process dies after this save (before stamp/hold completes): next round's
+                        #      `complete_pending_holds` and `complete_pending_age_stamps` retry both using
+                        #      that round's counter (>= P), and `stamp_pending=True` / missing `age_clock`
+                        #      both count as age 0 (never prunable).
                         state["snapshots"][snap_rec["name"]] = snap_rec
                         state["last_run_id"] = run_id
                         state["last_snapshot_creation"] = snap_rec["creation"]
-                        state["last_snapshot_age_clock"] = snap_rec["age_clock"]
+                        state["last_snapshot_age_clock"] = age_lo_val
                         save_host_state(state_path, state)
 
+                        # R17-1 step 2: Advance counter AFTER `zfs snapshot` is confirmed to get upper bound P,
+                        # then write `codevault:age_clock=P` and verify local read-back.
+                        post_age_hw_seed = max(
+                            dataset_age_hw if dataset_age_hw is not None else 0,
+                            current_age_sec,
+                        )
+                        (
+                            post_age_sec,
+                            post_clock_readable,
+                            post_prune_host_reason,
+                            post_prune_client_reason,
+                            post_age_hw_err,
+                        ) = advance_age_clock(
+                            zfs_bin=zfs_bin,
+                            dataset=dataset,
+                            dataset_age_hw=post_age_hw_seed,
+                            state=state,
+                            state_path=state_path,
+                            run_start_ts=cvc.get_now(),
+                            boot_id_path=boot_id_path,
+                            logger_bin=logger_bin,
+                            source_name=source_name,
+                        )
+                        current_age_sec = post_age_sec
+                        if not post_clock_readable:
+                            age_clock_readable = False
+                        if post_prune_host_reason is not None and prune_skip_host_reason is None:
+                            prune_skip_host_reason = post_prune_host_reason
+                            prune_skip_client_reason = post_prune_client_reason
+                        if post_age_hw_err is not None and age_hw_write_err is None:
+                            age_hw_write_err = post_age_hw_err
+                            prune_skip_host_reason = post_age_hw_err
+                            prune_skip_client_reason = AGE_HW_WRITE_FAIL_CLIENT_ERROR
+
+                        stamp_failed_this_round = False
+                        if not post_clock_readable:
+                            # Boot anchor was cleared by `advance_age_clock`; next readable round re-anchors
+                            # without retroactively adding the unreadable interval, and retries stamping
+                            # with that round's counter (>= P), so age can only be underestimated.
+                            stamp_failed_this_round = True
+                            host_errors.append(
+                                f"post-snapshot monotonic clock unreadable for {snap_rec['name']}: "
+                                f"{post_prune_host_reason or 'clock unreadable'}; leaving stamp_pending=True"
+                            )
+                            if AGE_CLOCK_UNREADABLE_CLIENT_ERROR not in client_errors:
+                                client_errors.append(AGE_CLOCK_UNREADABLE_CLIENT_ERROR)
+                            if AGE_STAMP_FAIL_CLIENT_ERROR not in client_errors:
+                                client_errors.append(AGE_STAMP_FAIL_CLIENT_ERROR)
+                            report_status = "failed"
+                        elif post_prune_host_reason is not None or post_age_hw_err is not None:
+                            stamp_failed_this_round = True
+                            host_errors.append(
+                                f"post-snapshot age_clock persistence failed for {snap_rec['name']}: "
+                                f"{post_age_hw_err or post_prune_host_reason}; leaving stamp_pending=True"
+                            )
+                            if AGE_STAMP_FAIL_CLIENT_ERROR not in client_errors:
+                                client_errors.append(AGE_STAMP_FAIL_CLIENT_ERROR)
+                            report_status = "failed"
+                        else:
+                            stamp_val = max(post_age_sec, age_lo_val)
+                            stamp_err = set_snapshot_age_clock_and_verify(
+                                zfs_bin, f"{dataset}@{snap_rec['name']}", stamp_val
+                            )
+                            if stamp_err:
+                                stamp_failed_this_round = True
+                                host_errors.append(stamp_err)
+                                if AGE_STAMP_FAIL_CLIENT_ERROR not in client_errors:
+                                    client_errors.append(AGE_STAMP_FAIL_CLIENT_ERROR)
+                                if prune_skip_host_reason is None:
+                                    prune_skip_host_reason = stamp_err
+                                    prune_skip_client_reason = AGE_STAMP_FAIL_CLIENT_ERROR
+                                report_status = "failed"
+                            else:
+                                state["snapshots"][snap_rec["name"]]["age_clock"] = stamp_val
+                                state["snapshots"][snap_rec["name"]]["stamp_pending"] = False
+                                state["last_snapshot_age_clock"] = stamp_val
+                                save_host_state(state_path, state)
+
+                        # ALWAYS lock the newly created snapshot with `vault` hold even if stamping failed!
                         h_err = add_hold_and_verify(
                             zfs_bin, f"{dataset}@{snap_rec['name']}", cvc.VAULT_HOLD_TAG
                         )
@@ -2759,8 +3041,8 @@ def _process_one_source(
                             state["snapshots"][snap_rec["name"]]["held"] = True
                             save_host_state(state_path, state)
 
-                            # Round 16 #3: ALWAYS verify state-vs-ZFS consistency (guid, creation, live vault hold)
-                            # on EVERY round, independent of pruning and --no-prune!
+                            # Round 16 #3: ALWAYS verify state-vs-ZFS consistency (guid, creation, age_lo, age_clock,
+                            # live vault hold) on EVERY round, independent of pruning and --no-prune!
                             verified_ordered, consistency_errs = verify_host_state_matches_zfs(
                                 zfs_bin=zfs_bin,
                                 dataset=dataset,
@@ -2772,6 +3054,8 @@ def _process_one_source(
                             prune_skipped_for_clock = False
                             if consistency_errs:
                                 pass
+                            elif stamp_failed_this_round or stamp_pending_errs:
+                                prune_skipped_for_clock = True
                             elif prune_skip_host_reason is not None:
                                 prune_skipped_for_clock = True
                                 host_warnings.append(
@@ -2805,8 +3089,8 @@ def _process_one_source(
                                 host_errors.extend(cleanup_errs)
                                 client_errors.append("snapshot retention check encountered an error on host")
                                 report_status = "failed"
-                            elif age_hw_write_err is not None:
-                                if age_hw_write_err not in host_errors:
+                            elif stamp_failed_this_round or stamp_pending_errs or age_hw_write_err is not None:
+                                if age_hw_write_err is not None and age_hw_write_err not in host_errors:
                                     host_errors.append(age_hw_write_err)
                                 report_status = "failed"
                             elif prune_skipped_for_clock:
@@ -2817,6 +3101,16 @@ def _process_one_source(
                                 report_status = "partial"
                             else:
                                 report_status = "failed"
+
+        if stamp_pending_errs:
+            for serr in stamp_pending_errs:
+                if serr not in host_errors:
+                    host_errors.append(serr)
+            if AGE_STAMP_FAIL_CLIENT_ERROR not in client_errors:
+                client_errors.append(AGE_STAMP_FAIL_CLIENT_ERROR)
+            report_status = "failed"
+            if sync_res is None or sync_res.get("outcome") != "unreachable":
+                emit_report = True
 
         if age_hw_write_err is not None:
             if age_hw_write_err not in host_errors:

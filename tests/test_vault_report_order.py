@@ -420,19 +420,19 @@ def test_r17_unreadable_age_clock_two_consecutive_reports_both_accepted_by_agent
     rep0 = read_json(p["report_path"])
     assert rep0["status"] == "backed_up" and rep0["host_seq"] == 0
 
-    # Round 1: unreadable boottime -> age_clock stays 0, host_seq=1 -> ACCEPTED by real agent!
+    # Round 1: unreadable boottime -> age_clock stays 0, stamp_pending=True, host_seq=1 -> ACCEPTED by real agent!
     (p["remote_data"] / "projects" / "app.py").write_text("v1_unr\n", encoding="utf-8")
     r1 = _run_routed_snap(p, now_ts=t0 + 1200, extra_env={"CODE_VAULT_BOOTTIME": "not_a_float"})
     assert r1.returncode != 0
     rep1 = read_json(p["report_path"])
-    assert rep1["status"] == "partial" and rep1["run_id"] != rep0["run_id"], (
+    assert rep1["status"] == "failed" and rep1["run_id"] != rep0["run_id"], (
         f"1st unreadable-clock report rejected by agent! vault.json={rep1}"
     )
     assert rep1["host_seq"] == 1
     assert read_json(p["host_state"])["last_report_seq"] == 1
     assert read_json(p["host_state"])["pending_report"] is None
 
-    # Round 2: missing boot_id -> age_clock stays 0, host_seq=2 -> ALSO ACCEPTED by real agent!
+    # Round 2: missing boot_id -> age_clock stays 0, stamp_pending=True, host_seq=2 -> ALSO ACCEPTED by real agent!
     (p["remote_data"] / "projects" / "app.py").write_text("v2_unr\n", encoding="utf-8")
     r2 = _run_routed_snap(
         p,
@@ -444,7 +444,7 @@ def test_r17_unreadable_age_clock_two_consecutive_reports_both_accepted_by_agent
     )
     assert r2.returncode != 0
     rep2 = read_json(p["report_path"])
-    assert rep2["status"] == "partial" and rep2["run_id"] != rep1["run_id"], (
+    assert rep2["status"] == "failed" and rep2["run_id"] != rep1["run_id"], (
         f"2nd unreadable-clock report rejected by agent! vault.json={rep2}"
     )
     assert rep2["host_seq"] == 2
