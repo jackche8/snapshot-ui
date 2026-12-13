@@ -40,6 +40,10 @@ def main() -> int:
     if test_mirror_base:
         mod.MIRROR_BASE_DIR = test_mirror_base
 
+    test_mountinfo = os.environ.get("TEST_MOUNTINFO_PATH")
+    if test_mountinfo:
+        mod.MOUNTINFO_PATH = test_mountinfo
+
     return int(mod.main())
 
 
