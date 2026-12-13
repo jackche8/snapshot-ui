@@ -166,7 +166,7 @@ fi
 
 truncate -s 160M "${WORK_DIR}/src.img" "${WORK_DIR}/vault.img"
 
-echo "[1/13] Creating temporary file-backed ZFS pools with vault/sources + 2 distinct-UID 0700 child datasets (${UID_DESK}, ${UID_LAP})"
+echo "[1/14] Creating temporary file-backed ZFS pools with vault/sources + 2 distinct-UID 0700 child datasets (${UID_DESK}, ${UID_LAP})"
 zpool create -f -o ashift=12 -R "${WORK_DIR}/mnt-src" "$SRC_POOL" "${WORK_DIR}/src.img"
 zfs create -o mountpoint=/data "${SRC_POOL}/data"
 zfs create -o mountpoint=/home "${SRC_POOL}/home"
@@ -290,7 +290,7 @@ cat > "$SRC_CONFIG_LAP" <<EOF
 EOF
 chmod 0644 "$SRC_CONFIG_DESK" "$SRC_CONFIG_LAP"
 
-echo "[2/13] Testing zfs-autosnap-admin (seed-map, B9 unmounted child rejection, strict paths, dir_excludes)"
+echo "[2/14] Testing zfs-autosnap-admin (seed-map, B9 unmounted child rejection, strict paths, dir_excludes)"
 zfs create -o mountpoint=/data/unmchild "${SRC_POOL}/data/unmchild"
 zfs unmount "${SRC_POOL}/data/unmchild"
 set +e
@@ -326,7 +326,7 @@ PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${SYS_DIR}/zfs-autosnap-admin" vault-set keep_daily_days 30 >/dev/null
 echo "PASS: zfs-autosnap-admin privileged config operations & B9 seed-map"
 
-echo "[3/13] Testing unprivileged vault-check-dir & vault-preview (incl. B9 complete=false on rc=23)"
+echo "[3/14] Testing unprivileged vault-check-dir & vault-preview (incl. B9 complete=false on rc=23)"
 if [[ -d /data ]]; then
   PREVIEW_NS_SH="${WORK_DIR}/bin/run_preview_ns.sh"
   cat > "$PREVIEW_NS_SH" <<'EOF'
@@ -386,7 +386,7 @@ else
   echo "WARN: /data mountpoint not present on host; skipping unshare -m vault-preview check"
 fi
 
-echo "[4/13] Testing zfs-autosnap (migration, P1-5 unmount guard, P1-6 clock rollback) and replace-dir"
+echo "[4/14] Testing zfs-autosnap (migration, P1-5 unmount guard, P1-6 clock rollback) and replace-dir"
 zfs snapshot "${SRC_POOL}/data@auto-hourly-20261201-0000"
 sleep 1
 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_AUTOSNAP_STATUS="$SRC_STATUS" \
@@ -422,7 +422,7 @@ PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${SYS_DIR}/zfs-autosnap-admin" replace-dir "${WORK_DIR}/mnt-src/home/spp" "${WORK_DIR}/mnt-src/alt/sub" >/dev/null
 echo "PASS: zfs-autosnap and replace-dir"
 
-echo "[5/13] Testing zfs-vault-agent config, B4 source_name, and R9-8 failed+ok=true rejection"
+echo "[5/14] Testing zfs-vault-agent config, B4 source_name, and R9-8 failed+ok=true rejection"
 SSH_ORIGINAL_COMMAND="config" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_VAULT_REPORT="$SRC_REPORT_DESK" \
   ZFS_VAULT_REQUEST_FILE="$SRC_REQUEST_DESK" \
   "${SYS_DIR}/zfs-vault-agent" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["source_name"] == "desktop" and d["root"] == "/data"'
@@ -440,7 +440,7 @@ set -e
 [[ "$rc_cmd" -eq 2 ]] || { echo "FAIL: agent must exit 2 for disallowed command" >&2; exit 1; }
 echo "PASS: zfs-vault-agent"
 
-echo "[6/13] Setting up host-driven pct wrapper (env -i + shim), real cgroup v2 (${SELF_CGROUP}), and testing B11 zfs_admin_snapshot guard"
+echo "[6/14] Setting up host-driven pct wrapper (env -i + shim), real cgroup v2 (${SELF_CGROUP}), and testing B11 zfs_admin_snapshot guard"
 FAKE_LVS="${WORK_DIR}/bin/fake-lvs"
 cat > "$FAKE_LVS" <<'EOF'
 #!/usr/bin/env bash
@@ -685,16 +685,41 @@ cat > "$SNAP_CONFIG" <<EOF
 EOF
 chmod 0644 "$SNAP_CONFIG"
 
+FAKE_BOOT_ID="${WORK_DIR}/fake_boot_id"
+printf '11111111-2222-3333-4444-555555555555\n' > "$FAKE_BOOT_ID"
+FAKE_TIMEDATECTL="${WORK_DIR}/fake_timedatectl.sh"
+cat <<'EOF' > "$FAKE_TIMEDATECTL"
+#!/bin/sh
+printf '%s\n' "${IT_NTP_SYNC:-yes}"
+EOF
+chmod 0755 "$FAKE_TIMEDATECTL"
+
+T_DAY0="$(( $(date +%s) + 30 ))"
+T_BOOT_EPOCH="$(( T_DAY0 - 100000 ))"
+
 # B11: Uses `env` so caller-supplied KEY=VAL overrides are passed cleanly; real /etc/passwd and real /proc are used!
 run_snap_as_root() {
   local now_ts="$1"
   shift
-  env PCT_BIN="$FAKE_PCT" LVS_BIN="$FAKE_LVS" CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" \
-    CODE_VAULT_SNAP_LOCK="$HOST_LOCK" CODE_VAULT_NOW="$now_ts" "$@" \
+  env PCT_BIN="$FAKE_PCT" LVS_BIN="$FAKE_LVS" TIMEDATECTL_BIN="$FAKE_TIMEDATECTL" \
+    CODE_VAULT_BOOT_ID_PATH="$FAKE_BOOT_ID" \
+    CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" \
+    CODE_VAULT_SNAP_LOCK="$HOST_LOCK" CODE_VAULT_NOW="$now_ts" \
+    CODE_VAULT_BOOTTIME="$(( now_ts - T_BOOT_EPOCH ))" "$@" \
     "${SYS_DIR}/code-vault-snap"
 }
 
-T_DAY0="$(( $(date +%s) + 30 ))"
+run_snap_subcmd() {
+  local now_ts="$1"
+  local boottime_val="$2"
+  shift 2
+  env PCT_BIN="$FAKE_PCT" LVS_BIN="$FAKE_LVS" TIMEDATECTL_BIN="$FAKE_TIMEDATECTL" \
+    CODE_VAULT_BOOT_ID_PATH="$FAKE_BOOT_ID" \
+    CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" \
+    CODE_VAULT_SNAP_LOCK="$HOST_LOCK" CODE_VAULT_NOW="$now_ts" \
+    CODE_VAULT_BOOTTIME="$boottime_val" \
+    "${SYS_DIR}/code-vault-snap" "$@"
+}
 
 ADMIN_SNAP_ONE="${WORK_DIR}/zfs_admin_snapshot_one"
 printf '1\n' > "$ADMIN_SNAP_ONE"
@@ -710,7 +735,7 @@ grep -q "zfs_admin_snapshot" "$ADM_ERR_LOG" || { echo "FAIL: B11 stderr missing 
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 0 ]]
 echo "PASS: B11 zfs_admin_snapshot=1 rejected cleanly (rc=1, reason verified, state & snapshots unchanged)"
 
-echo "[7/13] Testing R11-1 nested mount rejection: host pct storage:vol check + REAL nested ZFS dataset in private unshare -m"
+echo "[7/14] Testing R11-1 nested mount rejection: host pct storage:vol check + REAL nested ZFS dataset in private unshare -m"
 # 7a) Host-side pct config with `storage:vol,mp=/mirror/desktop/data` -> rejected BEFORE pct, 0 snapshots!
 NESTED_PCT_CONF="${WORK_DIR}/etc-host/120-nested.conf"
 NESTED_SNAP_CFG="${WORK_DIR}/etc-host/snap-nested.json"
@@ -769,7 +794,7 @@ rm -rf "${VAULT_MNT_DESK}/data"
 zfs destroy -f "${VAULT_POOL}/nested-decoy"
 echo "PASS: R11-1 host pct storage:vol AND real container nested ZFS dataset (unshare -m) both rejected with ZERO rsync writes and ZERO snapshots"
 
-echo "[8/13] Testing R10-2 negative case: sync shim writing to wrong directory -> missing .code-vault-run -> failed, ZERO snapshots"
+echo "[8/14] Testing R10-2 negative case: sync shim writing to wrong directory -> missing .code-vault-run -> failed, ZERO snapshots"
 WRONG_MIRROR="${WORK_DIR}/wrong-mirror"
 mkdir -p "${WRONG_MIRROR}/desktop" "${WRONG_MIRROR}/laptop"
 chown "${UID_DESK}:${GID_DESK}" "${WRONG_MIRROR}/desktop"
@@ -795,7 +820,7 @@ for p in sys.argv[1:]:
 PY
 echo "PASS: R10-2 wrong-mirror sync cleanly rejected with status=failed and ZERO snapshots"
 
-echo "[9/13] Running host-driven 2-source sync+snap+report (.code-vault-run verified, codevault:complete=1, v2 contract, privacy isolation)"
+echo "[9/14] Running host-driven 2-source sync+snap+report (.code-vault-run verified, codevault:complete=1, v2 contract, privacy isolation)"
 run_snap_as_root "$T_DAY0"
 
 DST_DESK_PROJ="${VAULT_MNT_DESK}/data/projects"
@@ -841,7 +866,7 @@ assert l["run_id"] == open(sys.argv[4]).read().strip(), l
 PY
 echo "PASS: host-driven 2-source sync+snap+report (.code-vault-run, codevault:complete=1, v2 contract, privacy isolation)"
 
-echo "[10/13] Testing R9-1 pre-sync min_interval throttle (sync NOT invoked, ZERO pct calls, no new report)"
+echo "[10/14] Testing R9-1 pre-sync min_interval throttle (sync NOT invoked, ZERO pct calls, no new report)"
 PCT_BEFORE_TH="$(wc -l < "$PCT_CALL_LOG")"
 printf 'it-desk-nonce-throttled\n' > "$SRC_REQUEST_DESK"
 chmod 0644 "$SRC_REQUEST_DESK"
@@ -857,7 +882,7 @@ assert "awaiting_snapshot" not in st, st
 PY
 echo "PASS: R9-1 pre-sync throttling skipped sync cleanly with zero pct calls"
 
-echo "[11/13] Testing R9-5 partial snapshot (codevault:complete=0, host template anomaly reason) and same-day complete-first retention at Day 8"
+echo "[11/14] Testing R9-5 partial snapshot (codevault:complete=0, host template anomaly reason) and same-day complete-first retention at Day 8"
 sleep 2
 # Create an unreadable file in /data/backup so /data/projects succeeds (rc=0) while /data/backup fails (rc=23) -> PARTIAL!
 printf 'locked\n' > "${BACKUP_ROOT}/zzz_locked.txt"
@@ -906,7 +931,7 @@ LAP_CNT_D8="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop
 [[ "$LAP_CNT_D8" -eq 1 ]]
 echo "PASS: R9-5 same-day complete snapshot preserved over partial at Day 8 (and offline laptop untouched)"
 
-echo "[12/13] Testing R10-1 real cgroup v2 scoping (same-UID process in sibling cgroup NOT killed; pre-sync residual fails round) + Day 35 pruning"
+echo "[12/14] Testing R10-1 real cgroup v2 scoping (same-UID process in sibling cgroup NOT killed; pre-sync residual fails round) + Day 35 pruning"
 # Create a transient sibling cgroup v2 directly via kernel cgroupfs (ZERO X/display/dbus sessions!).
 OTHER_CG_DIR="/sys/fs/cgroup/snapui-it-other-${RUN_ID}"
 mkdir "$OTHER_CG_DIR"
@@ -968,7 +993,7 @@ OTHER_CG_DIR=""
 zfs list -H -t snapshot -o name "$LAP_SNAP1" >/dev/null
 echo "PASS: R10-1 real cgroup v2 scoping verified (target-cgroup killed & failed round; sibling-cgroup survived), and Day 35 pruning verified"
 
-echo "[13/13] Testing laptop reconnect recovery (unreachable_since_last_report.count=3 + isolated v2 report)"
+echo "[13/14] Testing laptop reconnect recovery (unreachable_since_last_report.count=3 + isolated v2 report)"
 run_snap_as_root "$(( T_DAY35 + 1800 ))"
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 1 ]]
 python3 - "$SRC_REPORT_LAP" <<'PY'
@@ -982,3 +1007,62 @@ assert rep["unreachable_since_last_report"]["first"] and rep["unreachable_since_
 assert len(rep["snapshots"]) == 1 and rep["snapshots"][0]["complete"] is True, rep
 PY
 echo "PASS: laptop recovery delivered isolated v2 report with unreachable_since_last_report.count=3"
+
+echo "[14/14] Testing R15 forward clock jump (+100y) with history snapshot -> prune_hold -> real ZFS rename (hold preserved) -> approve-clock -> run --source --no-prune"
+DESK_SNAP_PRE_JUMP="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
+[[ -n "$DESK_SNAP_PRE_JUMP" ]]
+T_JUMP_2126="$(( T_DAY35 + 100 * 365 * 86400 ))"
+BOOT_PRE_JUMP="$(( (T_DAY35 + 1800) - T_BOOT_EPOCH ))"
+printf 'jump_v1\n' > "${PROJ_ROOT}/clock_jump.txt"
+set +e
+run_snap_as_root "$T_JUMP_2126" CODE_VAULT_BOOTTIME="$(( BOOT_PRE_JUMP + 1200 ))" IT_OFFLINE_HOSTS="laptop.it"
+rc_jump=$?
+set -e
+[[ "$rc_jump" -ne 0 ]] || { echo "FAIL: R15 +100y forward clock jump must exit non-zero (prune_hold -> partial)" >&2; exit 1; }
+# Existing history snapshot MUST NOT be destroyed and MUST retain its real OpenZFS `vault` hold!
+zfs list -H -t snapshot -o name "$DESK_SNAP_PRE_JUMP" >/dev/null \
+  || { echo "FAIL: R15 existing snapshot ${DESK_SNAP_PRE_JUMP} was wrongly destroyed on +100y clock jump!" >&2; exit 1; }
+zfs holds -H "$DESK_SNAP_PRE_JUMP" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
+  || { echo "FAIL: R15 existing snapshot ${DESK_SNAP_PRE_JUMP} lost its real vault hold!" >&2; exit 1; }
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 2 ]]
+python3 - "$SRC_REPORT_DESK" "${HOST_STATE_DIR}/desktop.json" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+st = json.load(open(sys.argv[2]))
+assert rep["status"] == "partial" and rep["ok"] is False, rep
+assert "宿主机时钟可能跳变，已暂停清理，需人工确认" in rep["errors"], rep
+assert isinstance(st.get("prune_hold"), dict) and st["prune_hold"].get("reason"), st
+PY
+
+# Real OpenZFS `zfs rename` of the anomaly snapshot -> verify real `vault` hold survives rename!
+DESK_SNAP_JUMP="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
+[[ "$DESK_SNAP_JUMP" != "$DESK_SNAP_PRE_JUMP" ]]
+DESK_SNAP_ISO="${VAULT_POOL}/sources/desktop@clock-anomaly-${DESK_SNAP_JUMP#*@code-}"
+zfs rename "$DESK_SNAP_JUMP" "$DESK_SNAP_ISO"
+zfs holds -H "$DESK_SNAP_ISO" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
+  || { echo "FAIL: R15 real zfs rename did not preserve vault hold on ${DESK_SNAP_ISO}!" >&2; exit 1; }
+
+# Clear prune_hold via explicit `approve-clock`, backup/remove client report, then verify `run --source desktop --no-prune`!
+T_RECOVER="$(( T_DAY35 + 3600 ))"
+BOOT_RECOVER="$(( BOOT_PRE_JUMP + 1800 ))"
+run_snap_subcmd "$T_RECOVER" "$BOOT_RECOVER" approve-clock --source desktop
+rm -f "$SRC_REPORT_DESK"
+: > "$PCT_CALL_LOG"
+printf 'recover_v2\n' > "${PROJ_ROOT}/clock_jump.txt"
+run_snap_subcmd "$(( T_RECOVER + 900 ))" "$(( BOOT_RECOVER + 900 ))" run --source desktop --no-prune
+# Only desktop was processed (laptop never called), all 3 desktop snapshots keep real `vault` hold, report is backed_up!
+if grep -q '^vs-laptop ' "$PCT_CALL_LOG"; then
+  echo "FAIL: R15 run --source desktop --no-prune should NOT touch laptop!" >&2
+  exit 1
+fi
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq 3 ]]
+zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | while read -r s; do
+  zfs holds -H "$s" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
+    || { echo "FAIL: R15 snapshot ${s} missing vault hold after recovery!" >&2; exit 1; }
+done
+python3 - "$SRC_REPORT_DESK" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["status"] == "backed_up" and rep["ok"] is True, rep
+PY
+echo "PASS: R15 +100y forward clock jump protected history via prune_hold, real zfs rename preserved hold, approve-clock + run --source --no-prune recovered cleanly"

@@ -404,6 +404,21 @@ def setup_host_driven_env(
         },
     )
 
+    boot_id_file = tmp_path / "boot_id"
+    boot_id_file.write_text("11111111-2222-3333-4444-555555555555\n", encoding="utf-8")
+    timedatectl_bin = tmp_path / "faketimedatectl.sh"
+    timedatectl_bin.write_text(
+        "#!/bin/sh\n"
+        "rc=\"${FAKE_NTP_RC:-0}\"\n"
+        "if [ \"$rc\" -ne 0 ]; then\n"
+        "  echo \"${FAKE_NTP_STDERR:-timedatectl error}\" >&2\n"
+        "  exit \"$rc\"\n"
+        "fi\n"
+        "printf '%s\\n' \"${FAKE_NTP_SYNC:-yes}\"\n",
+        encoding="utf-8",
+    )
+    timedatectl_bin.chmod(0o755)
+
     pct_wrapper = create_pct_wrapper(tmp_path / "fake_pct.py")
     return {
         "sync_ctx": sync_ctx,
@@ -412,6 +427,8 @@ def setup_host_driven_env(
         "scoped_proc": scoped_proc,
         "subuid_file": subuid_file,
         "passwd_file": passwd_file,
+        "boot_id_file": boot_id_file,
+        "timedatectl_bin": timedatectl_bin,
         "zfs_state": zfs_state_path,
         "snap_cfg": snap_cfg_path,
         "snap_lock": host_state_dir / ".code-vault-snap.lock",
@@ -458,6 +475,9 @@ def _build_snap_env(
             "TEST_CT_MIRROR_BASE": str(sync_ctx["mirror_base"]),
             "TEST_SYNC_SHIM_BIN": SYNC_TEST_SHIM_BIN,
             "CODE_VAULT_NOW": str(now_ts),
+            "CODE_VAULT_BOOTTIME": str(max(1, now_ts - 1700000000)),
+            "CODE_VAULT_BOOT_ID_PATH": str(env_ctx["boot_id_file"]),
+            "TIMEDATECTL_BIN": str(env_ctx["timedatectl_bin"]),
             "PCT_BIN": str(env_ctx["pct_wrapper"]),
             "TEST_PCT_LOG": str(env_ctx["pct_log"]),
             "SSH_BIN": str(sync_ctx["ssh_wrapper"]),
@@ -484,6 +504,7 @@ def run_snap(
     env_ctx: dict[str, Any],
     now_ts: int,
     *,
+    argv: list[str] | None = None,
     host_overrides: dict[str, dict[str, Any]] | None = None,
     pct_faults: dict[str, dict[str, Any]] | None = None,
     extra_env: dict[str, str] | None = None,
@@ -492,7 +513,7 @@ def run_snap(
         env_ctx, now_ts, host_overrides=host_overrides, pct_faults=pct_faults, extra_env=extra_env
     )
     return subprocess.run(
-        [CODE_VAULT_SNAP_BIN],
+        [CODE_VAULT_SNAP_BIN, *(argv or [])],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -507,6 +528,7 @@ def run_snap_multi(
     env_ctx: dict[str, Any],
     now_ts: int,
     *,
+    argv: list[str] | None = None,
     host_overrides: dict[str, dict[str, Any]] | None = None,
     pct_faults: dict[str, dict[str, Any]] | None = None,
     extra_env: dict[str, str] | None = None,
@@ -543,7 +565,7 @@ def run_snap_multi(
 
     mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "code_vault_snap_multi_r9")
     monkeypatch.setattr(os, "lstat", _patched_lstat)
-    rc = mod.main()
+    rc = mod.main(argv if argv is not None else [])
     captured = capsys.readouterr()
     return rc, captured.out, captured.err
 
@@ -1128,9 +1150,22 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
         }
     zfs_d["fail_rules"] = [{"cmd": "destroy", "target": "code-20261101-100000", "rc": 1, "stderr": "destroy io err"}]
     fakezfs.save_state(str(p_d["zfs_state"]), zfs_d)
-    write_json(p_d["host_state"], {"snapshots": snaps_rec, "last_snapshot_creation": t0 - 39 * 86400})
+    write_json(
+        p_d["host_state"],
+        {
+            "snapshots": snaps_rec,
+            "last_snapshot_creation": t0 - 39 * 86400,
+            "clock_baseline": {
+                "wall_time": t0 - 600,
+                "boottime": (t0 - 1700000000) - 600,
+                "boot_id": "11111111-2222-3333-4444-555555555555",
+            },
+            "prune_hold": None,
+        },
+    )
     assert run_snap(p_d, now_ts=t0).returncode != 0
     zfs_after = fakezfs.load_state(str(p_d["zfs_state"]))
+    assert any(c[0] == "destroy" for c in zfs_after["history"])
     rem_d = {s["name"]: s for s in zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]}
     assert "code-20261101-100000" in rem_d and "code-20261102-100000" in rem_d
     assert "vault" in rem_d["code-20261102-100000"]["holds"]
@@ -2319,3 +2354,421 @@ def test_r14_readme_clock_anomaly_recovery_end_to_end(tmp_path: Path) -> None:
     assert len(snaps_p2) == 2 and any(s["name"] == ren2 and "vault" in s["holds"] for s in snaps_p2)
     rep_p2 = read_json(p2["report_path"])
     assert rep_p2["status"] == "backed_up" and rep_p2["ok"] is True and rep_p2["host_time"].startswith("2026-")
+
+
+def test_r15_item1_clock_jump_2126_and_same_boot_5d_jump_set_prune_hold_and_keep_history(
+    tmp_path: Path,
+) -> None:
+    """Round 15 blocker #1 (review-snap12 #1 counterexamples):
+    1) Existing 2026 normal snapshot, wall jumps to 2126 while boottime only advances 10m (same boot) ->
+       MUST set prune_hold, keep 2026 snapshot & vault hold untouched (0 destroy/release), report partial + clock warning!
+    2) Two same-day complete snapshots, real boottime advances only 3 days while wall jumps +8 days (5 days fast) ->
+       MUST set prune_hold, keep BOTH Day 0 complete snapshots & holds untouched, report partial + clock warning!
+    """
+    t0 = 1797150000  # 2026-12-13 09:00
+    boot0 = 10000
+
+    # Counterexample A: 2026 -> 2126 forward jump with existing history snapshot!
+    p_a = setup_single_snap_env(tmp_path / "jump_2126", min_interval_minutes=10)
+    (p_a["remote_data"] / "projects" / "app.py").write_text("v1_2026\n", encoding="utf-8")
+    r_a1 = run_snap(p_a, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)})
+    assert r_a1.returncode == 0, r_a1.stderr
+    snaps_a1 = fakezfs.load_state(str(p_a["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    assert len(snaps_a1) == 1
+    orig_2026 = snaps_a1[0]["name"]
+
+    t_2126 = t0 + 100 * 365 * 86400
+    (p_a["remote_data"] / "projects" / "app.py").write_text("v2_2126\n", encoding="utf-8")
+    r_a2 = run_snap(p_a, now_ts=t_2126, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 600)})
+    assert r_a2.returncode != 0
+    zfs_a2 = fakezfs.load_state(str(p_a["zfs_state"]))
+    snaps_a2 = {s["name"]: s for s in zfs_a2["datasets"]["vault/sources/desktop"]["snapshots"]}
+    assert orig_2026 in snaps_a2, "2026 history snapshot MUST NOT be pruned on 2126 clock jump!"
+    assert "vault" in snaps_a2[orig_2026]["holds"]
+    assert len(snaps_a2) == 2
+    assert not any(c[0] in ("destroy", "release") for c in zfs_a2["history"])
+    st_a2 = read_json(p_a["host_state"])
+    assert isinstance(st_a2.get("prune_hold"), dict) and st_a2["prune_hold"].get("reason")
+    rep_a2 = read_json(p_a["report_path"])
+    assert rep_a2["status"] == "partial" and rep_a2["ok"] is False
+    assert "宿主机时钟可能跳变，已暂停清理，需人工确认" in rep_a2["errors"]
+
+    # Counterexample B: Two same-day complete snapshots, real elapsed 3 days (boottime +3d), wall jumped +8d (5 days fast)!
+    p_b = setup_single_snap_env(tmp_path / "jump_5d_fast", min_interval_minutes=10)
+    (p_b["remote_data"] / "projects" / "app.py").write_text("day0_a\n", encoding="utf-8")
+    assert run_snap(p_b, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+    (p_b["remote_data"] / "projects" / "app.py").write_text("day0_b\n", encoding="utf-8")
+    assert run_snap(p_b, now_ts=t0 + 3600, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 3600)}).returncode == 0
+    snaps_b0 = [
+        s["name"]
+        for s in fakezfs.load_state(str(p_b["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    ]
+    assert len(snaps_b0) == 2
+
+    # Real time passed 3 days, but wall clock jumped +8 days (5 days fast -> would trigger Day 8 thinning!)
+    (p_b["remote_data"] / "projects" / "app.py").write_text("day3_wall_day8\n", encoding="utf-8")
+    r_b3 = run_snap(
+        p_b,
+        now_ts=t0 + 3600 + 8 * 86400,
+        extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 3600 + 3 * 86400)},
+    )
+    assert r_b3.returncode != 0
+    zfs_b3 = fakezfs.load_state(str(p_b["zfs_state"]))
+    snaps_b3 = {s["name"]: s for s in zfs_b3["datasets"]["vault/sources/desktop"]["snapshots"]}
+    for old_name in snaps_b0:
+        assert old_name in snaps_b3, f"earlier Day 0 complete snapshot {old_name} was wrongly pruned!"
+        assert "vault" in snaps_b3[old_name]["holds"]
+    assert len(snaps_b3) == 3
+    assert not any(c[0] in ("destroy", "release") for c in zfs_b3["history"])
+    assert isinstance(read_json(p_b["host_state"]).get("prune_hold"), dict)
+    rep_b3 = read_json(p_b["report_path"])
+    assert rep_b3["status"] == "partial" and rep_b3["ok"] is False
+    assert "宿主机时钟可能跳变，已暂停清理，需人工确认" in rep_b3["errors"]
+
+
+def test_r15_item1_cross_reboot_gt_3d_approve_clock_ntp_unsynced_and_max_prune_6(
+    tmp_path: Path,
+) -> None:
+    """Round 15 ruling #1 complete behavior:
+    1) Cross-reboot delta_wall > 3 days -> sets persistent prune_hold; subsequent normal runs keep holding until
+       `code-vault-snap approve-clock --source desktop` clears prune_hold & records new baseline, then cleanup resumes!
+    2) NTP not synchronized (`no` or timedatectl error) -> skips cleanup for THIS round ONLY (NO prune_hold!);
+       next round when NTP is `yes`, cleanup runs automatically without approve-clock!
+    3) Hard delete cap MAX_PRUNE_PER_RUN == 6: with 10 expired snapshots, Round 1 deletes exactly 6, Round 2 deletes remaining 4!
+    """
+    t0 = 1797150000
+    boot0 = 5000
+
+    # 1) Cross-reboot > 3 days -> prune_hold -> stays held -> approve-clock -> resumes cleanup!
+    p_rb = setup_single_snap_env(tmp_path / "reboot_gt3d", min_interval_minutes=10)
+    (p_rb["remote_data"] / "projects" / "a.py").write_text("d0_1\n", encoding="utf-8")
+    assert run_snap(p_rb, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+    (p_rb["remote_data"] / "projects" / "a.py").write_text("d0_2\n", encoding="utf-8")
+    assert run_snap(p_rb, now_ts=t0 + 1800, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1800)}).returncode == 0
+    d0_snaps = [
+        s["name"]
+        for s in fakezfs.load_state(str(p_rb["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    ]
+    assert len(d0_snaps) == 2
+
+    # Reboot (new boot_id) + wall jumped +8 days (> 3 days!)
+    p_rb["boot_id_file"].write_text("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n", encoding="utf-8")
+    t_d8 = t0 + 8 * 86400 + 3600
+    (p_rb["remote_data"] / "projects" / "a.py").write_text("d8_reboot\n", encoding="utf-8")
+    r_rb = run_snap(p_rb, now_ts=t_d8, extra_env={"CODE_VAULT_BOOTTIME": "400"})
+    assert r_rb.returncode != 0
+    assert isinstance(read_json(p_rb["host_state"]).get("prune_hold"), dict)
+    assert len(fakezfs.load_state(str(p_rb["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
+    rep_rb = read_json(p_rb["report_path"])
+    assert rep_rb["status"] == "partial" and "宿主机时钟可能跳变，已暂停清理，需人工确认" in rep_rb["errors"]
+
+    # Another normal run 30m later on same boot_id STILL does NOT prune because prune_hold persists!
+    (p_rb["remote_data"] / "projects" / "a.py").write_text("d8_still_held\n", encoding="utf-8")
+    r_still = run_snap(p_rb, now_ts=t_d8 + 1800, extra_env={"CODE_VAULT_BOOTTIME": "2200"})
+    assert r_still.returncode != 0
+    assert len(fakezfs.load_state(str(p_rb["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 4
+    assert read_json(p_rb["report_path"])["status"] == "partial"
+
+    # Explicit admin command: approve-clock clears prune_hold and records current baseline (no snapshots deleted!)
+    r_app = run_snap(
+        p_rb,
+        now_ts=t_d8 + 2000,
+        argv=["approve-clock", "--source", "desktop"],
+        extra_env={"CODE_VAULT_BOOTTIME": "2400"},
+    )
+    assert r_app.returncode == 0, r_app.stderr
+    st_app = read_json(p_rb["host_state"])
+    assert st_app["prune_hold"] is None
+    assert st_app["clock_baseline"]["boot_id"] == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    assert len(fakezfs.load_state(str(p_rb["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 4
+
+    # Next normal run resumes cleanup (prunes earlier Day 0 snapshot) and returns backed_up!
+    (p_rb["remote_data"] / "projects" / "a.py").write_text("d8_after_approve\n", encoding="utf-8")
+    r_resumed = run_snap(p_rb, now_ts=t_d8 + 3600, extra_env={"CODE_VAULT_BOOTTIME": "4000"})
+    assert r_resumed.returncode == 0, r_resumed.stderr
+    snaps_resumed = [
+        s["name"]
+        for s in fakezfs.load_state(str(p_rb["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    ]
+    assert d0_snaps[0] not in snaps_resumed and d0_snaps[1] in snaps_resumed
+    assert read_json(p_rb["report_path"])["status"] == "backed_up"
+
+    # 2) NTP not synchronized -> skips cleanup this round ONLY, does NOT set prune_hold; next NTP=yes cleans up!
+    p_ntp = setup_single_snap_env(tmp_path / "ntp_unsync", min_interval_minutes=10)
+    (p_ntp["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    assert run_snap(p_ntp, now_ts=t0).returncode == 0
+    (p_ntp["remote_data"] / "projects" / "a.py").write_text("v2\n", encoding="utf-8")
+    assert run_snap(p_ntp, now_ts=t0 + 1800).returncode == 0
+
+    (p_ntp["remote_data"] / "projects" / "a.py").write_text("v3_no_ntp\n", encoding="utf-8")
+    r_nontp = run_snap(p_ntp, now_ts=t0 + 8 * 86400 + 3600, extra_env={"FAKE_NTP_SYNC": "no"})
+    assert r_nontp.returncode == 0, r_nontp.stderr
+    assert read_json(p_ntp["host_state"]).get("prune_hold") is None
+    assert len(fakezfs.load_state(str(p_ntp["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
+
+    # Also test timedatectl non-zero exit -> still skips cleanup, no prune_hold!
+    (p_ntp["remote_data"] / "projects" / "a.py").write_text("v4_ntp_err\n", encoding="utf-8")
+    r_ntperr = run_snap(p_ntp, now_ts=t0 + 8 * 86400 + 5400, extra_env={"FAKE_NTP_RC": "1"})
+    assert r_ntperr.returncode == 0, r_ntperr.stderr
+    assert read_json(p_ntp["host_state"]).get("prune_hold") is None
+    assert len(fakezfs.load_state(str(p_ntp["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 4
+
+    # Once NTP returns yes -> cleanup runs automatically without approve-clock!
+    (p_ntp["remote_data"] / "projects" / "a.py").write_text("v5_ntp_yes\n", encoding="utf-8")
+    r_ntpyes = run_snap(p_ntp, now_ts=t0 + 8 * 86400 + 7200, extra_env={"FAKE_NTP_SYNC": "yes"})
+    assert r_ntpyes.returncode == 0, r_ntpyes.stderr
+    # Earlier Day 0 snap pruned -> 4 remaining (1 Day 0 + 3 Day 8)
+    assert len(fakezfs.load_state(str(p_ntp["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 4
+
+    # 3) MAX_PRUNE_PER_RUN == 6: 10 expired (>35d) snapshots -> Round 1 deletes 6, Round 2 deletes remaining 4!
+    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r15_cap_mod")
+    assert snap_mod.MAX_PRUNE_PER_RUN == 6
+
+    p_cap = setup_single_snap_env(tmp_path / "max_prune_6", min_interval_minutes=10)
+    (p_cap["remote_data"] / "projects" / "a.py").write_text("cap1\n", encoding="utf-8")
+    zfs_cap = fakezfs.load_state(str(p_cap["zfs_state"]))
+    cap_recs: dict[str, Any] = {}
+    for i in range(10):
+        ts_old = t0 - (45 - i) * 86400
+        sname = f"code-202610{i + 1:02d}-100000"
+        fakezfs.add_snapshot(
+            zfs_cap,
+            "vault/sources/desktop",
+            sname,
+            creation=ts_old,
+            guid=f"GCAP{i:02d}",
+            createtxg=100 + i,
+            holds={"vault": ts_old},
+            properties={"codevault:complete": "1", "codevault:run_id": f"rcap_{i:02d}"},
+        )
+        cap_recs[sname] = {
+            "name": sname,
+            "creation": ts_old,
+            "createtxg": 100 + i,
+            "guid": f"GCAP{i:02d}",
+            "run_id": f"rcap_{i:02d}",
+            "complete": True,
+            "held": True,
+        }
+    fakezfs.save_state(str(p_cap["zfs_state"]), zfs_cap)
+    write_json(
+        p_cap["host_state"],
+        {
+            "snapshots": cap_recs,
+            "last_snapshot_creation": t0 - 36 * 86400,
+            "clock_baseline": {
+                "wall_time": t0 - 600,
+                "boottime": (t0 - 1700000000) - 600,
+                "boot_id": "11111111-2222-3333-4444-555555555555",
+            },
+            "prune_hold": None,
+        },
+    )
+
+    r_c1 = run_snap(p_cap, now_ts=t0)
+    assert r_c1.returncode == 0, r_c1.stderr
+    zfs_c1 = fakezfs.load_state(str(p_cap["zfs_state"]))
+    destroys_c1 = [c for c in zfs_c1["history"] if c[0] == "destroy"]
+    assert len(destroys_c1) == 6
+    # 10 old - 6 deleted + 1 new = 5 snapshots remaining
+    assert len(zfs_c1["datasets"]["vault/sources/desktop"]["snapshots"]) == 5
+
+    (p_cap["remote_data"] / "projects" / "a.py").write_text("cap2\n", encoding="utf-8")
+    r_c2 = run_snap(p_cap, now_ts=t0 + 1800)
+    assert r_c2.returncode == 0, r_c2.stderr
+    zfs_c2 = fakezfs.load_state(str(p_cap["zfs_state"]))
+    destroys_c2 = [c for c in zfs_c2["history"] if c[0] == "destroy"]
+    assert len(destroys_c2) == 10  # 6 + remaining 4
+    assert len(zfs_c2["datasets"]["vault/sources/desktop"]["snapshots"]) == 2
+
+
+def test_r15_item2_readme_reset_script_verifies_isolation_and_item3_run_source_no_prune(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 15 blocker #2 & item #3:
+    1) README `reset_clock_baseline_state` MUST reject and leave host state UNCHANGED when:
+       - target `@clock-anomaly-*` snapshot is missing;
+       - GUID does not match original record;
+       - creation timestamp does not match original record;
+       - `vault` hold is missing (checked via `zfs holds`).
+    2) `code-vault-snap run --source desktop --no-prune` ONLY processes `desktop`, skips cleanup on `desktop`,
+       and NEVER syncs or prunes `laptop` (even if `laptop` has 40-day expired snapshots)!
+    3) README Section 8 uses `code-vault-snap run --source ... --no-prune`, `approve-clock`, and `sync-state.json`.
+    """
+    readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
+    sec8 = readme.split("## 八、时钟异常的恢复", 1)[1]
+    assert "code-vault-snap run --source" in sec8 and "--no-prune" in sec8
+    assert "code-vault-snap approve-clock --source" in sec8
+    assert "sync-state.json" in sec8
+    assert "/var/lib/code-vault-sync/<name>/state.json" not in sec8
+
+    reset_fn = sec8.split("# BEGIN reset_clock_baseline_state", 1)[1].split(
+        "# END reset_clock_baseline_state", 1
+    )[0]
+
+    t_now = 1797150000
+    t_future = t_now + 100 * 365 * 86400
+    orig_snap = "code-21261213-120000"
+    iso_snap = "clock-anomaly-21261213-120000"
+
+    def run_reset_case(case_name: str, zfs_mutator: Any) -> tuple[subprocess.CompletedProcess[str], bytes, bytes, list[Path]]:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        st_dir = case_dir / "state"
+        st_dir.mkdir()
+        zfs_st_path = case_dir / "zfs.json"
+        zst = fakezfs.init_state(str(zfs_st_path))
+        fakezfs.add_dataset(zst, "vault/sources/desktop", mountpoint=str(case_dir / "mnt"), mounted="yes")
+        zfs_mutator(zst)
+        fakezfs.save_state(str(zfs_st_path), zst)
+
+        snap_cfg = case_dir / "snap.json"
+        write_json(
+            snap_cfg,
+            {
+                "host_state_dir": str(st_dir),
+                "sources": {"desktop": {"dataset": "vault/sources/desktop"}},
+            },
+        )
+        host_st_path = st_dir / "desktop.json"
+        write_json(
+            host_st_path,
+            {
+                "snapshots": {
+                    orig_snap: {
+                        "name": orig_snap,
+                        "creation": t_future,
+                        "createtxg": 105,
+                        "guid": "GUID_FUTURE_105",
+                        "run_id": "run_f105",
+                        "complete": True,
+                        "held": True,
+                    }
+                },
+                "last_snapshot_creation": t_future,
+                "last_attempt_ts": t_future,
+                "last_throttled_at": None,
+                "pending_report": None,
+                "unreachable_since_last_report": {"count": 0, "first": None, "last": None},
+            },
+        )
+        before_bytes = host_st_path.read_bytes()
+        proc = subprocess.run(
+            [
+                "/usr/bin/bash",
+                "-c",
+                f"set -euo pipefail\n{reset_fn}\nreset_clock_baseline_state desktop \"$1\" \"$2\"\n",
+                "t",
+                str(snap_cfg),
+                FAKEZFS_BIN,
+            ],
+            env={"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(zfs_st_path), "CODE_VAULT_NOW": str(t_now)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        after_bytes = host_st_path.read_bytes()
+        baks = list(st_dir.glob("desktop.json.clock-bak.*"))
+        return proc, before_bytes, after_bytes, baks
+
+    # Case 2a: Target @clock-anomaly-* snapshot is MISSING -> MUST fail, state untouched!
+    proc_miss, b_m, a_m, baks_m = run_reset_case("missing_iso", lambda _z: None)
+    assert proc_miss.returncode != 0
+    assert b_m == a_m and baks_m == []
+
+    # Case 2b: Target exists, but GUID mismatch -> MUST fail, state untouched!
+    proc_guid, b_g, a_g, baks_g = run_reset_case(
+        "wrong_guid",
+        lambda z: fakezfs.add_snapshot(
+            z, "vault/sources/desktop", iso_snap, creation=t_future, guid="WRONG_GUID", createtxg=105, holds={"vault": t_future}
+        ),
+    )
+    assert proc_guid.returncode != 0 and "guid" in proc_guid.stderr.lower()
+    assert b_g == a_g and baks_g == []
+
+    # Case 2c: Target exists with right GUID & creation, but MISSING `vault` hold -> MUST fail, state untouched!
+    proc_hold, b_h, a_h, baks_h = run_reset_case(
+        "missing_hold",
+        lambda z: fakezfs.add_snapshot(
+            z, "vault/sources/desktop", iso_snap, creation=t_future, guid="GUID_FUTURE_105", createtxg=105, holds={}
+        ),
+    )
+    assert proc_hold.returncode != 0 and "hold" in proc_hold.stderr.lower()
+    assert b_h == a_h and baks_h == []
+
+    # Case 2d: Target exists with right GUID & hold, but creation mismatch -> MUST fail, state untouched!
+    proc_cr, b_c, a_c, baks_c = run_reset_case(
+        "wrong_creation",
+        lambda z: fakezfs.add_snapshot(
+            z, "vault/sources/desktop", iso_snap, creation=t_future + 1, guid="GUID_FUTURE_105", createtxg=105, holds={"vault": t_future}
+        ),
+    )
+    assert proc_cr.returncode != 0 and "creation" in proc_cr.stderr.lower()
+    assert b_c == a_c and baks_c == []
+
+    # Case 2e: All 4 checks match -> succeeds!
+    proc_ok, _b_ok, a_ok, baks_ok = run_reset_case(
+        "all_valid",
+        lambda z: fakezfs.add_snapshot(
+            z, "vault/sources/desktop", iso_snap, creation=t_future, guid="GUID_FUTURE_105", createtxg=105, holds={"vault": t_future}
+        ),
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert len(baks_ok) == 1
+    assert json.loads(a_ok.decode("utf-8"))["snapshots"] == {}
+
+    # 3) Item 3: Two-host `run --source desktop --no-prune` ONLY syncs desktop & prunes NEITHER desktop NOR laptop!
+    ctx = setup_host_driven_env(
+        tmp_path / "run_noprune_two_hosts",
+        [
+            {"name": "desktop", "host": "10.0.0.176", "port": 22, "rrsync_root": "/data", "vault_dirs": ["/data/projects"]},
+            {"name": "laptop", "host": "10.0.0.180", "port": 2222, "rrsync_root": "/home/alice", "vault_dirs": ["/home/alice/code"]},
+        ],
+        min_interval_minutes=10,
+    )
+    (ctx["sources"]["desktop"]["remote_data"] / "projects" / "d.py").write_text("d1\n", encoding="utf-8")
+    (ctx["sources"]["laptop"]["remote_data"] / "code" / "l.py").write_text("l1\n", encoding="utf-8")
+
+    # Pre-seed 40-day expired snapshots on BOTH desktop and laptop!
+    z2 = fakezfs.load_state(str(ctx["zfs_state"]))
+    for sname_src, ds_name, txg_i in (("desktop", "vault/sources/desktop", 101), ("laptop", "vault/sources/laptop", 201)):
+        ts_old = t_now - 40 * 86400
+        old_s = f"code-20261101-0{txg_i % 10}0000"
+        fakezfs.add_snapshot(
+            z2, ds_name, old_s, creation=ts_old, guid=f"G_{sname_src}", createtxg=txg_i,
+            holds={"vault": ts_old}, properties={"codevault:complete": "1", "codevault:run_id": f"r_{sname_src}"},
+        )
+        write_json(
+            ctx["sources"][sname_src]["host_state"],
+            {
+                "snapshots": {
+                    old_s: {
+                        "name": old_s, "creation": ts_old, "createtxg": txg_i,
+                        "guid": f"G_{sname_src}", "run_id": f"r_{sname_src}", "complete": True, "held": True,
+                    }
+                },
+                "last_snapshot_creation": ts_old,
+                "clock_baseline": {
+                    "wall_time": t_now - 600,
+                    "boottime": (t_now - 1700000000) - 600,
+                    "boot_id": "11111111-2222-3333-4444-555555555555",
+                },
+                "prune_hold": None,
+            },
+        )
+    fakezfs.save_state(str(ctx["zfs_state"]), z2)
+
+    rc_np, _o_np, e_np = run_snap_multi(
+        monkeypatch, capsys, ctx, now_ts=t_now, argv=["run", "--source", "desktop", "--no-prune"]
+    )
+    assert rc_np == 0, e_np
+    z2_after = fakezfs.load_state(str(ctx["zfs_state"]))
+    # Desktop got a fresh snapshot (1 -> 2), ZERO snapshots destroyed!
+    assert len(z2_after["datasets"]["vault/sources/desktop"]["snapshots"]) == 2
+    # Laptop was NOT touched at all (still 1 expired snapshot, 0 pct calls for laptop)!
+    assert len(z2_after["datasets"]["vault/sources/laptop"]["snapshots"]) == 1
+    assert not any(c[0] in ("destroy", "release") for c in z2_after["history"])
+    pct_calls = [json.loads(ln) for ln in ctx["pct_log"].read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert all(c["source"] == "desktop" for c in pct_calls)
+    assert read_json(ctx["sources"]["desktop"]["report_path"])["status"] == "backed_up"

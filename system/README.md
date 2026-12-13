@@ -1159,9 +1159,10 @@ OpenZFS 快照的 `creation` 属性是只读的。如果时钟拨快期间已经
 | `last_throttled_at` | 上次被限流的 UTC ISO 时间 | 重置为 `null` |
 | `pending_report` | 待重发的旧报告（可能携带未来 `host_time`） | 重置为 `null` |
 | `unreachable_since_last_report` | 离线计数与首尾时间（可能携带未来时间） | 重置为 `{"count": 0, "first": null, "last": null}` |
-| `snapshots` | 已登记的 `@code-*` 快照映射 | **仅移除**已在第 2 步改名脱离 `@code-` 且原记录 `creation > 当前时间` 的条目；所有正常 `@code-*` 快照条目原样保留 |
+| `clock_baseline` / `prune_hold` | 时钟基准 `(wall_time, boottime, boot_id)` 与持久暂停清理标记 | 重置脚本将 `clock_baseline` 置空，随后由显式命令 `code-vault-snap approve-clock --source <name>` 解除 `prune_hold` 并写入当前可信基准 |
+| `snapshots` | 已登记的 `@code-*` 快照映射 | **逐项核对**对应的 `@clock-anomaly-*` 快照存在、GUID 一致、创建时间一致且带 `vault` hold 后，才移除已隔离的未来条目；任一项不符立即停止，原状态不变 |
 
-在 **PVE 宿主机**执行以下只改状态文件的安全脚本（先校验 ZFS 中已无未来 `@code-*` 快照，再排他备份旧状态文件，最后同目录 `mktemp` + `fsync` 原子替换，绝不删除快照、绝不动 hold）：
+在 **PVE 宿主机**执行以下只改状态文件的安全脚本（先校验 ZFS 中已无未来 `@code-*` 快照，再逐项核对每个隔离快照的 `@clock-anomaly-*` 存在性、GUID、创建时间与 `zfs holds` 实际 `vault` 锁；全部通过后再排他备份旧状态文件并同目录 `mktemp` + `fsync` 原子替换，绝不删除快照、绝不动 hold）：
 
 ```bash
 set -euo pipefail
@@ -1174,7 +1175,7 @@ reset_clock_baseline_state() {
   local snap_cfg="${2:-/etc/code-vault/snap.json}"
   local zfs_cmd="${3:-zfs}"
   python3 - "$src_name" "$snap_cfg" "$zfs_cmd" <<'PY'
-import json, os, shutil, stat, subprocess, sys, tempfile, time
+import json, os, shutil, subprocess, sys, tempfile, time
 
 src_name, snap_cfg_path, zfs_cmd = sys.argv[1], sys.argv[2], sys.argv[3]
 now_sec = int(float(os.environ.get("CODE_VAULT_NOW", str(time.time()))))
@@ -1192,19 +1193,21 @@ if not os.path.isfile(state_path):
     raise SystemExit(f"ERROR: host state file not found: {state_path}")
 
 proc = subprocess.run(
-    [zfs_cmd, "list", "-H", "-p", "-t", "snapshot", "-o", "name,creation,createtxg", "-s", "createtxg", "-d", "1", dataset],
+    [zfs_cmd, "list", "-H", "-p", "-t", "snapshot", "-o", "name,creation,createtxg,guid", "-s", "createtxg", "-d", "1", dataset],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
 )
+live_all: dict[str, tuple[int, str]] = {}
 live_code: dict[str, int] = {}
 future_code: list[tuple[str, int]] = []
 for line in proc.stdout.splitlines():
     if not line.strip():
         continue
-    full, cr_s, _txg = line.split("\t")[:3]
+    full, cr_s, _txg, guid = line.split("\t")[:4]
     short = full.split("@", 1)[1]
+    cr = int(cr_s)
+    live_all[short] = (cr, guid.strip())
     if not short.startswith("code-"):
         continue
-    cr = int(cr_s)
     if cr > now_sec:
         future_code.append((short, cr))
     else:
@@ -1220,25 +1223,73 @@ if future_code:
 with open(state_path, "r", encoding="utf-8") as fh:
     st = json.load(fh)
 
+# Verify EVERY candidate future record has a matching isolated @clock-anomaly-* snapshot
+# (exists, GUID matches, creation matches, and `zfs holds` confirms `vault` hold) BEFORE touching state!
+snaps = st.get("snapshots")
+verified_remove: list[str] = []
+if isinstance(snaps, dict):
+    for k, rec in snaps.items():
+        if k in live_code:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rec_cr = rec.get("creation")
+        if not isinstance(rec_cr, int) or isinstance(rec_cr, bool) or rec_cr <= now_sec:
+            continue
+        if not isinstance(k, str) or not k.startswith("code-"):
+            raise SystemExit(f"ERROR: unexpected non-code snapshot record {k!r}; aborting without modifying state")
+        iso_name = "clock-anomaly-" + k[len("code-"):]
+        if iso_name not in live_all:
+            raise SystemExit(
+                f"ERROR: isolated snapshot {dataset}@{iso_name} missing for record {k}; aborting without modifying state"
+            )
+        iso_cr, iso_guid = live_all[iso_name]
+        rec_guid = rec.get("guid")
+        if not isinstance(rec_guid, str) or not rec_guid or iso_guid != rec_guid:
+            raise SystemExit(
+                f"ERROR: GUID mismatch for isolated snapshot {dataset}@{iso_name}: "
+                f"expected {rec_guid!r}, got {iso_guid!r}; aborting without modifying state"
+            )
+        if iso_cr != rec_cr:
+            raise SystemExit(
+                f"ERROR: creation mismatch for isolated snapshot {dataset}@{iso_name}: "
+                f"expected {rec_cr}, got {iso_cr}; aborting without modifying state"
+            )
+        iso_full = f"{dataset}@{iso_name}"
+        hproc = subprocess.run(
+            [zfs_cmd, "holds", "-H", iso_full],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if hproc.returncode != 0:
+            raise SystemExit(
+                f"ERROR: zfs holds failed for {iso_full}: {hproc.stderr.strip()}; aborting without modifying state"
+            )
+        has_vault_hold = any(
+            len(cols) >= 2 and cols[0] == iso_full and cols[1] == "vault"
+            for cols in (ln.split("\t") for ln in hproc.stdout.splitlines() if ln.strip())
+        )
+        if not has_vault_hold:
+            raise SystemExit(
+                f"ERROR: isolated snapshot {iso_full} is missing 'vault' hold; aborting without modifying state"
+            )
+        verified_remove.append(k)
+
 ts_tag = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec))
 bak_fd, bak_path = tempfile.mkstemp(prefix=f"{src_name}.json.clock-bak.{ts_tag}.", dir=state_dir)
 os.close(bak_fd)
 shutil.copy2(state_path, bak_path)
 os.chmod(bak_path, 0o600)
 
-snaps = st.get("snapshots")
 if isinstance(snaps, dict):
-    for k in list(snaps.keys()):
-        rec = snaps[k]
-        rec_cr = rec.get("creation") if isinstance(rec, dict) else None
-        if k not in live_code and isinstance(rec_cr, int) and rec_cr > now_sec:
-            del snaps[k]
+    for k in verified_remove:
+        del snaps[k]
 
 st["last_snapshot_creation"] = max(live_code.values()) if live_code else None
 st["last_attempt_ts"] = None
 st["last_throttled_at"] = None
 st["pending_report"] = None
 st["unreachable_since_last_report"] = {"count": 0, "first": None, "last": None}
+st["clock_baseline"] = None
 
 raw = (json.dumps(st, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
 tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{src_name}.json.reset.", dir=state_dir)
@@ -1256,15 +1307,18 @@ except Exception:
         pass
     raise
 
-print(f"OK: backup={bak_path} last_snapshot_creation={st['last_snapshot_creation']} remaining_code_snaps={len(live_code)}")
+print(f"OK: backup={bak_path} last_snapshot_creation={st['last_snapshot_creation']} verified_isolated={len(verified_remove)} remaining_code_snaps={len(live_code)}")
 PY
 }
 # END reset_clock_baseline_state
 
 reset_clock_baseline_state "$SRC_NAME" "$SNAP_CFG"
+
+# 若该来源存在 prune_hold（时钟跳变或跨开机 >3 天自动挂起的暂停清理标记），确认时钟正常后显式核准并记录新时间基准：
+/usr/local/sbin/code-vault-snap approve-clock --source "$SRC_NAME"
 ```
 
-> 容器内 `/var/lib/code-vault-sync/<name>/state.json` 中的 `last_success` / `last_success_start` 在负时间差时不会阻塞同步，下轮同步成功后会自动覆盖，无需手工编辑。
+> 容器内 `/var/lib/code-vault-sync/<name>/sync-state.json` 中的 `last_success` / `last_success_start` 在负时间差时不会阻塞同步，下轮同步成功后会自动覆盖，无需手工编辑。
 
 ### 4. 在本机备份并移走旧的 `vault.json`
 
@@ -1287,11 +1341,12 @@ if [[ -f "$REPORT" ]]; then
 fi
 ```
 
-### 5. 手动运行一次并完成恢复验收，确认无误后再重启定时器
+### 5. 仅对目标电脑执行一次不清理验收，确认无误后再重启定时器
 
-1. **在 PVE 宿主机**手动执行一轮备份（退出码应为 `0`）：
+1. **在 PVE 宿主机**使用 `--source` 与 `--no-prune` 只对目标电脑运行一轮验收（不处理其他电脑，也不执行任何清理，退出码应为 `0`）：
    ```bash
-   /usr/local/sbin/code-vault-snap
+   SRC_NAME="desktop"
+   /usr/local/sbin/code-vault-snap run --source "${SRC_NAME}" --no-prune
    ```
 2. **核对宿主机快照与锁（确认新快照已生成、没有任何历史快照被误删）**：
    ```bash
