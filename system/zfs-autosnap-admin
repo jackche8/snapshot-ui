@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -I
-"""Privileged configuration helper for zfs-autosnap (invoked via pkexec)."""
+"""Privileged configuration helper for zfs-autosnap and code-vault (invoked via pkexec)."""
 
 from __future__ import annotations
 
 import copy
+import datetime
 import fcntl
 import json
 import os
@@ -16,12 +17,46 @@ from typing import Any
 
 LABELS = ("frequent", "hourly", "daily", "weekly")
 KEEP_MIN = {
-    "frequent": 4,
-    "hourly": 24,
-    "daily": 7,
-    "weekly": 4,
+    "frequent": 1,
+    "hourly": 1,
+    "daily": 1,
+    "weekly": 1,
 }
 KEEP_MAX = 1000
+
+VAULT_MAX_DIRS = 50
+VAULT_MAX_EXCLUDES = 200
+VAULT_MAX_PATTERN_LEN = 200
+VAULT_INT_BOUNDS = {
+    "every_minutes": (10, 1440),
+    "keep_last": (1, 1000),
+    "keep_daily_days": (7, 3650),
+}
+VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
+
+DEFAULT_VAULT_CONFIG: dict[str, Any] = {
+    "dirs": ["/data/projects", "/data/desktop", "/data/backup"],
+    "exclude": [
+        ".pp/tmp/",
+        "node_modules/",
+        ".venv*/",
+        "venv/",
+        "__pycache__/",
+        ".pytest_cache/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+        ".gradle/",
+        ".next/",
+        ".turbo/",
+        ".cache/",
+    ],
+    "keep_env": True,
+    "respect_gitignore": True,
+    "every_minutes": 20,
+    "keep_last": 2,
+    "keep_daily_days": 7,
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "dirs": ["/data", "/home/spp"],
     "keep": {
@@ -30,8 +65,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "daily": 90,
         "weekly": 52,
     },
+    "retired": {},
+    "vault": copy.deepcopy(DEFAULT_VAULT_CONFIG),
 }
+
 DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
+DEFAULT_STATUS_PATH = "/var/lib/zfs-autosnap/status.json"
 INT_RE = re.compile(r"^-?[0-9]+$")
 
 
@@ -86,6 +125,89 @@ def atomic_write_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
         raise
 
 
+def validate_exclude_pattern(pattern: Any) -> str | None:
+    if not isinstance(pattern, str) or not pattern:
+        return "exclude pattern must be a non-empty string"
+    if len(pattern) > VAULT_MAX_PATTERN_LEN:
+        return f"exclude pattern length exceeds {VAULT_MAX_PATTERN_LEN}"
+    if "\x00" in pattern or "\n" in pattern or "\r" in pattern:
+        return "exclude pattern must not contain NUL or newline characters"
+    if pattern[0].isspace():
+        return "exclude pattern must not start with whitespace"
+    if pattern[0] in ("+", "-", ":", "!"):
+        return f"exclude pattern must not start with {pattern[0]!r}"
+    if pattern.startswith(".") and len(pattern) >= 2 and pattern[1].isspace():
+        return "exclude pattern must not start with '.' followed by whitespace"
+    if ".." in pattern:
+        return "exclude pattern must not contain '..'"
+    return None
+
+
+def validate_vault_dir_path(raw_path: Any, check_disk_type: bool = True) -> tuple[str | None, str | None]:
+    if not isinstance(raw_path, str) or not raw_path:
+        return None, "vault directory path must be a non-empty string"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        return None, "vault directory path must not contain control or NUL characters"
+    if not os.path.isabs(raw_path):
+        return None, f"vault directory must be an absolute path: {raw_path}"
+    if check_disk_type and os.path.exists(raw_path) and not os.path.isdir(raw_path):
+        return None, f"vault directory path exists and is not a directory: {raw_path}"
+    real_path = os.path.realpath(raw_path)
+    if real_path == "/":
+        return None, "vault directory cannot resolve to '/'"
+    if not real_path.startswith("/"):
+        return None, f"invalid resolved vault directory path: {real_path}"
+    return real_path, None
+
+
+def validate_vault_section(raw_vault: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(raw_vault, dict):
+        return None, "vault section must be a JSON object"
+
+    raw_dirs = raw_vault.get("dirs")
+    if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
+        return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
+    dirs: list[str] = []
+    seen_dirs: set[str] = set()
+    for d in raw_dirs:
+        real_d, err = validate_vault_dir_path(d, check_disk_type=False)
+        if err or real_d is None:
+            return None, err or "invalid vault directory"
+        if real_d in seen_dirs:
+            return None, f"duplicate vault directory: {real_d}"
+        seen_dirs.add(real_d)
+        dirs.append(d)
+
+    raw_excl = raw_vault.get("exclude")
+    if not isinstance(raw_excl, list) or len(raw_excl) > VAULT_MAX_EXCLUDES:
+        return None, f"vault.exclude must be a list of at most {VAULT_MAX_EXCLUDES} patterns"
+    excludes: list[str] = []
+    seen_excl: set[str] = set()
+    for pat in raw_excl:
+        err = validate_exclude_pattern(pat)
+        if err:
+            return None, err
+        if pat in seen_excl:
+            return None, f"duplicate exclude pattern: {pat}"
+        seen_excl.add(pat)
+        excludes.append(pat)
+
+    result: dict[str, Any] = {"dirs": dirs, "exclude": excludes}
+    for bkey in VAULT_BOOL_KEYS:
+        val = raw_vault.get(bkey)
+        if not isinstance(val, bool):
+            return None, f"vault.{bkey} must be a boolean"
+        result[bkey] = val
+
+    for ikey, (lo, hi) in VAULT_INT_BOUNDS.items():
+        val = raw_vault.get(ikey)
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
+            return None, f"vault.{ikey} must be an integer in [{lo}, {hi}]"
+        result[ikey] = val
+
+    return result, None
+
+
 def load_config(config_path: str) -> tuple[dict[str, Any] | None, bool, str | None]:
     if not os.path.exists(config_path):
         return copy.deepcopy(DEFAULT_CONFIG), True, None
@@ -109,11 +231,38 @@ def load_config(config_path: str) -> tuple[dict[str, Any] | None, bool, str | No
     keep: dict[str, int] = {}
     for k in LABELS:
         val = keep_raw.get(k, DEFAULT_CONFIG["keep"][k])
-        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
-            return None, False, f"invalid config {config_path}: keep.{k} must be a positive integer"
+        if isinstance(val, bool) or not isinstance(val, int) or val < KEEP_MIN[k] or val > KEEP_MAX:
+            return (
+                None,
+                False,
+                f"invalid config {config_path}: keep.{k} must be an integer in [{KEEP_MIN[k]}, {KEEP_MAX}]",
+            )
         keep[k] = val
 
-    return {"dirs": list(dirs), "keep": keep}, False, None
+    retired_raw = raw.get("retired", {})
+    if not isinstance(retired_raw, dict):
+        return None, False, f"invalid config {config_path}: retired must be an object"
+
+    if "vault" in raw:
+        vault, v_err = validate_vault_section(raw["vault"])
+        if v_err or vault is None:
+            return None, False, f"invalid config {config_path}: {v_err}"
+    else:
+        vault = copy.deepcopy(DEFAULT_VAULT_CONFIG)
+
+    cfg: dict[str, Any] = {
+        "dirs": list(dirs),
+        "keep": keep,
+        "retired": dict(retired_raw),
+        "vault": vault,
+    }
+    if isinstance(raw.get("dir_datasets"), dict):
+        cfg["dir_datasets"] = {
+            k: v
+            for k, v in raw["dir_datasets"].items()
+            if isinstance(k, str) and k and isinstance(v, str) and v
+        }
+    return cfg, False, None
 
 
 def save_config_with_backup(config_path: str, config: dict[str, Any]) -> None:
@@ -142,13 +291,11 @@ def is_path_prefix(path: str, mountpoint: str) -> bool:
     return path == mountpoint or path.startswith(mountpoint + "/")
 
 
-def resolve_zfs_dataset(real_path: str, zfs_bin: str) -> tuple[str | None, str | None]:
+def list_mounted_zfs(zfs_bin: str) -> tuple[list[tuple[str, str]], str | None]:
     proc = run_cmd([zfs_bin, "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted"])
     if proc.returncode != 0:
-        return None, f"zfs list failed: {proc.stderr.strip() or proc.returncode}"
-
-    best_ds: str | None = None
-    best_mp: str | None = None
+        return [], f"zfs list failed: {proc.stderr.strip() or proc.returncode}"
+    mounted_fs: list[tuple[str, str]] = []
     for line in proc.stdout.splitlines():
         if not line.strip():
             continue
@@ -160,7 +307,21 @@ def resolve_zfs_dataset(real_path: str, zfs_bin: str) -> tuple[str | None, str |
         mounted = parts[2] if len(parts) >= 3 else "yes"
         if mounted != "yes" or not mountpoint.startswith("/"):
             continue
-        norm_mp = os.path.realpath(mountpoint) if os.path.exists(mountpoint) else os.path.normpath(mountpoint)
+        norm_mp = (
+            os.path.realpath(mountpoint)
+            if os.path.exists(mountpoint)
+            else os.path.normpath(mountpoint)
+        )
+        mounted_fs.append((name, norm_mp))
+    return mounted_fs, None
+
+
+def resolve_zfs_dataset_from_list(
+    real_path: str, mounted_fs: list[tuple[str, str]], require_st_dev: bool = True
+) -> tuple[str | None, str | None]:
+    best_ds: str | None = None
+    best_mp: str | None = None
+    for name, norm_mp in mounted_fs:
         if is_path_prefix(real_path, norm_mp):
             if best_mp is None or len(norm_mp) > len(best_mp):
                 best_ds = name
@@ -169,7 +330,7 @@ def resolve_zfs_dataset(real_path: str, zfs_bin: str) -> tuple[str | None, str |
     if best_ds is None or best_mp is None:
         return None, f"path is not on a mounted ZFS filesystem: {real_path}"
 
-    if os.path.exists(best_mp):
+    if require_st_dev and os.path.exists(best_mp) and os.path.exists(real_path):
         try:
             if os.stat(real_path).st_dev != os.stat(best_mp).st_dev:
                 return (
@@ -180,6 +341,30 @@ def resolve_zfs_dataset(real_path: str, zfs_bin: str) -> tuple[str | None, str |
             return None, f"failed to stat path {real_path}: {exc}"
 
     return best_ds, None
+
+
+def resolve_zfs_dataset(real_path: str, zfs_bin: str) -> tuple[str | None, str | None]:
+    mounted_fs, err = list_mounted_zfs(zfs_bin)
+    if err:
+        return None, err
+    return resolve_zfs_dataset_from_list(real_path, mounted_fs, require_st_dev=True)
+
+
+def load_status_dir_datasets(status_path: str) -> dict[str, str]:
+    if not os.path.exists(status_path):
+        return {}
+    try:
+        with open(status_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("dir_datasets"), dict):
+            return {
+                k: v
+                for k, v in data["dir_datasets"].items()
+                if isinstance(k, str) and k and isinstance(v, str) and v
+            }
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
 
 
 def cmd_show(config_path: str) -> int:
@@ -231,6 +416,9 @@ def cmd_add_dir(config_path: str, zfs_bin: str, logger_bin: str, raw_path: str) 
         return 1
 
     config["dirs"].append(real_path)
+    config.setdefault("dir_datasets", {})[real_path] = ds
+    config.setdefault("retired", {}).pop(ds, None)
+
     try:
         save_config_with_backup(config_path, config)
     except OSError as exc:
@@ -250,7 +438,9 @@ def cmd_add_dir(config_path: str, zfs_bin: str, logger_bin: str, raw_path: str) 
     return 0
 
 
-def cmd_remove_dir(config_path: str, logger_bin: str, raw_path: str) -> int:
+def cmd_remove_dir(
+    config_path: str, status_path: str, zfs_bin: str, logger_bin: str, raw_path: str
+) -> int:
     if not raw_path:
         emit_json({"ok": False, "error": "path is required"})
         return 1
@@ -281,18 +471,52 @@ def cmd_remove_dir(config_path: str, logger_bin: str, raw_path: str) -> int:
         return 1
 
     removed = config["dirs"].pop(match_idx)
+
+    # Determine dataset associated with removed dir and datasets still covered by remaining dirs.
+    dir_datasets: dict[str, str] = config.get("dir_datasets", {})
+    status_map = load_status_dir_datasets(status_path)
+    mounted_fs, _ = list_mounted_zfs(zfs_bin)
+
+    def lookup_ds(path_entry: str) -> str | None:
+        real_e = os.path.realpath(path_entry) if os.path.isabs(path_entry) else path_entry
+        if path_entry in dir_datasets:
+            return dir_datasets[path_entry]
+        if real_e in dir_datasets:
+            return dir_datasets[real_e]
+        if path_entry in status_map:
+            return status_map[path_entry]
+        if real_e in status_map:
+            return status_map[real_e]
+        if mounted_fs and os.path.isabs(path_entry):
+            ds_name, _ = resolve_zfs_dataset_from_list(real_e, mounted_fs, require_st_dev=True)
+            return ds_name
+        return None
+
+    removed_ds = lookup_ds(removed)
+    dir_datasets.pop(removed, None)
+    if os.path.isabs(removed):
+        dir_datasets.pop(os.path.realpath(removed), None)
+
+    remaining_ds = {ds for d in config["dirs"] if (ds := lookup_ds(d)) is not None}
+    retired_ds: str | None = None
+    if removed_ds is not None and removed_ds not in remaining_ds:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        config.setdefault("retired", {})[removed_ds] = now_iso
+        retired_ds = removed_ds
+
     try:
         save_config_with_backup(config_path, config)
     except OSError as exc:
         emit_json({"ok": False, "error": f"failed to write config: {exc}"})
         return 1
 
-    audit_log(logger_bin, "remove-dir", f"path={removed}")
+    audit_log(logger_bin, "remove-dir", f"path={removed} retired_dataset={retired_ds or 'none'}")
     emit_json(
         {
             "ok": True,
             "action": "remove-dir",
             "path": removed,
+            "retired_dataset": retired_ds,
             "config": config,
         }
     )
@@ -345,6 +569,229 @@ def cmd_set_keep(config_path: str, logger_bin: str, label: str, raw_n: str) -> i
     return 0
 
 
+def cmd_vault_add_dir(config_path: str, logger_bin: str, raw_path: str) -> int:
+    real_path, p_err = validate_vault_dir_path(raw_path, check_disk_type=True)
+    if p_err or real_path is None:
+        emit_json({"ok": False, "error": p_err or "invalid vault directory"})
+        return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config"})
+        return 1
+
+    vault_dirs: list[str] = config["vault"]["dirs"]
+    if len(vault_dirs) >= VAULT_MAX_DIRS:
+        emit_json({"ok": False, "error": f"maximum {VAULT_MAX_DIRS} vault directories allowed"})
+        return 1
+
+    existing_real = {os.path.realpath(d) for d in vault_dirs}
+    if real_path in vault_dirs or real_path in existing_real:
+        emit_json({"ok": False, "error": f"vault directory already configured: {real_path}"})
+        return 1
+
+    vault_dirs.append(real_path)
+    try:
+        save_config_with_backup(config_path, config)
+    except OSError as exc:
+        emit_json({"ok": False, "error": f"failed to write config: {exc}"})
+        return 1
+
+    audit_log(logger_bin, "vault-add-dir", f"path={real_path}")
+    emit_json(
+        {
+            "ok": True,
+            "action": "vault-add-dir",
+            "path": real_path,
+            "config": config,
+        }
+    )
+    return 0
+
+
+def cmd_vault_remove_dir(config_path: str, logger_bin: str, raw_path: str) -> int:
+    if not raw_path:
+        emit_json({"ok": False, "error": "path is required"})
+        return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config"})
+        return 1
+
+    vault_dirs: list[str] = config["vault"]["dirs"]
+    norm_target = os.path.normpath(raw_path)
+    real_target = os.path.realpath(raw_path) if os.path.isabs(raw_path) else None
+
+    match_idx: int | None = None
+    for idx, entry in enumerate(vault_dirs):
+        if entry == raw_path or os.path.normpath(entry) == norm_target:
+            match_idx = idx
+            break
+        if real_target is not None and os.path.realpath(entry) == real_target:
+            match_idx = idx
+            break
+
+    if match_idx is None:
+        emit_json({"ok": False, "error": f"vault directory not found in config: {raw_path}"})
+        return 1
+
+    if len(vault_dirs) <= 1:
+        emit_json({"ok": False, "error": "cannot remove the last configured vault directory"})
+        return 1
+
+    removed = vault_dirs.pop(match_idx)
+    try:
+        save_config_with_backup(config_path, config)
+    except OSError as exc:
+        emit_json({"ok": False, "error": f"failed to write config: {exc}"})
+        return 1
+
+    audit_log(logger_bin, "vault-remove-dir", f"path={removed}")
+    emit_json(
+        {
+            "ok": True,
+            "action": "vault-remove-dir",
+            "path": removed,
+            "config": config,
+        }
+    )
+    return 0
+
+
+def cmd_vault_add_exclude(config_path: str, logger_bin: str, pattern: str) -> int:
+    p_err = validate_exclude_pattern(pattern)
+    if p_err:
+        emit_json({"ok": False, "error": p_err})
+        return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config"})
+        return 1
+
+    excludes: list[str] = config["vault"]["exclude"]
+    if len(excludes) >= VAULT_MAX_EXCLUDES:
+        emit_json({"ok": False, "error": f"maximum {VAULT_MAX_EXCLUDES} exclude patterns allowed"})
+        return 1
+    if pattern in excludes:
+        emit_json({"ok": False, "error": f"exclude pattern already configured: {pattern}"})
+        return 1
+
+    excludes.append(pattern)
+    try:
+        save_config_with_backup(config_path, config)
+    except OSError as exc:
+        emit_json({"ok": False, "error": f"failed to write config: {exc}"})
+        return 1
+
+    audit_log(logger_bin, "vault-add-exclude", f"pattern={pattern}")
+    emit_json(
+        {
+            "ok": True,
+            "action": "vault-add-exclude",
+            "pattern": pattern,
+            "config": config,
+        }
+    )
+    return 0
+
+
+def cmd_vault_remove_exclude(config_path: str, logger_bin: str, pattern: str) -> int:
+    if not pattern:
+        emit_json({"ok": False, "error": "pattern is required"})
+        return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config"})
+        return 1
+
+    excludes: list[str] = config["vault"]["exclude"]
+    if pattern not in excludes:
+        emit_json({"ok": False, "error": f"exclude pattern not found in config: {pattern}"})
+        return 1
+
+    excludes.remove(pattern)
+    try:
+        save_config_with_backup(config_path, config)
+    except OSError as exc:
+        emit_json({"ok": False, "error": f"failed to write config: {exc}"})
+        return 1
+
+    audit_log(logger_bin, "vault-remove-exclude", f"pattern={pattern}")
+    emit_json(
+        {
+            "ok": True,
+            "action": "vault-remove-exclude",
+            "pattern": pattern,
+            "config": config,
+        }
+    )
+    return 0
+
+
+def cmd_vault_set(config_path: str, logger_bin: str, key: str, raw_val: str) -> int:
+    parsed_val: int | bool
+    if key in VAULT_INT_BOUNDS:
+        if not INT_RE.fullmatch(raw_val):
+            emit_json({"ok": False, "error": f"vault.{key} must be an integer: {raw_val}"})
+            return 1
+        n = int(raw_val)
+        lo, hi = VAULT_INT_BOUNDS[key]
+        if n < lo or n > hi:
+            emit_json(
+                {"ok": False, "error": f"vault.{key} must be between {lo} and {hi}, got {n}"}
+            )
+            return 1
+        parsed_val = n
+    elif key in VAULT_BOOL_KEYS:
+        low = raw_val.lower()
+        if low == "true":
+            parsed_val = True
+        elif low == "false":
+            parsed_val = False
+        else:
+            emit_json({"ok": False, "error": f"vault.{key} must be 'true' or 'false', got {raw_val!r}"})
+            return 1
+    else:
+        emit_json({"ok": False, "error": f"unknown vault setting key: {key}"})
+        return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config"})
+        return 1
+
+    old_val = config["vault"][key]
+    config["vault"][key] = parsed_val
+    try:
+        save_config_with_backup(config_path, config)
+    except OSError as exc:
+        emit_json({"ok": False, "error": f"failed to write config: {exc}"})
+        return 1
+
+    audit_log(logger_bin, "vault-set", f"key={key} old={old_val} new={parsed_val}")
+    emit_json(
+        {
+            "ok": True,
+            "action": "vault-set",
+            "key": key,
+            "value": parsed_val,
+            "config": config,
+        }
+    )
+    return 0
+
+
+USAGE_MSG = (
+    "usage: zfs-autosnap-admin "
+    "show | add-dir PATH | remove-dir PATH | set-keep LABEL N | "
+    "vault-add-dir PATH | vault-remove-dir PATH | "
+    "vault-add-exclude PATTERN | vault-remove-exclude PATTERN | vault-set KEY VALUE"
+)
+
+
 def main(argv: list[str] | None = None) -> int:
     if os.geteuid() != 0:
         emit_json({"ok": False, "error": "root privileges required"})
@@ -352,17 +799,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = sys.argv[1:] if argv is None else argv
     if not args:
-        emit_json(
-            {
-                "ok": False,
-                "error": "usage: zfs-autosnap-admin show | add-dir PATH | remove-dir PATH | set-keep LABEL N",
-            }
-        )
+        emit_json({"ok": False, "error": USAGE_MSG})
         return 2
 
     zfs_bin = find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/usr/bin/zfs", "/sbin/zfs"))
     logger_bin = find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
     config_path = os.environ.get("ZFS_AUTOSNAP_CONFIG", DEFAULT_CONFIG_PATH)
+    status_path = os.environ.get("ZFS_AUTOSNAP_STATUS", DEFAULT_STATUS_PATH)
 
     subcmd = args[0]
     if subcmd == "show" and len(args) == 1:
@@ -376,16 +819,21 @@ def main(argv: list[str] | None = None) -> int:
         if subcmd == "add-dir" and len(args) == 2:
             return cmd_add_dir(config_path, zfs_bin, logger_bin, args[1])
         if subcmd == "remove-dir" and len(args) == 2:
-            return cmd_remove_dir(config_path, logger_bin, args[1])
+            return cmd_remove_dir(config_path, status_path, zfs_bin, logger_bin, args[1])
         if subcmd == "set-keep" and len(args) == 3:
             return cmd_set_keep(config_path, logger_bin, args[1], args[2])
+        if subcmd == "vault-add-dir" and len(args) == 2:
+            return cmd_vault_add_dir(config_path, logger_bin, args[1])
+        if subcmd == "vault-remove-dir" and len(args) == 2:
+            return cmd_vault_remove_dir(config_path, logger_bin, args[1])
+        if subcmd == "vault-add-exclude" and len(args) == 2:
+            return cmd_vault_add_exclude(config_path, logger_bin, args[1])
+        if subcmd == "vault-remove-exclude" and len(args) == 2:
+            return cmd_vault_remove_exclude(config_path, logger_bin, args[1])
+        if subcmd == "vault-set" and len(args) == 3:
+            return cmd_vault_set(config_path, logger_bin, args[1], args[2])
 
-    emit_json(
-        {
-            "ok": False,
-            "error": "usage: zfs-autosnap-admin show | add-dir PATH | remove-dir PATH | set-keep LABEL N",
-        }
-    )
+    emit_json({"ok": False, "error": USAGE_MSG})
     return 2
 
 

@@ -87,6 +87,12 @@ def test_show_defaults_and_existing(
         "daily": 90,
         "weekly": 52,
     }
+    assert payload["config"]["vault"]["dirs"] == ["/data/projects", "/data/desktop", "/data/backup"]
+    assert payload["config"]["vault"]["every_minutes"] == 20
+    assert payload["config"]["vault"]["keep_last"] == 2
+    assert payload["config"]["vault"]["keep_daily_days"] == 7
+    assert payload["config"]["vault"]["keep_env"] is True
+    assert payload["config"]["vault"]["respect_gitignore"] is True
 
     custom = {
         "dirs": ["/data"],
@@ -98,7 +104,10 @@ def test_show_defaults_and_existing(
     )
     assert rc2 == 0
     assert payload2["using_default"] is False
-    assert payload2["config"] == custom
+    assert payload2["config"]["dirs"] == ["/data"]
+    assert payload2["config"]["keep"] == custom["keep"]
+    assert payload2["config"]["retired"] == {}
+    assert payload2["config"]["vault"]["every_minutes"] == 20
 
 
 def test_add_dir_validations_backup_and_audit(
@@ -229,7 +238,7 @@ def test_remove_dir_and_refuse_last(
 
 @pytest.mark.parametrize(
     ("label", "min_val"),
-    [("frequent", 4), ("hourly", 24), ("daily", 7), ("weekly", 4)],
+    [("frequent", 1), ("hourly", 1), ("daily", 1), ("weekly", 1)],
 )
 def test_set_keep_bounds_and_validation(
     tmp_path: Path,
@@ -307,3 +316,235 @@ def test_polkit_policy_xml() -> None:
     ann = action.find("annotate[@key='org.freedesktop.policykit.exec.path']")
     assert ann is not None
     assert ann.text == "/usr/local/sbin/zfs-autosnap-admin"
+
+
+def test_remove_dir_records_retired_and_readd_clears_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    d1 = tmp_path / "data"
+    d1_sub = d1 / "sub"
+    d2 = tmp_path / "home"
+    d1_sub.mkdir(parents=True)
+    d2.mkdir(parents=True)
+
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(d1), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/HOME", mountpoint=str(d2), mounted="yes")
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(d1), str(d1_sub), str(d2)],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "retired": {},
+            "dir_datasets": {
+                str(d1): "rpool/DATA",
+                str(d1_sub): "rpool/DATA",
+                str(d2): "rpool/HOME",
+            },
+        },
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    # Removing d1_sub leaves d1 on rpool/DATA -> rpool/DATA must NOT be retired!
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["remove-dir", str(d1_sub)], state_path, config_path, log_path
+    )
+    assert rc == 0 and p["ok"] is True
+    assert p["retired_dataset"] is None
+    assert "rpool/DATA" not in p["config"]["retired"]
+
+    # Removing d2 leaves no dirs on rpool/HOME -> rpool/HOME MUST be added to retired!
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["remove-dir", str(d2)], state_path, config_path, log_path
+    )
+    assert rc == 0 and p["ok"] is True
+    assert p["retired_dataset"] == "rpool/HOME"
+    assert "rpool/HOME" in p["config"]["retired"]
+
+    # Re-adding d2 clears rpool/HOME from retired and updates dir_datasets!
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["add-dir", str(d2)], state_path, config_path, log_path
+    )
+    assert rc == 0 and p["ok"] is True
+    assert "rpool/HOME" not in p["config"]["retired"]
+    assert p["config"]["dir_datasets"][str(d2.resolve())] == "rpool/HOME"
+
+
+def test_vault_dir_subcommands_and_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "zfs.json"
+    fakezfs.init_state(str(state_path))
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+
+    # Relative path and root '/' (directly and via symlink / '..') rejected.
+    root_link = tmp_path / "to_root"
+    root_link.symlink_to("/")
+    reg_file = tmp_path / "not_a_dir.txt"
+    reg_file.write_text("x", encoding="utf-8")
+
+    for bad_path in ("rel/dir", "/", "/data/..", str(root_link), str(reg_file)):
+        rc, p = _call_admin_as_root(
+            monkeypatch, capsys, ["vault-add-dir", bad_path], state_path, config_path, log_path
+        )
+        assert rc != 0 and p["ok"] is False
+
+    # Add valid vault dir and reject duplicate.
+    new_dir = tmp_path / "code"
+    new_dir.mkdir()
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-dir", str(new_dir)], state_path, config_path, log_path
+    )
+    assert rc == 0 and p["ok"] is True
+    assert str(new_dir.resolve()) in p["config"]["vault"]["dirs"]
+
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-dir", f"{new_dir}/"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+
+    # Remove existing dir succeeds; removing unknown dir fails.
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-remove-dir", str(new_dir)], state_path, config_path, log_path
+    )
+    assert rc == 0 and p["ok"] is True
+    assert str(new_dir.resolve()) not in p["config"]["vault"]["dirs"]
+
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-remove-dir", "/no/such/dir"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+
+    # Max 50 dirs enforced.
+    cfg = read_json(config_path)
+    cfg["vault"]["dirs"] = [f"/data/dir_{i}" for i in range(50)]
+    write_json(config_path, cfg)
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-dir", "/data/dir_50"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert "50" in p["error"]
+
+
+def test_vault_exclude_subcommands_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "zfs.json"
+    fakezfs.init_state(str(state_path))
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+
+    bad_patterns = [
+        "",
+        "   ",
+        "+ .env",
+        "+foo",
+        "- node_modules/",
+        "-foo",
+        ":- .gitignore",
+        ":foo",
+        ". /etc/passwd",
+        ".\t/etc/passwd",
+        "!",
+        "!important",
+        "foo\nbar",
+        "foo\rbar",
+        "../secret",
+        "a/../b",
+        "foo..bar",
+        "a" * 201,
+        " leading-space/",
+    ]
+    for pat in bad_patterns:
+        rc, p = _call_admin_as_root(
+            monkeypatch, capsys, ["vault-add-exclude", pat], state_path, config_path, log_path
+        )
+        assert rc != 0 and p["ok"] is False, f"pattern should be rejected: {pat!r}"
+
+    # Valid pure pattern (including dot-prefixed without space like .tox/) succeeds.
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-exclude", ".tox/"], state_path, config_path, log_path
+    )
+    assert rc == 0 and p["ok"] is True
+    assert ".tox/" in p["config"]["vault"]["exclude"]
+
+    # Duplicate rejected.
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-exclude", ".tox/"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+
+    # Remove pattern succeeds; removing missing fails.
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-remove-exclude", ".tox/"], state_path, config_path, log_path
+    )
+    assert rc == 0 and p["ok"] is True
+    assert ".tox/" not in p["config"]["vault"]["exclude"]
+
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-remove-exclude", "nonexistent/"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+
+    # Max 200 exclude patterns enforced.
+    cfg = read_json(config_path)
+    cfg["vault"]["exclude"] = [f"pat_{i}/" for i in range(200)]
+    write_json(config_path, cfg)
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-exclude", "pat_200/"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert "200" in p["error"]
+
+
+def test_vault_set_subcommand_bounds_and_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "zfs.json"
+    fakezfs.init_state(str(state_path))
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+
+    valid_cases = [
+        ("every_minutes", "10", 10),
+        ("every_minutes", "1440", 1440),
+        ("keep_last", "1", 1),
+        ("keep_last", "1000", 1000),
+        ("keep_daily_days", "7", 7),
+        ("keep_daily_days", "3650", 3650),
+        ("keep_env", "false", False),
+        ("keep_env", "true", True),
+        ("respect_gitignore", "false", False),
+        ("respect_gitignore", "true", True),
+    ]
+    for key, raw, expected in valid_cases:
+        rc, p = _call_admin_as_root(
+            monkeypatch, capsys, ["vault-set", key, raw], state_path, config_path, log_path
+        )
+        assert rc == 0 and p["ok"] is True
+        assert p["config"]["vault"][key] is expected if isinstance(expected, bool) else p["config"]["vault"][key] == expected
+
+    invalid_cases = [
+        ("every_minutes", "9"),
+        ("every_minutes", "1441"),
+        ("every_minutes", "abc"),
+        ("keep_last", "0"),
+        ("keep_last", "1001"),
+        ("keep_daily_days", "6"),
+        ("keep_daily_days", "3651"),
+        ("keep_env", "yes"),
+        ("respect_gitignore", "1"),
+        ("floor_days", "1"),
+        ("unknown_key", "10"),
+    ]
+    for key, raw in invalid_cases:
+        rc, p = _call_admin_as_root(
+            monkeypatch, capsys, ["vault-set", key, raw], state_path, config_path, log_path
+        )
+        assert rc != 0 and p["ok"] is False, f"vault-set {key} {raw} should fail"
+

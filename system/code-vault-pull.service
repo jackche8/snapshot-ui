@@ -1,0 +1,11 @@
+[Unit]
+Description=Pull desktop code directories into PVE ZFS vault via rsync
+After=network-online.target zfs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/code-vault-pull
+TimeoutStartSec=3600
+User=root
+Group=root

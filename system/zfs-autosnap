@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""ZFS automatic snapshot manager with holds, migration, and retention cleanup."""
+"""ZFS automatic snapshot manager with holds, createtxg ordering, and safe retention cleanup."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ INTERVAL_SECONDS = {
     "daily": 24 * 60 * 60,
     "weekly": 7 * 24 * 60 * 60,
 }
+KEEP_MIN = 1
+KEEP_MAX = 1000
 DEFAULT_CONFIG: dict[str, Any] = {
     "dirs": ["/data", "/home/spp"],
     "keep": {
@@ -30,6 +32,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "daily": 90,
         "weekly": 52,
     },
+    "retired": {},
+    "dir_datasets": {},
 }
 DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
 DEFAULT_STATUS_PATH = "/var/lib/zfs-autosnap/status.json"
@@ -124,14 +128,39 @@ def load_config(config_path: str, label: str) -> tuple[dict[str, Any] | None, st
     keep: dict[str, int] = {}
     for k in LABELS:
         val = keep_raw.get(k, DEFAULT_CONFIG["keep"][k])
-        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
-            return None, f"invalid config {config_path}: keep.{k} must be a positive integer"
+        if isinstance(val, bool) or not isinstance(val, int) or val < KEEP_MIN or val > KEEP_MAX:
+            return (
+                None,
+                f"invalid config {config_path}: keep.{k} must be an integer in [{KEEP_MIN}, {KEEP_MAX}]",
+            )
         keep[k] = val
 
     if label not in keep:
         return None, f"invalid config {config_path}: missing keep.{label}"
 
-    return {"dirs": list(dirs), "keep": keep}, None
+    retired_raw = raw.get("retired", {})
+    if not isinstance(retired_raw, dict):
+        return None, f"invalid config {config_path}: retired must be an object"
+    retired: dict[str, Any] = {}
+    for ds_name, ts_val in retired_raw.items():
+        if not isinstance(ds_name, str) or not ds_name:
+            return None, f"invalid config {config_path}: invalid dataset key in retired"
+        retired[ds_name] = ts_val
+
+    dir_ds_raw = raw.get("dir_datasets", {})
+    if not isinstance(dir_ds_raw, dict):
+        return None, f"invalid config {config_path}: dir_datasets must be an object"
+    dir_datasets: dict[str, str] = {}
+    for d_key, ds_val in dir_ds_raw.items():
+        if isinstance(d_key, str) and d_key and isinstance(ds_val, str) and ds_val:
+            dir_datasets[d_key] = ds_val
+
+    return {
+        "dirs": list(dirs),
+        "keep": keep,
+        "retired": retired,
+        "dir_datasets": dir_datasets,
+    }, None
 
 
 def load_status(status_path: str) -> tuple[dict[str, Any], str | None]:
@@ -165,7 +194,11 @@ def list_filesystems(zfs_bin: str) -> tuple[set[str], list[tuple[str, str]], str
         mounted = parts[2] if len(parts) >= 3 else "yes"
         all_datasets.add(name)
         if mounted == "yes" and mountpoint.startswith("/"):
-            norm_mp = os.path.realpath(mountpoint) if os.path.exists(mountpoint) else os.path.normpath(mountpoint)
+            norm_mp = (
+                os.path.realpath(mountpoint)
+                if os.path.exists(mountpoint)
+                else os.path.normpath(mountpoint)
+            )
             mounted_fs.append((name, norm_mp))
     return all_datasets, mounted_fs, None
 
@@ -222,7 +255,7 @@ def resolve_dataset_for_dir(
 
 def list_snapshots(
     zfs_bin: str, ds: str, snap_prefix: str
-) -> tuple[list[tuple[str, int]], str | None]:
+) -> tuple[list[tuple[str, int, int]], str | None]:
     proc = run_cmd(
         [
             zfs_bin,
@@ -232,9 +265,9 @@ def list_snapshots(
             "-t",
             "snapshot",
             "-o",
-            "name,creation",
+            "name,creation,createtxg",
             "-s",
-            "creation",
+            "createtxg",
             "-d",
             "1",
             ds,
@@ -244,23 +277,24 @@ def list_snapshots(
         return [], f"zfs list snapshots failed for {ds}: {proc.stderr.strip() or proc.returncode}"
 
     full_prefix = f"{ds}@{snap_prefix}"
-    snaps: list[tuple[str, int]] = []
+    snaps: list[tuple[str, int, int]] = []
     for line in proc.stdout.splitlines():
         if not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) < 2:
+        if len(parts) < 3:
             continue
-        name, creation_raw = parts[0], parts[1]
+        name, creation_raw, txg_raw = parts[0], parts[1], parts[2]
         if not name.startswith(full_prefix):
             continue
         try:
             creation = int(creation_raw)
+            createtxg = int(txg_raw)
         except ValueError:
-            return [], f"invalid creation timestamp for {name}: {creation_raw}"
-        snaps.append((name, creation))
+            return [], f"invalid creation/createtxg for {name}: {creation_raw}, {txg_raw}"
+        snaps.append((name, creation, createtxg))
 
-    snaps.sort(key=lambda item: (item[1], item[0]))
+    snaps.sort(key=lambda item: (item[2], item[0]))
     return snaps, None
 
 
@@ -316,7 +350,7 @@ def migrate_dataset_holds(zfs_bin: str, ds: str) -> list[str]:
     snaps, err = list_snapshots(zfs_bin, ds, "auto-")
     if err:
         return [err]
-    snap_names = [name for name, _ in snaps]
+    snap_names = [name for name, _, _ in snaps]
     if not snap_names:
         return []
     holds_map, errors = get_holds_for_snapshots(zfs_bin, snap_names)
@@ -331,15 +365,43 @@ def migrate_dataset_holds(zfs_bin: str, ds: str) -> list[str]:
     return errors
 
 
-def create_snapshot_and_hold(zfs_bin: str, ds: str, label: str, stamp: str) -> str | None:
+def create_snapshot_and_hold(
+    zfs_bin: str, ds: str, label: str, stamp: str
+) -> tuple[str | None, str | None]:
     snap = f"{ds}@auto-{label}-{stamp}"
     proc = run_cmd([zfs_bin, "snapshot", snap])
     if proc.returncode != 0:
         stderr_lower = proc.stderr.lower()
         exists_check = run_cmd([zfs_bin, "list", "-H", "-t", "snapshot", "-o", "name", snap])
         if not ("already exists" in stderr_lower and exists_check.returncode == 0):
-            return f"zfs snapshot {snap} failed: {proc.stderr.strip() or proc.returncode}"
-    return ensure_hold(zfs_bin, snap, HOLD_TAG)
+            return None, f"zfs snapshot {snap} failed: {proc.stderr.strip() or proc.returncode}"
+    hold_err = ensure_hold(zfs_bin, snap, HOLD_TAG)
+    if hold_err:
+        return snap, hold_err
+    return snap, None
+
+
+def detect_clock_rollback(
+    zfs_bin: str, datasets: list[str], now_ts: float
+) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    rolled_back = False
+    now_int = int(now_ts)
+    for ds in datasets:
+        snaps, err = list_snapshots(zfs_bin, ds, "auto-")
+        if err:
+            errors.append(err)
+            continue
+        if not snaps:
+            continue
+        max_creation = max(creation for _, creation, _ in snaps)
+        if now_int < max_creation:
+            rolled_back = True
+            errors.append(
+                f"clock rollback detected on {ds}: current_time={now_int} < "
+                f"latest_snapshot_creation={max_creation}; skipping all cleanup"
+            )
+    return rolled_back, errors
 
 
 def cleanup_dataset(
@@ -348,8 +410,9 @@ def cleanup_dataset(
     ds: str,
     label: str,
     keep: int,
-    is_active: bool,
+    is_retired: bool,
     now_ts: float,
+    protected_snaps: set[str],
 ) -> tuple[str | None, list[str]]:
     snaps, err = list_snapshots(zfs_bin, ds, f"auto-{label}-")
     if err:
@@ -357,6 +420,7 @@ def cleanup_dataset(
     if not snaps:
         return None, []
 
+    # Sorted ascending by (createtxg, name). snaps[-1] is the newest snapshot.
     latest_snap = snaps[-1][0]
     n = len(snaps)
     if n <= 1:
@@ -364,12 +428,14 @@ def cleanup_dataset(
 
     cutoff_ts = now_ts - keep * INTERVAL_SECONDS[label]
     to_delete: list[str] = []
-    # Never delete index n-1 (the newest snapshot of this dataset/label).
+    # Never delete index n-1 (newest by createtxg) or snapshots created in this run.
     for idx in range(n - 1):
-        snap_name, creation_ts = snaps[idx]
+        snap_name, creation_ts, _txg = snaps[idx]
+        if snap_name in protected_snaps:
+            continue
         outside_keep = idx < n - keep
-        expired_removed = (not is_active) and (creation_ts < cutoff_ts)
-        if outside_keep or expired_removed:
+        expired_retired = is_retired and (creation_ts < cutoff_ts)
+        if outside_keep or expired_retired:
             to_delete.append(snap_name)
 
     if not to_delete:
@@ -388,7 +454,6 @@ def cleanup_dataset(
 
         dest = run_cmd([zfs_bin, "destroy", snap])
         if dest.returncode != 0:
-            # Re-check holds to distinguish held-by-other-tag (e.g. vault) from real failure.
             remaining_map, check_errs = get_holds_for_snapshots(zfs_bin, [snap])
             remaining_holds = remaining_map.get(snap, set())
             if not check_errs and remaining_holds:
@@ -454,12 +519,25 @@ def _run_locked(
     migrated_datasets = {
         d for d in status.get("migrated_datasets", []) if isinstance(d, str) and d
     }
+    status_dir_datasets = {
+        k: v
+        for k, v in status.get("dir_datasets", {}).items()
+        if isinstance(k, str) and k and isinstance(v, str) and v
+    }
 
     config, cfg_err = load_config(config_path, label)
     if cfg_err or config is None:
         errors.append(cfg_err or "invalid configuration")
         _finalize_status(
-            status_path, status, label, last_run_iso, errors, snapshots_status, existing_known, migrated_datasets
+            status_path,
+            status,
+            label,
+            last_run_iso,
+            errors,
+            snapshots_status,
+            existing_known,
+            migrated_datasets,
+            status_dir_datasets,
         )
         return 1
 
@@ -467,22 +545,65 @@ def _run_locked(
     if fs_err:
         errors.append(fs_err)
         _finalize_status(
-            status_path, status, label, last_run_iso, errors, snapshots_status, existing_known, migrated_datasets
+            status_path,
+            status,
+            label,
+            last_run_iso,
+            errors,
+            snapshots_status,
+            existing_known,
+            migrated_datasets,
+            status_dir_datasets,
         )
         return 1
 
+    trusted_dir_datasets = dict(status_dir_datasets)
+    trusted_dir_datasets.update(config.get("dir_datasets", {}))
+    updated_dir_datasets = dict(status_dir_datasets)
+
     active_datasets: list[str] = []
     active_set: set[str] = set()
+    mapping_anomaly = False
+
     for dir_path in config["dirs"]:
+        real_key = os.path.realpath(dir_path) if os.path.isabs(dir_path) else dir_path
+        expected_ds = trusted_dir_datasets.get(dir_path) or trusted_dir_datasets.get(real_key)
+
         ds, res_err = resolve_dataset_for_dir(dir_path, mounted_fs)
         if res_err or ds is None:
             errors.append(res_err or f"failed to resolve directory: {dir_path}")
+            mapping_anomaly = True
             continue
+
+        if expected_ds is not None and ds != expected_ds:
+            errors.append(
+                f"directory {dir_path} resolved to {ds}, expected trusted dataset "
+                f"{expected_ds} (dataset may be unmounted); skipping cleanup"
+            )
+            mapping_anomaly = True
+            continue
+
+        updated_dir_datasets[dir_path] = ds
         if ds not in active_set:
             active_set.add(ds)
             active_datasets.append(ds)
 
+    retired_set = set(config.get("retired", {}).keys()) - active_set
+    unexpected_missing = existing_known - active_set - retired_set
+    if unexpected_missing:
+        for ds in sorted(unexpected_missing):
+            errors.append(
+                f"known dataset {ds} was not resolved and is not in config.retired; skipping cleanup"
+            )
+
     datasets_known = existing_known | active_set
+
+    # Check clock rollback BEFORE taking new snapshots so pre-existing future creation timestamps are detected.
+    datasets_for_clock_check = list(active_datasets) + [
+        ds for ds in sorted(retired_set) if ds in all_datasets
+    ]
+    clock_rollback, clock_errs = detect_clock_rollback(zfs_bin, datasets_for_clock_check, now_ts)
+    errors.extend(clock_errs)
 
     # First-run migration: add autosnap holds to all pre-existing @auto-* snapshots once per dataset.
     for ds in active_datasets:
@@ -494,26 +615,57 @@ def _run_locked(
         else:
             migrated_datasets.add(ds)
 
-    # Create snapshot + autosnap hold for every active dataset.
+    # Create snapshot + autosnap hold for every active dataset and track created snapshots for protection.
+    protected_snaps: set[str] = set()
     for ds in active_datasets:
-        snap_err = create_snapshot_and_hold(zfs_bin, ds, label, stamp)
+        created_snap, snap_err = create_snapshot_and_hold(zfs_bin, ds, label, stamp)
+        if created_snap:
+            protected_snaps.add(created_snap)
         if snap_err:
             errors.append(snap_err)
 
-    # Cleanup for active datasets and previously managed datasets no longer in config.
     keep = config["keep"][label]
-    cleanup_targets: list[tuple[str, bool]] = [(ds, True) for ds in active_datasets]
-    for ds in sorted(datasets_known - active_set):
-        if ds in all_datasets:
-            cleanup_targets.append((ds, False))
+    skip_all_cleanup = mapping_anomaly or clock_rollback
 
-    for ds, is_active in cleanup_targets:
-        latest_snap, clean_errs = cleanup_dataset(
-            zfs_bin, logger_bin, ds, label, keep, is_active, now_ts
-        )
-        errors.extend(clean_errs)
-        if is_active and latest_snap is not None:
-            snapshots_status[ds] = latest_snap
+    if skip_all_cleanup:
+        for ds in active_datasets:
+            snaps, list_err = list_snapshots(zfs_bin, ds, f"auto-{label}-")
+            if list_err:
+                errors.append(list_err)
+            elif snaps:
+                snapshots_status[ds] = snaps[-1][0]
+    else:
+        # Active datasets: count-based cleanup only.
+        for ds in active_datasets:
+            latest_snap, clean_errs = cleanup_dataset(
+                zfs_bin,
+                logger_bin,
+                ds,
+                label,
+                keep,
+                is_retired=False,
+                now_ts=now_ts,
+                protected_snaps=protected_snaps,
+            )
+            errors.extend(clean_errs)
+            if latest_snap is not None:
+                snapshots_status[ds] = latest_snap
+
+        # Retired datasets: ONLY those explicitly retired via admin remove-dir in config.retired.
+        for ds in sorted(retired_set):
+            if ds not in all_datasets:
+                continue
+            _, clean_errs = cleanup_dataset(
+                zfs_bin,
+                logger_bin,
+                ds,
+                label,
+                keep,
+                is_retired=True,
+                now_ts=now_ts,
+                protected_snaps=protected_snaps,
+            )
+            errors.extend(clean_errs)
 
     write_err = _finalize_status(
         status_path,
@@ -524,6 +676,7 @@ def _run_locked(
         snapshots_status,
         datasets_known,
         migrated_datasets,
+        updated_dir_datasets,
     )
     if write_err:
         return 1
@@ -539,9 +692,11 @@ def _finalize_status(
     snapshots_status: dict[str, str],
     datasets_known: set[str],
     migrated_datasets: set[str],
+    dir_datasets: dict[str, str],
 ) -> str | None:
     status["datasets_known"] = sorted(datasets_known)
     status["migrated_datasets"] = sorted(migrated_datasets)
+    status["dir_datasets"] = dict(sorted(dir_datasets.items()))
     status[label] = {
         "last_run": last_run_iso,
         "ok": len(errors) == 0,

@@ -1,0 +1,1202 @@
+#!/usr/bin/python3 -I
+"""PVE code-vault pull client: pulls code dirs via rsync, snapshots & holds on PVE ZFS."""
+
+from __future__ import annotations
+
+import datetime
+import fcntl
+import json
+import os
+import posixpath
+import pwd
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+
+DEFAULT_CONFIG_PATH = "/etc/code-vault/config.json"
+DEFAULT_STATE_PATH = "/var/lib/code-vault/state.json"
+DEFAULT_LOCK_PATH = "/run/lock/code-vault-pull.lock"
+DEFAULT_REMOTE_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
+
+VAULT_HOLD_TAG = "vault"
+SNAP_PREFIX = "code-"
+MAX_REMOTE_CONFIG_BYTES = 256 * 1024
+MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024
+MAX_REPORT_SNAPSHOTS = 200
+MAX_DELETE_FLOOR = 1000
+
+VAULT_MAX_DIRS = 50
+VAULT_MAX_EXCLUDES = 200
+VAULT_MAX_PATTERN_LEN = 200
+VAULT_INT_BOUNDS = {
+    "every_minutes": (10, 1440),
+    "keep_last": (1, 1000),
+    "keep_daily_days": (7, 3650),
+}
+VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
+DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
+
+STATS_FILES_RE = re.compile(r"^Number of files:\s*([0-9,]+)", re.MULTILINE)
+STATS_XFER_FILES_RE = re.compile(
+    r"^Number of (?:regular )?files transferred:\s*([0-9,]+)", re.MULTILINE
+)
+STATS_XFER_BYTES_RE = re.compile(r"^Total transferred file size:\s*([0-9,]+)", re.MULTILINE)
+STATS_RECV_BYTES_RE = re.compile(r"^Total bytes received:\s*([0-9,]+)", re.MULTILINE)
+
+
+def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
+    override = os.environ.get(env_name)
+    if override:
+        return override
+    found = shutil.which(cmd_name)
+    if found:
+        return found
+    for path in fallbacks:
+        if os.path.exists(path):
+            return path
+    return cmd_name
+
+
+def get_now() -> float:
+    override = os.environ.get("CODE_VAULT_NOW")
+    if override:
+        return float(override)
+    return time.time()
+
+
+def iso_utc(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+
+
+def log_msg(logger_bin: str, message: str) -> None:
+    clean = message.replace("\n", " ").replace("\r", " ")[:400]
+    try:
+        subprocess.run(
+            [logger_bin, "-t", "code-vault-pull", "--", clean],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def run_bounded(
+    cmd: list[str],
+    *,
+    stdin_data: bytes | None = None,
+    env: dict[str, str] | None = None,
+    max_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+    timeout: float | None = None,
+) -> tuple[int, bytes, bytes, str | None]:
+    """Run a subprocess while strictly bounding captured stdout/stderr to max_bytes each."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    out_buf = bytearray()
+    err_buf = bytearray()
+    exceeded = threading.Event()
+
+    def _reader(stream: Any, buf: bytearray) -> None:
+        try:
+            while True:
+                chunk = stream.read(16384)
+                if not chunk:
+                    break
+                remaining = max_bytes - len(buf)
+                if remaining > 0:
+                    buf.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    exceeded.set()
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, err_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    if stdin_data is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_data)
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    timed_out = False
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        rc = proc.wait()
+
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+
+    if exceeded.is_set():
+        return -1, bytes(out_buf), bytes(err_buf), f"subprocess output exceeded {max_bytes} bytes limit"
+    if timed_out:
+        return -1, bytes(out_buf), bytes(err_buf), f"subprocess timed out after {timeout}s"
+    return rc, bytes(out_buf), bytes(err_buf), None
+
+
+def is_valid_dataset_name(ds: str) -> bool:
+    if not ds or not DATASET_RE.fullmatch(ds):
+        return False
+    if "//" in ds or ds.endswith("/") or ".." in ds.split("/"):
+        return False
+    return True
+
+
+def validate_exclude_pattern(pattern: Any) -> str | None:
+    if not isinstance(pattern, str) or not pattern:
+        return "exclude pattern must be a non-empty string"
+    if len(pattern) > VAULT_MAX_PATTERN_LEN:
+        return f"exclude pattern length exceeds {VAULT_MAX_PATTERN_LEN}"
+    if "\x00" in pattern or "\n" in pattern or "\r" in pattern:
+        return "exclude pattern must not contain NUL or newline characters"
+    if pattern[0].isspace():
+        return "exclude pattern must not start with whitespace"
+    if pattern[0] in ("+", "-", ":", "!"):
+        return f"exclude pattern must not start with {pattern[0]!r}"
+    if pattern.startswith(".") and len(pattern) >= 2 and pattern[1].isspace():
+        return "exclude pattern must not start with '.' followed by whitespace"
+    if ".." in pattern:
+        return "exclude pattern must not contain '..'"
+    return None
+
+
+def validate_remote_dir_path(raw_path: Any) -> tuple[str | None, str | None]:
+    if not isinstance(raw_path, str) or not raw_path:
+        return None, "vault directory path must be a non-empty string"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        return None, "vault directory path must not contain control or NUL characters"
+    if not raw_path.startswith("/"):
+        return None, f"vault directory must be absolute: {raw_path}"
+    if ".." in raw_path.split("/"):
+        return None, f"vault directory must not contain '..': {raw_path}"
+    norm = posixpath.normpath(raw_path)
+    if norm == "/" or not norm.startswith("/"):
+        return None, f"vault directory cannot be '/': {raw_path}"
+    return norm, None
+
+
+def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(raw_vault, dict):
+        return None, "vault config must be a JSON object"
+
+    raw_dirs = raw_vault.get("dirs")
+    if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
+        return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
+    dirs: list[str] = []
+    seen_dirs: set[str] = set()
+    for d in raw_dirs:
+        norm_d, err = validate_remote_dir_path(d)
+        if err or norm_d is None:
+            return None, err or "invalid vault directory"
+        if norm_d in seen_dirs:
+            return None, f"duplicate vault directory: {norm_d}"
+        seen_dirs.add(norm_d)
+        dirs.append(norm_d)
+
+    raw_excl = raw_vault.get("exclude")
+    if not isinstance(raw_excl, list) or len(raw_excl) > VAULT_MAX_EXCLUDES:
+        return None, f"vault.exclude must be a list of at most {VAULT_MAX_EXCLUDES} patterns"
+    excludes: list[str] = []
+    seen_excl: set[str] = set()
+    for pat in raw_excl:
+        err = validate_exclude_pattern(pat)
+        if err:
+            return None, err
+        if pat in seen_excl:
+            return None, f"duplicate exclude pattern: {pat}"
+        seen_excl.add(pat)
+        excludes.append(pat)
+
+    result: dict[str, Any] = {"dirs": dirs, "exclude": excludes}
+    for bkey in VAULT_BOOL_KEYS:
+        val = raw_vault.get(bkey)
+        if not isinstance(val, bool):
+            return None, f"vault.{bkey} must be a boolean"
+        result[bkey] = val
+
+    for ikey, (lo, hi) in VAULT_INT_BOUNDS.items():
+        val = raw_vault.get(ikey)
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
+            return None, f"vault.{ikey} must be an integer in [{lo}, {hi}]"
+        result[ikey] = val
+
+    return result, None
+
+
+def load_local_config(config_path: str) -> tuple[dict[str, Any] | None, str | None]:
+    if not os.path.exists(config_path):
+        return None, f"config file not found: {config_path}"
+    try:
+        with open(config_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"failed to read config {config_path}: {exc}"
+
+    if not isinstance(raw, dict):
+        return None, f"invalid config {config_path}: root must be JSON object"
+
+    required_str = ("source", "pull_key", "report_target", "report_key", "dataset", "mountpoint", "run_as")
+    cfg: dict[str, Any] = {}
+    for key in required_str:
+        val = raw.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return None, f"invalid config: {key} must be a non-empty string"
+        cfg[key] = val.strip()
+
+    if not is_valid_dataset_name(cfg["dataset"]):
+        return None, f"invalid config: invalid dataset name {cfg['dataset']!r}"
+    if not os.path.isabs(cfg["mountpoint"]) or posixpath.normpath(cfg["mountpoint"]) == "/":
+        return None, f"invalid config: mountpoint must be a non-root absolute path: {cfg['mountpoint']!r}"
+
+    floor_days = raw.get("floor_days", 7)
+    rsync_timeout = raw.get("rsync_timeout", 300)
+    max_delete_ratio = raw.get("max_delete_ratio", 0.2)
+    pool_stop_percent = raw.get("pool_stop_percent", 95)
+    quota_stop_percent = raw.get("quota_stop_percent", pool_stop_percent)
+
+    if isinstance(floor_days, bool) or not isinstance(floor_days, int) or floor_days < 1:
+        return None, "invalid config: floor_days must be an integer >= 1"
+    if isinstance(rsync_timeout, bool) or not isinstance(rsync_timeout, int) or rsync_timeout < 5:
+        return None, "invalid config: rsync_timeout must be an integer >= 5"
+    if (
+        isinstance(max_delete_ratio, bool)
+        or not isinstance(max_delete_ratio, (int, float))
+        or max_delete_ratio <= 0
+        or max_delete_ratio > 1.0
+    ):
+        return None, "invalid config: max_delete_ratio must be in (0, 1.0]"
+    for name, pct in (("pool_stop_percent", pool_stop_percent), ("quota_stop_percent", quota_stop_percent)):
+        if isinstance(pct, bool) or not isinstance(pct, int) or pct < 1 or pct > 100:
+            return None, f"invalid config: {name} must be an integer in [1, 100]"
+
+    cfg["floor_days"] = floor_days
+    cfg["rsync_timeout"] = rsync_timeout
+    cfg["max_delete_ratio"] = float(max_delete_ratio)
+    cfg["pool_stop_percent"] = pool_stop_percent
+    cfg["quota_stop_percent"] = quota_stop_percent
+    cfg["remote_config_path"] = os.environ.get(
+        "CODE_VAULT_REMOTE_CONFIG",
+        raw.get("remote_config_path", DEFAULT_REMOTE_CONFIG_PATH),
+    )
+    return cfg, None
+
+
+def load_local_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
+    if not os.path.exists(state_path):
+        return {
+            "last_success": None,
+            "last_success_start": None,
+            "last_valid_vault_config": None,
+            "snapshots": {},
+            "known_dirs": [],
+        }, False, None
+    try:
+        with open(state_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {}, True, f"corrupt state file {state_path}: root is not JSON object"
+        data.setdefault("snapshots", {})
+        data.setdefault("known_dirs", [])
+        if not isinstance(data["snapshots"], dict) or not isinstance(data["known_dirs"], list):
+            return {}, True, f"corrupt state file {state_path}: invalid snapshots/known_dirs field"
+        return data, False, None
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, True, f"corrupt state file {state_path}: {exc}"
+
+
+def build_run_as_cmd(
+    cmd: list[str],
+    run_as: str,
+    setpriv_bin: str,
+    runuser_bin: str,
+) -> tuple[list[str], dict[str, str], pwd.struct_passwd | None, str | None]:
+    try:
+        pw = pwd.getpwnam(run_as)
+    except KeyError:
+        return [], {}, None, f"run_as user does not exist: {run_as}"
+
+    env = dict(os.environ)
+    if os.geteuid() == 0:
+        if pw.pw_uid == 0:
+            return [], {}, None, "run_as must not resolve to root (uid 0)"
+        env["HOME"] = pw.pw_dir
+        env["USER"] = run_as
+        env["LOGNAME"] = run_as
+        if shutil.which(setpriv_bin) or os.path.exists(setpriv_bin):
+            wrapped = [
+                setpriv_bin,
+                f"--reuid={pw.pw_uid}",
+                f"--regid={pw.pw_gid}",
+                "--init-groups",
+                "--",
+                *cmd,
+            ]
+        else:
+            wrapped = [runuser_bin, "-u", run_as, "--", *cmd]
+        return wrapped, env, pw, None
+
+    if pw.pw_uid != os.geteuid():
+        return [], {}, None, f"cannot drop privileges to {run_as} when not running as root"
+    return cmd, env, pw, None
+
+
+def build_pull_ssh_e(ssh_bin: str, pull_key: str) -> str:
+    return shlex.join([ssh_bin, "-i", pull_key, "-o", "BatchMode=yes"])
+
+
+def fetch_remote_vault_config(
+    cfg: dict[str, Any],
+    rsync_bin: str,
+    ssh_bin: str,
+    setpriv_bin: str,
+    runuser_bin: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    tmp_dir = tempfile.mkdtemp(prefix="code-vault-cfg-")
+    try:
+        _, _, pw, user_err = build_run_as_cmd(["true"], cfg["run_as"], setpriv_bin, runuser_bin)
+        if user_err or pw is None:
+            return None, user_err or "invalid run_as user"
+        if os.geteuid() == 0:
+            os.chown(tmp_dir, pw.pw_uid, pw.pw_gid)
+            os.chmod(tmp_dir, 0o700)
+
+        tmp_cfg = os.path.join(tmp_dir, "config.json")
+        ssh_e = build_pull_ssh_e(ssh_bin, cfg["pull_key"])
+        # Note: /usr/bin/rrsync disables -s (--protect-args), so pass --no-protect-args.
+        raw_cmd = [
+            rsync_bin,
+            "-t",
+            f"--max-size={MAX_REMOTE_CONFIG_BYTES}",
+            "--no-protect-args",
+            f"--timeout={cfg['rsync_timeout']}",
+            "-e",
+            ssh_e,
+            f"{cfg['source']}:{cfg['remote_config_path']}",
+            tmp_cfg,
+        ]
+        wrapped, env, _, wrap_err = build_run_as_cmd(
+            raw_cmd, cfg["run_as"], setpriv_bin, runuser_bin
+        )
+        if wrap_err:
+            return None, wrap_err
+
+        rc, _out, err_b, bound_err = run_bounded(
+            wrapped, env=env, timeout=max(cfg["rsync_timeout"] + 30, 60)
+        )
+        if bound_err:
+            return None, f"remote config fetch failed: {bound_err}"
+        if rc != 0:
+            err_txt = err_b.decode("utf-8", errors="replace").strip()
+            return None, f"remote config rsync failed (rc={rc}): {err_txt}"
+
+        if not os.path.exists(tmp_cfg):
+            return None, f"remote config not transferred (missing or exceeded {MAX_REMOTE_CONFIG_BYTES} bytes)"
+        if os.path.islink(tmp_cfg) or not os.path.isfile(tmp_cfg):
+            return None, "remote config is not a regular file"
+
+        st = os.lstat(tmp_cfg)
+        if st.st_size > MAX_REMOTE_CONFIG_BYTES:
+            return None, f"remote config exceeds {MAX_REMOTE_CONFIG_BYTES} bytes"
+
+        with open(tmp_cfg, "rb") as fh:
+            raw_bytes = fh.read(MAX_REMOTE_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_REMOTE_CONFIG_BYTES:
+            return None, f"remote config exceeds {MAX_REMOTE_CONFIG_BYTES} bytes"
+
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, f"remote config is not valid JSON: {exc}"
+
+        if not isinstance(parsed, dict) or "vault" not in parsed:
+            return None, "remote config missing 'vault' section"
+
+        return validate_vault_config(parsed["vault"])
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def get_pool_capacity(zpool_bin: str, pool_name: str) -> tuple[int | None, str | None]:
+    rc, out_b, err_b, bound_err = run_bounded(
+        [zpool_bin, "list", "-H", "-p", "-o", "capacity", pool_name], timeout=30
+    )
+    if bound_err:
+        return None, f"zpool list failed: {bound_err}"
+    if rc != 0:
+        err_txt = err_b.decode("utf-8", errors="replace").strip()
+        return None, f"zpool list capacity failed for {pool_name}: {err_txt or rc}"
+    lines = out_b.decode("utf-8", errors="replace").strip().splitlines()
+    if not lines:
+        return None, f"empty output from zpool list for {pool_name}"
+    val_str = lines[0].strip().rstrip("%")
+    try:
+        return int(val_str), None
+    except ValueError:
+        return None, f"invalid capacity value for {pool_name}: {val_str!r}"
+
+
+def get_dataset_space(zfs_bin: str, dataset: str) -> tuple[int | None, int | None, str | None]:
+    rc, out_b, err_b, bound_err = run_bounded(
+        [zfs_bin, "list", "-H", "-p", "-o", "used,quota", dataset], timeout=30
+    )
+    if bound_err:
+        return None, None, f"zfs list space failed: {bound_err}"
+    if rc != 0:
+        err_txt = err_b.decode("utf-8", errors="replace").strip()
+        return None, None, f"zfs list space failed for {dataset}: {err_txt or rc}"
+    lines = out_b.decode("utf-8", errors="replace").strip().splitlines()
+    if not lines:
+        return None, None, f"empty output from zfs list for {dataset}"
+    parts = lines[0].split("\t")
+    if len(parts) < 2:
+        return None, None, f"unexpected zfs list output for {dataset}: {lines[0]!r}"
+    try:
+        return int(parts[0]), int(parts[1]), None
+    except ValueError:
+        return None, None, f"invalid used/quota integers for {dataset}: {parts[:2]!r}"
+
+
+def count_existing_entries(path: str) -> int:
+    if not os.path.isdir(path):
+        return 0
+    total = 0
+    for _root, dirs, files in os.walk(path, followlinks=False):
+        total += len(dirs) + len(files)
+    return total
+
+
+def ensure_target_subdir(mountpoint: str, dst_dir: str, pw: pwd.struct_passwd | None) -> None:
+    if os.path.exists(dst_dir):
+        return
+    # Create directories incrementally so newly created paths under mountpoint are chowned to run_as.
+    mp_real = os.path.realpath(mountpoint)
+    rel = os.path.relpath(dst_dir, mp_real)
+    cur = mp_real
+    for part in rel.split(os.sep):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if not os.path.exists(cur):
+            os.mkdir(cur, 0o755)
+            if os.geteuid() == 0 and pw is not None:
+                os.chown(cur, pw.pw_uid, pw.pw_gid)
+
+
+def parse_rsync_stats(stdout_text: str) -> dict[str, int]:
+    def _extract(pattern: re.Pattern[str]) -> int:
+        m = pattern.search(stdout_text)
+        if not m:
+            return 0
+        return int(m.group(1).replace(",", ""))
+
+    return {
+        "files": _extract(STATS_FILES_RE),
+        "files_transferred": _extract(STATS_XFER_FILES_RE),
+        "bytes_transferred": _extract(STATS_XFER_BYTES_RE),
+        "bytes_received": _extract(STATS_RECV_BYTES_RE),
+    }
+
+
+def build_rsync_filter_args(vault_cfg: dict[str, Any]) -> list[str]:
+    args: list[str] = []
+    if vault_cfg["keep_env"]:
+        args.append("--filter=+ .env")
+        args.append("--filter=+ .env.*")
+    for pat in vault_cfg["exclude"]:
+        args.append(f"--filter=- {pat}")
+    if vault_cfg["respect_gitignore"]:
+        args.append("--filter=:- .gitignore")
+    return args
+
+
+def sync_directory(
+    cfg: dict[str, Any],
+    vault_cfg: dict[str, Any],
+    src_dir: str,
+    rsync_bin: str,
+    ssh_bin: str,
+    setpriv_bin: str,
+    runuser_bin: str,
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Sync one directory. Returns (dir_result, warning_or_none, error_or_none)."""
+    mountpoint = cfg["mountpoint"]
+    mp_real = os.path.realpath(mountpoint)
+    rel = src_dir.lstrip("/")
+    dst_dir = os.path.join(mp_real, rel)
+    dst_real = os.path.realpath(dst_dir)
+    if not (dst_real == mp_real or dst_real.startswith(mp_real + os.sep)) or dst_real == mp_real:
+        return {"files": 0, "bytes_transferred": 0, "rsync_rc": -1}, None, (
+            f"unsafe target path outside mountpoint: {src_dir}"
+        )
+
+    _, _, pw, user_err = build_run_as_cmd(["true"], cfg["run_as"], setpriv_bin, runuser_bin)
+    if user_err:
+        return {"files": 0, "bytes_transferred": 0, "rsync_rc": -1}, None, user_err
+
+    try:
+        ensure_target_subdir(mountpoint, dst_dir, pw)
+    except OSError as exc:
+        return {"files": 0, "bytes_transferred": 0, "rsync_rc": -1}, None, (
+            f"failed to create target dir {dst_dir}: {exc}"
+        )
+
+    existing_count = count_existing_entries(dst_dir)
+    max_delete = max(MAX_DELETE_FLOOR, int(existing_count * cfg["max_delete_ratio"]))
+    filter_args = build_rsync_filter_args(vault_cfg)
+    ssh_e = build_pull_ssh_e(ssh_bin, cfg["pull_key"])
+
+    # NEVER pass -L, --copy-links, or --copy-unsafe-links.
+    # Pass --no-protect-args because /usr/bin/rrsync disables -s.
+    rsync_cmd = [
+        rsync_bin,
+        "-rlptD",
+        "--delete",
+        "--no-owner",
+        "--no-group",
+        "--no-protect-args",
+        f"--timeout={cfg['rsync_timeout']}",
+        f"--max-delete={max_delete}",
+        "--stats",
+        *filter_args,
+        "-e",
+        ssh_e,
+        f"{cfg['source']}:{src_dir}/",
+        f"{dst_dir}/",
+    ]
+
+    wrapped, env, _, wrap_err = build_run_as_cmd(
+        rsync_cmd, cfg["run_as"], setpriv_bin, runuser_bin
+    )
+    if wrap_err:
+        return {"files": 0, "bytes_transferred": 0, "rsync_rc": -1}, None, wrap_err
+
+    rc, out_b, err_b, bound_err = run_bounded(
+        wrapped, env=env, timeout=max(cfg["rsync_timeout"] * 6, 1800)
+    )
+    stdout_text = out_b.decode("utf-8", errors="replace")
+    stderr_text = err_b.decode("utf-8", errors="replace").strip()
+    stats = parse_rsync_stats(stdout_text)
+    result = {
+        "files": stats["files"],
+        "files_transferred": stats["files_transferred"],
+        "bytes_transferred": stats["bytes_transferred"],
+        "bytes_received": stats["bytes_received"],
+        "rsync_rc": rc,
+    }
+
+    if bound_err:
+        return result, None, f"rsync {src_dir} failed: {bound_err}"
+    if rc == 0:
+        return result, None, None
+    if rc == 25:
+        warn = f"{src_dir}: 疑似大规模删除，已暂停镜像删除 (max-delete={max_delete})"
+        return result, warn, None
+    return result, None, f"rsync {src_dir} failed (rc={rc}): {stderr_text}"
+
+
+def list_code_snapshots(zfs_bin: str, dataset: str) -> tuple[list[tuple[str, int]], str | None]:
+    rc, out_b, err_b, bound_err = run_bounded(
+        [
+            zfs_bin,
+            "list",
+            "-H",
+            "-p",
+            "-t",
+            "snapshot",
+            "-o",
+            "name,createtxg",
+            "-s",
+            "createtxg",
+            "-d",
+            "1",
+            dataset,
+        ],
+        timeout=30,
+    )
+    if bound_err:
+        return [], f"zfs list snapshots failed: {bound_err}"
+    if rc != 0:
+        err_txt = err_b.decode("utf-8", errors="replace").strip()
+        return [], f"zfs list snapshots failed for {dataset}: {err_txt or rc}"
+
+    prefix = f"{dataset}@{SNAP_PREFIX}"
+    snaps: list[tuple[str, int]] = []
+    for line in out_b.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[0].startswith(prefix):
+            continue
+        short_name = parts[0].split("@", 1)[1]
+        try:
+            txg = int(parts[1])
+        except ValueError:
+            return [], f"invalid createtxg for {parts[0]}: {parts[1]!r}"
+        snaps.append((short_name, txg))
+    snaps.sort(key=lambda item: (item[1], item[0]))
+    return snaps, None
+
+
+def create_snapshot_and_hold(
+    zfs_bin: str, dataset: str, snap_ts: float
+) -> tuple[dict[str, Any] | None, str | None]:
+    stamp = datetime.datetime.fromtimestamp(snap_ts).strftime("%Y%m%d-%H%M%S")
+    snap_short = f"{SNAP_PREFIX}{stamp}"
+    full_snap = f"{dataset}@{snap_short}"
+
+    rc, _out, err_b, bound_err = run_bounded([zfs_bin, "snapshot", full_snap], timeout=60)
+    if bound_err:
+        return None, f"zfs snapshot {full_snap} failed: {bound_err}"
+    if rc != 0:
+        err_txt = err_b.decode("utf-8", errors="replace").strip()
+        return None, f"zfs snapshot {full_snap} failed (rc={rc}): {err_txt}"
+
+    rc_h, _out_h, err_h, bound_h = run_bounded(
+        [zfs_bin, "hold", VAULT_HOLD_TAG, full_snap], timeout=30
+    )
+    if bound_h:
+        return None, f"zfs hold {VAULT_HOLD_TAG} {full_snap} failed: {bound_h}"
+    if rc_h != 0:
+        err_txt = err_h.decode("utf-8", errors="replace").strip()
+        return None, f"zfs hold {VAULT_HOLD_TAG} {full_snap} failed (rc={rc_h}): {err_txt}"
+
+    rc_q, out_q, err_q, bound_q = run_bounded(
+        [zfs_bin, "list", "-H", "-p", "-t", "snapshot", "-o", "name,createtxg", full_snap],
+        timeout=30,
+    )
+    if bound_q or rc_q != 0:
+        err_txt = bound_q or err_q.decode("utf-8", errors="replace").strip()
+        return None, f"failed to read createtxg for {full_snap}: {err_txt}"
+
+    lines = out_q.decode("utf-8", errors="replace").strip().splitlines()
+    if not lines or len(lines[0].split("\t")) < 2:
+        return None, f"unexpected zfs list output for {full_snap}"
+    txg = int(lines[0].split("\t")[1])
+    return {
+        "name": snap_short,
+        "createtxg": txg,
+        "pve_time": int(snap_ts),
+        "pve_time_iso": iso_utc(snap_ts),
+    }, None
+
+
+def select_snapshots_to_keep(
+    ordered: list[dict[str, Any]],
+    now_ts: float,
+    keep_last: int,
+    effective_daily_days: int,
+) -> set[str]:
+    if not ordered:
+        return set()
+
+    keep_set: set[str] = set()
+    # Always keep the newest snapshot (highest createtxg).
+    keep_set.add(ordered[-1]["name"])
+
+    # Keep the latest keep_last snapshots by createtxg.
+    if keep_last > 0:
+        for item in ordered[-keep_last:]:
+            keep_set.add(item["name"])
+
+    # Within recent effective_daily_days days (PVE local time), keep the LATEST 1 per day.
+    cutoff_ts = now_ts - effective_daily_days * 86400
+    day_latest: dict[datetime.date, str] = {}
+    for item in ordered:
+        if item["pve_time"] >= cutoff_ts:
+            day_key = datetime.datetime.fromtimestamp(item["pve_time"]).date()
+            day_latest[day_key] = item["name"]
+    keep_set.update(day_latest.values())
+    return keep_set
+
+
+def cleanup_code_snapshots(
+    zfs_bin: str,
+    dataset: str,
+    state: dict[str, Any],
+    state_path: str,
+    state_corrupt: bool,
+    now_ts: float,
+    keep_last: int,
+    effective_daily_days: int,
+) -> list[str]:
+    actual_snaps, list_err = list_code_snapshots(zfs_bin, dataset)
+    if list_err:
+        return [list_err]
+
+    if state_corrupt:
+        return ["local snapshot state file is corrupt; automatic snapshot deletion disabled"]
+
+    recorded = state.get("snapshots", {})
+    if not isinstance(recorded, dict):
+        return ["local snapshot state is invalid; automatic snapshot deletion disabled"]
+
+    actual_map = dict(actual_snaps)
+    if set(actual_map.keys()) != set(recorded.keys()):
+        missing_in_state = sorted(set(actual_map.keys()) - set(recorded.keys()))
+        missing_in_zfs = sorted(set(recorded.keys()) - set(actual_map.keys()))
+        return [
+            "local snapshot state does not match ZFS snapshots "
+            f"(missing_in_state={missing_in_state[:5]}, missing_in_zfs={missing_in_zfs[:5]}); "
+            "automatic snapshot deletion disabled"
+        ]
+
+    ordered: list[dict[str, Any]] = []
+    for short_name, actual_txg in actual_snaps:
+        rec = recorded.get(short_name)
+        if not isinstance(rec, dict):
+            return [f"corrupt state entry for {short_name}; automatic snapshot deletion disabled"]
+        rec_txg = rec.get("createtxg")
+        pve_time = rec.get("pve_time")
+        if (
+            isinstance(rec_txg, bool)
+            or not isinstance(rec_txg, int)
+            or rec_txg != actual_txg
+            or isinstance(pve_time, bool)
+            or not isinstance(pve_time, int)
+        ):
+            return [
+                f"state mismatch for {short_name} (state_txg={rec_txg}, actual_txg={actual_txg}); "
+                "automatic snapshot deletion disabled"
+            ]
+        ordered.append({"name": short_name, "createtxg": actual_txg, "pve_time": pve_time})
+
+    if not ordered:
+        return []
+
+    max_pve_time = max(item["pve_time"] for item in ordered)
+    if int(now_ts) < max_pve_time:
+        return [
+            f"PVE clock rollback detected (now={int(now_ts)} < latest_pve_time={max_pve_time}); "
+            "automatic snapshot deletion disabled"
+        ]
+
+    if len(ordered) <= 1:
+        return []
+
+    keep_set = select_snapshots_to_keep(ordered, now_ts, keep_last, effective_daily_days)
+    to_delete = [item["name"] for item in ordered if item["name"] not in keep_set]
+    if not to_delete:
+        return []
+
+    errors: list[str] = []
+    for short_name in to_delete:
+        full_snap = f"{dataset}@{short_name}"
+        rc_h, out_h, err_h, bound_h = run_bounded(
+            [zfs_bin, "holds", "-H", full_snap], timeout=30
+        )
+        if bound_h or rc_h != 0:
+            errors.append(
+                f"zfs holds failed for {full_snap}: "
+                f"{bound_h or err_h.decode('utf-8', errors='replace').strip() or rc_h}"
+            )
+            continue
+
+        has_vault = any(
+            len(line.split("\t")) >= 2 and line.split("\t")[1] == VAULT_HOLD_TAG
+            for line in out_h.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        )
+        if has_vault:
+            rc_r, _out_r, err_r, bound_r = run_bounded(
+                [zfs_bin, "release", VAULT_HOLD_TAG, full_snap], timeout=30
+            )
+            if bound_r or rc_r != 0:
+                err_txt = bound_r or err_r.decode("utf-8", errors="replace").strip()
+                if "no such tag" not in err_txt.lower():
+                    errors.append(f"zfs release {VAULT_HOLD_TAG} {full_snap} failed: {err_txt}")
+                    continue
+
+        rc_d, _out_d, err_d, bound_d = run_bounded([zfs_bin, "destroy", full_snap], timeout=60)
+        if bound_d or rc_d != 0:
+            err_txt = bound_d or err_d.decode("utf-8", errors="replace").strip()
+            errors.append(f"zfs destroy {full_snap} failed: {err_txt}")
+            continue
+
+        state["snapshots"].pop(short_name, None)
+        atomic_write_json(state_path, state, mode=0o644)
+
+    return errors
+
+
+def build_snapshot_report_list(
+    zfs_bin: str, dataset: str, state: dict[str, Any]
+) -> list[dict[str, Any]]:
+    recorded = state.get("snapshots", {}) if isinstance(state.get("snapshots"), dict) else {}
+    actual_snaps, err = list_code_snapshots(zfs_bin, dataset)
+    items: list[dict[str, Any]] = []
+    if not err:
+        for short_name, txg in actual_snaps:
+            rec = recorded.get(short_name) if isinstance(recorded.get(short_name), dict) else {}
+            pve_time = rec.get("pve_time") if isinstance(rec.get("pve_time"), int) else None
+            pve_iso = rec.get("pve_time_iso") if isinstance(rec.get("pve_time_iso"), str) else (
+                iso_utc(pve_time) if pve_time is not None else None
+            )
+            items.append(
+                {
+                    "name": short_name,
+                    "createtxg": txg,
+                    "pve_time": pve_time,
+                    "pve_time_iso": pve_iso,
+                }
+            )
+    else:
+        for rec in recorded.values():
+            if isinstance(rec, dict) and isinstance(rec.get("name"), str):
+                items.append(
+                    {
+                        "name": rec["name"],
+                        "createtxg": rec.get("createtxg"),
+                        "pve_time": rec.get("pve_time"),
+                        "pve_time_iso": rec.get("pve_time_iso"),
+                    }
+                )
+        items.sort(key=lambda x: (x.get("createtxg") or 0, x.get("name") or ""))
+
+    return items[-MAX_REPORT_SNAPSHOTS:]
+
+
+def send_report(
+    ssh_bin: str,
+    logger_bin: str,
+    cfg: dict[str, Any],
+    report: dict[str, Any],
+) -> None:
+    payload = (json.dumps(report, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    cmd = [
+        ssh_bin,
+        "-i",
+        cfg["report_key"],
+        "-o",
+        "BatchMode=yes",
+        cfg["report_target"],
+    ]
+    rc, _out, err_b, bound_err = run_bounded(cmd, stdin_data=payload, timeout=60)
+    if bound_err or rc != 0:
+        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
+        msg = f"report delivery to {cfg['report_target']} failed (rc={rc}): {err_txt}"
+        print(f"WARNING: {msg}", file=sys.stderr)
+        log_msg(logger_bin, f"WARNING: {msg}")
+
+
+def main() -> int:
+    zfs_bin = find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/usr/bin/zfs", "/sbin/zfs"))
+    zpool_bin = find_bin("ZPOOL_BIN", "zpool", ("/usr/sbin/zpool", "/usr/bin/zpool", "/sbin/zpool"))
+    rsync_bin = find_bin("RSYNC_BIN", "rsync", ("/usr/bin/rsync", "/bin/rsync"))
+    ssh_bin = find_bin("SSH_BIN", "ssh", ("/usr/bin/ssh", "/bin/ssh"))
+    setpriv_bin = find_bin("SETPRIV_BIN", "setpriv", ("/usr/bin/setpriv", "/bin/setpriv"))
+    runuser_bin = find_bin("RUNUSER_BIN", "runuser", ("/usr/sbin/runuser", "/sbin/runuser"))
+    logger_bin = find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
+
+    config_override = os.environ.get("CODE_VAULT_CONFIG")
+    state_override = os.environ.get("CODE_VAULT_STATE")
+    lock_override = os.environ.get("CODE_VAULT_LOCK")
+
+    config_path = config_override or DEFAULT_CONFIG_PATH
+    state_path = state_override or DEFAULT_STATE_PATH
+    if lock_override:
+        lock_path = lock_override
+    elif state_override:
+        lock_path = os.path.join(os.path.dirname(os.path.abspath(state_path)), ".code-vault-pull.lock")
+    elif config_override:
+        lock_path = os.path.join(os.path.dirname(os.path.abspath(config_path)), ".code-vault-pull.lock")
+    else:
+        lock_path = DEFAULT_LOCK_PATH
+
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            msg = f"another code-vault-pull instance is already running (lock: {lock_path})"
+            print(f"ERROR: {msg}", file=sys.stderr)
+            log_msg(logger_bin, f"ERROR: {msg}")
+            return 1
+        return _run_locked(
+            config_path=config_path,
+            state_path=state_path,
+            zfs_bin=zfs_bin,
+            zpool_bin=zpool_bin,
+            rsync_bin=rsync_bin,
+            ssh_bin=ssh_bin,
+            setpriv_bin=setpriv_bin,
+            runuser_bin=runuser_bin,
+            logger_bin=logger_bin,
+        )
+
+
+def _run_locked(
+    *,
+    config_path: str,
+    state_path: str,
+    zfs_bin: str,
+    zpool_bin: str,
+    rsync_bin: str,
+    ssh_bin: str,
+    setpriv_bin: str,
+    runuser_bin: str,
+    logger_bin: str,
+) -> int:
+    run_start_ts = get_now()
+    started_at = iso_utc(run_start_ts)
+    warnings: list[str] = []
+    errors: list[str] = []
+    dirs_report: dict[str, dict[str, Any]] = {}
+    retired_dirs: list[str] = []
+
+    cfg, cfg_err = load_local_config(config_path)
+    if cfg_err or cfg is None:
+        msg = cfg_err or "invalid local config"
+        print(f"ERROR: {msg}", file=sys.stderr)
+        log_msg(logger_bin, f"ERROR: {msg}")
+        return 1
+
+    dataset: str = cfg["dataset"]
+    pool_name = dataset.split("/", 1)[0]
+    state: dict[str, Any] = {}
+    state_corrupt = False
+    active_vault: dict[str, Any] | None = None
+    using_fallback = False
+    pool_percent: int | None = None
+    ds_used: int | None = None
+    ds_quota: int | None = None
+
+    try:
+        state, state_corrupt, state_err = load_local_state(state_path)
+        if state_err:
+            errors.append(state_err)
+
+        # Step 1: Fetch remote desktop config.json (<= 256KB) and strictly validate vault section.
+        remote_vault, remote_err = fetch_remote_vault_config(
+            cfg, rsync_bin, ssh_bin, setpriv_bin, runuser_bin
+        )
+        if remote_vault is not None and remote_err is None:
+            active_vault = remote_vault
+            if not state_corrupt:
+                state["last_valid_vault_config"] = active_vault
+                atomic_write_json(state_path, state, mode=0o644)
+        else:
+            cached_raw = state.get("last_valid_vault_config")
+            cached_valid, cached_err = (
+                validate_vault_config(cached_raw) if cached_raw is not None else (None, "none")
+            )
+            if cached_valid is not None and cached_err is None:
+                active_vault = cached_valid
+                using_fallback = True
+                warnings.append(
+                    f"failed to load valid remote config ({remote_err}); using last valid cached config"
+                )
+            else:
+                errors.append(
+                    f"failed to load remote config ({remote_err}) and no valid cached config exists"
+                )
+
+        # Step 2: Check schedule (every_minutes vs PVE local last_success_start/last_success).
+        if active_vault is not None and not errors:
+            last_ref = state.get("last_success_start")
+            if last_ref is None:
+                last_ref = state.get("last_success")
+            if isinstance(last_ref, (int, float)) and not isinstance(last_ref, bool):
+                elapsed = run_start_ts - float(last_ref)
+                if 0 <= elapsed < active_vault["every_minutes"] * 60:
+                    return 0
+
+        # Step 3: Space check (NEVER delete snapshots to free space).
+        pool_percent, pool_err = get_pool_capacity(zpool_bin, pool_name)
+        if pool_err:
+            errors.append(pool_err)
+        elif pool_percent is not None and pool_percent >= cfg["pool_stop_percent"]:
+            errors.append(
+                f"pool {pool_name} usage {pool_percent}% >= pool_stop_percent "
+                f"{cfg['pool_stop_percent']}%; stopping without deleting snapshots"
+            )
+
+        ds_used, ds_quota, space_err = get_dataset_space(zfs_bin, dataset)
+        if space_err:
+            errors.append(space_err)
+        elif ds_used is not None and ds_quota is not None and ds_quota > 0:
+            quota_pct = (ds_used * 100.0) / ds_quota
+            if quota_pct >= cfg["quota_stop_percent"]:
+                errors.append(
+                    f"dataset {dataset} usage {ds_used}/{ds_quota} ({quota_pct:.1f}%) >= "
+                    f"{cfg['quota_stop_percent']}%; stopping without deleting snapshots"
+                )
+
+        # Compute retired directories (removed from vault.dirs; subtrees preserved on disk).
+        if active_vault is not None:
+            known_dirs = [d for d in state.get("known_dirs", []) if isinstance(d, str)]
+            active_set = set(active_vault["dirs"])
+            mp_real = os.path.realpath(cfg["mountpoint"])
+            for d in sorted(set(known_dirs) - active_set):
+                sub = os.path.join(mp_real, d.lstrip("/"))
+                if os.path.exists(sub):
+                    retired_dirs.append(d)
+
+        # Step 4: Per-directory rsync as run_as user.
+        if active_vault is not None and not errors:
+            if not os.path.isdir(cfg["mountpoint"]):
+                errors.append(f"mountpoint does not exist or is not a directory: {cfg['mountpoint']}")
+            else:
+                for src_dir in active_vault["dirs"]:
+                    dir_res, dir_warn, dir_err = sync_directory(
+                        cfg,
+                        active_vault,
+                        src_dir,
+                        rsync_bin,
+                        ssh_bin,
+                        setpriv_bin,
+                        runuser_bin,
+                    )
+                    dirs_report[src_dir] = dir_res
+                    if dir_warn:
+                        warnings.append(dir_warn)
+                    if dir_err:
+                        errors.append(dir_err)
+
+        # Step 5: Snapshot + vault hold + persist PVE local state (only if all dirs succeeded or rc=25).
+        if active_vault is not None and not errors:
+            snap_ts = get_now()
+            snap_rec, snap_err = create_snapshot_and_hold(zfs_bin, dataset, snap_ts)
+            if snap_err or snap_rec is None:
+                errors.append(snap_err or "failed to create snapshot")
+            elif not state_corrupt:
+                state.setdefault("snapshots", {})[snap_rec["name"]] = snap_rec
+                state["last_success"] = int(snap_ts)
+                state["last_success_start"] = int(run_start_ts)
+                state["known_dirs"] = sorted(
+                    set(d for d in state.get("known_dirs", []) if isinstance(d, str))
+                    | set(active_vault["dirs"])
+                )
+                atomic_write_json(state_path, state, mode=0o644)
+
+        # Step 6: Cleanup @code-* snapshots strictly by createtxg + PVE local time.
+        if active_vault is not None and not errors:
+            effective_daily_days = max(active_vault["keep_daily_days"], cfg["floor_days"])
+            clean_errs = cleanup_code_snapshots(
+                zfs_bin=zfs_bin,
+                dataset=dataset,
+                state=state,
+                state_path=state_path,
+                state_corrupt=state_corrupt,
+                now_ts=get_now(),
+                keep_last=active_vault["keep_last"],
+                effective_daily_days=effective_daily_days,
+            )
+            errors.extend(clean_errs)
+
+    except Exception as exc:
+        errors.append(f"unexpected exception: {type(exc).__name__}: {exc}")
+
+    # Refresh space stats for accurate reporting (best-effort).
+    p_pct, p_err = get_pool_capacity(zpool_bin, pool_name)
+    if not p_err and p_pct is not None:
+        pool_percent = p_pct
+    u_val, q_val, s_err = get_dataset_space(zfs_bin, dataset)
+    if not s_err:
+        ds_used, ds_quota = u_val, q_val
+
+    effective_cfg_report: dict[str, Any] | None = None
+    if active_vault is not None:
+        effective_cfg_report = dict(active_vault)
+        effective_cfg_report["floor_days"] = cfg["floor_days"]
+        effective_cfg_report["effective_daily_days"] = max(
+            active_vault["keep_daily_days"], cfg["floor_days"]
+        )
+        effective_cfg_report["using_fallback_config"] = using_fallback
+
+    finished_at = iso_utc(get_now())
+    report: dict[str, Any] = {
+        "ok": len(errors) == 0,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "dataset": dataset,
+        "dataset_used": ds_used,
+        "dataset_quota": ds_quota,
+        "pool": pool_name,
+        "pool_percent": pool_percent,
+        "dirs": dirs_report,
+        "snapshots": build_snapshot_report_list(zfs_bin, dataset, state),
+        "effective_config": effective_cfg_report,
+        "warnings": warnings,
+        "errors": errors,
+        "retired": retired_dirs,
+    }
+
+    # Step 7: Report to desktop zfs-vault-report (failure only logs).
+    send_report(ssh_bin, logger_bin, cfg, report)
+
+    for w in warnings:
+        print(f"WARNING: {w}", file=sys.stderr)
+        log_msg(logger_bin, f"WARNING: {w}")
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+        log_msg(logger_bin, f"ERROR: {e}")
+
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

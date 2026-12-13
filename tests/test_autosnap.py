@@ -328,6 +328,10 @@ def test_removed_dataset_time_cleanup_and_never_delete_newest(tmp_path: Path) ->
         {
             "dirs": [str(active_dir)],
             "keep": {"frequent": 96, "hourly": 4, "daily": 90, "weekly": 52},
+            "retired": {
+                "rpool/OLD": "2026-12-01T00:00:00+00:00",
+                "rpool/OLD2": "2026-12-01T00:00:00+00:00",
+            },
         },
     )
     status_path = tmp_path / "status.json"
@@ -588,4 +592,267 @@ def test_hold_failure_and_non_zfs_submount_recorded_as_errors(tmp_path: Path) ->
     assert status["hourly"]["ok"] is False
     assert any("hold failed" in e for e in status["hourly"]["errors"])
     assert any("non-ZFS filesystem" in e for e in status["hourly"]["errors"])
+
+
+def test_p1_5_unmounted_subdataset_fallback_to_parent_blocks_all_cleanup(tmp_path: Path) -> None:
+    """Repro P1-5: sub-dataset temporarily unmounts and dir resolves to parent dataset."""
+    parent_dir = tmp_path / "parent"
+    sub_dir = parent_dir / "data"
+    home_dir = parent_dir / "home"
+    sub_dir.mkdir(parents=True)
+    home_dir.mkdir(parents=True)
+
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/PARENT", mountpoint=str(parent_dir), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(sub_dir), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/HOME", mountpoint=str(home_dir), mounted="yes")
+    t0 = 1797000000
+    for i in range(4):
+        ts = t0 + i * 3600
+        stamp = datetime.datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M")
+        fakezfs.add_snapshot(
+            state, "rpool/DATA", f"auto-hourly-{stamp}", creation=ts, holds={"autosnap": ts}
+        )
+        fakezfs.add_snapshot(
+            state, "rpool/HOME", f"auto-hourly-{stamp}", creation=ts, holds={"autosnap": ts}
+        )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(sub_dir), str(home_dir)],
+            "keep": {"frequent": 96, "hourly": 2, "daily": 90, "weekly": 52},
+            "retired": {},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    log_path = tmp_path / "logger.jsonl"
+
+    # Run 1 (healthy): records trusted dir -> dataset mapping in status.json.
+    r1 = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=t0 + 4 * 3600)
+    assert r1.returncode == 0, r1.stderr
+    st_json = read_json(status_path)
+    assert st_json["dir_datasets"][str(sub_dir)] == "rpool/DATA"
+    assert st_json["dir_datasets"][str(home_dir)] == "rpool/HOME"
+
+    # Temporarily unmount rpool/DATA -> sub_dir now matches parent rpool/PARENT!
+    zfs_st = fakezfs.load_state(str(state_path))
+    zfs_st["datasets"]["rpool/DATA"]["mounted"] = "no"
+    data_snaps_before = [s["name"] for s in zfs_st["datasets"]["rpool/DATA"]["snapshots"]]
+    home_snaps_before = [s["name"] for s in zfs_st["datasets"]["rpool/HOME"]["snapshots"]]
+    fakezfs.save_state(str(state_path), zfs_st)
+
+    # Run 2 (10 hours later so rpool/DATA snapshots would be past keep*interval if treated as retired!):
+    r2 = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=t0 + 20 * 3600)
+    assert r2.returncode != 0
+    st2 = read_json(status_path)
+    assert st2["hourly"]["ok"] is False
+    assert any("expected trusted dataset rpool/DATA" in e for e in st2["hourly"]["errors"])
+
+    zfs_after = fakezfs.load_state(str(state_path))
+    # Parent dataset was NOT snapshotted!
+    assert zfs_after["datasets"]["rpool/PARENT"]["snapshots"] == []
+    # Zero historical snapshots deleted on rpool/DATA OR rpool/HOME!
+    assert [s["name"] for s in zfs_after["datasets"]["rpool/DATA"]["snapshots"]] == data_snaps_before
+    for snap in home_snaps_before:
+        assert snap in [s["name"] for s in zfs_after["datasets"]["rpool/HOME"]["snapshots"]]
+
+
+def test_p1_5_unretired_known_dataset_not_cleaned_and_errors(tmp_path: Path) -> None:
+    """Known dataset missing from active_set without being in config.retired must NOT be cleaned."""
+    active_dir = tmp_path / "active"
+    active_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/ACTIVE", mountpoint=str(active_dir), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/STALE", mountpoint=str(tmp_path / "stale"), mounted="yes")
+    now_ts = 1797500000
+    for idx in range(3):
+        ts = now_ts - (10 - idx) * 3600
+        fakezfs.add_snapshot(
+            state,
+            "rpool/STALE",
+            f"auto-hourly-20261201-0{idx}00",
+            creation=ts,
+            holds={"autosnap": ts},
+        )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(active_dir)],
+            "keep": {"frequent": 96, "hourly": 2, "daily": 90, "weekly": 52},
+            "retired": {},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    write_json(
+        status_path,
+        {
+            "datasets_known": ["rpool/ACTIVE", "rpool/STALE"],
+            "migrated_datasets": ["rpool/ACTIVE", "rpool/STALE"],
+        },
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    res = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=now_ts)
+    assert res.returncode != 0
+    assert any("rpool/STALE" in e and "retired" in e for e in read_json(status_path)["hourly"]["errors"])
+
+    st_after = fakezfs.load_state(str(state_path))
+    assert len(st_after["datasets"]["rpool/STALE"]["snapshots"]) == 3
+
+
+def test_p1_6_clock_rollback_skips_all_cleanup_and_protects_new_snapshot(tmp_path: Path) -> None:
+    """Repro P1-6: keep=24 with clock rollback must protect newly created snapshot and skip all cleanup."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(data_dir), mounted="yes")
+
+    future_base = 1800000000
+    for i in range(24):
+        ts = future_base + i * 3600
+        stamp = datetime.datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M")
+        fakezfs.add_snapshot(
+            state,
+            "rpool/DATA",
+            f"auto-hourly-{stamp}",
+            creation=ts,
+            createtxg=1000 + i,
+            holds={"autosnap": ts},
+        )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(data_dir)],
+            "keep": {"frequent": 96, "hourly": 24, "daily": 90, "weekly": 52},
+            "retired": {},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    write_json(
+        status_path,
+        {"datasets_known": ["rpool/DATA"], "migrated_datasets": ["rpool/DATA"]},
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    # Clock rolled back 10 days earlier than the existing snapshots!
+    rollback_now = future_base - 10 * 86400
+    new_stamp = datetime.datetime.fromtimestamp(rollback_now).strftime("%Y%m%d-%H%M")
+    res = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=rollback_now)
+    assert res.returncode != 0
+    status = read_json(status_path)
+    assert status["hourly"]["ok"] is False
+    assert any("clock rollback" in e.lower() for e in status["hourly"]["errors"])
+
+    st_after = fakezfs.load_state(str(state_path))
+    snaps = st_after["datasets"]["rpool/DATA"]["snapshots"]
+    # All 24 historical snapshots PLUS the newly created snapshot survive (zero deleted!).
+    assert len(snaps) == 25
+    assert f"auto-hourly-{new_stamp}" in [s["name"] for s in snaps]
+    assert not any(cmd[0] == "destroy" for cmd in st_after["history"])
+
+
+def test_p1_6_sorts_by_createtxg_not_creation(tmp_path: Path) -> None:
+    """When clock has recovered, cleanup uses createtxg ordering rather than skewed creation."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(data_dir), mounted="yes")
+
+    # Older TXG 200 has LATER creation (1797105000) than newer TXG 201 (1797100000)!
+    fakezfs.add_snapshot(
+        state,
+        "rpool/DATA",
+        "auto-hourly-20261212-0300",
+        creation=1797105000,
+        createtxg=200,
+        holds={"autosnap": 1797105000},
+    )
+    fakezfs.add_snapshot(
+        state,
+        "rpool/DATA",
+        "auto-hourly-20261212-0100",
+        creation=1797100000,
+        createtxg=201,
+        holds={"autosnap": 1797100000},
+    )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(data_dir)],
+            "keep": {"frequent": 96, "hourly": 2, "daily": 90, "weekly": 52},
+            "retired": {},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    write_json(
+        status_path,
+        {"datasets_known": ["rpool/DATA"], "migrated_datasets": ["rpool/DATA"]},
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    # now_ts is >= max_creation (1797105000), so cleanup proceeds by createtxg:
+    # TXG 200 must be deleted, TXG 201 and new TXG 202 must survive!
+    now_ts = 1797109000
+    res = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=now_ts)
+    assert res.returncode == 0, res.stderr
+
+    st_after = fakezfs.load_state(str(state_path))
+    remaining = [s["name"] for s in st_after["datasets"]["rpool/DATA"]["snapshots"]]
+    assert "auto-hourly-20261212-0300" not in remaining
+    assert "auto-hourly-20261212-0100" in remaining
+    assert len(remaining) == 2
+
+
+def test_keep_min_one_supported(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(data_dir), mounted="yes")
+    fakezfs.add_snapshot(
+        state,
+        "rpool/DATA",
+        "auto-frequent-20261212-0000",
+        creation=1797100000,
+        holds={"autosnap": 1797100000},
+    )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(data_dir)],
+            "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
+            "retired": {},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    write_json(
+        status_path,
+        {"datasets_known": ["rpool/DATA"], "migrated_datasets": ["rpool/DATA"]},
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    res = _run_autosnap("frequent", state_path, config_path, status_path, log_path, now_ts=1797100900)
+    assert res.returncode == 0, res.stderr
+    st_after = fakezfs.load_state(str(state_path))
+    assert len(st_after["datasets"]["rpool/DATA"]["snapshots"]) == 1
+
 

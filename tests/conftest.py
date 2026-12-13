@@ -16,13 +16,12 @@ TESTS_DIR = PROJECT_ROOT / "tests"
 
 AUTOSNAP_BIN = str(SYSTEM_DIR / "zfs-autosnap")
 ADMIN_BIN = str(SYSTEM_DIR / "zfs-autosnap-admin")
-SERVE_BIN = str(SYSTEM_DIR / "zfs-vault-serve")
-PULL_BIN = str(SYSTEM_DIR / "zfs-vault-pull")
+REPORT_BIN = str(SYSTEM_DIR / "zfs-vault-report")
+CODE_VAULT_PULL_BIN = str(SYSTEM_DIR / "code-vault-pull")
 
 FAKEZFS_BIN = str(TESTS_DIR / "fakezfs.py")
 FAKEZPOOL_BIN = str(TESTS_DIR / "fakezpool.py")
 FAKELOGGER_BIN = str(TESTS_DIR / "fakelogger.py")
-FAKESSH_BIN = str(TESTS_DIR / "fakessh.py")
 
 
 def read_logger_lines(log_path: Path) -> list[list[str]]:
@@ -64,7 +63,6 @@ def base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         "ZFS_BIN": FAKEZFS_BIN,
         "ZPOOL_BIN": FAKEZPOOL_BIN,
         "LOGGER_BIN": FAKELOGGER_BIN,
-        "SSH_BIN": FAKESSH_BIN,
     }
     if extra:
         env.update(extra)

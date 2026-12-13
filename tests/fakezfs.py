@@ -21,7 +21,7 @@ def _state_path() -> str:
 
 
 def _now_int() -> int:
-    for var in ("FAKEZFS_NOW", "ZFS_AUTOSNAP_NOW", "ZFS_VAULT_NOW"):
+    for var in ("FAKEZFS_NOW", "ZFS_AUTOSNAP_NOW", "CODE_VAULT_NOW"):
         raw = os.environ.get(var)
         if raw:
             return int(float(raw))
@@ -37,6 +37,7 @@ def init_state(
         "pools": pools if pools is not None else {},
         "datasets": datasets if datasets is not None else {},
         "next_guid": 1000000000000000001,
+        "next_txg": 100,
         "fail_rules": [],
         "history": [],
     }
@@ -73,6 +74,8 @@ def add_dataset(
     mounted: str = "yes",
     canmount: str = "on",
     readonly: str = "off",
+    used: int = 0,
+    quota: int = 0,
     allow: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     pool = name.split("/", 1)[0]
@@ -82,6 +85,8 @@ def add_dataset(
         "mounted": mounted,
         "canmount": canmount,
         "readonly": readonly,
+        "used": int(used),
+        "quota": int(quota),
         "allow": allow if allow is not None else {},
         "snapshots": [],
     }
@@ -95,16 +100,24 @@ def add_snapshot(
     snap_name: str,
     creation: int,
     guid: str | None = None,
+    createtxg: int | None = None,
     holds: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     ds = state["datasets"][ds_name]
     if guid is None:
         guid = str(state["next_guid"])
         state["next_guid"] += 1
+    if createtxg is None:
+        createtxg = int(state.get("next_txg", 100))
+        state["next_txg"] = createtxg + 1
+    else:
+        createtxg = int(createtxg)
+        state["next_txg"] = max(int(state.get("next_txg", 100)), createtxg + 1)
     snap = {
         "name": snap_name,
         "guid": str(guid),
         "creation": int(creation),
+        "createtxg": createtxg,
         "holds": dict(holds) if holds else {},
     }
     ds["snapshots"].append(snap)
@@ -205,6 +218,7 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                             "name": tgt,
                             "guid": str(snap["guid"]),
                             "creation": int(snap["creation"]),
+                            "createtxg": int(snap.get("createtxg", 100)),
                             "type": "snapshot",
                         }
                     )
@@ -229,6 +243,8 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                             "mounted": ds.get("mounted", "yes"),
                             "canmount": ds.get("canmount", "on"),
                             "readonly": ds.get("readonly", "off"),
+                            "used": int(ds.get("used", 0)),
+                            "quota": int(ds.get("quota", 0)),
                             "type": "filesystem",
                         }
                     )
@@ -241,6 +257,7 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                                 "name": f"{ds_name}@{snap['name']}",
                                 "guid": str(snap["guid"]),
                                 "creation": int(snap["creation"]),
+                                "createtxg": int(snap.get("createtxg", 100)),
                                 "type": "snapshot",
                             }
                         )
@@ -254,6 +271,8 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                         "mounted": ds.get("mounted", "yes"),
                         "canmount": ds.get("canmount", "on"),
                         "readonly": ds.get("readonly", "off"),
+                        "used": int(ds.get("used", 0)),
+                        "quota": int(ds.get("quota", 0)),
                         "type": "filesystem",
                     }
                 )
@@ -264,12 +283,13 @@ def _cmd_list(state: dict[str, Any], args: list[str]) -> int:
                             "name": f"{ds_name}@{snap['name']}",
                             "guid": str(snap["guid"]),
                             "creation": int(snap["creation"]),
+                            "createtxg": int(snap.get("createtxg", 100)),
                             "type": "snapshot",
                         }
                     )
 
-    if sort_prop == "creation":
-        rows.sort(key=lambda r: (int(r.get("creation", 0)), r["name"]))
+    if sort_prop in ("creation", "createtxg", "used", "quota"):
+        rows.sort(key=lambda r: (int(r.get(sort_prop, 0)), r["name"]))
     elif sort_prop:
         rows.sort(key=lambda r: str(r.get(sort_prop, "")))
 
