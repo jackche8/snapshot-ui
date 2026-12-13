@@ -655,6 +655,16 @@ function renderDirs() {
   const num = (scope, key, val, range, label, hint) => `<label class="numbox"><span>${label}</span><span class="row"><input class="field" type="number" inputmode="numeric" min="${range.min}" max="${range.max}" value="${val}" data-num="${scope}:${key}" data-orig="${val}" aria-label="${label}" /><button class="line" data-action="saveNum" data-num="${scope}:${key}" disabled>保存</button></span>${hint ? `<small>${hint}</small>` : ''}</label>`
   const vrow = (p) => `<div class="dirrow simple"><span class="p">${esc(p)}</span><span class="acts"><button class="icon" data-action="vaultExclude" data-path="${esc(p)}" data-icon="filter" aria-label="排除设置 ${esc(p)}" title="设置不备份的子目录"></button><button class="icon" data-action="editDir" data-scope="vault" data-path="${esc(p)}" data-icon="edit" aria-label="修改 ${esc(p)}" title="修改目录"></button><button class="icon" data-action="rmVaultDir" data-path="${esc(p)}" data-icon="close" aria-label="不再拉取 ${esc(p)}" title="不再拉取（保险库里的历史按保留规则过期）"></button></span>
         ${vaultDirResult(rep, p, (de[p] || []).length)}</div>`
+  const vEmpty = `<div class="vt-empty" role="status">${icon('inbox')}<span>保险库为空，拖入文件夹开始备份</span></div>`
+  const vaultEdit = `      ${v.dirs.map((p) => (D.edit?.scope === 'vault' && D.edit.path === p ? editRow('vault', p) : vrow(p))).join('') || vEmpty}
+      <div class="vt-drop" id="dropZone">${icon('folderPlus')}<b>把文件夹拖到这里加入备份</b><small>也可以拖到桌面的「备份与找回」图标上，或在文件管理器里右键 → 脚本 → 加入备份</small><button class="line" data-action="vaultManual" data-icon="plus">输入路径</button></div>
+      <h4>全局排除规则 <small>对所有目录生效</small></h4>
+      <div class="excl">${v.exclude.map((x) => `<span class="chip">${esc(x)}<button data-action="rmExclude" data-pattern="${esc(x)}" data-icon="close" aria-label="删除排除规则 ${esc(x)}" title="删除这条规则"></button></span>`).join('') || '<small>没有排除规则。</small>'}</div>
+      <form class="addrow" id="exclForm"><input class="field" id="exclInput" placeholder="例如 dist/ 或 *.log" autocomplete="off" spellcheck="false" aria-label="新的排除规则" /><button class="line" type="submit" data-icon="plus">添加规则</button></form>`
+  // PVE 管理时：目录以 PVE 最近一次实际同步的为准（报告里的），只显示、不在这里改
+  const vaultPart = ST.vault_managed
+    ? `${managedNote()}${(rep?.settings?.dirs || v.dirs).map((p) => `<div class="dirrow simple"><span class="p">${esc(p)}</span></div>`).join('') || vEmpty}`
+    : vaultEdit
   $('#dirsBody').innerHTML = `${flash}
     ${cfg.error ? `<div class="alert-box">${icon('alert')}<div class="grow">${esc(cfg.error)}<small>${esc(cfg.path)}</small></div></div>` : ''}
     <section class="dsec" aria-labelledby="secLocal">
@@ -671,11 +681,7 @@ function renderDirs() {
       <h3 id="secVault">${icon('hardDrive')}<span class="grow">异地保险库（只备份代码）</span><span id="vNowBtn">${nowButton(nowSt)}</span><button class="text" data-action="openVault" data-icon="list">保险库快照</button></h3>
       <div id="vNowBox">${nowBox(nowSt)}</div>
       <p class="dnote">PVE 每 ${v.every_minutes} 分钟用 rsync 拉取下面的目录，按排除规则跳过依赖和缓存，拉完在 PVE 上拍快照并加锁。${esc(vaultDirRule())}</p>
-      ${v.dirs.map((p) => (D.edit?.scope === 'vault' && D.edit.path === p ? editRow('vault', p) : vrow(p))).join('') || `<div class="vt-empty" role="status">${icon('inbox')}<span>保险库为空，拖入文件夹开始备份</span></div>`}
-      <div class="vt-drop" id="dropZone">${icon('folderPlus')}<b>把文件夹拖到这里加入备份</b><small>也可以拖到桌面的「备份与找回」图标上，或在文件管理器里右键 → 脚本 → 加入备份</small><button class="line" data-action="vaultManual" data-icon="plus">输入路径</button></div>
-      <h4>全局排除规则 <small>对所有目录生效</small></h4>
-      <div class="excl">${v.exclude.map((x) => `<span class="chip">${esc(x)}<button data-action="rmExclude" data-pattern="${esc(x)}" data-icon="close" aria-label="删除排除规则 ${esc(x)}" title="删除这条规则"></button></span>`).join('') || '<small>没有排除规则。</small>'}</div>
-      <form class="addrow" id="exclForm"><input class="field" id="exclInput" placeholder="例如 dist/ 或 *.log" autocomplete="off" spellcheck="false" aria-label="新的排除规则" /><button class="line" type="submit" data-icon="plus">添加规则</button></form>
+      ${vaultPart}
       <h4>选项</h4>
       <label class="toggle"><input type="checkbox" data-toggle="keep_env" ${v.keep_env ? 'checked' : ''} aria-describedby="keepEnvNote" />保留 .env 密钥文件</label>
       <small class="tnote" id="keepEnvNote">开启时即使 .gitignore 忽略了 .env 也照样备份。关闭只是不再强制备份，并不会排除 .env；要排除请在上面添加规则，例如 .env</small>
@@ -773,8 +779,29 @@ async function vaultNow(fromDrawer) {
 
 /* ---------- 修改配置：都经 pkexec，由系统弹出密码框 ---------- */
 let authBusy = false
+// 保险库目录和排除规则改由 PVE 页面管理后（ST.vault_managed），本机不再改它们：不弹密码框，直接说明去哪里改。
+// 后端对同一组操作也会拒绝（snapshot_ui/admin.py 的 VAULT_DIR_ACTIONS）；频率、保留天数等 vault-set 不在其内。
+const pveManagedAction = (action) => !!ST?.vault_managed && action.startsWith('vault-') && action !== 'vault-set'
+const managedNote = () => (ST?.vault_managed
+  ? `<div class="safe" role="note">${icon('info')}<div class="grow">这台电脑的保险库目录和排除规则在 PVE 的保险库页面上管理，浏览和找回保险库里的文件也在那里。<a href="${esc(ST.vault_managed.url)}" target="_blank" rel="noopener noreferrer">打开保险库页面</a></div></div>`
+  : '')
+// 拖入文件夹、桌面图标和右键菜单的「加入备份」：PVE 管理时不打开加入窗口，打开目录抽屉，那里有保险库页面的链接
+function managedStop() {
+  if (!ST?.vault_managed) return false
+  toast('保险库目录现在在 PVE 的保险库页面上管理，请到那里加入文件夹', 6000)
+  if ($('#dirs').hidden) openDrawer('dirs')
+  renderDirs()
+  return true
+}
 async function adminDo(action, args, label, okExtra = null) {
   if (authBusy) return { ok: false, busy: true }
+  if (pveManagedAction(action)) {
+    const error = '保险库目录现在在 PVE 页面上管理，请到那里修改'
+    D.flash = { kind: 'err', text: `未保存：${error}` }
+    toast(D.flash.text)
+    if (!$('#dirs').hidden) renderDirs()
+    return { ok: false, managed: true, url: ST.vault_managed.url, error }
+  }
   authBusy = true
   $('#aAction').textContent = label
   $('#authDlg').showModal()
@@ -1087,6 +1114,7 @@ document.addEventListener('dragleave', (e) => { if (!dropOk(e)) return; if (--dr
 document.addEventListener('drop', async (e) => {
   if (!dropOk(e)) return
   e.preventDefault(); dragDepth = 0; dropMask(false)
+  if (managedStop()) return
   const r = await readDrop(e.dataTransfer)
   if (r.kind === 'path') vaultOpenPath(r.path, 'drop')
   else if (r.kind === 'name') vaultOpenName(r.name, r.children)
@@ -1101,7 +1129,7 @@ function takeAddParams() {
   return { path: q.get('add') || '', src: ['ext', 'ctx'].includes(q.get('src')) ? q.get('src') : 'ext', error: q.get('add_error') }
 }
 function openFromParams(p) {
-  if (!p) return
+  if (!p || managedStop()) return
   if (p.error || !p.path) { vReset({ step: 'error', path: p.path, src: p.src, err: ADD_ERRORS[p.error] || ADD_ERRORS.missing }); vShow('[data-vact=close]') }
   else vaultOpenPath(p.path, p.src)
 }
@@ -1143,7 +1171,7 @@ function renderVault() {
   const stepsBox = vaultStepsBox(rep)
   if (!rep) {
     const head = p?.verdict === 'empty' ? '保险库为空' : p?.state === 'error' ? '保险库报告异常' : '保险库还没有运行'
-    $('#vaultBody').innerHTML = `<div class="center"><div class="box ${p?.state === 'error' ? 'err' : ''}">${icon(p?.state === 'error' ? 'alertTriangle' : p?.verdict === 'empty' ? 'inbox' : 'hardDrive')}<h3>${head}</h3><p>${esc(p?.reason || '')}</p></div></div>${stepsBox}`
+    $('#vaultBody').innerHTML = `${managedNote()}<div class="center"><div class="box ${p?.state === 'error' ? 'err' : ''}">${icon(p?.state === 'error' ? 'alertTriangle' : p?.verdict === 'empty' ? 'inbox' : 'hardDrive')}<h3>${head}</h3><p>${esc(p?.reason || '')}</p></div></div>${stepsBox}`
     hydrate($('#vaultBody')); return
   }
   const tone = { ok: 'ok', partial: 'part', empty: 'part', waiting: 'part' }[p.verdict] || 'bad'
@@ -1151,7 +1179,7 @@ function renderVault() {
   const u = rep.unreachable_since_last_report
   const eff = effectiveLine(rep)
   const errs = p.reason && rep.errors[0] && p.reason.includes(rep.errors[0]) ? rep.errors.slice(1) : rep.errors // 第一条已在结论里
-  $('#vaultBody').innerHTML = `
+  $('#vaultBody').innerHTML = `${managedNote()}
     <div class="vsum">
       <div>状态<b class="ptone-${tone}">${p.verdict === 'ok' ? '正常' : V_VERDICT[p.verdict]}</b></div>
       <div>上次成功<b>${t(rep.last_success)}</b></div>

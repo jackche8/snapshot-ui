@@ -301,6 +301,7 @@ if (typeof document !== 'undefined') (() => {
     $head = h('div')
     $work = h('div', { class: 'main' })
     $main = h('main', { class: 'main' }, $head, $work)
+    if (!document.body.dataset.view) document.body.dataset.view = 'list' // 手机上先看目录列表；宽屏两栏都在，这个值不起作用
     $app.replaceChildren(h('div', { class: 'app' },
       h('header', { class: 'top' },
         h('button', { type: 'button', class: 'btn ico only-m', 'aria-label': '备份目录', title: '备份目录',
@@ -367,9 +368,10 @@ if (typeof document !== 'undefined') (() => {
       btn('', 'i-filter', '排除规则', () => excludeDialog(src.name, dir.path), { title: '排除规则' }),
       btn('danger', 'i-minus', '移出保险库', () => removeDialog(src.name, dir.path), { tone: 'i-red', title: '移出保险库' }))]
     if (dir.state !== 'ok' && dir.reason) {
-      const tail = dir.state === 'failed' && S.snaps.length ? ` 已有的 ${S.snaps.length} 个时间点不受影响。` : ''
+      const reason = /[。！？.!?]$/.test(dir.reason) ? dir.reason : dir.reason + '。'
+      const tail = dir.state === 'failed' && S.snaps.length ? `已有的 ${S.snaps.length} 个时间点不受影响。` : ''
       kids.push(h('div', { class: 'banner ' + dir.state, role: dir.state === 'failed' ? 'alert' : 'status' },
-        icon(info.icon), h('span', { class: 'grow' }, dir.reason + tail)))
+        icon(info.icon), h('span', { class: 'grow' }, reason + tail)))
     }
     if (S.snaps.length) {
       const sel = h('select', { 'aria-label': '时间点', onchange: (ev) => pickSnap(ev.target.value) },
@@ -394,6 +396,11 @@ if (typeof document !== 'undefined') (() => {
     if (!S.sources.length) {
       $work.replaceChildren(blank('i-pc', '还没有电脑', '添加一台电脑：页面生成一条命令，在那台电脑上运行一次。',
         btn('pri', 'i-plus', '添加电脑', () => openWizard())))
+    } else if (!src && !S.sources.some(x => x.dirs.length)) {
+      const ready = S.sources.find(x => x.root)   // 还没有任何目录：直接给出加目录的入口
+      $work.replaceChildren(ready
+        ? blank('i-folder', S.emptyText, '加入之后，PVE 在下一轮开始同步这个文件夹。', btn('pri', 'i-plus', '加入保险库', () => addDirDialog(ready.name)))
+        : blank('i-clock', '等待第一轮同步', '第一轮同步完成后，就可以在这里加入要备份的文件夹。'))
     } else if (!src) {
       $work.replaceChildren(blank('i-folder', '选择左侧的一个目录', '可以浏览它在各个时间点的内容、预览文件、生成找回命令。'))
     } else if (S.sel.local) {

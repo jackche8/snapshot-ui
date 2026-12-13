@@ -54,3 +54,37 @@ def test_a_marker_that_cannot_be_trusted_gives_no_link(env: Env, content: str) -
     marker.unlink()
     os.symlink("/etc/hostname", marker)
     assert vault.managed(Settings()) is None
+
+
+def test_local_page_script_points_to_the_pve_page_instead_of_asking_for_a_password() -> None:
+    """Part C: the local page's own rule for "this is now managed on PVE" matches the backend's list, and the
+    link it shows is built from the validated address only."""
+    import json
+    import re
+    import shutil
+    import subprocess
+
+    from conftest import PROJECT_ROOT
+
+    js = (PROJECT_ROOT / "web" / "app.js").read_text()
+    rule = re.search(r"^const pveManagedAction = (.+)$", js, re.M).group(1)
+    used = set(re.findall(r"adminDo\((?:[^,()]*\? )?'([a-z-]+)'(?: : '([a-z-]+)')?", js))
+    actions = {a for pair in used for a in pair if a} | admin.VAULT_DIR_ACTIONS | admin.PATH_ACTIONS | admin.REPLACE_ACTIONS | {"vault-set", "set-keep"}
+    assert {"vault-add-dir", "vault-set-dir-excludes", "vault-remove-dir", "vault-replace-dir", "vault-set"} <= actions
+    node = shutil.which("node") or "/opt/node22/bin/node"
+    if not os.path.exists(node):
+        pytest.skip("没有找到 node")
+    script = (f"const run = (ST) => {{ const pveManagedAction = {rule}; return {json.dumps(sorted(actions))}.filter(pveManagedAction) }};"
+              "console.log(JSON.stringify([run({vault_managed: {url: 'http://192.168.1.60:8080'}}), run({vault_managed: null}), run(null)]))")
+    out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert set(out[0]) == admin.VAULT_DIR_ACTIONS, "the page holds back exactly what the backend refuses"
+    assert out[1] == [] and out[2] == [], "nothing is held back on a computer that is not PVE-managed"
+    # The note: escaped address, opened in a new tab without handing over the opener; shown in the folder drawer
+    # and in the vault drawer.  The folder rows and the exclude form are not drawn when managed.
+    note = re.search(r"^const managedNote = .+?\n  : ''\)$", js, re.M | re.S).group(0)
+    assert 'href="${esc(ST.vault_managed.url)}"' in note and 'target="_blank" rel="noopener noreferrer"' in note
+    assert js.count("${managedNote()}") == 3
+    assert "const vaultPart = ST.vault_managed\n" in js and js.count("${vaultPart}") == 1
+    edit = re.search(r"const vaultEdit = `(.+?)`\n  // PVE", js, re.S).group(1)
+    assert 'id="exclForm"' in edit and 'id="dropZone"' in edit and "vrow(p)" in edit
+    assert js.count('id="exclForm"') == 1 and js.count('id="dropZone"') == 1
