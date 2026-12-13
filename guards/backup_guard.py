@@ -9,6 +9,8 @@ snapui-it-* are exempt so the integration test can run.
 """
 
 import json
+import os
+import pwd
 import re
 import shlex
 import sys
@@ -224,7 +226,7 @@ def check_command(command: str):
         return "会停用或改动自动快照/保险库服务"
     if DOCKER_ESCAPE.search(command):
         return "特权容器或挂载整个系统可以绕过备份保护"
-    lowered = command.replace("$HOME", "~").replace("/home/spp", "~")
+    lowered = command.replace("$HOME", "~").replace(_home(), "~")
     if any(p in lowered for p in PROTECTED) and WRITE_VERB.search(command):
         return "会改动备份系统或防护规则自身的文件"
     return None
@@ -247,8 +249,17 @@ def deny(reason: str):
     )
 
 
+def _home() -> str:
+    """当前用户的家目录，取自账号数据库而不是环境变量。"""
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir.rstrip("/")
+    except KeyError:
+        home = ""
+    return home or "\0"  # 取不到时用不会出现在命令里的占位，等于不替换
+
+
 def path_reason(path: str):
-    path = (path or "").replace("/home/spp", "~")
+    path = (path or "").replace(_home(), "~")
     return (
         "会改动备份系统或防护规则自身的文件"
         if any(p in path for p in PROTECTED)

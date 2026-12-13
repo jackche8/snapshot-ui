@@ -76,7 +76,7 @@ def test_config_missing_uses_script_defaults(env: Env) -> None:
     env.config.unlink()
     cfg = state.load_config(Settings())
     assert cfg["using_default"] is True
-    assert cfg["dirs"] == ["/data", "/home/spp"]
+    assert cfg["dirs"] == ["/data", "/home"]
     assert cfg["keep"] == state.DEFAULT_CONFIG["keep"]
     assert cfg["vault"]["dirs"] == ["/data/projects", "/data/desktop", "/data/backup"]
     assert cfg["vault"]["every_minutes"] == 20

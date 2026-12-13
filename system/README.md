@@ -17,7 +17,7 @@ PVE 非特权 LXC 容器 code-vault-sync (<CT_IP>，容器内【无任何 system
   └── 每台电脑独立 bind mount：mpN → 宿主机 /vault/sources/<name> → 容器 /mirror/<name>（属主为对应宿主机 UID，权限 0700）
         ▲                                     │
         │ (宿主机下发随机 run_id 驱动)         ▼ (stdout 单个 <=256KB JSON，不再使用交接文件)
-PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分钟按电脑顺序执行)
+PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分钟按电脑顺序执行)
   ├── 父数据集 vault/sources（总 quota 180G），子数据集 vault/sources/<name>（独立 quota，snapdir=hidden）
   ├── 校验 zfs_admin_snapshot == 0、thinpool、父/子配额、挂载/findmnt、0700+UID+LXC mp 三者一致
   ├── 1) 宿主机先按 fail-closed 扫描 /proc（同时匹配 host_uid 与 container_cgroup_prefix cgroup v2 路径），扫不清或发现残留即判 failed（不调用 sync、不拍照、不清理）；随后校验 min_interval_minutes 限流（限流轮次绝不调用 sync，仅可为未送达旧报告重发 report）
@@ -29,7 +29,7 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 
 > **残余风险说明（B4 / 报告无签名）**：每台电脑在容器内使用独立的非特权用户 `vs-<name>`、独立的拉取/汇报密钥以及 `0700` 权限的 `/mirror/<name>` 挂载点，且宿主机校验 `host_uid` 属于容器非特权映射区间并不与宿主机 `/etc/passwd` 冲突，普通同步用户彼此无法越权读写；但若容器内部 `root` 被攻破，攻击者仍可跨 `vs-<name>` 用户访问容器内各电脑的镜像与 SSH 密钥，亦可能伪造发回本机的 `vault.json` 报告（本方案不做报告签名，属于已接受的容器 root 风险）。即便如此，**历史 ZFS 快照与 `vault` hold 均由离线宿主机控制**（且 `zfs_admin_snapshot=0`、`snapdir=hidden`、容器无 ZFS 工具），容器内即使拿到 root 也无法删除任何历史快照。
 
-### 1. 本机（主电脑 `desktop`，默认 `10.0.0.176`）
+### 1. 本机（主电脑 `desktop`，IP `<PC_IP>`，桌面用户 `<desktop-user>`）
 
 | 仓库路径 | 安装目标路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -47,7 +47,7 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | `/var/lib/zfs-autosnap/status.json` | `root:root` | `0644` | `zfs-autosnap` 运行状态 |
 | `/var/lib/zfs-autosnap/vault` | `zfsbackup:zfsbackup` | `0755` | 保险库回传报告目录 |
 | `/var/lib/zfs-autosnap/vault/vault.json` | `zfsbackup:zfsbackup` | `0644` | `zfs-vault-agent report` 原子写入的本电脑专属保险库报告 |
-| `/var/lib/zfs-autosnap/vault-request` | `spp:spp` | `0755` | 免密码立即备份请求目录（桌面用户原子写入 `request` nonce，≤64 字节） |
+| `/var/lib/zfs-autosnap/vault-request` | `<desktop-user>:<desktop-user>` | `0755` | 免密码立即备份请求目录（桌面用户原子写入 `request` nonce，≤64 字节） |
 
 ### 2. PVE 宿主机（驱动与快照端，无任何客户端 SSH 私钥）
 
@@ -97,7 +97,7 @@ PVE 宿主机 (10.0.0.5，root，唯一 timer：code-vault-snap.timer 每 5 分�
 
 ## 三、安装前人工确认清单
 
-1. 确定 LXC 容器 ID（下文以 `CTID=120` 为例）、静态 IP `<CT_IP>`、网关 `<GW_IP>` 与主电脑 `desktop` IP `10.0.0.176`。
+1. 确定 LXC 容器 ID（下文以 `CTID=120` 为例）、静态 IP `<CT_IP>`、网关 `<GW_IP>` 与主电脑 `desktop` IP `<PC_IP>`。
 2. 确认 PVE `lvs pve/data` 剩余数据空间与元数据空间明显低于 90%，且已下载 Debian 12/13 LXC 模板。
 3. 确认 PVE 宿主机 `cat /sys/module/zfs/parameters/zfs_admin_snapshot` 输出为 `0`。
 4. 确认非特权容器的 UID 映射起始值（PVE 默认 `100000`，故容器 UID `1001` 对应宿主机 `101001`；可在宿主机核对 `/etc/subuid`）。
@@ -559,7 +559,7 @@ cat <<EOF > /etc/code-vault/sync.json
   "sources": [
     {
       "name": "desktop",
-      "host": "10.0.0.176",
+      "host": "<PC_IP>",
       "port": 22,
       "rrsync_root": "/data",
       "pull_key": "/var/lib/code-vault-sync/desktop/.ssh/pull_key",
@@ -614,7 +614,7 @@ cat <<'EOF' > "${CLIENT_STAGE}/config.json"
 {
   "dirs": [
     "/data",
-    "/home/spp"
+    "/home/<desktop-user>"
   ],
   "keep": {
     "frequent": 96,
@@ -679,7 +679,8 @@ printf 'zfsbackup\ttrue\n' >> "$CLIENT_USERS_LOG"
 safe_mkdir_tracked /etc/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfs-autosnap/vault 0755 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
-safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 spp spp "$CLIENT_DIRS_LOG"
+DESKTOP_USER="${DESKTOP_USER:?先设置 DESKTOP_USER=<本机桌面用户名>}"
+safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 "$DESKTOP_USER" "$DESKTOP_USER" "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup 0750 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup/.ssh 0700 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 
@@ -709,7 +710,7 @@ write_install_manifest /var/lib/zfs-autosnap/install-manifest.json \
 2. **在容器内**抓取并**人工逐字核对一致**后写入 `/var/lib/code-vault-sync/desktop/.ssh/known_hosts`：
    ```bash
    pct exec "${CTID}" -- bash -euo pipefail -c '
-   ssh-keyscan -p 22 -t ed25519 10.0.0.176 > /tmp/desktop_hostkey.pub
+   ssh-keyscan -p 22 -t ed25519 <PC_IP> > /tmp/desktop_hostkey.pub
    ssh-keygen -lf /tmp/desktop_hostkey.pub
    # 确认 SHA256 指纹与主电脑完全一致后执行：
    cat /tmp/desktop_hostkey.pub > /var/lib/code-vault-sync/desktop/.ssh/known_hosts
@@ -748,7 +749,7 @@ systemctl list-timers code-vault-snap.timer
 
 ## 五、手动添加一台电脑
 
-> 供第二阶段一次性加入码实现前临时使用。下面以新增电脑名 `laptop`（须满足 `^[a-z0-9][a-z0-9-]{0,31}$`）、IP `10.0.0.180`、SSH 端口 `22`、`rrsync_root=/home/alice`、分配配额 `50G`、容器 UID `1002`（宿主机 UID `101002`）、挂载槽位 `mp1` 为例。
+> 供第二阶段一次性加入码实现前临时使用。下面以新增电脑名 `laptop`（须满足 `^[a-z0-9][a-z0-9-]{0,31}$`）、IP `<LAPTOP_IP>`、SSH 端口 `22`、`rrsync_root=/home/alice`、分配配额 `50G`、容器 UID `1002`（宿主机 UID `101002`）、挂载槽位 `mp1` 为例。
 
 ### 1. 在 PVE 宿主机创建子数据集、设置配额并 `chown` + `chmod 0700`
 
@@ -809,7 +810,7 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
    ```json
    {
      "name": "laptop",
-     "host": "10.0.0.180",
+     "host": "<LAPTOP_IP>",
      "port": 22,
      "rrsync_root": "/home/alice",
      "pull_key": "/var/lib/code-vault-sync/laptop/.ssh/pull_key",
@@ -820,7 +821,7 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
 
 ### 4. 在新电脑上安装 `zfs-vault-agent` 与 `authorized_keys`，并核对主机指纹
 
-1. **在新电脑 (`10.0.0.180`)** 按步骤 1C 安装 `rsync`（确认 `/usr/bin/rrsync`）、`zfs-vault-agent` 与目录，写 `/etc/zfs-autosnap/config.json`：
+1. **在新电脑 (`<LAPTOP_IP>`)** 按步骤 1C 安装 `rsync`（确认 `/usr/bin/rrsync`）、`zfs-vault-agent` 与目录，写 `/etc/zfs-autosnap/config.json`：
    - `"source_name": "laptop"`（强制绑定本机身份，防跨机报告写入）；
    - `"root": "/home/alice"`，且 `dirs` 均位于 `/home/alice/` 之下（如 `["/home/alice/code"]`）。
 2. **在新电脑**使用 `safe_append_marked_auth_line` 配置 `laptop` 专属公钥：
@@ -860,7 +861,7 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
    ```bash
    rsync -rlptD --info=progress2 \
      "${SRC_SUB}/" \
-     "spp@10.0.0.176:/data/restore/vault-${SNAP}/data/projects/my-project/"
+     "<desktop-user>@<PC_IP>:/data/restore/vault-${SNAP}/data/projects/my-project/"
    ```
 4. **在本机**核对内容无误后再手动迁回业务目录。
 

@@ -25,7 +25,7 @@ INTERVAL_SECONDS = {
 KEEP_MIN = 1
 KEEP_MAX = 1000
 DEFAULT_CONFIG: dict[str, Any] = {
-    "dirs": ["/data", "/home/spp"],
+    "dirs": ["/data", "/home"],
     "keep": {
         "frequent": 96,
         "hourly": 48,

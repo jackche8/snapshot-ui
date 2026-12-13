@@ -1,11 +1,15 @@
 """Backup guard: blocks commands that would destroy or weaken backups, allows everyday work."""
 
 import json
+import os
+import pwd
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+HOME = pwd.getpwuid(os.getuid()).pw_dir.rstrip("/")
 
 GUARD = Path(__file__).resolve().parents[1] / "guards" / "backup_guard.py"
 
@@ -82,8 +86,8 @@ def test_allows(command):
     [
         ("/etc/zfs-autosnap/config.json", True),
         ("/usr/local/lib/backup-guard/backup_guard.py", True),
-        ("/home/spp/.gemini/config/hooks.json", True),
-        ("/home/spp/.claude/settings.json", False),
+        (f"{HOME}/.gemini/config/hooks.json", True),
+        (f"{HOME}/.claude/settings.json", False),
         ("/data/projects/x/a.py", False),
     ],
 )

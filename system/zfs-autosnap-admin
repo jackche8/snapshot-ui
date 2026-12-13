@@ -82,7 +82,7 @@ DEFAULT_VAULT_CONFIG: dict[str, Any] = {
 }
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "dirs": ["/data", "/home/spp"],
+    "dirs": ["/data", "/home"],
     "keep": {
         "frequent": 96,
         "hourly": 48,

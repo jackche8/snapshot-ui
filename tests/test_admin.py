@@ -85,7 +85,7 @@ def test_show_defaults_and_existing(
     assert rc == 0
     assert payload["ok"] is True
     assert payload["using_default"] is True
-    assert payload["config"]["dirs"] == ["/data", "/home/spp"]
+    assert payload["config"]["dirs"] == ["/data", "/home"]
     assert payload["config"]["keep"] == {
         "frequent": 96,
         "hourly": 48,
