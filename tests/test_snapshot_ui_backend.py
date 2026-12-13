@@ -285,6 +285,25 @@ def test_vault_clock_anomaly_hides_request_done(env: Env) -> None:
     assert now_state(env) == {"state": "idle"}
 
 
+def test_vault_clock_anomaly_any_time_hides_request_done(env: Env) -> None:
+    """只有 last_success 或只有 last_snapshot 超前（host_time 正常）：与结论用同一个判断，
+    显示「时钟异常」时不能同时显示「已完成」。"""
+    nonce = f"{NOW}-0123456789abcdef"
+    env.write_request(nonce, at=NOW - 60)
+    env.write_vault("backed_up", nonce=nonce)
+    base = json.loads(env.vault.read_text(encoding="utf-8"))
+    assert now_state(env)["state"] == "done"  # 对照：时间都正常时显示完成
+    ahead = iso(NOW + 301)
+    # backed_up 的 last_success 必须等于最新完整快照的时间（agent 的一致性规则），快照一起改
+    only_success = {**base, "last_success": ahead, "snapshots": [{"name": "code-ahead", "creation": ahead, "complete": True}]}
+    only_snapshot = {**base, "last_snapshot": ahead}
+    for name, rep in (("last_success", only_success), ("last_snapshot", only_snapshot)):
+        assert rep["host_time"] == base["host_time"] == iso(NOW - 600)
+        env.vault.write_text(json.dumps(rep), encoding="utf-8")
+        v = layer(status(env), "vault")
+        assert (v["verdict"], v["now"]) == ("clock", {"state": "idle"}), (name, v["verdict"], v["now"])
+
+
 def test_local_snapshot_clock_skew_shares_threshold(env: Env) -> None:
     """本地快照的时钟异常与保险库用同一个阈值（300 秒）和同一种说法。最新的 15 分钟快照原本在 7 分钟前。"""
     env.shift_snapshots(-(420 + 299))

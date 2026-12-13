@@ -56,3 +56,31 @@ def test_ui_parses_real_backed_up_and_partial_reports(
     assert part["last_success"] == ok["last_success"], "上次成功只能来自完整快照"
     assert part["last_snapshot"] > part["last_success"]
     assert part["errors"], "部分失败必须带原因"
+
+
+def test_ui_sees_prune_hold_report_as_partial_with_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """宿主机怀疑时钟跳变时照常备份、暂停清理：真实宿主机产出的报告，界面必须当作「部分」并带原因，不能显示正常。"""
+    ctx = setup_host_driven_env(
+        tmp_path,
+        [{"name": "desktop", "host": "10.0.0.176", "port": 22, "rrsync_root": "/data",
+          "vault_dirs": ["/data/projects"]}],
+        min_interval_minutes=10,
+    )
+    desk = ctx["sources"]["desktop"]
+    (desk["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    t0, boot0 = _ts(2026, 12, 1, 9), 10_000
+    rc, _o, err = run_snap_multi(monkeypatch, capsys, ctx, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)})
+    assert rc == 0, err
+
+    # 同一次开机只过了 10 分钟，墙上时间却跳到 100 年后。
+    (desk["remote_data"] / "projects" / "app.py").write_text("v2\n", encoding="utf-8")
+    run_snap_multi(monkeypatch, capsys, ctx, now_ts=t0 + 100 * 365 * 86400,
+                   extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 600)})
+    rep = json.loads(desk["report_path"].read_text(encoding="utf-8"))
+    assert vault.invalid(rep, "desktop") is None
+    held = vault.parse(rep)
+    assert held["status"] == "partial" and held["ok"] is False
+    assert any("已暂停清理" in e for e in held["errors"]), held["errors"]
+    assert held["snapshot_count"] == 2, "原有快照必须保留"

@@ -144,6 +144,13 @@ def clock_ahead(what: str, ahead: float, cause: str) -> str | None:
     return f"{what}比本机晚 {dur(ahead)}，{cause}" if ahead > CLOCK_SKEW else None
 
 
+def vault_clock_ahead(rep: dict, now: float) -> str | None:
+    """保险库报告的时钟异常：host_time、last_success、last_snapshot 任一晚于本机超过 CLOCK_SKEW 时返回原因，否则 None。
+    layer() 的结论和 request_state 是否隐藏「已完成」都只用这一个判断。"""
+    newest = max((t for t in (rep["host_time"], rep["last_success"], rep["last_snapshot"]) if t is not None), default=now)
+    return clock_ahead("宿主机时间", newest - now, "可能是 PVE 时钟错误，备份可能已停止")
+
+
 def _rules() -> tuple[Any, str | None]:
     """加载 agent 的校验规则；system/zfs-vault-agent 缺失或损坏时返回 (None, 原因)，由调用方降级显示。"""
     try:
@@ -212,7 +219,7 @@ def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
     """state: not_installed 请求目录不存在 / idle / requested 已请求未满 10 分钟 / late 超过 10 分钟仍没有按它同步 /
     done 按这次请求同步且 status 为 backed_up、没有异常（保留 30 分钟）/ failed 按这次请求同步但 partial、failed 或有异常 /
     unknown 有请求文件、但校验规则加载不了，无法判断（error 为原因）。
-    是否按这次请求同步，只看报告的 triggered_by_nonce；完成时间晚于本机超过 CLOCK_SKEW（时钟异常）时不显示完成。"""
+    是否按这次请求同步，只看报告的 triggered_by_nonce；报告时钟异常（vault_clock_ahead，与 layer() 相同）时不显示完成。"""
     if not _request_dir_ok(s.vault_request_dir):
         return {"state": "not_installed"}
     req = _read_request(s)
@@ -227,7 +234,7 @@ def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
     out: dict[str, Any] = {"requested_at": int(at)}
     if rep and rep["triggered_by_nonce"] == nonce:
         fin = rep["host_time"] or at
-        if now - fin > REQUEST_DONE_SHOW or fin - now > CLOCK_SKEW:
+        if now - fin > REQUEST_DONE_SHOW or vault_clock_ahead(rep, now):
             return {"state": "idle"}
         ok = rep["status"] == "backed_up" and not rep["anomalies"]
         return {**out, "state": "done" if ok else "failed", "finished_at": fin, "status": rep["status"]}
@@ -294,8 +301,7 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     run = {"failed": f"最近一次备份失败：{first_err or '原因未知'}",
            "partial": f"最近一次备份部分完成：{first_err or '有目录没有同步成功'}"}.get(rep["status"])
     late = "还没有完整的备份" if last is None else f"上次成功在 {dur(now - last)}前，超过 {_limit_text(limit)}" if stale else None
-    newest = max((t for t in (rep["host_time"], last, rep["last_snapshot"]) if t is not None), default=now)
-    clock = clock_ahead("宿主机时间", newest - now, "可能是 PVE 时钟错误，备份可能已停止")
+    clock = vault_clock_ahead(rep, now)
     verdict = ("clock" if clock else "failed" if rep["status"] == "failed" else "stale" if stale
                else "partial" if rep["status"] == "partial" else "ok")
     # 关键的原因放在最前面（时钟异常、超时、或还没有完整备份）：界面上原因过长时会截断
