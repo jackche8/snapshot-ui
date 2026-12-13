@@ -38,6 +38,8 @@ def _vault_config(raw: Any) -> dict[str, Any]:
                                if isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v)}
     if isinstance(raw.get("root"), str) and raw["root"].startswith("/"):
         out["root"] = raw["root"]
+    # 本机在保险库里的电脑名：用来核对报告的 source（格式由 agent 校验）
+    out["source_name"] = raw["source_name"] if isinstance(raw.get("source_name"), str) and raw["source_name"] else None
     for key in ("keep_env", "respect_gitignore"):
         if isinstance(raw.get(key), bool):
             out[key] = raw[key]

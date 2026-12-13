@@ -156,14 +156,16 @@ class Env:
         self.snaps[ds].append((name, t))
 
     def write_config(self, dirs: list[str] | None = None, keep: dict | None = None, vault: dict | None = None) -> None:
+        """vault 里没写 source_name 时补上 desktop，与样例报告的 source 一致。"""
+        default_vault = {
+            "dirs": [str(self.data / "projects"), str(self.data / "desktop"), str(self.data / "backup")],
+            "exclude": [".pp/tmp/", "node_modules/", ".venv*/", "__pycache__/"], "dir_excludes": {},
+            "keep_env": True, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30,
+        }
         cfg = {
             "dirs": dirs or [str(self.data), str(self.home / "spp")],
             "keep": keep or {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
-            "vault": vault or {
-                "dirs": [str(self.data / "projects"), str(self.data / "desktop"), str(self.data / "backup")],
-                "exclude": [".pp/tmp/", "node_modules/", ".venv*/", "__pycache__/"], "dir_excludes": {},
-                "keep_env": True, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30,
-            },
+            "vault": {"source_name": "desktop", **(vault or default_vault)},
         }
         self.config.parent.mkdir(parents=True, exist_ok=True)
         self.config.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")

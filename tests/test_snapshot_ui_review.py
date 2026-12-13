@@ -208,22 +208,19 @@ def test_b5_future_snapshot_is_clock_anomaly(env: Env) -> None:
 
 # ---------------- B6 异常数值 ----------------
 def test_b6_bad_numbers_degrade_to_unknown(env: Env) -> None:
+    """异常数值的报告由 agent 的校验器拒收；界面只显示不可用，接口仍是严格 JSON。"""
     env.write_vault("partial")
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(host_time=1e308, last_success=None, last_snapshot=10 ** 30)
+    rep.update(host_time=1e308, last_snapshot=10 ** 30)
     rep["snapshots"][0]["creation"] = 1e300
     rep["effective_config"]["every_minutes"] = float("nan")
-    rep["unreachable_since_last_report"] = {"count": "inf", "first": -5, "last": "9999-99-99"}
     env.vault.write_text(json.dumps(rep), encoding="utf-8")
     st = state.build_status(Settings())
     text = json.dumps(st, allow_nan=False)  # 严格 JSON：不能出现 NaN / Infinity
     v = next(p for p in st["protection"] if p["key"] == "vault")
-    r = v["report"]
-    assert r["host_time"] is None and r["last_success"] is None and r["last_snapshot"] is None
-    assert len(r["snapshots"]) == 29  # 时间无效的快照条目不展示
-    assert r["settings"]["every_minutes"] is None and r["unreachable_since_last_report"]["count"] == 0
-    assert v["verdict"] == "partial" and "还没有完整的备份" in v["reason"]  # last_success 无效：不能算成功
-    assert "NaN" not in text and "Infinity" not in text
+    # 文件里的 NaN 记号在读取时就被拒绝（agent 的严格解析），其余异常值由校验器拒收
+    assert v["state"] == "error" and v["report"] is None and v["reason"].startswith(("保险库报告无法读取：", "保险库报告无法使用："))
+    json.loads(text, parse_constant=lambda c: pytest.fail(f"接口里出现了 {c}"))  # 原因文字里可以提到 NaN，但不能有 NaN 记号
 
 
 def test_b6_nan_tokens_in_report_file(env: Env) -> None:
@@ -232,6 +229,7 @@ def test_b6_nan_tokens_in_report_file(env: Env) -> None:
     env.vault.write_text(raw, encoding="utf-8")
     st = state.build_status(Settings())
     json.dumps(st, allow_nan=False)
+    assert next(p for p in st["protection"] if p["key"] == "vault")["report"] is None
 
 
 @pytest.fixture()

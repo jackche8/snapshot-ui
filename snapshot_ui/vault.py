@@ -2,22 +2,19 @@
 
 报告由宿主机给出结论、经容器发回本机，zfs-vault-agent 校验后写入。宿主机只在真正尝试过同步的轮次发报告，
 status 只有 backed_up / partial / failed；ok 当且仅当 status == backed_up。
-字段：schema_version、source、run_id、host_time、status、ok、triggered_by_nonce、last_success、last_snapshot、
-unreachable_since_last_report{count, first, last}、snapshots[{name, creation, complete}]、
-anomalies[{dir, reason, last_snapshot_before, recoverable_until}]、errors[]、effective_config{...}、truncated、truncated_fields[]。
 
-版本、status、ok、last_success 不符合契约，或 backed_up 违反一致性规则（必有完整快照，last_success 等于最新完整快照的时间）时，
-整份报告按“无法使用”处理；其余字段缺失或类型不对时降为“未知”，不报错。时间只接受带时区的完整 ISO 时间（与 zfs-vault-agent 相同）。
-「上次成功」只取 last_success（最新一个 complete 快照的创建时间），不从快照列表推断。
+报告能不能用，只由 system/zfs-vault-agent 的 load_json_strict 和 validate_vault_report 决定（契约只有一个权威来源），
+界面不另写校验规则；本机电脑名取配置里的 vault.source_name，没有设置时整份报告不可用。
+校验通过后 parse() 只把字段转成界面要用的格式，不再做判断。「上次成功」只取 last_success。
 
 立即备份：以本机用户身份把随机 nonce 原子写入请求目录下的 request 文件；宿主机看到新的 nonce 后安排一轮同步
 （限流时最多晚 10 分钟），并在那一轮报告的 triggered_by_nonce 里回填。请求目录由安装步骤创建，不存在即未安装。
+请求文件的读取规则与 agent 的 read_request_nonce 相同。
 """
 
 from __future__ import annotations
 
 import datetime
-import json
 import math
 import os
 import re
@@ -26,18 +23,11 @@ import stat
 import tempfile
 from typing import Any
 
+from .contract import vault_agent
 from .settings import Settings
 
-SCHEMA_VERSION = 2
-STATUSES = ("backed_up", "partial", "failed")
-MAX_SNAPSHOTS = 200
-MAX_ANOMALIES = 20
-MAX_ERRORS = 20
-MAX_TEXT = 500
 REQUEST_FILE = "request"
-NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-TRUNCATED_FIELDS = ("snapshots", "anomalies", "errors", "payload")  # 契约补充（第十轮）的固定枚举
+NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")  # 本机写入的 nonce 格式（与 agent 的 REQUEST_NONCE_RE 相同）
 REQUEST_START_WINDOW = 10 * 60  # 限流时宿主机最多晚 10 分钟才执行请求
 REQUEST_DONE_SHOW = 30 * 60  # 完成后保留提示的时长
 CLOCK_MARGIN = 60  # PVE 与本机时钟的容差
@@ -49,7 +39,7 @@ INT_MAX = 2 ** 62
 
 
 def no_constant(name: str) -> None:
-    """json.load 的 parse_constant：文件里的 NaN / Infinity 一律当作缺失。"""
+    """json.load 的 parse_constant：本机配置、运行记录里的 NaN / Infinity 一律当作缺失。"""
     return None
 
 
@@ -63,34 +53,20 @@ def _finite(raw: Any) -> float | None:
     return v if math.isfinite(v) else None
 
 
-def _iso(raw: Any) -> datetime.datetime | None:
-    """与 zfs-vault-agent 的 parse_iso_utc 相同：只接受带时区的完整 ISO 时间（以 Z 或 ±HH:MM 结尾），
-    只有日期、没有时区的一律无效；另外限定在 2000–2100 年之间。"""
-    if not isinstance(raw, str) or not raw or len(raw) > 64:
-        return None
-    text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    try:
-        d = datetime.datetime.fromisoformat(text)
-        if d.tzinfo is None or d.utcoffset() is None:
-            return None
-        return d if TS_MIN <= d.timestamp() <= TS_MAX else None
-    except (ValueError, OverflowError, OSError):
-        return None
-
-
 def ts(raw: Any) -> int | None:
-    """时间 → Unix 秒。字符串按 _iso() 的规则；数字视为 Unix 秒（本机配置、运行记录会用到）。
-    非有限值、无法解析或不在 2000–2100 年之间时为 None。"""
+    """本机配置、运行记录里的时间 → Unix 秒：字符串须是带时区的完整 ISO 时间（规则同 agent 的 parse_iso_utc），
+    数字视为 Unix 秒；无效或不在 2000–2100 年之间时为 None。"""
     if isinstance(raw, str):
-        d = _iso(raw)
-        return None if d is None else int(d.timestamp())
-    v = _finite(raw)
+        if not raw or len(raw) > 64:
+            return None
+        try:
+            d = datetime.datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+            v: float | None = d.timestamp() if d.tzinfo is not None and d.utcoffset() is not None else None
+        except (ValueError, OverflowError, OSError):
+            return None
+    else:
+        v = _finite(raw)
     return int(v) if v is not None and TS_MIN <= v <= TS_MAX else None
-
-
-def _rts(raw: Any) -> int | None:
-    """报告里的时间：契约规定为 ISO 字符串，数字一律无效。"""
-    return ts(raw) if isinstance(raw, str) else None
 
 
 def _int(raw: Any, lo: int = -INT_MAX, hi: int = INT_MAX) -> int | None:
@@ -112,131 +88,45 @@ def _int(raw: Any, lo: int = -INT_MAX, hi: int = INT_MAX) -> int | None:
     return raw
 
 
-def _size(raw: Any) -> int | None:
-    return _int(raw, 0)
+def _rts(raw: Any) -> int | None:
+    """已通过校验的报告里的时间（ISO 字符串或 null）→ Unix 秒。"""
+    d = vault_agent().parse_iso_utc(raw)
+    return None if d is None else int(d.timestamp())
 
 
-def _str(raw: Any, limit: int = MAX_TEXT) -> str | None:
-    return raw[:limit] if isinstance(raw, str) and raw else None
-
-
-def _errors(raw: Any) -> list[str]:
-    """errors 是字符串列表（宿主机已脱敏）；其他类型的条目丢弃，每条最多 MAX_TEXT 个字符。"""
-    if not isinstance(raw, list):
-        return []
-    return [x[:MAX_TEXT] for x in raw if isinstance(x, str) and x][:MAX_ERRORS]
-
-
-def _snap_entries(raw: Any) -> tuple[list[tuple[datetime.datetime, str, bool]], int]:
-    """快照条目的有效性规则，与 zfs-vault-agent 相同：name 为 1–128 个字符的字符串，creation 为带时区的完整 ISO 时间，
-    complete 为布尔值。不满足的条目既不展示，也不参与成功判定。返回 (有效条目，从新到旧; 无效条目数)。"""
-    items = raw if isinstance(raw, list) else []
-    good = []
-    for v in items:
-        if not isinstance(v, dict):
-            continue
-        name, when, done = v.get("name"), _iso(v.get("creation")), v.get("complete")
-        if isinstance(name, str) and 0 < len(name) <= 128 and when is not None and isinstance(done, bool):
-            good.append((when, name, done))
-    good.sort(reverse=True)
-    return good, len(items) - len(good)
-
-
-def _snapshots(raw: Any) -> list[dict]:
-    """[{name, time, complete}]，从新到旧，最多 MAX_SNAPSHOTS 条；与 invalid() 的成功判定用同一组有效条目。"""
-    good, _ = _snap_entries(raw)
-    return [{"name": n, "time": int(w.timestamp()), "complete": c} for w, n, c in good[:MAX_SNAPSHOTS]]
-
-
-def _anomalies(raw: Any) -> list[dict]:
-    """检测到大规模删除：宿主机本轮不覆盖上一版本；last_snapshot_before 时的快照可找回到 recoverable_until。"""
-    out = []
-    for v in raw if isinstance(raw, list) else []:
-        if not isinstance(v, dict):
-            continue
-        out.append({
-            "dir": _str(v.get("dir")),
-            "reason": _str(v.get("reason")) or "",
-            "last_snapshot_before": _rts(v.get("last_snapshot_before")),
-            "recoverable_until": _rts(v.get("recoverable_until")),
-        })
-    return out[:MAX_ANOMALIES]
-
-
-def _offline(raw: Any) -> dict:
-    """unreachable_since_last_report：上一份报告之后电脑连不上的轮次。"""
-    raw = raw if isinstance(raw, dict) else {}
-    count = _int(raw.get("count"), 0, 10 ** 9) or 0
-    return {"count": count, "first": _rts(raw.get("first")) if count else None, "last": _rts(raw.get("last")) if count else None}
-
-
-def _settings(raw: Any) -> dict:
-    raw = raw if isinstance(raw, dict) else {}
-    dirs = raw.get("dirs")
-    return {
-        "every_minutes": _int(raw.get("every_minutes"), 1, 10 ** 6),
-        "keep_all_days": _int(raw.get("keep_all_days"), 0, 10 ** 6),
-        "keep_daily_days": _int(raw.get("keep_daily_days"), 0, 10 ** 6),
-        "keep_all_days_floor": _int(raw.get("keep_all_days_floor"), 0, 10 ** 6),
-        "keep_daily_days_floor": _int(raw.get("keep_daily_days_floor"), 0, 10 ** 6),
-        "dirs": [x for x in dirs if isinstance(x, str) and x.startswith("/")][:200] if isinstance(dirs, list) else [],
-        "using_fallback_config": raw.get("using_fallback_config") is True,
-    }
-
-
-def invalid(rep: dict) -> str | None:
-    """契约的硬性要求（与 zfs-vault-agent 的拒收条件一致）；不满足时整份报告不可信。
-    只对决定「是否成功」的字段（status、ok、last_success、backed_up 时的快照列表）拒收；其余字段无效时降为未知。"""
-    ver = rep.get("schema_version")
-    if type(ver) is not int or ver != SCHEMA_VERSION:
-        return f"报告格式版本不符（schema_version={json.dumps(ver, ensure_ascii=False)[:20]}，需要 {SCHEMA_VERSION}），PVE 端可能还没升级"
-    st = rep.get("status")
-    if st not in STATUSES:
-        return f"报告的 status 无法识别：{json.dumps(st, ensure_ascii=False)[:40]}"
-    if rep.get("ok") is not (st == "backed_up"):
-        return "报告的 ok 与 status 不一致"
-    last_raw = rep.get("last_success")
-    last = _iso(last_raw)
-    if last_raw is not None and last is None:
-        return f"报告的 last_success 格式无效：{json.dumps(last_raw, ensure_ascii=False)[:40]}（需要带时区的完整 ISO 时间）"
-    if st == "backed_up":
-        # 一致性规则（契约补充，第十轮；与 code_vault_common / zfs-vault-agent 相同）：backed_up 必有完整快照，
-        # last_success 等于其中最新一个的创建时间。用与展示相同的一组有效条目判断，按时间比较，不按字符串比较。
-        good, bad = _snap_entries(rep.get("snapshots"))
-        done = [w for w, _, c in good if c]
-        if bad:
-            return f"报告说已备份，但快照列表里有 {bad} 条无效条目，无法确认"
-        if last is None or not done:
-            return "报告说已备份，但 last_success 缺失，或没有完整快照"
-        if last != max(done):
-            return "报告说已备份，但 last_success 与最新完整快照的时间不一致"
-    return None
+def invalid(rep: Any, source: str | None = None) -> str | None:
+    """报告不可用的原因（validate_vault_report 原样给出），可用时为 None。
+    source 为本机电脑名；读取本机报告时总会传入。不传时只做与来源无关的检查（跨层测试用）。"""
+    expected = source if source is not None else (rep.get("source") if isinstance(rep, dict) else None)
+    _, why = vault_agent().validate_vault_report(rep, expected_source=expected)
+    return why
 
 
 def parse(rep: dict) -> dict:
-    """解析已通过 invalid() 检查的报告。"""
-    snaps = _snapshots(rep.get("snapshots"))
-    nonce, source = rep.get("triggered_by_nonce"), rep.get("source")
-    fields = rep.get("truncated_fields")
+    """把已通过 validate_vault_report 的报告转成界面格式；不再判断字段是否有效。"""
+    snaps = sorted(({"name": x["name"], "time": _rts(x["creation"]), "complete": x["complete"]} for x in rep["snapshots"]),
+                   key=lambda x: (x["time"] or 0, x["name"]), reverse=True)
+    eff, off = rep["effective_config"], rep["unreachable_since_last_report"]
     return {
         "status": rep["status"],
-        "ok": rep["status"] == "backed_up",
-        "source": source if isinstance(source, str) and SOURCE_RE.fullmatch(source) else None,
-        "run_id": _str(rep.get("run_id"), 64),
-        "host_time": _rts(rep.get("host_time")),
-        "triggered_by_nonce": nonce if isinstance(nonce, str) and NONCE_RE.fullmatch(nonce) else None,
-        "last_success": _rts(rep.get("last_success")),
-        "last_snapshot": _rts(rep.get("last_snapshot")),
-        "unreachable_since_last_report": _offline(rep.get("unreachable_since_last_report")),
+        "ok": rep["ok"],
+        "source": rep["source"],
+        "run_id": rep["run_id"],
+        "host_time": _rts(rep["host_time"]),
+        "triggered_by_nonce": rep["triggered_by_nonce"],
+        "last_success": _rts(rep["last_success"]),
+        "last_snapshot": _rts(rep["last_snapshot"]),
+        "unreachable_since_last_report": {"count": off["count"], "first": _rts(off["first"]), "last": _rts(off["last"])},
         "snapshots": snaps,
         "snapshot_count": len(snaps),
-        "complete_count": sum(1 for x in snaps if x["complete"] is True),
-        "anomalies": _anomalies(rep.get("anomalies")),
-        "errors": _errors(rep.get("errors")),
-        "settings": _settings(rep.get("effective_config")),
-        "truncated": rep.get("truncated") is True,
-        # 只认契约枚举；不认识的值忽略
-        "truncated_fields": [x for x in TRUNCATED_FIELDS if isinstance(fields, list) and x in fields],
+        "complete_count": sum(1 for x in snaps if x["complete"]),
+        "anomalies": [{"dir": a["dir"], "reason": a["reason"], "last_snapshot_before": _rts(a["last_snapshot_before"]),
+                       "recoverable_until": _rts(a["recoverable_until"])} for a in rep["anomalies"]],
+        "errors": list(rep["errors"]),
+        "settings": {k: eff[k] for k in ("every_minutes", "keep_all_days", "keep_daily_days", "keep_all_days_floor",
+                                         "keep_daily_days_floor", "dirs", "using_fallback_config")},
+        "truncated": rep["truncated"],
+        "truncated_fields": list(rep["truncated_fields"]),
     }
 
 
@@ -249,18 +139,26 @@ def dur(sec: float) -> str:
     return f"{sec // 86400} 天"
 
 
-def read_report(s: Settings) -> tuple[dict | None, str | None]:
-    """返回 (解析后的报告, 读取错误)；文件不存在时两者都为 None。"""
+def read_report(s: Settings, source: str | None) -> tuple[dict | None, str | None]:
+    """返回 (解析后的报告, 不可用的原因)；文件不存在时两者都为 None。
+    读取与校验都用 agent 的函数（大小上限、严格 JSON、validate_vault_report），与 agent 写入时的规则相同。"""
     if not os.path.exists(s.vault_path):
         return None, None
+    if not source:
+        return None, "保险库报告无法使用：本机未设置保险库电脑名"
     try:
-        with open(s.vault_path, encoding="utf-8") as fh:
-            raw = json.load(fh, parse_constant=no_constant)
-        if not isinstance(raw, dict):
-            raise ValueError("根节点不是对象")
-    except (OSError, ValueError) as exc:
+        agent = vault_agent()
+    except Exception as exc:  # system/ 缺失或损坏：无法判断，按不可用处理
+        return None, f"保险库报告无法使用：无法加载校验规则（{exc}）"
+    try:
+        with open(s.vault_path, "rb") as fh:
+            data = fh.read(agent.MAX_REPORT_BYTES + 1)
+        if len(data) > agent.MAX_REPORT_BYTES:
+            raise ValueError(f"超过 {agent.MAX_REPORT_BYTES} 字节")
+        raw = agent.load_json_strict(data.decode("utf-8", errors="strict"))
+    except (OSError, ValueError, RecursionError) as exc:  # UnicodeDecodeError、JSONDecodeError 都是 ValueError
         return None, f"保险库报告无法读取：{exc}"
-    why = invalid(raw)
+    why = invalid(raw, source)
     if why:
         return None, f"保险库报告无法使用：{why}"
     return parse(raw), None
@@ -289,8 +187,13 @@ def _read_request(s: Settings) -> tuple[str, float] | None:
         return None
     finally:
         os.close(fd)
-    nonce = raw.decode("utf-8", "replace").strip()
-    return (nonce, st.st_mtime) if NONCE_RE.fullmatch(nonce) else None
+    if not raw or len(raw) > 64:  # 与 agent 相同：超过 64 字节即无效
+        return None
+    try:
+        nonce = vault_agent().validate_request_nonce(raw.decode("utf-8", errors="strict"))
+    except UnicodeDecodeError:
+        return None
+    return (nonce, st.st_mtime) if nonce else None
 
 
 def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
@@ -316,9 +219,9 @@ def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
     return {**out, "state": "requested" if now - at <= REQUEST_START_WINDOW else "late"}
 
 
-def request_now(s: Settings, now: float) -> dict[str, Any]:
-    """写入新的请求 nonce（原子替换）。已有未处理且未超时的请求时不重复写。"""
-    rep, _ = read_report(s)
+def request_now(s: Settings, now: float, source: str | None = None) -> dict[str, Any]:
+    """写入新的请求 nonce（原子替换）。已有未处理且未超时的请求时不重复写。source：本机电脑名。"""
+    rep, _ = read_report(s, source)
     cur = request_state(s, now, rep)
     if cur["state"] == "not_installed":
         return {"ok": False, "error": "保险库尚未安装", "now": cur}
@@ -355,9 +258,9 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     """verdict：ok 正常（backed_up 且 last_success 未超时）/ partial 部分 / failed 失败 /
     stale 超时未备份（last_success 不为空且已过旧）。同时满足时按 failed、stale、partial 的顺序取最严重的，原因全部列出。
     last_success 为空时不算超时（契约补充，第十轮）：partial 显示「部分」并说明「还没有完整的备份」；
-    backed_up 不会走到这里（read_report 已拒收）。state 供防删保护汇总：ok → on，partial → partial，failed / stale → error。"""
+    backed_up 的 last_success 一定存在（校验器保证）。state 供防删保护汇总：ok → on，partial → partial，failed / stale → error。"""
     base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
-    rep, err = read_report(s)
+    rep, err = read_report(s, cfg_vault.get("source_name"))
     req = request_state(s, now, rep)
     if err:
         return {**base, "state": "error", "verdict": None, "reason": err, "report": None, "now": req}

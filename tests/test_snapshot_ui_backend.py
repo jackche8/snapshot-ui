@@ -252,17 +252,63 @@ def test_vault_only_partial_snapshots_never_count_as_success(env: Env) -> None:
 
 
 def test_vault_report_rejected_when_not_contract(env: Env) -> None:
-    for kind, why in (("v1", "格式版本"), ("mismatch", "ok 与 status 不一致")):
+    """是否可用只由 zfs-vault-agent 的 validate_vault_report 决定，原因原样附上。"""
+    for kind, why in (("v1", "report contains unknown keys"), ("mismatch", "inconsistent with status")):
         env.write_vault(kind)
         v = layer(status(env), "vault")
-        assert v["state"] == "error" and v["report"] is None and why in v["reason"], (kind, v["reason"])
-    rep = {"schema_version": 2, "status": "skipped_not_due", "ok": False}
+        assert v["state"] == "error" and v["report"] is None and v["reason"].startswith("保险库报告无法使用：") and why in v["reason"], (kind, v["reason"])
+    env.write_vault("backed_up")
+    rep = json.loads(env.vault.read_text(encoding="utf-8"))
     for bad in ("awaiting", "skipped_not_due", "unreachable", None, 3):
-        env.vault.write_text(json.dumps({**rep, "status": bad}), encoding="utf-8")
+        env.vault.write_text(json.dumps({**rep, "status": bad, "ok": False}), encoding="utf-8")
         v = layer(status(env), "vault")
-        assert v["state"] == "error" and "status" in v["reason"]
+        assert v["state"] == "error" and "invalid status" in v["reason"], v["reason"]
     env.vault.write_text("[1, 2]", encoding="utf-8")
     assert layer(status(env), "vault")["state"] == "error"
+    # 重复键、NaN 记号：读取也用 agent 的严格解析
+    raw = json.dumps(rep)
+    for text in (raw[:-1] + ', "status": "backed_up"}', raw.replace('"every_minutes": 20', '"every_minutes": NaN')):
+        env.vault.write_text(text, encoding="utf-8")
+        v = layer(status(env), "vault")
+        assert v["state"] == "error" and v["report"] is None, v["reason"]
+
+
+def test_vault_needs_local_source_name(env: Env) -> None:
+    env.write_vault("backed_up")
+    cfg = json.loads(env.config.read_text(encoding="utf-8"))
+    del cfg["vault"]["source_name"]
+    env.config.write_text(json.dumps(cfg), encoding="utf-8")
+    try:
+        v = layer(status(env), "vault")
+        assert v["state"] == "error" and v["report"] is None and v["reason"] == "保险库报告无法使用：本机未设置保险库电脑名"
+        # 电脑名与报告的 source 不一致：agent 拒收，界面同样不可用
+        cfg["vault"]["source_name"] = "laptop"
+        env.config.write_text(json.dumps(cfg), encoding="utf-8")
+        v = layer(status(env), "vault")
+        assert v["state"] == "error" and "source mismatch" in v["reason"]
+    finally:
+        env.write_config()
+
+
+def test_agent_loader_writes_no_bytecode(tmp_path: Path) -> None:
+    """界面加载 system/zfs-vault-agent 时只编译执行源码，不在 system/ 下生成 __pycache__。"""
+    import shutil
+    import subprocess
+
+    from snapshot_ui import contract
+
+    copy = tmp_path / "system" / "zfs-vault-agent"
+    copy.parent.mkdir()
+    shutil.copy2(PROJECT_ROOT / "system" / "zfs-vault-agent", copy)
+    mod = contract.load_script(copy, "agent_copy")
+    assert callable(mod.validate_vault_report) and mod.__name__ == "agent_copy"
+    assert not (copy.parent / "__pycache__").exists() and not list(tmp_path.rglob("*.pyc"))
+    # 真实路径、与线上相同的 python3 -I：system/__pycache__ 不会因此出现或多出文件
+    cache = PROJECT_ROOT / "system" / "__pycache__"
+    before = sorted(os.listdir(cache)) if cache.exists() else None
+    code = f"import sys; sys.path.insert(0, {str(PROJECT_ROOT)!r}); from snapshot_ui import contract; assert contract.vault_agent().validate_vault_report"
+    subprocess.run(["/usr/bin/python3", "-I", "-c", code], check=True, timeout=60)
+    assert (sorted(os.listdir(cache)) if cache.exists() else None) == before
 
 
 # 契约补充（第十轮）的一致性规则：直接复用 tests/test_vault_report_consistency.py 的样例，
@@ -290,6 +336,11 @@ EXTRA_CASES = [
     pytest.param(dict(status="backed_up", last_success=T_NEW,
                       snapshots=[{"name": "code-20261213-100000", "creation": "2026-12-13T10:00:00", "complete": True}]), False, id="naive_creation"),
     pytest.param(dict(status="partial", last_success="2026-12-13", last_snapshot=T_NEW, snapshots=[consistency.PARTIAL_NEW]), False, id="partial_date_only_last_success"),
+    # 复审 snap10 第二节第 1 项：超过 200 条（唯一的完整快照排在第 201 条）、完整快照条目带额外字段
+    pytest.param(dict(status="backed_up", last_success="2026-12-13T06:40:00Z",
+                      snapshots=[{"name": f"code-{i:03d}", "creation": f"2026-12-13T{10 - i // 60:02d}:{59 - i % 60:02d}:00Z", "complete": False} for i in range(200)]
+                      + [{"name": "code-200", "creation": "2026-12-13T06:40:00Z", "complete": True}]), False, id="complete_is_201st"),
+    pytest.param(dict(status="backed_up", last_success=T_NEW, snapshots=[{**consistency.COMPLETE_NEW, "size": 1}]), False, id="complete_with_extra_field"),
     # 按时间比较，不按字符串比较：同一时刻的不同写法
     pytest.param(dict(status="backed_up", last_success="2026-12-13T10:00:00+00:00", snapshots=[consistency.COMPLETE_NEW, consistency.COMPLETE_OLD]), True, id="same_instant_utc"),
     pytest.param(dict(status="backed_up", last_success="2026-12-13T02:00:00-08:00", snapshots=[consistency.COMPLETE_NEW, consistency.COMPLETE_OLD]), True, id="same_instant_offset"),
@@ -310,7 +361,7 @@ def test_vault_ui_agrees_with_system_validators(kw: dict, accepted: bool, system
     rep = make_v2_report(**kw)
     for name, validate in system_validators.items():
         assert (validate(rep) is None) is accepted, f"系统校验器 {name} 的结论与样例不符：{validate(rep)}"
-    why = vault.invalid(rep)
+    why = vault.invalid(rep, "desktop")
     assert (why is None) is accepted, why
 
 
@@ -327,6 +378,11 @@ def test_vault_inconsistent_report_never_shows_ok(env: Env) -> None:
         # 复审 snap9：last_success 只有日期，最新完整快照恰好是当天零点（UTC）；间隔放宽到 200 分钟，单看时间不会超时
         "last_success 只有日期": dict(last_success="2026-12-13", snapshots=[{"name": "code-b", "creation": "2026-12-13T00:00:00Z", "complete": True}]),
         "last_success 没有时区": dict(last_success="2026-12-13T00:00:00", snapshots=[{"name": "code-b", "creation": "2026-12-13T00:00:00Z", "complete": True}]),
+        # 复审 snap10：201 条快照，唯一的完整快照排在第 201 条（展示只到 200 条），时间尚未超时
+        "完整快照排在第 201 条": dict(last_success=iso(newest - 200 * 60), snapshots=[
+            {"name": f"code-{i:03d}", "creation": iso(newest - i * 60), "complete": i == 200} for i in range(201)]),
+        # 复审 snap10：完整快照条目带额外字段
+        "完整快照带额外字段": dict(last_success=iso(newest), snapshots=[{"name": "code-b", "creation": iso(newest), "complete": True, "size": 1}]),
     }
     for name, kw in cases.items():
         env.write_vault("backed_up")
@@ -342,14 +398,10 @@ def test_vault_inconsistent_report_never_shows_ok(env: Env) -> None:
 def test_vault_report_garbage_does_not_crash(env: Env) -> None:
     env.write_vault("garbage")
     v = layer(status(env), "vault")
-    r = v["report"]
-    assert v["state"] == "partial" and v["verdict"] == "partial" and "还没有完整的备份" in v["reason"]  # last_success 无效：不能算成功
-    assert r["last_success"] is None and r["host_time"] is None and r["last_snapshot"] is None and r["run_id"] is None
-    assert r["snapshots"] == []  # 缺名称、时间无效或 complete 不是布尔值的条目一律丢弃，与系统校验器的条目规则相同
-    assert r["errors"] == [] and r["anomalies"] == [] and r["triggered_by_nonce"] is None
-    assert r["unreachable_since_last_report"] == {"count": 0, "first": None, "last": None}
-    assert r["truncated"] is False and r["truncated_fields"] == []
+    assert v["state"] == "error" and v["report"] is None and v["reason"].startswith("保险库报告无法使用：report ")
     json.dumps(status(env), allow_nan=False)
+
+
 # ---------------- 浏览与对比 ----------------
 def ctx_for(env: Env, ds: str, when: int) -> files.Ctx:
     name = max((n for n, t in env.snaps[ds] if t <= when and n.startswith("auto-")), key=lambda n: dict(env.snaps[ds])[n])
@@ -704,26 +756,25 @@ def test_vault_offline_count_since_last_report(env: Env) -> None:
     v = layer(status(env), "vault")
     assert v["verdict"] == "ok" and v["reason"] == ""  # 离线轮次本身不算故障
     assert v["report"]["unreachable_since_last_report"] == {"count": 4, "first": NOW - 3 * 3600, "last": NOW - 600 - 1200}
-    for bad in (None, 5, "x", [], {"count": -1}, {"count": "inf"}, {"count": True}):
+    for bad in (None, 5, "x", [], {"count": -1, "first": None, "last": None}, {"count": True, "first": None, "last": None}):
         rep = json.loads(env.vault.read_text(encoding="utf-8"))
         rep["unreachable_since_last_report"] = bad
         env.vault.write_text(json.dumps(rep), encoding="utf-8")
-        assert layer(status(env), "vault")["report"]["unreachable_since_last_report"]["count"] == 0
+        assert layer(status(env), "vault")["report"] is None, bad  # 校验器拒收，整份不可用
 
 
-def test_vault_truncated_and_limits(env: Env) -> None:
-    env.write_vault("backed_up")
+def test_vault_truncated_report(env: Env) -> None:
+    """截断展示只针对已通过校验的报告；校验器本身要求最多 200 条快照、字段取值在枚举内、每条错误不超过 500 字。"""
+    env.write_vault("partial")
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(truncated=True, truncated_fields=["snapshots", "errors", 3, "dirs", "payload", "snapshots"], errors=["x" * 2000, 7, None] + [f"e{i}" for i in range(40)],
-               triggered_by_nonce="a" * 65, source="../etc")
-    rep["snapshots"] = rep["snapshots"] * 10
+    rep.update(truncated=True, truncated_fields=["snapshots", "errors"])
     env.vault.write_text(json.dumps(rep), encoding="utf-8")
     r = layer(status(env), "vault")["report"]
-    # 只认契约枚举 snapshots / anomalies / errors / payload；不认识的值和重复值忽略，不报错
-    assert r["truncated"] is True and r["truncated_fields"] == ["snapshots", "errors", "payload"]
-    assert len(r["errors"]) == vault.MAX_ERRORS and len(r["errors"][0]) == vault.MAX_TEXT
-    assert r["snapshot_count"] == len(r["snapshots"]) == vault.MAX_SNAPSHOTS
-    assert r["triggered_by_nonce"] is None and r["source"] is None
+    assert r["truncated"] is True and r["truncated_fields"] == ["snapshots", "errors"] and r["snapshot_count"] == 30
+    for patch in ({"truncated_fields": ["snapshots", "dirs"]}, {"errors": ["x" * 501]}, {"snapshots": rep["snapshots"] * 7},
+                  {"triggered_by_nonce": "a" * 65}, {"source": "../etc"}):
+        env.vault.write_text(json.dumps({**rep, **patch}), encoding="utf-8")
+        assert layer(status(env), "vault")["report"] is None, list(patch)
 
 
 # ---------------- 立即备份：写请求文件，状态按报告的 triggered_by_nonce 和时间判断 ----------------
@@ -772,6 +823,17 @@ def test_vault_request_states(env: Env) -> None:
     # late 时可以再次请求：换一个新的 nonce
     env.write_vault(None)
     assert vault.request_now(s, NOW)["now"]["state"] == "requested" and env.request_nonce() != nonce
+
+
+def test_vault_request_nonce_matches_agent(env: Env) -> None:
+    """请求文件的读取与 zfs-vault-agent 一致：超过 64 字节无效，只去掉结尾的换行。"""
+    env.write_vault("backed_up")
+    for raw, ok in (("a" * 63 + "\n", True), ("a" * 64, True), ("a" * 64 + "\n", False), (" abc\n", False), ("abc \n", False)):
+        (env.request_dir / "request").write_bytes(raw.encode())
+        assert (now_state(env)["state"] != "idle") is ok, repr(raw)
+    (env.request_dir / "request").write_bytes(b"\xff\xfe")
+    assert now_state(env) == {"state": "idle"}
+    env.write_request(None)
 
 
 def test_vault_request_not_installed_and_symlink(env: Env, tmp_path: Path) -> None:
