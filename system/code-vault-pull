@@ -188,39 +188,68 @@ def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> Non
         raise
 
 
-def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+def _pgid_alive(pgid: int) -> bool:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=0.5)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _ensure_process_group_gone(pgid: int, proc: subprocess.Popen[bytes]) -> None:
+    """Ensure the entire process group has exited, even if the session leader exited first."""
+    proc.poll()
+    if not _pgid_alive(pgid):
         return
-    except subprocess.TimeoutExpired:
-        pass
+
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.poll()
+        return
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        proc.poll()
+        if not _pgid_alive(pgid):
+            return
+        time.sleep(0.05)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        proc.poll()
+        return
     except OSError:
         try:
             proc.kill()
         except OSError:
             pass
 
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline:
+        proc.poll()
+        if not _pgid_alive(pgid):
+            return
+        time.sleep(0.05)
+
 
 def run_bounded(
     cmd: list[str],
     *,
+    stdin_data: bytes | None = None,
     env: dict[str, str] | None = None,
     max_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
     timeout: float | None = None,
 ) -> tuple[int, bytes, bytes, str | None]:
-    """Run a subprocess in its own session, bounding stdout/stderr and killing the process group on timeout/overflow."""
+    """Run a subprocess in its own session, streaming stdin/stdout/stderr within max_bytes and reaping full PGID."""
     proc = subprocess.Popen(
         cmd,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -228,10 +257,16 @@ def run_bounded(
     )
     assert proc.stdout is not None
     assert proc.stderr is not None
+    pgid = proc.pid
 
     out_buf = bytearray()
     err_buf = bytearray()
     exceeded = threading.Event()
+    kill_lock = threading.Lock()
+
+    def _trigger_kill() -> None:
+        with kill_lock:
+            _ensure_process_group_gone(pgid, proc)
 
     def _reader(stream: Any, buf: bytearray) -> None:
         try:
@@ -244,7 +279,7 @@ def run_bounded(
                     buf.extend(chunk[:remaining])
                 if len(chunk) > remaining:
                     exceeded.set()
-                    _kill_process_group(proc)
+                    _trigger_kill()
                     break
         except OSError:
             pass
@@ -254,21 +289,49 @@ def run_bounded(
             except OSError:
                 pass
 
+    def _writer(stream: Any, data: bytes) -> None:
+        try:
+            view = memoryview(data)
+            for offset in range(0, len(view), 16384):
+                if exceeded.is_set() or proc.poll() is not None:
+                    break
+                stream.write(view[offset : offset + 16384])
+            stream.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
     t_out = threading.Thread(target=_reader, args=(proc.stdout, out_buf), daemon=True)
     t_err = threading.Thread(target=_reader, args=(proc.stderr, err_buf), daemon=True)
+    t_in: threading.Thread | None = None
     t_out.start()
     t_err.start()
+    if stdin_data is not None and proc.stdin is not None:
+        t_in = threading.Thread(target=_writer, args=(proc.stdin, stdin_data), daemon=True)
+        t_in.start()
 
     timed_out = False
     try:
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _kill_process_group(proc)
-        rc = proc.wait()
+        _trigger_kill()
+        try:
+            rc = proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            rc = -1
+    finally:
+        # Always confirm the entire process group has exited even if the leader exited first!
+        _trigger_kill()
 
-    t_out.join(timeout=5)
-    t_err.join(timeout=5)
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    if t_in is not None:
+        t_in.join(timeout=2)
 
     if exceeded.is_set():
         return -1, bytes(out_buf), bytes(err_buf), f"subprocess output exceeded {max_bytes} bytes limit"
@@ -341,6 +404,8 @@ def validate_remote_dir_path(raw_path: Any) -> tuple[str | None, str | None]:
 def validate_vault_config(
     raw_vault: Any,
     existing_retired_or_known: set[str] | None = None,
+    existing_retired_strict: set[str] | None = None,
+    last_valid_dirs: set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(raw_vault, dict):
         return None, "vault config must be a JSON object"
@@ -358,10 +423,14 @@ def validate_vault_config(
                 return None, f"vault directories overlap: {norm_d} and {existing}"
         dirs.append(norm_d)
 
-    # P1-3: reject adding any directory that strictly contains a retired/previously-synced subtree.
-    if existing_retired_or_known:
-        new_dir_set = set(dirs)
-        candidate_retired = existing_retired_or_known - new_dir_set
+    # P1-3: check BOTH directions of containment against retired/previously-synced subtrees,
+    # and hard-reject when retired/known records reach capacity (never truncate or forget!).
+    new_dir_set = set(dirs)
+    hist_set = existing_retired_or_known or set()
+    strict_retired = existing_retired_strict or set()
+
+    if hist_set:
+        candidate_retired = hist_set - new_dir_set
         for d in dirs:
             for r in sorted(candidate_retired):
                 if r.startswith(d + "/"):
@@ -369,6 +438,34 @@ def validate_vault_config(
                         None,
                         f"vault directory {d} contains retired subtree {r}; rejecting config",
                     )
+                if d.startswith(r + "/"):
+                    return (
+                        None,
+                        f"vault directory {d} is inside retired subtree {r}; rejecting config",
+                    )
+
+        newly_retired = candidate_retired - strict_retired
+        projected_retired = strict_retired | newly_retired
+        if len(strict_retired) >= MAX_RETIRED_DIRS and (
+            last_valid_dirs is None or new_dir_set != last_valid_dirs or bool(newly_retired)
+        ):
+            return (
+                None,
+                f"retired directory limit reached ({MAX_RETIRED_DIRS}); refusing new configuration",
+            )
+        if len(projected_retired) > MAX_RETIRED_DIRS:
+            return (
+                None,
+                f"retired directory limit exceeded ({len(projected_retired)} > {MAX_RETIRED_DIRS}); refusing new configuration",
+            )
+        projected_known = hist_set | new_dir_set
+        if len(projected_known) > MAX_KNOWN_DIRS and (
+            last_valid_dirs is None or new_dir_set != last_valid_dirs
+        ):
+            return (
+                None,
+                f"known directory limit exceeded ({len(projected_known)} > {MAX_KNOWN_DIRS}); refusing new configuration",
+            )
 
     raw_excl = raw_vault.get("exclude")
     if not isinstance(raw_excl, list) or len(raw_excl) > VAULT_MAX_EXCLUDES:
@@ -489,6 +586,7 @@ def load_local_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]
             "last_success_start": None,
             "last_normal_snapshot": None,
             "last_valid_vault_config": None,
+            "pending_anchor": None,
             "snapshots": {},
             "anchors": {},
             "dir_file_counts": {},
@@ -500,6 +598,7 @@ def load_local_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]
             data = json.load(fh)
         if not isinstance(data, dict):
             return {}, True, f"corrupt state file {state_path}: root is not JSON object"
+        data.setdefault("pending_anchor", None)
         data.setdefault("snapshots", {})
         data.setdefault("anchors", {})
         data.setdefault("dir_file_counts", {})
@@ -511,6 +610,7 @@ def load_local_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]
             or not isinstance(data["dir_file_counts"], dict)
             or not isinstance(data["known_dirs"], list)
             or not isinstance(data["retired_dirs"], list)
+            or (data["pending_anchor"] is not None and not isinstance(data["pending_anchor"], dict))
         ):
             return {}, True, f"corrupt state file {state_path}: invalid field types"
         return data, False, None
@@ -562,6 +662,8 @@ def fetch_remote_vault_config(
     cfg: dict[str, Any],
     ssh_bin: str,
     existing_retired_or_known: set[str],
+    existing_retired_strict: set[str],
+    last_valid_dirs: set[str] | None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Fetch validated vault JSON via `zfs-vault-agent config` (<= 64KB)."""
     cmd = [
@@ -593,7 +695,12 @@ def fetch_remote_vault_config(
 
     if not check_json_depth(parsed):
         return None, "remote config exceeds max JSON depth"
-    return validate_vault_config(parsed, existing_retired_or_known=existing_retired_or_known)
+    return validate_vault_config(
+        parsed,
+        existing_retired_or_known=existing_retired_or_known,
+        existing_retired_strict=existing_retired_strict,
+        last_valid_dirs=last_valid_dirs,
+    )
 
 
 def verify_vault_target(
@@ -995,6 +1102,122 @@ def release_hold_if_present(zfs_bin: str, full_snap: str, tag: str) -> str | Non
     return None
 
 
+def hold_and_verify_anchor(zfs_bin: str, dataset: str, snap_name: str) -> str | None:
+    """Apply `vault-anchor` hold and explicitly verify it via `zfs holds -H`."""
+    full_snap = f"{dataset}@{snap_name}"
+    hold_err = ensure_hold(zfs_bin, full_snap, ANCHOR_HOLD_TAG)
+    if hold_err:
+        return hold_err
+    tags, check_err = get_snapshot_holds(zfs_bin, full_snap)
+    if check_err:
+        return check_err
+    if ANCHOR_HOLD_TAG not in tags:
+        return f"verification failed: {ANCHOR_HOLD_TAG} hold not present on {full_snap}"
+    return None
+
+
+def try_confirm_pending_anchor(
+    zfs_bin: str,
+    dataset: str,
+    state: dict[str, Any],
+    state_path: str,
+    state_corrupt: bool,
+    anchor_days: int,
+    warnings: list[str],
+    errors: list[str],
+) -> bool:
+    """Retry locking state['pending_anchor']. Returns True iff no pending_anchor remains."""
+    pa = state.get("pending_anchor")
+    if pa is None:
+        return True
+    if not isinstance(pa, dict) or not isinstance(pa.get("name"), str) or not pa["name"]:
+        errors.append("invalid pending_anchor record in local state; automatic deletion disabled")
+        return False
+
+    snap_name = pa["name"]
+    err = hold_and_verify_anchor(zfs_bin, dataset, snap_name)
+    if err:
+        errors.append(f"pending_anchor hold retry failed for {snap_name}: {err}")
+        return False
+
+    req_at = pa.get("requested_at")
+    anchored_at = req_at if isinstance(req_at, int) and not isinstance(req_at, bool) else int(get_now())
+    state.setdefault("anchors", {})[snap_name] = {
+        "name": snap_name,
+        "anchored_at": anchored_at,
+        "anchored_at_iso": pa.get("requested_at_iso") or iso_utc(anchored_at),
+        "reasons": list(pa.get("reasons", []))[:10],
+    }
+    state["pending_anchor"] = None
+    if not state_corrupt:
+        atomic_write_json(state_path, state, mode=0o644)
+    warn_msg = f"检测到大规模删除，已锁定 {snap_name} 保留 {anchor_days} 天"
+    if warn_msg not in warnings:
+        warnings.append(warn_msg)
+    return True
+
+
+def record_and_confirm_anchor_immediately(
+    zfs_bin: str,
+    dataset: str,
+    anchor_target: str | None,
+    reasons: list[str],
+    state: dict[str, Any],
+    state_path: str,
+    state_corrupt: bool,
+    anchor_days: int,
+    warnings: list[str],
+    errors: list[str],
+) -> None:
+    """P0-1: persist pending_anchor atomically FIRST, then hold & verify vault-anchor immediately."""
+    if anchor_target is None:
+        msg = "检测到大规模删除（无本轮开始前快照可锁定）"
+        if msg not in warnings:
+            warnings.append(msg)
+        return
+
+    now_ts = int(get_now())
+    # If already confirmed in anchors, verify ZFS hold is still intact; otherwise promote via pending_anchor.
+    existing_anchors = state.setdefault("anchors", {})
+    if anchor_target in existing_anchors and state.get("pending_anchor") is None:
+        tags, check_err = get_snapshot_holds(zfs_bin, f"{dataset}@{anchor_target}")
+        if not check_err and ANCHOR_HOLD_TAG in tags:
+            warn_msg = f"检测到大规模删除，已锁定 {anchor_target} 保留 {anchor_days} 天"
+            if warn_msg not in warnings:
+                warnings.append(warn_msg)
+            return
+
+    # Step 1: atomically persist pending_anchor BEFORE invoking zfs hold.
+    existing_pa = state.get("pending_anchor")
+    if isinstance(existing_pa, dict) and existing_pa.get("name") == anchor_target:
+        merged_reasons = list(existing_pa.get("reasons", []))
+        for r in reasons:
+            if r not in merged_reasons:
+                merged_reasons.append(r)
+        existing_pa["reasons"] = merged_reasons[:10]
+    else:
+        state["pending_anchor"] = {
+            "name": anchor_target,
+            "requested_at": now_ts,
+            "requested_at_iso": iso_utc(now_ts),
+            "reasons": list(reasons)[:10],
+        }
+    if not state_corrupt:
+        atomic_write_json(state_path, state, mode=0o644)
+
+    # Step 2 & 3: hold vault-anchor and verify; only promote to formal anchor once confirmed.
+    try_confirm_pending_anchor(
+        zfs_bin=zfs_bin,
+        dataset=dataset,
+        state=state,
+        state_path=state_path,
+        state_corrupt=state_corrupt,
+        anchor_days=anchor_days,
+        warnings=warnings,
+        errors=errors,
+    )
+
+
 def create_snapshot_and_hold(
     zfs_bin: str, dataset: str, snap_ts: float
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -1149,12 +1372,12 @@ def cleanup_code_snapshots(
             rel_err = release_hold_if_present(zfs_bin, f"{dataset}@{anchor_name}", ANCHOR_HOLD_TAG)
             if rel_err:
                 errors.append(rel_err)
-                active_anchors.add(anchor_name)
-            else:
-                anchors.pop(anchor_name, None)
-                atomic_write_json(state_path, state, mode=0o644)
+                # P1-5: stop ALL cleanup immediately on any hold/release failure.
+                return errors
+            anchors.pop(anchor_name, None)
+            atomic_write_json(state_path, state, mode=0o644)
 
-    if len(ordered) <= 1:
+    if errors or len(ordered) <= 1:
         return errors
 
     keep_set = select_snapshots_to_keep(
@@ -1169,23 +1392,23 @@ def cleanup_code_snapshots(
         tags, hold_err = get_snapshot_holds(zfs_bin, full_snap)
         if hold_err:
             errors.append(hold_err)
-            continue
+            return errors
         # Defense-in-depth: never destroy a snapshot still holding an unexpected vault-anchor tag.
         if ANCHOR_HOLD_TAG in tags:
             errors.append(f"refusing to destroy {full_snap}: unexpected {ANCHOR_HOLD_TAG} hold present")
-            continue
+            return errors
 
         if VAULT_HOLD_TAG in tags:
             rel_err = release_hold_if_present(zfs_bin, full_snap, VAULT_HOLD_TAG)
             if rel_err:
                 errors.append(rel_err)
-                continue
+                return errors
 
         rc_d, _out_d, err_d, bound_d = run_bounded([zfs_bin, "destroy", full_snap], timeout=60)
         if bound_d or rc_d != 0:
             err_txt = bound_d or err_d.decode("utf-8", errors="replace").strip()
             errors.append(f"zfs destroy {full_snap} failed: {err_txt}")
-            continue
+            return errors
 
         state["snapshots"].pop(short_name, None)
         atomic_write_json(state_path, state, mode=0o644)
@@ -1231,13 +1454,6 @@ def build_snapshot_report_list(
         items.sort(key=lambda x: (x.get("createtxg") or 0, x.get("name") or ""))
 
     return items[-MAX_REPORT_SNAPSHOTS:]
-
-
-def cap_list(items: list[str], limit: int) -> tuple[list[str], bool]:
-    unique_sorted = sorted(set(items))
-    if len(unique_sorted) <= limit:
-        return unique_sorted, False
-    return unique_sorted[-limit:], True
 
 
 def serialize_report_bounded(report: dict[str, Any]) -> bytes:
@@ -1289,29 +1505,14 @@ def send_report(
         cfg["report_target"],
         "report",
     ]
-    proc = subprocess.Popen(
+    rc, _out, err_b, bound_err = run_bounded(
         cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
+        stdin_data=payload,
+        max_bytes=MAX_SUBPROCESS_OUTPUT_BYTES,
+        timeout=60,
     )
-    try:
-        _out, err_b = proc.communicate(input=payload, timeout=60)
-        rc = proc.returncode
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
-        try:
-            _out, err_b = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            err_b = b"timed out"
-        msg = f"report delivery to {cfg['report_target']} timed out after 60s"
-        print(f"WARNING: {msg}", file=sys.stderr)
-        log_msg(logger_bin, f"WARNING: {msg}")
-        return
-
-    if rc != 0:
-        err_txt = err_b.decode("utf-8", errors="replace").strip()
+    if bound_err or rc != 0:
+        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
         msg = f"report delivery to {cfg['report_target']} failed (rc={rc}): {err_txt}"
         print(f"WARNING: {msg}", file=sys.stderr)
         log_msg(logger_bin, f"WARNING: {msg}")
@@ -1414,13 +1615,37 @@ def _run_locked(
         if state_err:
             errors.append(state_err)
 
+        # P0-1: if a pending_anchor exists from a prior round, retry locking it immediately on every run.
+        if not state_corrupt and state.get("pending_anchor") is not None:
+            try_confirm_pending_anchor(
+                zfs_bin=zfs_bin,
+                dataset=dataset,
+                state=state,
+                state_path=state_path,
+                state_corrupt=state_corrupt,
+                anchor_days=cfg["anchor_days"],
+                warnings=warnings,
+                errors=errors,
+            )
+
         known_from_state = {d for d in state.get("known_dirs", []) if isinstance(d, str)}
         retired_from_state = {d for d in state.get("retired_dirs", []) if isinstance(d, str)}
         historical_dirs = known_from_state | retired_from_state
 
+        cached_raw = state.get("last_valid_vault_config")
+        cached_valid, cached_err = (
+            validate_vault_config(cached_raw) if cached_raw is not None else (None, "none")
+        )
+        last_valid_dirs = set(cached_valid["dirs"]) if cached_valid is not None else None
+
         # Step 1: Fetch remote vault config via `zfs-vault-agent config` (<= 64KB) and validate strictly.
+        limit_fallback_errors: list[str] = []
         remote_vault, remote_err = fetch_remote_vault_config(
-            cfg, ssh_bin, existing_retired_or_known=historical_dirs
+            cfg,
+            ssh_bin,
+            existing_retired_or_known=historical_dirs,
+            existing_retired_strict=retired_from_state,
+            last_valid_dirs=last_valid_dirs,
         )
         if remote_vault is not None and remote_err is None:
             active_vault = remote_vault
@@ -1428,25 +1653,31 @@ def _run_locked(
                 state["last_valid_vault_config"] = active_vault
                 atomic_write_json(state_path, state, mode=0o644)
         else:
-            cached_raw = state.get("last_valid_vault_config")
-            cached_valid, cached_err = (
-                validate_vault_config(cached_raw, existing_retired_or_known=None)
-                if cached_raw is not None
-                else (None, "none")
-            )
+            is_limit_rejection = remote_err is not None and "limit" in remote_err.lower()
             if cached_valid is not None and cached_err is None:
                 active_vault = cached_valid
                 using_fallback = True
-                warnings.append(
-                    f"failed to load valid remote config ({remote_err}); using last valid cached config"
-                )
+                if is_limit_rejection:
+                    # P1-3: when retired/known limit (500) is reached, reject new config, fallback AND report error.
+                    limit_fallback_errors.append(
+                        f"rejected remote config ({remote_err}); fell back to last valid cached config"
+                    )
+                else:
+                    warnings.append(
+                        f"failed to load valid remote config ({remote_err}); using last valid cached config"
+                    )
             else:
                 errors.append(
                     f"failed to load remote config ({remote_err}) and no valid cached config exists"
                 )
 
-        # Step 2: Check schedule (every_minutes vs PVE local last_success_start/last_success).
-        if active_vault is not None and not errors:
+        # Step 2: Check schedule (never quietly skip while a pending_anchor or limit error exists!).
+        if (
+            active_vault is not None
+            and not errors
+            and not limit_fallback_errors
+            and state.get("pending_anchor") is None
+        ):
             last_ref = state.get("last_success_start")
             if last_ref is None:
                 last_ref = state.get("last_success")
@@ -1482,13 +1713,33 @@ def _run_locked(
                         f"{cfg['quota_stop_percent']}%; stopping without deleting snapshots"
                     )
 
-        # Step 4: Unprivileged dir prep (as run_as!) + per-directory rsync + P0-1 anomaly detection.
+        # Capture the latest snapshot BEFORE Step 4 begins (for immediate P0-1 anomaly anchoring).
+        pre_snaps, pre_list_err = list_code_snapshots(zfs_bin, dataset)
+        if pre_list_err:
+            errors.append(pre_list_err)
+
+        pre_run_latest_snap: str | None = pre_snaps[-1][0] if pre_snaps else None
+        if pre_run_latest_snap is None and isinstance(state.get("snapshots"), dict) and state["snapshots"]:
+            best_rec = max(
+                (r for r in state["snapshots"].values() if isinstance(r, dict) and isinstance(r.get("name"), str)),
+                key=lambda r: (r.get("createtxg") or 0, r.get("name") or ""),
+                default=None,
+            )
+            if best_rec is not None:
+                pre_run_latest_snap = best_rec["name"]
+
+        # Step 4: Unprivileged dir prep (as run_as!) + per-directory rsync + IMMEDIATE P0-1 anomaly anchor.
+        # Note: limit_fallback_errors still allows backing up the fallback last_valid_vault_config,
+        # while marking the run errored (ok=false) and blocking cleanup!
+        pre_sync_failed = bool(errors)
+        errors.extend(limit_fallback_errors)
         anomaly_reasons: list[str] = []
+        hard_errors: list[str] = []
         new_dir_counts: dict[str, int] = {}
 
-        if active_vault is not None and not errors:
+        if active_vault is not None and not pre_sync_failed:
             active_set = set(active_vault["dirs"])
-            retired_candidates = sorted(historical_dirs - active_set)[:MAX_RETIRED_DIRS]
+            retired_candidates = sorted(historical_dirs - active_set)
 
             existing_counts, existing_retired, prep_err = prep_target_dirs_as_run_as(
                 cfg=cfg,
@@ -1499,6 +1750,7 @@ def _run_locked(
                 runuser_bin=runuser_bin,
             )
             if prep_err:
+                hard_errors.append(prep_err)
                 errors.append(prep_err)
             else:
                 retired_dirs = existing_retired
@@ -1524,77 +1776,71 @@ def _run_locked(
                     )
                     dirs_report[src_dir] = dir_res
                     if hard_err:
+                        hard_errors.append(hard_err)
                         errors.append(hard_err)
                     elif dir_anomalies:
                         anomaly_reasons.extend(dir_anomalies)
+                        # P0-1: IMMEDIATELY persist pending_anchor and hold vault-anchor,
+                        # independent of other directories' errors or whether Step 5 takes a snapshot!
+                        record_and_confirm_anchor_immediately(
+                            zfs_bin=zfs_bin,
+                            dataset=dataset,
+                            anchor_target=pre_run_latest_snap,
+                            reasons=dir_anomalies,
+                            state=state,
+                            state_path=state_path,
+                            state_corrupt=state_corrupt,
+                            anchor_days=cfg["anchor_days"],
+                            warnings=warnings,
+                            errors=errors,
+                        )
                     else:
                         new_dir_counts[src_dir] = dir_res["files"]
 
-        # Step 5: Snapshot + vault hold (+ P0-1 anomaly anchor if anomaly detected).
-        if active_vault is not None and not errors:
-            # Capture pre-existing normal snapshot candidate BEFORE creating this round's snapshot.
-            prev_normal = state.get("last_normal_snapshot")
-            existing_snaps_before, _ = list_code_snapshots(zfs_bin, dataset)
-            existing_names_before = [n for n, _ in existing_snaps_before]
-            if not (isinstance(prev_normal, str) and prev_normal in existing_names_before):
-                prev_normal = existing_names_before[-1] if existing_names_before else None
+                if anomaly_reasons:
+                    errors.extend(anomaly_reasons)
 
+        # Step 5: Snapshot + vault hold (runs when pre-sync checks and all dir syncs had no hard errors;
+        # still takes snapshot when only P0-1 anomaly occurred).
+        new_snapshot_created_and_held = False
+        if active_vault is not None and not pre_sync_failed and not hard_errors:
             snap_ts = get_now()
             snap_rec, snap_err = create_snapshot_and_hold(zfs_bin, dataset, snap_ts)
             if snap_err or snap_rec is None:
                 errors.append(snap_err or "failed to create snapshot")
             elif not state_corrupt:
+                new_snapshot_created_and_held = True
                 state.setdefault("snapshots", {})[snap_rec["name"]] = snap_rec
 
-                merged_known, known_capped = cap_list(
-                    list(known_from_state | set(active_vault["dirs"])), MAX_KNOWN_DIRS
+                # P1-3: never truncate or forget existing known/retired records.
+                state["known_dirs"] = sorted(known_from_state | set(active_vault["dirs"]))
+                merged_retired = sorted(
+                    d
+                    for d in (retired_from_state | set(retired_dirs))
+                    if d not in set(active_vault["dirs"])
                 )
-                if known_capped:
-                    warnings.append(f"known_dirs reached cap of {MAX_KNOWN_DIRS} entries")
-                state["known_dirs"] = merged_known
-
-                merged_retired, retired_capped = cap_list(
-                    [d for d in (retired_from_state | set(retired_dirs)) if d not in set(active_vault["dirs"])],
-                    MAX_RETIRED_DIRS,
-                )
-                if retired_capped:
-                    warnings.append(f"retired_dirs reached cap of {MAX_RETIRED_DIRS} entries")
                 state["retired_dirs"] = merged_retired
                 retired_dirs = merged_retired
 
-                if anomaly_reasons:
-                    # P0-1: lock previous normal snapshot with vault-anchor, skip ALL cleanup, report ok=false!
-                    if prev_normal is not None:
-                        anchor_err = ensure_hold(zfs_bin, f"{dataset}@{prev_normal}", ANCHOR_HOLD_TAG)
-                        if anchor_err:
-                            errors.append(f"failed to set {ANCHOR_HOLD_TAG} on {prev_normal}: {anchor_err}")
-                        else:
-                            state.setdefault("anchors", {})[prev_normal] = {
-                                "name": prev_normal,
-                                "anchored_at": int(snap_ts),
-                                "anchored_at_iso": iso_utc(snap_ts),
-                                "reasons": anomaly_reasons[:10],
-                            }
-                            warnings.append(
-                                f"检测到大规模删除，已锁定 {prev_normal} 保留 {cfg['anchor_days']} 天"
-                            )
-                    else:
-                        warnings.append("检测到大规模删除（无上一正常快照可锁定）")
-
-                    errors.extend(anomaly_reasons)
-                    atomic_write_json(state_path, state, mode=0o644)
-                else:
-                    # Normal run: advance last_normal_snapshot and dir_file_counts.
+                if not anomaly_reasons:
                     state["last_normal_snapshot"] = snap_rec["name"]
                     state["last_success"] = int(snap_ts)
                     state["last_success_start"] = int(run_start_ts)
                     dfc = state.setdefault("dir_file_counts", {})
                     for d, cnt in new_dir_counts.items():
                         dfc[d] = cnt
-                    atomic_write_json(state_path, state, mode=0o644)
+                atomic_write_json(state_path, state, mode=0o644)
 
-        # Step 6: Cleanup ONLY on normal runs with zero errors and zero anomalies!
-        if active_vault is not None and not errors and not anomaly_reasons:
+        # Step 6: Cleanup ONLY when ALL preconditions hold simultaneously:
+        # all dirs ok, no anomaly, no pending_anchor, new snapshot created & held, no errors, state intact.
+        if (
+            active_vault is not None
+            and not errors
+            and not anomaly_reasons
+            and state.get("pending_anchor") is None
+            and new_snapshot_created_and_held
+            and not state_corrupt
+        ):
             effective_daily_days = max(active_vault["keep_daily_days"], cfg["floor_days"])
             clean_errs = cleanup_code_snapshots(
                 zfs_bin=zfs_bin,
@@ -1646,6 +1892,7 @@ def _run_locked(
         "dirs": dirs_report,
         "snapshots": build_snapshot_report_list(zfs_bin, dataset, state),
         "anchors": sorted(state.get("anchors", {}).keys()) if isinstance(state.get("anchors"), dict) else [],
+        "pending_anchor": state.get("pending_anchor") if isinstance(state, dict) else None,
         "effective_config": effective_cfg_report,
         "warnings": warnings,
         "errors": errors,

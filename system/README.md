@@ -330,23 +330,71 @@ systemctl stop zfs-autosnap-frequent.timer zfs-autosnap-hourly.timer zfs-autosna
 ### 2. 本机回退授权与脚本
 
 ```bash
-# 1) 备份并精确移除带 # snapshot-ui:code-vault 标记的授权行
-TS="$(date +%Y%m%d-%H%M%S)"
-if [[ -f /root/.ssh/authorized_keys ]]; then
-  cp -a /root/.ssh/authorized_keys "/root/.ssh/authorized_keys.pre-rollback.${TS}"
-  grep -Fv '# snapshot-ui:code-vault' "/root/.ssh/authorized_keys.pre-rollback.${TS}" > /root/.ssh/authorized_keys.new || true
-  chown root:root /root/.ssh/authorized_keys.new
-  chmod 0600 /root/.ssh/authorized_keys.new
-  mv /root/.ssh/authorized_keys.new /root/.ssh/authorized_keys
-fi
+# 1) 备份并按行尾精确匹配移除 ` # snapshot-ui:code-vault` 授权行（禁止 || true）
+# BEGIN remove_marked_auth_lines
+remove_marked_auth_lines() {
+  local auth_file="$1"
+  local tag_re=' # snapshot-ui:code-vault$'
+  local ts bak tmp orig_lines match_lines new_lines rc
 
-if [[ -f /var/lib/zfsbackup/.ssh/authorized_keys ]]; then
-  cp -a /var/lib/zfsbackup/.ssh/authorized_keys "/var/lib/zfsbackup/.ssh/authorized_keys.pre-rollback.${TS}"
-  grep -Fv '# snapshot-ui:code-vault' "/var/lib/zfsbackup/.ssh/authorized_keys.pre-rollback.${TS}" > /var/lib/zfsbackup/.ssh/authorized_keys.new || true
-  chown zfsbackup:zfsbackup /var/lib/zfsbackup/.ssh/authorized_keys.new
-  chmod 0600 /var/lib/zfsbackup/.ssh/authorized_keys.new
-  mv /var/lib/zfsbackup/.ssh/authorized_keys.new /var/lib/zfsbackup/.ssh/authorized_keys
-fi
+  [[ -f "$auth_file" ]] || return 0
+  ts="$(date +%Y%m%d-%H%M%S)"
+  bak="${auth_file}.pre-rollback.${ts}"
+  cp -a "$auth_file" "$bak"
+  cmp -s "$auth_file" "$bak" || {
+    echo "ERROR: backup verification failed for ${auth_file}" >&2
+    return 1
+  }
+
+  set +e
+  match_lines="$(grep -Ec "$tag_re" "$bak")"
+  rc=$?
+  set -e
+  if [[ "$rc" -gt 1 ]]; then
+    echo "ERROR: grep count failed (rc=${rc}) for ${bak}; aborting" >&2
+    return 1
+  fi
+  if [[ "$rc" -eq 1 || "$match_lines" -eq 0 ]]; then
+    echo "INFO: no matching lines in ${auth_file}; left unchanged"
+    return 0
+  fi
+
+  tmp="${auth_file}.new.$$"
+  set +e
+  grep -Ev "$tag_re" "$bak" > "$tmp"
+  rc=$?
+  set -e
+  if [[ "$rc" -gt 1 ]]; then
+    rm -f "$tmp"
+    echo "ERROR: grep filter failed (rc=${rc}) for ${bak}; aborting without mv" >&2
+    return 1
+  fi
+
+  orig_lines="$(wc -l < "$bak")"
+  new_lines="$(wc -l < "$tmp")"
+  if [[ ! -s "$tmp" ]]; then
+    rm -f "$tmp"
+    echo "ERROR: filtered ${auth_file} would be empty (orig=${orig_lines}, matched=${match_lines}); refusing mv (inspect ${bak})" >&2
+    return 1
+  fi
+  if [[ "$new_lines" -ne $(( orig_lines - match_lines )) ]]; then
+    rm -f "$tmp"
+    echo "ERROR: line count mismatch for ${auth_file} (orig=${orig_lines}, matched=${match_lines}, new=${new_lines}); aborting" >&2
+    return 1
+  fi
+
+  chmod --reference="$bak" "$tmp"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    chown --reference="$bak" "$tmp"
+  fi
+  mv -f "$tmp" "$auth_file"
+}
+# END remove_marked_auth_lines
+
+remove_marked_auth_lines /root/.ssh/authorized_keys
+# 注意：/var/lib/zfsbackup/.ssh/authorized_keys 若仅含这一条专用授权，
+# remove_marked_auth_lines 会因过滤结果为空而拒绝自动清空；确认后可显式备份并移除该专用文件。
+remove_marked_auth_lines /var/lib/zfsbackup/.ssh/authorized_keys
 
 # 2) 如需恢复旧版 bash zfs-autosnap 并移除新脚本
 cp -a /usr/local/sbin/zfs-autosnap.orig /usr/local/sbin/zfs-autosnap

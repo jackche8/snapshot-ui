@@ -467,6 +467,10 @@ def cleanup_dataset(
         return latest_snap, []
 
     holds_map, errors = get_holds_for_snapshots(zfs_bin, to_delete)
+    if errors:
+        # P1-5: stop ALL cleanup immediately if holds query fails.
+        return latest_snap, errors
+
     for snap in to_delete:
         snap_holds = holds_map.get(snap, set())
         if HOLD_TAG in snap_holds:
@@ -475,7 +479,7 @@ def cleanup_dataset(
                 errors.append(
                     f"zfs release {HOLD_TAG} {snap} failed: {rel.stderr.strip() or rel.returncode}"
                 )
-                continue
+                return latest_snap, errors
 
         dest = run_cmd([zfs_bin, "destroy", snap])
         if dest.returncode != 0:
@@ -488,9 +492,12 @@ def cleanup_dataset(
                     f"skip destroy {snap}: held by tags [{tags}] (autosnap hold not re-added)",
                 )
                 continue
+            if check_errs:
+                errors.extend(check_errs)
             errors.append(
                 f"zfs destroy {snap} failed: {dest.stderr.strip() or dest.returncode}"
             )
+            return latest_snap, errors
 
     return latest_snap, errors
 
@@ -595,8 +602,8 @@ def _run_locked(
     mapping_anomaly = False
 
     for dir_path in config["dirs"]:
-        real_key = os.path.realpath(dir_path) if os.path.isabs(dir_path) else dir_path
-        expected_ds = trusted_dir_datasets.get(dir_path) or trusted_dir_datasets.get(real_key)
+        norm_key = os.path.normpath(dir_path)
+        expected_ds = trusted_dir_datasets.get(dir_path) or trusted_dir_datasets.get(norm_key)
 
         ds, res_err = resolve_dataset_for_dir(dir_path, mounted_fs)
         if res_err or ds is None:
@@ -619,6 +626,31 @@ def _run_locked(
             active_datasets.append(ds)
 
     retired_set = set(config.get("retired", {}).keys()) - active_set
+    # P1-6: retired cleanup requires a complete saved trusted mapping for all active dirs
+    # (never infer retirement validity from live mounts when trusted mapping is missing/incomplete).
+    if retired_set:
+        missing_trusted = [
+            d
+            for d in config["dirs"]
+            if d not in trusted_dir_datasets and os.path.normpath(d) not in trusted_dir_datasets
+        ]
+        if missing_trusted:
+            errors.append(
+                f"incomplete trusted dir_datasets mapping (missing {missing_trusted}); "
+                "refusing retired dataset cleanup"
+            )
+        else:
+            trusted_active_ds = {
+                trusted_dir_datasets.get(d) or trusted_dir_datasets.get(os.path.normpath(d))
+                for d in config["dirs"]
+            }
+            conflict_retired = retired_set & trusted_active_ds
+            if conflict_retired:
+                errors.append(
+                    f"retired datasets {sorted(conflict_retired)} still referenced by trusted mapping; "
+                    "refusing retired dataset cleanup"
+                )
+
     unexpected_missing = existing_known - active_set - retired_set
     if unexpected_missing:
         for ds in sorted(unexpected_missing):
@@ -667,7 +699,8 @@ def _run_locked(
             elif snaps:
                 snapshots_status[ds] = snaps[-1][0]
     else:
-        # Active datasets: count-based cleanup only.
+        # Active datasets: count-based cleanup only; abort ALL remaining cleanup on first failure (P1-5).
+        cleanup_aborted = False
         for ds in active_datasets:
             latest_snap, clean_errs = cleanup_dataset(
                 zfs_bin,
@@ -679,25 +712,31 @@ def _run_locked(
                 now_ts=now_ts,
                 protected_snaps=protected_snaps,
             )
-            errors.extend(clean_errs)
             if latest_snap is not None:
                 snapshots_status[ds] = latest_snap
+            if clean_errs:
+                errors.extend(clean_errs)
+                cleanup_aborted = True
+                break
 
-        # Retired datasets: ONLY those explicitly retired via admin remove-dir in config.retired.
-        for ds in sorted(retired_set):
-            if ds not in all_datasets:
-                continue
-            _, clean_errs = cleanup_dataset(
-                zfs_bin,
-                logger_bin,
-                ds,
-                label,
-                keep,
-                is_retired=True,
-                now_ts=now_ts,
-                protected_snaps=protected_snaps,
-            )
-            errors.extend(clean_errs)
+        # Retired datasets: ONLY if active cleanup had zero errors and trusted mapping was complete.
+        if not cleanup_aborted:
+            for ds in sorted(retired_set):
+                if ds not in all_datasets:
+                    continue
+                _, clean_errs = cleanup_dataset(
+                    zfs_bin,
+                    logger_bin,
+                    ds,
+                    label,
+                    keep,
+                    is_retired=True,
+                    now_ts=now_ts,
+                    protected_snaps=protected_snaps,
+                )
+                if clean_errs:
+                    errors.extend(clean_errs)
+                    break
 
     write_err = _finalize_status(
         status_path,

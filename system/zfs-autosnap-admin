@@ -478,8 +478,24 @@ def find_dir_index(entries: list[str], raw_path: str) -> tuple[int | None, str |
     return None, f"directory not found in config: {raw_path}"
 
 
+def build_saved_trusted_map(config: dict[str, Any], status_path: str) -> dict[str, str]:
+    """Return merged saved trusted dir -> dataset mapping from status.json and config.json (never live mounts)."""
+    trusted_map = load_status_dir_datasets(status_path)
+    trusted_map.update(config.get("dir_datasets", {}))
+    return trusted_map
+
+
+def lookup_in_trusted_map(trusted_map: dict[str, str], path_entry: str) -> str | None:
+    if path_entry in trusted_map:
+        return trusted_map[path_entry]
+    norm_e = os.path.normpath(path_entry)
+    if norm_e in trusted_map:
+        return trusted_map[norm_e]
+    return None
+
+
 def cmd_remove_dir(
-    config_path: str, status_path: str, zfs_bin: str, logger_bin: str, raw_path: str
+    config_path: str, status_path: str, logger_bin: str, raw_path: str
 ) -> int:
     if not raw_path:
         emit_json({"ok": False, "error": "path is required"})
@@ -499,34 +515,47 @@ def cmd_remove_dir(
         emit_json({"ok": False, "error": "cannot remove the last configured directory"})
         return 1
 
-    removed = config["dirs"].pop(match_idx)
+    removed = config["dirs"][match_idx]
+    remaining_dirs = [d for i, d in enumerate(config["dirs"]) if i != match_idx]
 
-    # P1-6: determine retired dataset strictly from saved trusted mappings, never by following changed symlinks.
-    dir_datasets: dict[str, str] = config.get("dir_datasets", {})
-    status_map = load_status_dir_datasets(status_path)
-    trusted_map: dict[str, str] = dict(status_map)
-    trusted_map.update(dir_datasets)
-    mounted_fs, _ = list_mounted_zfs(zfs_bin)
+    # P1-6: retirement uses ONLY saved trusted mappings; refuse if missing or incomplete!
+    trusted_map = build_saved_trusted_map(config, status_path)
+    removed_ds = lookup_in_trusted_map(trusted_map, removed)
+    if removed_ds is None:
+        emit_json(
+            {
+                "ok": False,
+                "error": (
+                    f"missing saved trusted dataset mapping for {removed}; "
+                    "refusing removal/retirement (run zfs-autosnap first)"
+                ),
+            }
+        )
+        return 1
 
-    def lookup_trusted_ds(path_entry: str) -> str | None:
-        norm_e = os.path.normpath(path_entry)
-        if path_entry in trusted_map:
-            return trusted_map[path_entry]
-        if norm_e in trusted_map:
-            return trusted_map[norm_e]
-        # Fallback ONLY if path_entry contains no symlinks (never infer from a symlink!).
-        if mounted_fs and os.path.isabs(path_entry) and os.path.realpath(path_entry) == norm_e:
-            ds_name, _ = resolve_zfs_dataset_from_list(norm_e, mounted_fs, require_st_dev=True)
-            return ds_name
-        return None
+    remaining_ds: set[str] = set()
+    for d in remaining_dirs:
+        ds = lookup_in_trusted_map(trusted_map, d)
+        if ds is None:
+            emit_json(
+                {
+                    "ok": False,
+                    "error": (
+                        f"incomplete saved trusted dataset mapping (missing entry for {d}); "
+                        "refusing removal/retirement"
+                    ),
+                }
+            )
+            return 1
+        remaining_ds.add(ds)
 
-    removed_ds = lookup_trusted_ds(removed)
+    config["dirs"].pop(match_idx)
+    dir_datasets: dict[str, str] = config.setdefault("dir_datasets", {})
     dir_datasets.pop(removed, None)
     dir_datasets.pop(os.path.normpath(removed), None)
 
-    remaining_ds = {ds for d in config["dirs"] if (ds := lookup_trusted_ds(d)) is not None}
     retired_ds: str | None = None
-    if removed_ds is not None and removed_ds not in remaining_ds:
+    if removed_ds not in remaining_ds:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         config.setdefault("retired", {})[removed_ds] = now_iso
         retired_ds = removed_ds
@@ -543,6 +572,133 @@ def cmd_remove_dir(
             "ok": True,
             "action": "remove-dir",
             "path": removed,
+            "retired_dataset": retired_ds,
+            "config": config,
+        }
+    )
+    return 0
+
+
+def cmd_replace_dir(
+    config_path: str,
+    status_path: str,
+    zfs_bin: str,
+    logger_bin: str,
+    raw_old: str,
+    raw_new: str,
+) -> int:
+    if not raw_old or not raw_new:
+        emit_json({"ok": False, "error": "both OLD and NEW paths are required"})
+        return 1
+
+    # Validate NEW with all add-dir rules BEFORE modifying anything.
+    if not os.path.isabs(raw_new):
+        emit_json({"ok": False, "error": f"new path must be an absolute path: {raw_new}"})
+        return 1
+    if not os.path.exists(raw_new):
+        emit_json({"ok": False, "error": f"new path does not exist: {raw_new}"})
+        return 1
+    if not os.path.isdir(raw_new):
+        emit_json({"ok": False, "error": f"new path is not a directory: {raw_new}"})
+        return 1
+
+    real_new = os.path.realpath(raw_new)
+    if not os.path.isdir(real_new):
+        emit_json({"ok": False, "error": f"resolved new path is not a directory: {real_new}"})
+        return 1
+
+    new_ds, zfs_err = resolve_zfs_dataset(real_new, zfs_bin)
+    if zfs_err or new_ds is None:
+        emit_json({"ok": False, "error": zfs_err or f"new path is not on ZFS: {real_new}"})
+        return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config"})
+        return 1
+
+    # Validate OLD with remove-dir exact/norm/unambiguous-realpath rules.
+    match_idx, match_err = find_dir_index(config["dirs"], raw_old)
+    if match_err or match_idx is None:
+        emit_json({"ok": False, "error": match_err or f"directory not found in config: {raw_old}"})
+        return 1
+
+    old_entry = config["dirs"][match_idx]
+    if real_new == old_entry or real_new == os.path.normpath(old_entry):
+        emit_json({"ok": False, "error": f"new directory is identical to old directory: {real_new}"})
+        return 1
+
+    other_dirs = [d for i, d in enumerate(config["dirs"]) if i != match_idx]
+    other_real = {os.path.realpath(d) for d in other_dirs}
+    if real_new in other_dirs or real_new in other_real:
+        emit_json({"ok": False, "error": f"directory already configured: {real_new}"})
+        return 1
+
+    # P1-6: validate complete saved trusted mapping for OLD and all other dirs (never infer from live mount).
+    trusted_map = build_saved_trusted_map(config, status_path)
+    old_ds = lookup_in_trusted_map(trusted_map, old_entry)
+    if old_ds is None:
+        emit_json(
+            {
+                "ok": False,
+                "error": (
+                    f"missing saved trusted dataset mapping for {old_entry}; "
+                    "refusing replace/retirement (run zfs-autosnap first)"
+                ),
+            }
+        )
+        return 1
+
+    other_ds_set: set[str] = set()
+    for d in other_dirs:
+        ds = lookup_in_trusted_map(trusted_map, d)
+        if ds is None:
+            emit_json(
+                {
+                    "ok": False,
+                    "error": (
+                        f"incomplete saved trusted dataset mapping (missing entry for {d}); "
+                        "refusing replace/retirement"
+                    ),
+                }
+            )
+            return 1
+        other_ds_set.add(ds)
+
+    # All validations passed — apply atomic replacement in memory and write once.
+    config["dirs"][match_idx] = real_new
+    dir_datasets: dict[str, str] = config.setdefault("dir_datasets", {})
+    dir_datasets.pop(old_entry, None)
+    dir_datasets.pop(os.path.normpath(old_entry), None)
+    dir_datasets[real_new] = new_ds
+
+    retired_map = config.setdefault("retired", {})
+    retired_map.pop(new_ds, None)
+
+    remaining_ds_after = other_ds_set | {new_ds}
+    retired_ds: str | None = None
+    if old_ds not in remaining_ds_after:
+        retired_map[old_ds] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        retired_ds = old_ds
+
+    try:
+        save_config_with_backup(config_path, config)
+    except OSError as exc:
+        emit_json({"ok": False, "error": f"failed to write config: {exc}"})
+        return 1
+
+    audit_log(
+        logger_bin,
+        "replace-dir",
+        f"old={old_entry} new={real_new} dataset={new_ds} retired_dataset={retired_ds or 'none'}",
+    )
+    emit_json(
+        {
+            "ok": True,
+            "action": "replace-dir",
+            "old_path": old_entry,
+            "new_path": real_new,
+            "dataset": new_ds,
             "retired_dataset": retired_ds,
             "config": config,
         }
@@ -681,6 +837,63 @@ def cmd_vault_remove_dir(config_path: str, logger_bin: str, raw_path: str) -> in
     return 0
 
 
+def cmd_vault_replace_dir(
+    config_path: str, logger_bin: str, raw_old: str, raw_new: str
+) -> int:
+    if not raw_old or not raw_new:
+        emit_json({"ok": False, "error": "both OLD and NEW paths are required"})
+        return 1
+
+    real_new, p_err = validate_vault_dir_path(raw_new, check_disk_type=True)
+    if p_err or real_new is None:
+        emit_json({"ok": False, "error": p_err or "invalid new vault directory"})
+        return 1
+
+    config, _, err = load_config(config_path)
+    if err or config is None:
+        emit_json({"ok": False, "error": err or "failed to load config"})
+        return 1
+
+    vault_dirs: list[str] = config["vault"]["dirs"]
+    match_idx, match_err = find_dir_index(vault_dirs, raw_old)
+    if match_err or match_idx is None:
+        emit_json({"ok": False, "error": match_err or f"vault directory not found in config: {raw_old}"})
+        return 1
+
+    old_entry = vault_dirs[match_idx]
+    # Check overlap against all existing entries (including old_entry itself, since old_entry
+    # becomes retired on PVE and P1-3 forbids bidirectional parent/child overlap with retired dirs).
+    for existing in vault_dirs:
+        existing_real = os.path.realpath(existing)
+        if paths_overlap(real_new, existing_real):
+            emit_json(
+                {
+                    "ok": False,
+                    "error": f"new vault directory overlaps with existing/old directory: {real_new} vs {existing}",
+                }
+            )
+            return 1
+
+    vault_dirs[match_idx] = real_new
+    try:
+        save_config_with_backup(config_path, config)
+    except OSError as exc:
+        emit_json({"ok": False, "error": f"failed to write config: {exc}"})
+        return 1
+
+    audit_log(logger_bin, "vault-replace-dir", f"old={old_entry} new={real_new}")
+    emit_json(
+        {
+            "ok": True,
+            "action": "vault-replace-dir",
+            "old_path": old_entry,
+            "new_path": real_new,
+            "config": config,
+        }
+    )
+    return 0
+
+
 def cmd_vault_add_exclude(config_path: str, logger_bin: str, pattern: str) -> int:
     p_err = validate_exclude_pattern(pattern)
     if p_err:
@@ -808,8 +1021,8 @@ def cmd_vault_set(config_path: str, logger_bin: str, key: str, raw_val: str) -> 
 
 USAGE_MSG = (
     "usage: zfs-autosnap-admin "
-    "show | add-dir PATH | remove-dir PATH | set-keep LABEL N | "
-    "vault-add-dir PATH | vault-remove-dir PATH | "
+    "show | add-dir PATH | remove-dir PATH | replace-dir OLD NEW | set-keep LABEL N | "
+    "vault-add-dir PATH | vault-remove-dir PATH | vault-replace-dir OLD NEW | "
     "vault-add-exclude PATTERN | vault-remove-exclude PATTERN | vault-set KEY VALUE"
 )
 
@@ -841,13 +1054,17 @@ def main(argv: list[str] | None = None) -> int:
         if subcmd == "add-dir" and len(args) == 2:
             return cmd_add_dir(config_path, zfs_bin, logger_bin, args[1])
         if subcmd == "remove-dir" and len(args) == 2:
-            return cmd_remove_dir(config_path, status_path, zfs_bin, logger_bin, args[1])
+            return cmd_remove_dir(config_path, status_path, logger_bin, args[1])
+        if subcmd == "replace-dir" and len(args) == 3:
+            return cmd_replace_dir(config_path, status_path, zfs_bin, logger_bin, args[1], args[2])
         if subcmd == "set-keep" and len(args) == 3:
             return cmd_set_keep(config_path, logger_bin, args[1], args[2])
         if subcmd == "vault-add-dir" and len(args) == 2:
             return cmd_vault_add_dir(config_path, logger_bin, args[1])
         if subcmd == "vault-remove-dir" and len(args) == 2:
             return cmd_vault_remove_dir(config_path, logger_bin, args[1])
+        if subcmd == "vault-replace-dir" and len(args) == 3:
+            return cmd_vault_replace_dir(config_path, logger_bin, args[1], args[2])
         if subcmd == "vault-add-exclude" and len(args) == 2:
             return cmd_vault_add_exclude(config_path, logger_bin, args[1])
         if subcmd == "vault-remove-exclude" and len(args) == 2:

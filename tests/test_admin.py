@@ -210,6 +210,10 @@ def test_remove_dir_and_refuse_last(
     initial = {
         "dirs": ["/data", "/home/spp"],
         "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "dir_datasets": {
+            "/data": "rpool/DATA",
+            "/home/spp": "rpool/USERDATA/home_j9vkcm",
+        },
     }
     write_json(config_path, initial)
 
@@ -643,5 +647,239 @@ def test_p1_6_repro_symlink_remove_dir_exact_match_ambiguous_reject_and_trusted_
     assert idx_amb is None and err_amb is not None and "ambiguous" in err_amb.lower()
     idx_exact, err_exact = mod.find_dir_index([str(vault_a), str(vault_b)], str(vault_b))
     assert err_exact is None and idx_exact == 1
+
+
+def test_p1_6_repro_missing_or_incomplete_trusted_mapping_rejects_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Repro review P1-6: when saved trusted mapping is missing/incomplete, admin MUST refuse retirement (never infer from live mounts)."""
+    parent_dir = tmp_path / "root"
+    sub_dir = parent_dir / "sub"
+    other_dir = parent_dir / "other"
+    sub_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    # Sub-dataset is unmounted; live mount resolution would falsely identify sub_dir as rpool/PARENT!
+    fakezfs.add_dataset(state, "rpool/PARENT", mountpoint=str(parent_dir), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/SUB", mountpoint=str(sub_dir), mounted="no")
+    fakezfs.add_dataset(state, "rpool/OTHER", mountpoint=str(other_dir), mounted="yes")
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+    monkeypatch.setenv("ZFS_AUTOSNAP_STATUS", str(tmp_path / "no_status.json"))
+
+    # Case 1: Missing mapping for removed dir (sub_dir) -> MUST reject and NOT retire rpool/PARENT!
+    cfg1 = {
+        "dirs": [str(sub_dir), str(other_dir)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "dir_datasets": {str(other_dir): "rpool/OTHER"},
+    }
+    write_json(config_path, cfg1)
+    rc1, p1 = _call_admin_as_root(
+        monkeypatch, capsys, ["remove-dir", str(sub_dir)], state_path, config_path, log_path
+    )
+    assert rc1 != 0 and p1["ok"] is False
+    assert "trusted" in p1["error"].lower()
+    assert read_json(config_path) == cfg1
+
+    # Case 2: Incomplete mapping (removed dir has mapping, but remaining dir lacks mapping) -> MUST reject!
+    cfg2 = {
+        "dirs": [str(sub_dir), str(other_dir)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "dir_datasets": {str(sub_dir): "rpool/SUB"},
+    }
+    write_json(config_path, cfg2)
+    rc2, p2 = _call_admin_as_root(
+        monkeypatch, capsys, ["remove-dir", str(sub_dir)], state_path, config_path, log_path
+    )
+    assert rc2 != 0 and p2["ok"] is False
+    assert "incomplete" in p2["error"].lower()
+    assert read_json(config_path) == cfg2
+
+
+def test_replace_dir_atomic_success_retirement_and_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    d_old = tmp_path / "ds_old"
+    d_new = tmp_path / "ds_new"
+    d_same = d_old / "sub"
+    d_outside = tmp_path / "outside"
+    d_old.mkdir()
+    d_new.mkdir()
+    d_same.mkdir()
+    d_outside.mkdir()
+
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/OLD", mountpoint=str(d_old), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/NEW", mountpoint=str(d_new), mounted="yes")
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+    monkeypatch.setenv("ZFS_AUTOSNAP_STATUS", str(tmp_path / "no_status.json"))
+
+    # Works atomically even when len(dirs) == 1! Retires rpool/OLD and clears rpool/NEW from retired.
+    initial = {
+        "dirs": [str(d_old)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {"rpool/NEW": "2026-12-01T00:00:00+00:00"},
+        "dir_datasets": {str(d_old): "rpool/OLD"},
+    }
+    write_json(config_path, initial)
+
+    # Rejections leave config untouched (atomicity):
+    # 1) NEW not on ZFS
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["replace-dir", str(d_old), str(d_outside)], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert read_json(config_path) == initial
+    assert not Path(f"{config_path}.bak").exists()
+
+    # 2) OLD not found
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["replace-dir", "/no/such", str(d_new)], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert read_json(config_path) == initial
+
+    # 3) NEW identical to OLD
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["replace-dir", str(d_old), str(d_old)], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert read_json(config_path) == initial
+
+    # 4) Valid atomic replace across datasets (even with single dir!):
+    rc, p = _call_admin_as_root(
+        monkeypatch,
+        capsys,
+        ["replace-dir", str(d_old), str(d_new)],
+        state_path,
+        config_path,
+        log_path,
+        pkexec_uid="1055",
+    )
+    assert rc == 0 and p["ok"] is True
+    assert p["action"] == "replace-dir"
+    assert p["old_path"] == str(d_old)
+    assert p["new_path"] == str(d_new.resolve())
+    assert p["dataset"] == "rpool/NEW"
+    assert p["retired_dataset"] == "rpool/OLD"
+    assert p["config"]["dirs"] == [str(d_new.resolve())]
+    assert "rpool/OLD" in p["config"]["retired"]
+    assert "rpool/NEW" not in p["config"]["retired"]
+    assert p["config"]["dir_datasets"] == {str(d_new.resolve()): "rpool/NEW"}
+    assert read_json(Path(f"{config_path}.bak")) == initial
+    logs = read_logger_lines(log_path)
+    assert any("PKEXEC_UID=1055" in " ".join(l) and "replace-dir" in " ".join(l) for l in logs)
+
+    # 5) Replace on SAME dataset must NOT retire that dataset!
+    same_cfg = {
+        "dirs": [str(d_old)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "dir_datasets": {str(d_old): "rpool/OLD"},
+    }
+    write_json(config_path, same_cfg)
+    rc_s, p_s = _call_admin_as_root(
+        monkeypatch, capsys, ["replace-dir", str(d_old), str(d_same)], state_path, config_path, log_path
+    )
+    assert rc_s == 0 and p_s["ok"] is True
+    assert p_s["retired_dataset"] is None
+    assert "rpool/OLD" not in p_s["config"]["retired"]
+
+    # 6) Missing trusted mapping for OLD refuses replace atomically!
+    missing_map_cfg = {
+        "dirs": [str(d_old)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+    }
+    write_json(config_path, missing_map_cfg)
+    rc_m, p_m = _call_admin_as_root(
+        monkeypatch, capsys, ["replace-dir", str(d_old), str(d_new)], state_path, config_path, log_path
+    )
+    assert rc_m != 0 and p_m["ok"] is False
+    assert read_json(config_path) == missing_map_cfg
+
+
+def test_vault_replace_dir_atomic_success_and_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "zfs.json"
+    fakezfs.init_state(str(state_path))
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+
+    initial = {
+        "dirs": ["/data"],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "vault": {
+            "dirs": ["/data/projects", "/data/backup"],
+            "exclude": ["node_modules/"],
+            "keep_env": True,
+            "respect_gitignore": True,
+            "every_minutes": 20,
+            "keep_last": 2,
+            "keep_daily_days": 7,
+        },
+    }
+    write_json(config_path, initial)
+
+    # Rejections leave config untouched:
+    # outside /data/, /data itself, glob, overlaps another entry, overlaps OLD (child/parent/same), missing OLD
+    bad_pairs = [
+        ("/data/projects", "/home/spp"),
+        ("/data/projects", "/data"),
+        ("/data/projects", "/data/work*"),
+        ("/data/projects", "/data/backup"),
+        ("/data/projects", "/data/backup/sub"),
+        ("/data/projects", "/data/projects/sub"),
+        ("/data/projects", "/data/projects"),
+        ("/data/not_present", "/data/newdir"),
+    ]
+    for old_p, new_p in bad_pairs:
+        rc, p = _call_admin_as_root(
+            monkeypatch, capsys, ["vault-replace-dir", old_p, new_p], state_path, config_path, log_path
+        )
+        assert rc != 0 and p["ok"] is False, f"vault-replace-dir {old_p} -> {new_p} should fail"
+        assert read_json(config_path) == initial
+
+    # Valid atomic replace preserves list order, writes .bak, and logs PKEXEC_UID!
+    rc, p = _call_admin_as_root(
+        monkeypatch,
+        capsys,
+        ["vault-replace-dir", "/data/projects", "/data/code"],
+        state_path,
+        config_path,
+        log_path,
+        pkexec_uid="1088",
+    )
+    assert rc == 0 and p["ok"] is True
+    assert p["action"] == "vault-replace-dir"
+    assert p["old_path"] == "/data/projects"
+    assert p["new_path"] == "/data/code"
+    assert p["config"]["vault"]["dirs"] == ["/data/code", "/data/backup"]
+    assert read_json(Path(f"{config_path}.bak")) == initial
+    logs = read_logger_lines(log_path)
+    assert any("PKEXEC_UID=1088" in " ".join(l) and "vault-replace-dir" in " ".join(l) for l in logs)
+
+    # Also works when len(vault.dirs) == 1!
+    single_cfg = read_json(config_path)
+    single_cfg["vault"]["dirs"] = ["/data/code"]
+    write_json(config_path, single_cfg)
+    rc2, p2 = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-replace-dir", "/data/code", "/data/repos"], state_path, config_path, log_path
+    )
+    assert rc2 == 0 and p2["ok"] is True
+    assert p2["config"]["vault"]["dirs"] == ["/data/repos"]
+
 
 

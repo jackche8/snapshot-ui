@@ -81,6 +81,14 @@ if target.startswith("zfsbackup@"):
     if remote_cmd.strip() == "report" and os.environ.get("TEST_REPORT_SSH_FAIL") == "1":
         print("fake-ssh: simulated report ssh failure", file=sys.stderr)
         sys.exit(255)
+    if remote_cmd.strip() == "report" and os.environ.get("TEST_REPORT_FLOOD") == "1":
+        _ = sys.stdin.buffer.read()
+        try:
+            sys.stdout.buffer.write(b"F" * (3 * 1024 * 1024))
+            sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            pass
+        sys.exit(0)
     if remote_cmd.strip() == "config" and os.environ.get("TEST_RAW_CONFIG_JSON"):
         sys.stdout.write(os.environ["TEST_RAW_CONFIG_JSON"])
         sys.stdout.flush()
@@ -95,6 +103,11 @@ if target.startswith("zfsbackup@"):
 
 if os.environ.get("TEST_PULL_SSH_FAIL") == "1":
     print("fake-ssh: simulated pull ssh failure", file=sys.stderr)
+    sys.exit(255)
+
+fail_dir = os.environ.get("TEST_FAIL_DIR", "")
+if fail_dir and fail_dir in remote_cmd:
+    print(f"fake-ssh: simulated pull failure for {fail_dir}", file=sys.stderr)
     sys.exit(255)
 
 env = dict(os.environ)
@@ -611,6 +624,286 @@ def test_p1_3_repro_overlapping_dirs_retired_containment_reject_and_protect_filt
     assert filters[0] == "--filter=P /app1/"
 
 
+def test_p1_3_repro_bidirectional_retired_overlap_and_500_limit_no_truncation(tmp_path: Path) -> None:
+    """Repro review-snap3 P1-3:
+    1) Direction 2: retired parent `/data/projects`, new config sets child `/data/projects/app1` -> rejected & fallback.
+    2) Retired records at 500 -> new config rejected with error + fallback, ZERO truncation of existing 500 records!
+    """
+    # Part 1: Retired parent -> reject adding child inside retired subtree!
+    paths = _setup_vault_env(tmp_path / "bidir", vault_dirs=["/data/projects", "/data/other"])
+    (paths["remote_data"] / "projects" / "app1").mkdir(parents=True)
+    (paths["remote_data"] / "projects" / "app1" / "code.py").write_text("v1\n", encoding="utf-8")
+    (paths["remote_data"] / "other" / "keep.py").write_text("ok\n", encoding="utf-8")
+
+    t1 = 1797150000
+    assert _run_pull(paths, now_ts=t1).returncode == 0
+
+    # Retire `/data/projects` by keeping only `/data/other`.
+    t2 = t1 + 25 * 60
+    only_other = json.dumps({**DEFAULT_VAULT_CFG, "dirs": ["/data/other"]})
+    assert _run_pull(paths, now_ts=t2, extra_env={"TEST_RAW_CONFIG_JSON": only_other}).returncode == 0
+    assert "/data/projects" in read_json(paths["pve_state"])["retired_dirs"]
+
+    # Now remote config attempts to add child `/data/projects/app1` (inside retired `/data/projects`)!
+    t3 = t2 + 25 * 60
+    child_inside_retired = json.dumps({**DEFAULT_VAULT_CFG, "dirs": ["/data/other", "/data/projects/app1"]})
+    r3 = _run_pull(paths, now_ts=t3, extra_env={"TEST_RAW_CONFIG_JSON": child_inside_retired})
+    assert r3.returncode == 0, r3.stderr
+    rep3 = read_json(paths["report_path"])
+    assert rep3["effective_config"]["using_fallback_config"] is True
+    assert rep3["effective_config"]["dirs"] == ["/data/other"]
+    assert any("inside retired subtree" in w for w in rep3["warnings"])
+
+    # Part 2: 500 retired records -> reject new config with error, fallback to last valid, NEVER truncate!
+    paths2 = _setup_vault_env(tmp_path / "limit500", vault_dirs=["/data/active"])
+    (paths2["remote_data"] / "active" / "a.py").write_text("ok\n", encoding="utf-8")
+    (paths2["remote_data"] / "brand_new").mkdir(parents=True)
+    (paths2["remote_data"] / "brand_new" / "b.py").write_text("new\n", encoding="utf-8")
+
+    t0 = 1797150000
+    assert _run_pull(paths2, now_ts=t0).returncode == 0
+
+    # Seed exactly 500 retired directories into PVE state.
+    retired_500 = [f"/data/ret_{i:04d}" for i in range(500)]
+    st = read_json(paths2["pve_state"])
+    st["retired_dirs"] = list(retired_500)
+    st["known_dirs"] = ["/data/active"] + list(retired_500)
+    write_json(paths2["pve_state"], st)
+
+    # Remote config tries to add `/data/brand_new` -> MUST be rejected with error & fallback, keeping all 500!
+    new_cfg = json.dumps({**DEFAULT_VAULT_CFG, "dirs": ["/data/active", "/data/brand_new"]})
+    r_lim = _run_pull(paths2, now_ts=t0 + 25 * 60, extra_env={"TEST_RAW_CONFIG_JSON": new_cfg})
+    assert r_lim.returncode != 0
+    rep_lim = read_json(paths2["report_path"])
+    assert rep_lim["ok"] is False
+    assert rep_lim["effective_config"]["using_fallback_config"] is True
+    assert rep_lim["effective_config"]["dirs"] == ["/data/active"]
+    assert any("retired directory limit" in e.lower() for e in rep_lim["errors"])
+
+    st_after = read_json(paths2["pve_state"])
+    assert len(st_after["retired_dirs"]) == 500
+    assert st_after["retired_dirs"] == retired_500
+
+
+def test_p0_1_repro_two_round_anomaly_plus_other_dir_error_protects_s1(tmp_path: Path) -> None:
+    """Repro review-snap3 P0-1 two-round attack scenario:
+    Round 0: /data/dir_a (40 files) + /data/dir_b (10 files), keep_last=1 -> creates S1.
+    Round 1: dir_a deletes 30 & adds 30 (rsync rc=0, deleted_files=30 > 20) AND dir_b fails sync!
+             S1 MUST be locked IMMEDIATELY with vault-anchor despite dir_b failing and no S2 created.
+    Round 2: dir_b recovers, dir_a normal (0 deletes), keep_last=1 -> S2 created, S1 STILL locked, ZERO destroy!
+    """
+    paths = _setup_vault_env(
+        tmp_path,
+        vault_dirs=["/data/dir_a", "/data/dir_b"],
+        vault_overrides={"keep_last": 1, "keep_daily_days": 7},
+        anchor_days=30,
+        delete_alert_min=20,
+        delete_alert_ratio=0.10,
+    )
+    dir_a = paths["remote_data"] / "dir_a"
+    dir_b = paths["remote_data"] / "dir_b"
+    for i in range(40):
+        (dir_a / f"orig_{i:02d}.py").write_text(f"orig={i}\n", encoding="utf-8")
+    for i in range(10):
+        (dir_b / f"b_{i:02d}.py").write_text(f"b={i}\n", encoding="utf-8")
+
+    # Round 0: normal baseline -> creates S1.
+    t0 = 1797150000
+    assert _run_pull(paths, now_ts=t0).returncode == 0
+    zfs0 = fakezfs.load_state(str(paths["zfs_state"]))
+    s1_name = zfs0["datasets"]["vault/desktop-code"]["snapshots"][0]["name"]
+
+    # Round 1: dir_a deletes 30 files and creates 30 new files (same total count, rc=0, deleted=30>20),
+    # while dir_b fails rsync via TEST_FAIL_DIR!
+    for i in range(30):
+        (dir_a / f"orig_{i:02d}.py").unlink()
+        (dir_a / f"new_{i:02d}.py").write_text(f"new={i}\n", encoding="utf-8")
+
+    t1 = t0 + 25 * 60
+    r1 = _run_pull(paths, now_ts=t1, extra_env={"TEST_FAIL_DIR": "/dir_b/"})
+    assert r1.returncode != 0
+    rep1 = read_json(paths["report_path"])
+    assert rep1["ok"] is False
+    assert s1_name in rep1["anchors"]
+    assert rep1["pending_anchor"] is None
+    assert any(f"检测到大规模删除，已锁定 {s1_name} 保留 30 天" in w for w in rep1["warnings"])
+
+    zfs1 = fakezfs.load_state(str(paths["zfs_state"]))
+    snaps1 = {s["name"]: s for s in zfs1["datasets"]["vault/desktop-code"]["snapshots"]}
+    assert list(snaps1.keys()) == [s1_name]  # Step 5 skipped due to dir_b hard error
+    assert "vault-anchor" in snaps1[s1_name]["holds"]
+    assert not any(c[0] == "destroy" for c in zfs1["history"])
+
+    # Round 2: dir_b recovers, dir_a has 0 deletions, keep_last=1 -> S2 created, S1 MUST survive with ZERO destroy!
+    t2 = t1 + 25 * 60
+    r2 = _run_pull(paths, now_ts=t2)
+    assert r2.returncode == 0, r2.stderr
+    zfs2 = fakezfs.load_state(str(paths["zfs_state"]))
+    snaps2 = {s["name"]: s for s in zfs2["datasets"]["vault/desktop-code"]["snapshots"]}
+    assert len(snaps2) == 2
+    assert s1_name in snaps2
+    assert "vault-anchor" in snaps2[s1_name]["holds"]
+    assert not any(c[0] == "destroy" for c in zfs2["history"])
+
+
+def test_p0_1_repro_pending_anchor_retry_on_hold_failure_and_list_failure_blocks_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Repro review-snap3 P0-1:
+    1) If `zfs hold vault-anchor` fails during anomaly, `pending_anchor` is persisted atomically and blocks
+       ALL cleanup on subsequent rounds until a retry confirms `vault-anchor`!
+    2) If snapshot list query fails, error is recorded and ZERO cleanup runs.
+    """
+    paths = _setup_vault_env(
+        tmp_path / "retry_case",
+        vault_dirs=["/data/projects"],
+        vault_overrides={"keep_last": 1, "keep_daily_days": 7},
+        anchor_days=30,
+        delete_alert_min=20,
+    )
+    src = paths["remote_data"] / "projects"
+    for i in range(40):
+        (src / f"f_{i:02d}.py").write_text(f"v={i}\n", encoding="utf-8")
+
+    t0 = 1797150000
+    assert _run_pull(paths, now_ts=t0).returncode == 0
+    s1_name = fakezfs.load_state(str(paths["zfs_state"]))["datasets"]["vault/desktop-code"]["snapshots"][0]["name"]
+
+    # Inject failure ONLY on `zfs hold vault-anchor ...`!
+    zfs_st = fakezfs.load_state(str(paths["zfs_state"]))
+    zfs_st["fail_rules"] = [{"cmd": "hold", "target": "vault-anchor", "rc": 1, "stderr": "simulated hold error"}]
+    fakezfs.save_state(str(paths["zfs_state"]), zfs_st)
+
+    # Round 1: mass delete triggers anomaly, hold fails -> pending_anchor persisted!
+    for i in range(30):
+        (src / f"f_{i:02d}.py").unlink()
+    t1 = t0 + 25 * 60
+    r1 = _run_pull(paths, now_ts=t1)
+    assert r1.returncode != 0
+    st1 = read_json(paths["pve_state"])
+    assert st1["pending_anchor"] is not None
+    assert st1["pending_anchor"]["name"] == s1_name
+    assert s1_name not in st1["anchors"]
+    assert not any(c[0] == "destroy" for c in fakezfs.load_state(str(paths["zfs_state"]))["history"])
+
+    # Round 2: normal files restored, keep_last=1, hold STILL failing -> retries, stays pending, ZERO destroy!
+    for i in range(30):
+        (src / f"f_{i:02d}.py").write_text(f"restored={i}\n", encoding="utf-8")
+    t2 = t1 + 25 * 60
+    r2 = _run_pull(paths, now_ts=t2)
+    assert r2.returncode != 0
+    st2 = read_json(paths["pve_state"])
+    assert st2["pending_anchor"] is not None
+    assert st2["pending_anchor"]["name"] == s1_name
+    assert not any(c[0] == "destroy" for c in fakezfs.load_state(str(paths["zfs_state"]))["history"])
+
+    # Round 3: clear hold failure -> retry confirms vault-anchor, promotes to anchors, clears pending_anchor,
+    # and S1 stays protected even with keep_last=1!
+    zfs_ok = fakezfs.load_state(str(paths["zfs_state"]))
+    zfs_ok["fail_rules"] = []
+    fakezfs.save_state(str(paths["zfs_state"]), zfs_ok)
+
+    t3 = t2 + 25 * 60
+    r3 = _run_pull(paths, now_ts=t3)
+    assert r3.returncode == 0, r3.stderr
+    st3 = read_json(paths["pve_state"])
+    assert st3["pending_anchor"] is None
+    assert s1_name in st3["anchors"]
+    zfs3 = fakezfs.load_state(str(paths["zfs_state"]))
+    snaps3 = {s["name"]: s for s in zfs3["datasets"]["vault/desktop-code"]["snapshots"]}
+    assert s1_name in snaps3
+    assert "vault-anchor" in snaps3[s1_name]["holds"]
+    assert not any(c[0] == "destroy" and s1_name in c[1] for c in zfs3["history"])
+
+    # Case 2: pre-run snapshot list query failure records error and forbids cleanup.
+    paths_l = _setup_vault_env(
+        tmp_path / "list_fail", vault_dirs=["/data/projects"], vault_overrides={"keep_last": 1}
+    )
+    (paths_l["remote_data"] / "projects" / "a.py").write_text("ok\n", encoding="utf-8")
+    zfs_l = fakezfs.load_state(str(paths_l["zfs_state"]))
+    fakezfs.add_snapshot(
+        zfs_l, "vault/desktop-code", "code-20250101-000000", creation=1700000000, createtxg=101, holds={"vault": 1700000000}
+    )
+    zfs_l["fail_rules"] = [{"cmd": "list", "target": "createtxg", "rc": 1, "stderr": "simulated list error"}]
+    fakezfs.save_state(str(paths_l["zfs_state"]), zfs_l)
+    r_l = _run_pull(paths_l, now_ts=1797150000)
+    assert r_l.returncode != 0
+    rep_l = read_json(paths_l["report_path"])
+    assert rep_l["ok"] is False
+    assert any("zfs list snapshots failed" in e for e in rep_l["errors"])
+    assert not any(c[0] == "destroy" for c in fakezfs.load_state(str(paths_l["zfs_state"]))["history"])
+
+
+def test_p1_5_repro_pve_cleanup_stops_immediately_on_first_failure(tmp_path: Path) -> None:
+    """Repro review-snap3 P1-5: mid-cleanup destroy or holds failure in code-vault-pull stops ALL further deletions."""
+    now_dt = datetime.datetime(2026, 12, 12, 18, 0, 0)
+    now_ts = int(now_dt.timestamp())
+
+    for fail_mode in ("destroy", "holds"):
+        paths = _setup_vault_env(
+            tmp_path / fail_mode,
+            vault_dirs=["/data/projects"],
+            floor_days=7,
+            vault_overrides={"keep_last": 1, "keep_daily_days": 7},
+        )
+        (paths["remote_data"] / "projects" / "a.py").write_text("ok\n", encoding="utf-8")
+
+        seeded = [
+            ("code-20261101-100000", 101, now_ts - 40 * 86400),
+            ("code-20261102-100000", 102, now_ts - 39 * 86400),
+            ("code-20261103-100000", 103, now_ts - 38 * 86400),
+        ]
+        zfs_st = fakezfs.load_state(str(paths["zfs_state"]))
+        snap_records: dict[str, Any] = {}
+        for name, txg, pve_t in seeded:
+            fakezfs.add_snapshot(
+                zfs_st, "vault/desktop-code", name, creation=pve_t, createtxg=txg, holds={"vault": pve_t}
+            )
+            snap_records[name] = {"name": name, "createtxg": txg, "pve_time": pve_t}
+
+        # Fail ONLY on the first (oldest) candidate snapshot `code-20261101-100000`.
+        zfs_st["fail_rules"] = [
+            {
+                "cmd": fail_mode,
+                "target": "code-20261101-100000",
+                "rc": 1,
+                "stderr": f"simulated {fail_mode} error",
+            }
+        ]
+        fakezfs.save_state(str(paths["zfs_state"]), zfs_st)
+        write_json(
+            paths["pve_state"],
+            {
+                "last_success": now_ts - 3600,
+                "last_success_start": now_ts - 3600,
+                "last_normal_snapshot": "code-20261103-100000",
+                "last_valid_vault_config": None,
+                "pending_anchor": None,
+                "snapshots": snap_records,
+                "anchors": {},
+                "dir_file_counts": {},
+                "known_dirs": ["/data/projects"],
+                "retired_dirs": [],
+            },
+        )
+
+        res = _run_pull(paths, now_ts=now_ts)
+        assert res.returncode != 0
+        zfs_after = fakezfs.load_state(str(paths["zfs_state"]))
+        remaining = {s["name"]: s for s in zfs_after["datasets"]["vault/desktop-code"]["snapshots"]}
+        # New snapshot WAS created (proving Step 6 cleanup was genuinely entered),
+        # while all 3 old snapshots remain and the 2nd & 3rd were NEVER released or destroyed!
+        new_name = f"code-{now_dt.strftime('%Y%m%d-%H%M%S')}"
+        assert new_name in remaining
+        assert "code-20261101-100000" in remaining
+        assert "code-20261102-100000" in remaining
+        assert "code-20261103-100000" in remaining
+        assert "vault" in remaining["code-20261102-100000"]["holds"]
+        assert "vault" in remaining["code-20261103-100000"]["holds"]
+        assert not any(c[0] == "release" and "code-20261102-100000" in c[2] for c in zfs_after["history"])
+        assert not any(c[0] == "destroy" and "code-20261102-100000" in c[1] for c in zfs_after["history"])
+
+
 def test_remote_config_invalid_or_missing_fallback_and_no_cache_error(tmp_path: Path) -> None:
     paths = _setup_vault_env(tmp_path / "nocache", write_remote_config=False)
     r_fail = _run_pull(paths, now_ts=1797150000)
@@ -867,7 +1160,28 @@ def test_p1_4_resource_limits_killpg_caps_flock_and_systemd_units(
         with pytest.raises(ProcessLookupError):
             os.kill(gc_pid, 0)
 
-    # 3) Output cap (1MB) kills flooding child.
+    # 2b) Leader exits immediately while grandchild keeps running -> full PGID MUST be reaped!
+    orphan_pid_file = tmp_path / "orphan_grandchild.pid"
+    rc_o, _out_o, _err_o, bound_err_o = mod.run_bounded(
+        [
+            "/usr/bin/python3",
+            "-c",
+            (
+                "import subprocess, pathlib, sys; "
+                "p = subprocess.Popen(['/usr/bin/python3', '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(p.pid)); "
+                "sys.exit(0)"
+            ),
+        ],
+        timeout=5.0,
+    )
+    assert rc_o == 0 and bound_err_o is None
+    assert orphan_pid_file.exists()
+    orphan_pid = int(orphan_pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(orphan_pid, 0)
+
+    # 3) Output cap (1MB) kills flooding child (including send_report streaming output cap!).
     rc2, out2, _err2, bound_err2 = mod.run_bounded(
         ["/usr/bin/python3", "-c", "import sys; sys.stdout.buffer.write(b'x' * (3 * 1024 * 1024))"],
         max_bytes=1024 * 1024,
@@ -876,18 +1190,21 @@ def test_p1_4_resource_limits_killpg_caps_flock_and_systemd_units(
     assert rc2 == -1 and bound_err2 is not None and "exceeded" in bound_err2
     assert len(out2) <= 1024 * 1024
 
-    # 4) cap_list caps known_dirs and retired_dirs at 500.
-    capped, was_capped = mod.cap_list([f"/data/d{i}" for i in range(600)], 500)
-    assert was_capped is True and len(capped) == 500
+    paths_flood = _setup_vault_env(tmp_path / "report_flood", vault_dirs=["/data/projects"])
+    (paths_flood["remote_data"] / "projects" / "a.py").write_text("ok\n", encoding="utf-8")
+    r_flood = _run_pull(paths_flood, now_ts=1797150000, extra_env={"TEST_REPORT_FLOOD": "1"})
+    # Report failure only logs warning; pull itself succeeds and bounded reader terminates 3MB flood cleanly!
+    assert r_flood.returncode == 0, r_flood.stderr
+    assert "exceeded" in r_flood.stderr.lower()
 
-    # 5) setpriv drop as root + reject run_as=root.
+    # 4) setpriv drop as root + reject run_as=root.
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     _, _, _, err_root = mod.build_run_as_cmd(["rsync"], "root", "/usr/bin/setpriv", "/usr/sbin/runuser")
     assert err_root is not None
     wrapped, env, _, err_ok = mod.build_run_as_cmd(["rsync"], "nobody", "/usr/bin/setpriv", "/usr/sbin/runuser")
     assert err_ok is None and wrapped[0] == "/usr/bin/setpriv" and env["USER"] == "nobody"
 
-    # 6) flock prevents concurrent runs.
+    # 5) flock prevents concurrent runs.
     paths = _setup_vault_env(tmp_path / "flock_case")
     paths["pve_lock"].parent.mkdir(parents=True, exist_ok=True)
     with open(paths["pve_lock"], "a+", encoding="utf-8") as lock_fh:
@@ -895,3 +1212,80 @@ def test_p1_4_resource_limits_killpg_caps_flock_and_systemd_units(
         r_lock = _run_pull(paths, now_ts=1797150000)
         assert r_lock.returncode != 0
         assert "already running" in r_lock.stderr.lower()
+
+
+def test_readme_rollback_authorized_keys_script_exact_match_and_error_guards(tmp_path: Path) -> None:
+    """Execute the exact `remove_marked_auth_lines` bash snippet embedded in system/README.md."""
+    readme_text = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
+    begin_marker = "# BEGIN remove_marked_auth_lines"
+    end_marker = "# END remove_marked_auth_lines"
+    assert begin_marker in readme_text and end_marker in readme_text
+    snippet = readme_text.split(begin_marker, 1)[1].split(end_marker, 1)[0]
+
+    def run_rollback(auth_file: Path, extra_path_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
+        script = f"set -euo pipefail\n{snippet}\nremove_marked_auth_lines \"$1\"\n"
+        env = dict(os.environ)
+        if extra_path_dir is not None:
+            env["PATH"] = f"{extra_path_dir}:{env.get('PATH', '')}"
+        return subprocess.run(
+            ["/usr/bin/bash", "-c", script, "readme_rollback", str(auth_file)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    # Case 1: Normal removal — exact EOL ` # snapshot-ui:code-vault` only; decoy lines & mode 0600 preserved!
+    auth1 = tmp_path / "case1" / "authorized_keys"
+    auth1.parent.mkdir()
+    orig1 = (
+        "ssh-ed25519 AAAA_KEEP_1 admin@host\n"
+        'command="/usr/bin/rrsync -ro /data",from="10.0.0.5",restrict ssh-ed25519 AAAA_DEL root@pve # snapshot-ui:code-vault\n'
+        "ssh-ed25519 AAAA_DECOY1 user@host # snapshot-ui:code-vault-other\n"
+        "ssh-ed25519 AAAA_DECOY2 # snapshot-ui:code-vault middle\n"
+    )
+    auth1.write_text(orig1, encoding="utf-8")
+    auth1.chmod(0o600)
+    r1 = run_rollback(auth1)
+    assert r1.returncode == 0, r1.stderr
+    after1 = auth1.read_text(encoding="utf-8")
+    assert "AAAA_DEL" not in after1
+    assert "AAAA_KEEP_1" in after1
+    assert "AAAA_DECOY1" in after1
+    assert "AAAA_DECOY2" in after1
+    assert stat.S_IMODE(auth1.stat().st_mode) == 0o600
+    backups1 = list(auth1.parent.glob("authorized_keys.pre-rollback.*"))
+    assert len(backups1) == 1
+    assert backups1[0].read_text(encoding="utf-8") == orig1
+
+    # Case 2: No matching line (`grep` rc=1) -> succeeds cleanly, file untouched!
+    auth2 = tmp_path / "case2" / "authorized_keys"
+    auth2.parent.mkdir()
+    orig2 = "ssh-ed25519 AAAA_KEEP_ONLY admin@host\n"
+    auth2.write_text(orig2, encoding="utf-8")
+    r2 = run_rollback(auth2)
+    assert r2.returncode == 0, r2.stderr
+    assert auth2.read_text(encoding="utf-8") == orig2
+
+    # Case 3: File containing ONLY the marked line (would result in empty file) -> refused, original untouched!
+    auth3 = tmp_path / "case3" / "authorized_keys"
+    auth3.parent.mkdir()
+    orig3 = 'command="/usr/bin/rrsync -ro /data" ssh-ed25519 AAAA_ONLY root@pve # snapshot-ui:code-vault\n'
+    auth3.write_text(orig3, encoding="utf-8")
+    r3 = run_rollback(auth3)
+    assert r3.returncode != 0
+    assert auth3.read_text(encoding="utf-8") == orig3
+
+    # Case 4: `grep` returns rc=2 (real error) -> stops immediately, refuses mv, original untouched!
+    auth4 = tmp_path / "case4" / "authorized_keys"
+    auth4.parent.mkdir()
+    auth4.write_text(orig1, encoding="utf-8")
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_grep = fake_bin / "grep"
+    fake_grep.write_text("#!/usr/bin/bash\necho 'simulated grep I/O error' >&2\nexit 2\n", encoding="utf-8")
+    fake_grep.chmod(0o755)
+    r4 = run_rollback(auth4, extra_path_dir=fake_bin)
+    assert r4.returncode != 0
+    assert auth4.read_text(encoding="utf-8") == orig1

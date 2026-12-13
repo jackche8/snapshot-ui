@@ -340,6 +340,7 @@ def test_removed_dataset_time_cleanup_and_never_delete_newest(tmp_path: Path) ->
         {
             "datasets_known": ["rpool/ACTIVE", "rpool/OLD", "rpool/OLD2"],
             "migrated_datasets": ["rpool/ACTIVE", "rpool/OLD", "rpool/OLD2"],
+            "dir_datasets": {str(active_dir): "rpool/ACTIVE"},
         },
     )
     log_path = tmp_path / "logger.jsonl"
@@ -1067,6 +1068,137 @@ def test_p1_5_repro_case4_new_snapshot_hold_failure_skips_all_cleanup(tmp_path: 
     # Existing 2 locked snapshots MUST remain untouched!
     assert not any(c[0] in ("release", "destroy") for c in st["history"])
     assert len(st["datasets"]["rpool/DATA"]["snapshots"]) == 3
+
+
+def test_p1_6_repro_autosnap_refuses_retired_cleanup_without_complete_trusted_mapping(
+    tmp_path: Path,
+) -> None:
+    """Repro P1-6: retired dataset cleanup must be refused when trusted dir_datasets mapping is missing."""
+    active_dir = tmp_path / "active"
+    active_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/ACTIVE", mountpoint=str(active_dir), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/OLD", mountpoint=str(tmp_path / "old"), mounted="yes")
+    now_ts = 1797500000
+    for i in range(3):
+        fakezfs.add_snapshot(
+            state,
+            "rpool/OLD",
+            f"auto-hourly-20261201-0{i}00",
+            creation=now_ts - (10 - i) * 3600,
+            holds={"autosnap": now_ts - (10 - i) * 3600},
+        )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(active_dir)],
+            "keep": {"frequent": 96, "hourly": 2, "daily": 90, "weekly": 52},
+            "retired": {"rpool/OLD": "2026-12-01T00:00:00+00:00"},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    # Intentionally omit dir_datasets for active_dir!
+    write_json(
+        status_path,
+        {
+            "datasets_known": ["rpool/ACTIVE", "rpool/OLD"],
+            "migrated_datasets": ["rpool/ACTIVE", "rpool/OLD"],
+        },
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    res = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=now_ts)
+    assert res.returncode != 0
+    assert any("incomplete trusted" in e.lower() for e in read_json(status_path)["hourly"]["errors"])
+    st = fakezfs.load_state(str(state_path))
+    # Zero snapshots deleted on rpool/OLD!
+    assert len(st["datasets"]["rpool/OLD"]["snapshots"]) == 3
+    assert not any(c[0] in ("release", "destroy") for c in st["history"])
+
+
+def test_p1_5_cleanup_stops_immediately_on_holds_or_destroy_failure(tmp_path: Path) -> None:
+    """Repro P1-5 non-blocking item: any holds/release/destroy error during cleanup immediately aborts ALL further cleanup."""
+    d1 = tmp_path / "d1"
+    d2 = tmp_path / "d2"
+    d1.mkdir()
+    d2.mkdir()
+
+    # Subcase A: holds query fails during cleanup of d1 -> zero release/destroy on d1 AND d2!
+    state_a = tmp_path / "zfs_a.json"
+    st_a = fakezfs.init_state(str(state_a))
+    fakezfs.add_dataset(st_a, "rpool/D1", mountpoint=str(d1), mounted="yes")
+    fakezfs.add_dataset(st_a, "rpool/D2", mountpoint=str(d2), mounted="yes")
+    base_ts = 1797000000
+    for i in range(3):
+        for ds in ("rpool/D1", "rpool/D2"):
+            fakezfs.add_snapshot(
+                st_a, ds, f"auto-hourly-20261210-0{i}00", creation=base_ts + i * 3600, holds={"autosnap": base_ts}
+            )
+    st_a["fail_rules"].append(
+        {"cmd": "holds", "target": "rpool/D1@auto-hourly-20261210-0000", "rc": 1, "stderr": "holds I/O err"}
+    )
+    fakezfs.save_state(str(state_a), st_a)
+
+    cfg_a = tmp_path / "cfg_a.json"
+    write_json(
+        cfg_a,
+        {
+            "dirs": [str(d1), str(d2)],
+            "keep": {"frequent": 96, "hourly": 1, "daily": 90, "weekly": 52},
+            "retired": {},
+            "dir_datasets": {str(d1): "rpool/D1", str(d2): "rpool/D2"},
+        },
+    )
+    status_a = tmp_path / "status_a.json"
+    write_json(
+        status_a,
+        {
+            "datasets_known": ["rpool/D1", "rpool/D2"],
+            "migrated_datasets": ["rpool/D1", "rpool/D2"],
+            "dir_datasets": {str(d1): "rpool/D1", str(d2): "rpool/D2"},
+        },
+    )
+    r_a = _run_autosnap("hourly", state_a, cfg_a, status_a, tmp_path / "log_a.jsonl", now_ts=base_ts + 10 * 3600)
+    assert r_a.returncode != 0
+    hist_a = fakezfs.load_state(str(state_a))["history"]
+    assert not any(c[0] in ("release", "destroy") for c in hist_a)
+
+    # Subcase B: destroy fails on 1st candidate of D1 -> stops immediately before 2nd candidate of D1 AND before D2!
+    state_b = tmp_path / "zfs_b.json"
+    st_b = fakezfs.init_state(str(state_b))
+    fakezfs.add_dataset(st_b, "rpool/D1", mountpoint=str(d1), mounted="yes")
+    fakezfs.add_dataset(st_b, "rpool/D2", mountpoint=str(d2), mounted="yes")
+    for i in range(3):
+        for ds in ("rpool/D1", "rpool/D2"):
+            fakezfs.add_snapshot(
+                st_b, ds, f"auto-hourly-20261210-0{i}00", creation=base_ts + i * 3600, holds={"autosnap": base_ts}
+            )
+    st_b["fail_rules"].append(
+        {"cmd": "destroy", "target": "rpool/D1@auto-hourly-20261210-0000", "rc": 1, "stderr": "destroy failed"}
+    )
+    fakezfs.save_state(str(state_b), st_b)
+
+    status_b = tmp_path / "status_b.json"
+    write_json(
+        status_b,
+        {
+            "datasets_known": ["rpool/D1", "rpool/D2"],
+            "migrated_datasets": ["rpool/D1", "rpool/D2"],
+            "dir_datasets": {str(d1): "rpool/D1", str(d2): "rpool/D2"},
+        },
+    )
+    r_b = _run_autosnap("hourly", state_b, cfg_a, status_b, tmp_path / "log_b.jsonl", now_ts=base_ts + 10 * 3600)
+    assert r_b.returncode != 0
+    st_b_after = fakezfs.load_state(str(state_b))
+    # Only the 1st candidate of D1 was attempted; 2nd candidate of D1 and ALL of D2 were NOT released/destroyed!
+    destroys = [c for c in st_b_after["history"] if c[0] == "destroy"]
+    assert destroys == [["destroy", "rpool/D1@auto-hourly-20261210-0000"]]
+    assert len(st_b_after["datasets"]["rpool/D2"]["snapshots"]) == 4
+
 
 
 
