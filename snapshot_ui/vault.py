@@ -62,21 +62,26 @@ def _finite(raw: Any) -> float | None:
     return v if math.isfinite(v) else None
 
 
+def _iso(raw: Any) -> datetime.datetime | None:
+    """ISO 时间字符串 → 带时区的时间（无时区按 UTC）；无法解析或不在 2000–2100 年之间时为 None。"""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        return d if TS_MIN <= d.timestamp() <= TS_MAX else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def ts(raw: Any) -> int | None:
     """ISO 时间字符串或 Unix 秒 → Unix 秒；非有限值、无法解析或不在 2000–2100 年之间时为 None。"""
-    if isinstance(raw, str) and raw:
-        try:
-            d = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            if d.tzinfo is None:
-                d = d.replace(tzinfo=datetime.timezone.utc)
-            v: float | None = d.timestamp()
-        except (ValueError, OverflowError, OSError):
-            return None
-    else:
-        v = _finite(raw)
-    if v is None or not TS_MIN <= v <= TS_MAX:
-        return None
-    return int(v)
+    if isinstance(raw, str):
+        d = _iso(raw)
+        return None if d is None else int(d.timestamp())
+    v = _finite(raw)
+    return int(v) if v is not None and TS_MIN <= v <= TS_MAX else None
 
 
 def _int(raw: Any, lo: int = -INT_MAX, hi: int = INT_MAX) -> int | None:
@@ -171,9 +176,16 @@ def invalid(rep: dict) -> str | None:
         return f"报告的 status 无法识别：{json.dumps(st, ensure_ascii=False)[:40]}"
     if rep.get("ok") is not (st == "backed_up"):
         return "报告的 ok 与 status 不一致"
-    if st == "backed_up" and ts(rep.get("last_success")) is None:
-        # backed_up 表示本轮拍下了完整快照，last_success 必然存在；缺失或无效时无法确认成功，不能显示正常
-        return "报告说已备份，但 last_success 缺失或无效"
+    if st == "backed_up":
+        # 一致性规则（契约补充，第十轮；与 code_vault_common / zfs-vault-agent 相同）：backed_up 必有完整快照，
+        # last_success 等于其中最新一个的创建时间。按时间比较，不按字符串比较。
+        snaps = rep.get("snapshots") if isinstance(rep.get("snapshots"), list) else []
+        done = [_iso(x.get("creation")) for x in snaps if isinstance(x, dict) and x.get("complete") is True]
+        last = _iso(rep.get("last_success"))
+        if last is None or not done or any(d is None for d in done):
+            return "报告说已备份，但 last_success 缺失或无效，或没有可用的完整快照"
+        if last != max(d for d in done if d is not None):
+            return "报告说已备份，但 last_success 与最新完整快照的时间不一致"
     return None
 
 

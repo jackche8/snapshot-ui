@@ -224,7 +224,8 @@ def test_vault_stale_last_success(env: Env) -> None:
     env.write_vault("backed_up")
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
     for t, verdict in ((NOW - 75 * 60, "ok"), (NOW - 75 * 60 - 1, "stale")):
-        rep["last_success"] = iso(t)
+        # 一致性规则：backed_up 的 last_success 必须等于最新完整快照的时间，所以快照一起改
+        rep.update(last_success=iso(t), last_snapshot=iso(t), snapshots=[{"name": "code-edge", "creation": iso(t), "complete": True}])
         env.vault.write_text(json.dumps(rep), encoding="utf-8")
         assert layer(status(env), "vault")["verdict"] == verdict
 
@@ -262,6 +263,71 @@ def test_vault_report_rejected_when_not_contract(env: Env) -> None:
         assert v["state"] == "error" and "status" in v["reason"]
     env.vault.write_text("[1, 2]", encoding="utf-8")
     assert layer(status(env), "vault")["state"] == "error"
+
+
+# 契约补充（第十轮）的一致性规则：与 tests/test_vault_report_consistency.py 用同一组正例和反例，
+# 界面的 invalid() 必须与 code_vault_common / zfs-vault-agent 的校验结论一致
+T_NEW, T_OLD = "2026-12-13T10:00:00Z", "2026-12-13T09:00:00Z"
+COMPLETE_NEW = {"name": "code-20261213-100000", "creation": T_NEW, "complete": True}
+PARTIAL_NEW = {"name": "code-20261213-100000", "creation": T_NEW, "complete": False}
+COMPLETE_OLD = {"name": "code-20261213-090000", "creation": T_OLD, "complete": True}
+INCONSISTENT = [
+    dict(status="backed_up", last_success=None, snapshots=[COMPLETE_NEW]),
+    dict(status="backed_up", last_success=T_NEW, snapshots=[PARTIAL_NEW]),
+    dict(status="backed_up", last_success=T_OLD, last_snapshot=T_NEW, snapshots=[COMPLETE_NEW, COMPLETE_OLD]),
+]
+CONSISTENT = [
+    dict(status="backed_up", last_success=T_NEW, snapshots=[COMPLETE_NEW, COMPLETE_OLD]),
+    dict(status="partial", last_success=None, last_snapshot=T_NEW, snapshots=[PARTIAL_NEW]),
+    dict(status="partial", last_success=T_OLD, last_snapshot=T_NEW, snapshots=[PARTIAL_NEW, COMPLETE_OLD]),
+    dict(status="failed", last_success=T_OLD, last_snapshot=T_OLD, snapshots=[COMPLETE_OLD]),
+    # 按时间比较，不按字符串比较：同一时刻的不同写法
+    dict(status="backed_up", last_success="2026-12-13T10:00:00+00:00", snapshots=[COMPLETE_NEW, COMPLETE_OLD]),
+    dict(status="backed_up", last_success="2026-12-13T02:00:00-08:00", snapshots=[COMPLETE_OLD, COMPLETE_NEW]),
+]
+
+
+def _v2(**kw) -> dict:
+    status = kw["status"]
+    return {
+        "schema_version": 2, "source": "desktop", "run_id": "run-1", "host_time": "2026-12-13T10:00:05Z",
+        "status": status, "ok": status == "backed_up", "triggered_by_nonce": None,
+        "last_success": kw.get("last_success"), "last_snapshot": kw.get("last_snapshot", kw.get("last_success")),
+        "unreachable_since_last_report": {"count": 0, "first": None, "last": None}, "snapshots": kw["snapshots"],
+        "anomalies": [], "errors": [] if status == "backed_up" else ["rsync failed (rc=23)"],
+        "effective_config": {"keep_all_days": 7, "keep_daily_days": 30, "keep_all_days_floor": 7, "keep_daily_days_floor": 30,
+                             "every_minutes": 20, "dirs": ["/data/projects"], "using_fallback_config": False},
+        "truncated": False, "truncated_fields": [],
+    }
+
+
+@pytest.mark.parametrize("kw", INCONSISTENT, ids=["no_last_success", "no_complete_snapshot", "last_success_not_newest_complete"])
+def test_vault_inconsistent_backed_up_rejected(kw: dict) -> None:
+    assert vault.invalid(_v2(**kw)) is not None
+
+
+@pytest.mark.parametrize("kw", CONSISTENT, ids=["backed_up", "first_partial", "partial_after_complete", "failed", "same_instant_utc", "same_instant_offset"])
+def test_vault_consistent_reports_accepted(kw: dict) -> None:
+    assert vault.invalid(_v2(**kw)) is None
+
+
+def test_vault_inconsistent_report_never_shows_ok(env: Env) -> None:
+    """本机留着旧的或损坏的报告时，界面读取后不能显示「正常」：未超时的 09:00 / 10:00 反例也要拒绝。"""
+    newest, older = NOW - 600, NOW - 600 - 3600  # 70 分钟前仍在 75 分钟内，单看时间会判为正常
+    cases = {
+        "只有部分快照": dict(last_success=iso(newest), snapshots=[{"name": "code-b", "creation": iso(newest), "complete": False}]),
+        "不是最新完整快照": dict(last_success=iso(older), snapshots=[{"name": "code-b", "creation": iso(newest), "complete": True},
+                                                                  {"name": "code-a", "creation": iso(older), "complete": True}]),
+        "last_success 为空": dict(last_success=None, snapshots=[{"name": "code-b", "creation": iso(newest), "complete": True}]),
+    }
+    for name, kw in cases.items():
+        env.write_vault("backed_up")
+        rep = json.loads(env.vault.read_text(encoding="utf-8"))
+        rep.update(last_snapshot=iso(newest), **kw)
+        env.vault.write_text(json.dumps(rep), encoding="utf-8")
+        v = layer(status(env), "vault")
+        assert v["state"] == "error" and v["verdict"] is None and v["report"] is None, name
+        assert v["reason"].startswith("保险库报告无法使用：") and "last_success" in v["reason"], (name, v["reason"])
 
 
 def test_vault_report_garbage_does_not_crash(env: Env) -> None:
