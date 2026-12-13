@@ -23,7 +23,7 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
   ├── 1) 宿主机先按 fail-closed 扫描 /proc（同时匹配 host_uid 与 container_cgroup_prefix cgroup v2 路径），扫不清或发现残留即判 failed（不调用 sync、不拍照、不清理）；随后校验 min_interval_minutes 限流（限流轮次绝不调用 sync，仅可为未送达旧报告重发 report）
   ├── 2) pct exec <ctid> -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>（mirror 固定为代码常量 /mirror/<name>，无生产环境覆盖开关；同步结束前原子写入并 fsync /mirror/<name>/.code-vault-run）
   ├── 3) 退出后立即再扫 /proc+cgroup 清零残留进程；pct 非 0 退出码一律判 failed；严格校验 stdout JSON（拒重复键/孤立代理字符、run_id 与全部来源字段一致、结构化异常与固定枚举 truncated_fields、目录与统计齐全）
-  ├── 4) 拍快照前复核零写入进程并核对宿主机 <mountpoint>/.code-vault-run 与本轮 run_id 一致，随后拍快照写入 ZFS 属性 codevault:complete=1|0 与 codevault:run_id=<id>，先落盘 held=false，再加 hold vault 并改为 held=true；每日稀疏化优先保留 complete 版本
+  ├── 4) 拍快照前复核零写入进程并核对宿主机 <mountpoint>/.code-vault-run 与本轮 run_id 一致，随后拍快照写入 ZFS 属性 codevault:complete=1|0、codevault:run_id=<id> 与 codevault:age_clock=<累计运行秒数>，先落盘 held=false，再加 hold vault 并改为 held=true；保留期按 PVE 实际运行时间计算（停机不计，实际保留时间可能比 7 天、30 天更长），每日稀疏化按单调日优先保留 complete 版本
   └── 5) 仅在尝试过同步的轮次经 code-vault-sync report 发回 v2 契约报告（backed_up | partial | failed，异常理由由宿主机按固定模板生成，紧凑 JSON ≤256KB；agent 写盘全程持有 .vault.lock 互斥锁）
 ```
 
@@ -54,7 +54,7 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | 仓库路径 | 安装目标路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- | --- |
 | `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 共享校验函数、硬编码保底常量、契约 schema 与受限子进程封装 |
-| `system/code-vault-snap` | `/usr/local/sbin/code-vault-snap` | `root:root` | `0755` | 顺序驱动 `pct exec` 同步、严格校验、拍快照加锁、按 ZFS `creation` 清理并汇报 |
+| `system/code-vault-snap` | `/usr/local/sbin/code-vault-snap` | `root:root` | `0755` | 顺序驱动 `pct exec` 同步、严格校验、拍快照加锁、按 PVE 单调运行时间（`codevault:age_clock`）清理并汇报 |
 | `system/code-vault-snap.service` | `/etc/systemd/system/code-vault-snap.service` | `root:root` | `0644` | `TimeoutStartSec=2400`、`MemoryMax=512M`、`TasksMax=64`（匹配默认 `sync_timeout_seconds=900`） |
 | `system/code-vault-snap.timer` | `/etc/systemd/system/code-vault-snap.timer` | `root:root` | `0644` | 唯一系统定时器：`OnCalendar=*:0/5`、`Persistent=true` |
 
@@ -740,7 +740,7 @@ write_install_manifest /var/lib/zfs-autosnap/install-manifest.json \
 2. **在 PVE 宿主机**手动运行一次 `code-vault-snap`（它将顺序驱动容器拉取 → 拍快照加锁 → 发回报告）：
    ```bash
    /usr/local/sbin/code-vault-snap
-   zfs list -t snapshot -o name,creation,createtxg,guid,codevault:complete,codevault:run_id -s createtxg -d 1 vault/sources/desktop
+   zfs list -t snapshot -o name,creation,createtxg,guid,codevault:complete,codevault:run_id,codevault:age_clock -s createtxg -d 1 vault/sources/desktop
    zfs holds -H "$(zfs list -H -t snapshot -o name -s createtxg -d 1 vault/sources/desktop | tail -n 1)"
    ```
 3. **在主电脑**核对 `/var/lib/zfs-autosnap/vault/vault.json`：确认 `"schema_version": 2`、`"source": "desktop"`、`"status": "backed_up"`、`"ok": true`、`last_success` 非空且 `snapshots` 按时间从新到旧排列。
@@ -1074,7 +1074,7 @@ PY
 rollback_from_manifest /var/lib/zfs-autosnap/install-manifest.json
 
 # 检查本机带锁快照（仅查看，不批量解锁）
-zfs list -H -t snapshot -o name -d 1 rpool/DATA rpool/USERDATA/home_j9vkcm | while read -r s; do
+zfs list -H -t snapshot -o name -d 1 rpool/DATA rpool/USERDATA/<home-dataset> | while read -r s; do
   zfs holds -H "$s"
 done
 
@@ -1099,306 +1099,8 @@ systemctl daemon-reload
 
 ---
 
-## 八、时钟异常的恢复
+## 八、保留期与时钟说明
 
-> **设计说明与安全原则**：
-> - 当 PVE 宿主机时钟曾错误跳到未来并完成过记录/快照，随后校回正确时间时，宿主机 `code-vault-snap` 会检测到时钟回拨并拒绝同步与清理；本机 `zfs-vault-agent` 也会拒收 `host_time` 早于旧报告的汇报。这是刻意的防误删保护，但**校时后备份不会自动恢复**，需要人工核实后按本节步骤重置时间基准。
-> - 整个恢复流程**绝不执行 `zfs destroy`**，**绝不执行 `zfs release`**，不删除任何快照，不解除任何 `vault` 锁。
-
-### 1. 暂停宿主机定时器并确认 PVE 与本机时钟已正确
-
-1. **在 PVE 宿主机**暂停定时器，确认没有正在运行的 `code-vault-snap` 进程：
-   ```bash
-   systemctl stop code-vault-snap.timer
-   pgrep -af code-vault-snap || true
-   ```
-2. **在 PVE 宿主机**检查时钟同步状态（`timedatectl` 与 `chrony`）：
-   ```bash
-   timedatectl status
-   chronyc tracking
-   chronyc sources -v
-   date -u
-   ```
-   确认：
-   - `timedatectl status` 显示 `System clock synchronized: yes`；
-   - `chronyc tracking` 显示 `Leap status : Normal`，`System time` 偏差正常（若偏差仍大，先执行 `chronyc makestep` 后再重新核对 `date -u`）。
-3. **在本机**同样执行 `timedatectl status` 和 `date -u`，确认本机时间与 PVE 宿主机一致。
-
-### 2. 在 PVE 宿主机检查并无损隔离「未来时间戳」的 `@code-*` 快照
-
-OpenZFS 快照的 `creation` 属性是只读的。如果时钟拨快期间已经拍出 `creation > 当前正确时间` 的 `@code-*` 快照，仅重置状态文件里的 JSON 字段无法解除回拨保护（宿主机仍会读到 ZFS 实时 `creation > now`，且本机 `zfs-vault-agent` 会因 `last_success != max(complete_times)` 拒收新报告）。
-
-1. **只读查询**是否存在未来时间戳的 `@code-*` 快照：
-   ```bash
-   SRC_NAME="desktop"
-   DS="vault/sources/${SRC_NAME}"
-   NOW_EPOCH="$(date +%s)"
-   zfs list -H -p -t snapshot -o name,creation,createtxg -s createtxg -d 1 "$DS" \
-     | awk -v now="$NOW_EPOCH" '$1 ~ /@code-/ && $2 > now'
-   ```
-2. 若上一步输出**为空**，直接进入第 3 步。
-3. 若上一步列出了未来时间戳的 `@code-*` 快照，用 **`zfs rename`** 将它们逐个改名为 `@clock-anomaly-<原后缀>`（脱离 `@code-` 前缀）：
-   ```bash
-   # 将 <原未来快照名> 替换为上一步查出的名称（不删快照、不释放 vault 锁！）
-   # zfs rename "${DS}@code-21261213-120000" "${DS}@clock-anomaly-21261213-120000"
-
-   # 核对改名后数据与 vault hold 完整保留：
-   zfs list -t snapshot -o name,creation -s createtxg -d 1 "$DS"
-   zfs holds "${DS}@clock-anomaly-21261213-120000"
-   ```
-   > `zfs rename` 不删除任何数据，原 `vault` hold 完整保留；改名后的 `@clock-anomaly-*` 快照仍可在 `/vault/sources/<name>/.zfs/snapshot/` 中随时只读访问，且永远不会被自动清理。
-
-### 3. 备份并安全重置宿主机状态文件的时间基准
-
-宿主机为每台电脑维护一份私有状态文件（路径为 `/etc/code-vault/snap.json` 中 `host_state_dir` 下的 `<name>.json`，按本 README 安装时为 `/var/lib/code-vault/sources/<name>.json`）。其中记录时间基准的字段如下：
-
-| 状态字段 | 含义 | 重置方式 |
-|---|---|---|
-| `last_snapshot_creation` | 上次快照 Unix 秒时间戳（无 `@code-*` 快照时用于回拨与限流判定） | 重算为当前剩余正常 `@code-*` 快照中最新的 ZFS `creation`（无剩余则为 `null`） |
-| `last_attempt_ts` | 上次尝试同步的 Unix 秒时间戳（多机 LRU 排序基准） | 重置为 `null` |
-| `last_throttled_at` | 上次被限流的 UTC ISO 时间 | 重置为 `null` |
-| `pending_report` | 待重发的旧报告（可能携带未来 `host_time`） | 重置为 `null` |
-| `unreachable_since_last_report` | 离线计数与首尾时间（可能携带未来时间） | 重置为 `{"count": 0, "first": null, "last": null}` |
-| `clock_baseline` / `prune_hold` | 时钟基准 `(wall_time, boottime, boot_id)` 与持久暂停清理标记 | 重置脚本将 `clock_baseline` 置空，随后由显式命令 `code-vault-snap approve-clock --source <name>` 解除 `prune_hold` 并写入当前可信基准 |
-| `snapshots` | 已登记的 `@code-*` 快照映射 | 对所有已不在实时 `@code-*` 中的记录（含晚重置后当前时间已晚于原记录 `creation` 的情形），**逐项核对**对应 `@clock-anomaly-*` 存在、GUID 与创建时间一致且带 `vault` hold 后移除；同时核对全部保留的实时 `@code-*` 快照与状态 **1:1 精确对应**（含 GUID、createtxg、creation 与实时 `vault` hold）。任一项不符立即停止，原状态不变 |
-
-在 **PVE 宿主机**执行以下只改状态文件的安全脚本（先校验 ZFS 中已无未来 `@code-*` 快照，再逐项核对每个隔离快照的 `@clock-anomaly-*` 存在性、GUID、创建时间与 `zfs holds` 实际 `vault` 锁，并确保重置后状态记录与实时 ZFS `@code-*` 快照完全 1:1 对应；全部通过后再排他备份旧状态文件并同目录 `mktemp` + `fsync` 原子替换，绝不删除快照、绝不动 hold）：
-
-```bash
-set -euo pipefail
-SRC_NAME="desktop"
-SNAP_CFG="/etc/code-vault/snap.json"
-
-# BEGIN reset_clock_baseline_state
-reset_clock_baseline_state() {
-  local src_name="$1"
-  local snap_cfg="${2:-/etc/code-vault/snap.json}"
-  local zfs_cmd="${3:-zfs}"
-  python3 - "$src_name" "$snap_cfg" "$zfs_cmd" <<'PY'
-import json, os, shutil, subprocess, sys, tempfile, time
-
-src_name, snap_cfg_path, zfs_cmd = sys.argv[1], sys.argv[2], sys.argv[3]
-now_sec = int(float(os.environ.get("CODE_VAULT_NOW", str(time.time()))))
-
-with open(snap_cfg_path, "r", encoding="utf-8") as fh:
-    snap_cfg = json.load(fh)
-src_cfg = snap_cfg["sources"][src_name]
-dataset = src_cfg["dataset"]
-state_dir = snap_cfg.get("host_state_dir", "/var/lib/code-vault/host/sources")
-state_path = os.path.join(state_dir, f"{src_name}.json")
-
-if os.path.islink(state_dir) or os.path.islink(state_path):
-    raise SystemExit(f"ERROR: refusing to touch symlink state path: {state_path}")
-if not os.path.isfile(state_path):
-    raise SystemExit(f"ERROR: host state file not found: {state_path}")
-
-proc = subprocess.run(
-    [zfs_cmd, "list", "-H", "-p", "-t", "snapshot", "-o", "name,creation,createtxg,guid", "-s", "createtxg", "-d", "1", dataset],
-    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
-)
-live_all: dict[str, tuple[int, int, str]] = {}
-live_code: dict[str, tuple[int, int, str]] = {}
-future_code: list[tuple[str, int]] = []
-for line in proc.stdout.splitlines():
-    if not line.strip():
-        continue
-    full, cr_s, txg_s, guid = line.split("\t")[:4]
-    short = full.split("@", 1)[1]
-    cr, txg, g = int(cr_s), int(txg_s), guid.strip()
-    live_all[short] = (cr, txg, g)
-    if not short.startswith("code-"):
-        continue
-    if cr > now_sec:
-        future_code.append((short, cr))
-    else:
-        live_code[short] = (cr, txg, g)
-
-if future_code:
-    names = ", ".join(f"{dataset}@{n} (creation={cr})" for n, cr in future_code)
-    raise SystemExit(
-        f"ERROR: future @code-* snapshots still exist in ZFS ({names}); "
-        f"rename them with 'zfs rename' to @clock-anomaly-... first"
-    )
-
-def require_vault_hold(full_snap: str) -> None:
-    hproc = subprocess.run(
-        [zfs_cmd, "holds", "-H", full_snap],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
-    )
-    if hproc.returncode != 0:
-        raise SystemExit(
-            f"ERROR: zfs holds failed for {full_snap}: {hproc.stderr.strip()}; aborting without modifying state"
-        )
-    has_hold = any(
-        len(cols) >= 2 and cols[0] == full_snap and cols[1] == "vault"
-        for cols in (ln.split("\t") for ln in hproc.stdout.splitlines() if ln.strip())
-    )
-    if not has_hold:
-        raise SystemExit(
-            f"ERROR: snapshot {full_snap} is missing 'vault' hold; aborting without modifying state"
-        )
-
-with open(state_path, "r", encoding="utf-8") as fh:
-    st = json.load(fh)
-
-snaps = st.get("snapshots")
-if not isinstance(snaps, dict):
-    raise SystemExit("ERROR: host state snapshots is not a JSON object; aborting without modifying state")
-
-# 1) Every state entry NOT in live_code (even if now_sec already passed rec.creation in a late reset!)
-#    MUST correspond to a verified isolated @clock-anomaly-* snapshot (exists, GUID, creation, vault hold).
-# 2) Every state entry IN live_code MUST match ZFS (name, held=True, createtxg, GUID, creation, live vault hold).
-# 3) Remaining state keys MUST equal live_code keys 1-to-1 (ZERO dangling entries, ZERO unrecorded ZFS snaps!).
-verified_remove: list[str] = []
-for k, rec in snaps.items():
-    if not isinstance(k, str) or not isinstance(rec, dict):
-        raise SystemExit(f"ERROR: corrupt snapshot record {k!r}; aborting without modifying state")
-    rec_cr = rec.get("creation")
-    rec_guid = rec.get("guid")
-    if not isinstance(rec_cr, int) or isinstance(rec_cr, bool) or rec_cr <= 0:
-        raise SystemExit(f"ERROR: invalid recorded creation for {k!r}; aborting without modifying state")
-    if not isinstance(rec_guid, str) or not rec_guid:
-        raise SystemExit(f"ERROR: invalid recorded guid for {k!r}; aborting without modifying state")
-
-    if k not in live_code:
-        if not k.startswith("code-"):
-            raise SystemExit(f"ERROR: unexpected non-code snapshot record {k!r}; aborting without modifying state")
-        iso_name = "clock-anomaly-" + k[len("code-"):]
-        if iso_name not in live_all:
-            raise SystemExit(
-                f"ERROR: isolated snapshot {dataset}@{iso_name} missing for record {k}; aborting without modifying state"
-            )
-        iso_cr, _iso_txg, iso_guid = live_all[iso_name]
-        if iso_guid != rec_guid:
-            raise SystemExit(
-                f"ERROR: GUID mismatch for isolated snapshot {dataset}@{iso_name}: "
-                f"expected {rec_guid!r}, got {iso_guid!r}; aborting without modifying state"
-            )
-        if iso_cr != rec_cr:
-            raise SystemExit(
-                f"ERROR: creation mismatch for isolated snapshot {dataset}@{iso_name}: "
-                f"expected {rec_cr}, got {iso_cr}; aborting without modifying state"
-            )
-        require_vault_hold(f"{dataset}@{iso_name}")
-        verified_remove.append(k)
-    else:
-        live_cr, live_txg, live_guid = live_code[k]
-        rec_txg = rec.get("createtxg")
-        if (
-            rec.get("name") != k
-            or rec.get("held") is not True
-            or not isinstance(rec_txg, int)
-            or isinstance(rec_txg, bool)
-            or rec_txg != live_txg
-            or rec_guid != live_guid
-            or abs(rec_cr - live_cr) > 300
-        ):
-            raise SystemExit(
-                f"ERROR: live snapshot {dataset}@{k} does not match state record; aborting without modifying state"
-            )
-        require_vault_hold(f"{dataset}@{k}")
-
-remaining_keys = set(snaps.keys()) - set(verified_remove)
-if remaining_keys != set(live_code.keys()):
-    missing_in_state = sorted(set(live_code.keys()) - remaining_keys)
-    dangling_in_state = sorted(remaining_keys - set(live_code.keys()))
-    raise SystemExit(
-        f"ERROR: post-reset state would not match ZFS live @code-* snapshots "
-        f"(missing_in_state={missing_in_state[:5]}, dangling_in_state={dangling_in_state[:5]}); "
-        f"aborting without modifying state"
-    )
-
-ts_tag = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec))
-bak_fd, bak_path = tempfile.mkstemp(prefix=f"{src_name}.json.clock-bak.{ts_tag}.", dir=state_dir)
-os.close(bak_fd)
-shutil.copy2(state_path, bak_path)
-os.chmod(bak_path, 0o600)
-
-for k in verified_remove:
-    del snaps[k]
-
-st["last_snapshot_creation"] = max((v[0] for v in live_code.values()), default=None)
-st["last_attempt_ts"] = None
-st["last_throttled_at"] = None
-st["pending_report"] = None
-st["unreachable_since_last_report"] = {"count": 0, "first": None, "last": None}
-st["clock_baseline"] = None
-
-raw = (json.dumps(st, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-tmp_fd, tmp_path = tempfile.mkstemp(prefix=f".{src_name}.json.reset.", dir=state_dir)
-try:
-    os.fchmod(tmp_fd, 0o600)
-    with os.fdopen(tmp_fd, "wb") as out:
-        out.write(raw)
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(tmp_path, state_path)
-except Exception:
-    try:
-        os.unlink(tmp_path)
-    except OSError:
-        pass
-    raise
-
-print(f"OK: backup={bak_path} last_snapshot_creation={st['last_snapshot_creation']} verified_isolated={len(verified_remove)} remaining_code_snaps={len(live_code)}")
-PY
-}
-# END reset_clock_baseline_state
-
-reset_clock_baseline_state "$SRC_NAME" "$SNAP_CFG"
-
-# 若该来源存在 prune_hold（时钟跳变或跨开机 >3 天自动挂起的暂停清理标记），确认时钟正常后显式核准并记录新时间基准：
-/usr/local/sbin/code-vault-snap approve-clock --source "$SRC_NAME"
-```
-
-> 容器内 `/var/lib/code-vault-sync/<name>/sync-state.json` 中的 `last_success` / `last_success_start` 在负时间差时不会阻塞同步，下轮同步成功后会自动覆盖，无需手工编辑。
-
-### 4. 在本机备份并移走旧的 `vault.json`
-
-本机 `zfs-vault-agent report` 要求新报告的 `host_time` 不早于旧 `vault.json` 的 `host_time`。在**本机**以 root 先备份校验再移走旧报告，等待宿主机送来正常时间的新报告：
-
-```bash
-set -euo pipefail
-REPORT="/var/lib/zfs-autosnap/vault/vault.json"
-if [[ -L "$REPORT" ]]; then
-  echo "ERROR: refusing to operate on symlink: ${REPORT}" >&2
-  exit 1
-fi
-if [[ -f "$REPORT" ]]; then
-  TS="$(date +%Y%m%d-%H%M%S)"
-  BAK="$(mktemp "/var/lib/zfs-autosnap/vault/vault.json.clock-bak.${TS}.XXXXXX")"
-  cp -p -- "$REPORT" "$BAK"
-  cmp -s "$REPORT" "$BAK"
-  rm -f -- "$REPORT"
-  echo "已备份旧报告到 ${BAK} 并移走 ${REPORT}，等待宿主机下一份报告"
-fi
-```
-
-### 5. 仅对目标电脑执行一次不清理验收，确认无误后再重启定时器
-
-1. **在 PVE 宿主机**使用 `--source` 与 `--no-prune` 只对目标电脑运行一轮验收（不处理其他电脑，也不执行任何清理，退出码应为 `0`）：
-   ```bash
-   SRC_NAME="desktop"
-   /usr/local/sbin/code-vault-snap run --source "${SRC_NAME}" --no-prune
-   ```
-2. **核对宿主机快照与锁（确认新快照已生成、没有任何历史快照被误删）**：
-   ```bash
-   SRC_NAME="desktop"
-   zfs list -t snapshot -o name,creation,createtxg,codevault:complete -s createtxg -d 1 "vault/sources/${SRC_NAME}"
-   # 确认最新 @code-* 快照及第 2 步改名保留的 @clock-anomaly-* 快照均仍带有 vault 锁：
-   zfs list -H -t snapshot -o name -d 1 "vault/sources/${SRC_NAME}" | while read -r s; do
-     printf '%s\t' "$s"
-     zfs holds -H "$s" | tr '\n' ' '
-     echo
-   done
-   ```
-3. **在本机核对新生成的 `vault.json`**：
-   ```bash
-   cat /var/lib/zfs-autosnap/vault/vault.json
-   ```
-   确认：`status` 为 `"backed_up"`、`ok` 为 `true`、`host_time` 与 `last_success` 均为当前正确时间，且无时钟异常错误。
-4. 全部核对无误后，**在 PVE 宿主机**恢复定时器：
-   ```bash
-   systemctl start code-vault-snap.timer
-   systemctl status code-vault-snap.timer
-   ```
+- **保留期按 PVE 实际运行时间计算**：保险库快照的保留期（默认 7 天内全部保留、30 天内每天保留一个，均受宿主机下限保护）按 PVE 宿主机单调累计运行时间（`codevault:age_clock`）计算，**停机时间一律不计入**，因此快照在日历上的实际保留时间可能比 7 天、30 天更长。
+- **PVE 时钟异常不需要人工核准或重置**：PVE 宿主机墙上时钟错误（跳前或回拨）只影响快照名和报告中显示的时间，**不影响快照保留策略，也不会让同步和拍快照停下来**。只需把 PVE 时钟校准即可，不需要人工核准或重置宿主机状态。
+- 若 PVE 时钟曾大幅拨快且已向本机送达过未来时间的报告，本机 `zfs-vault-agent` 出于防回放保护会拒收更早 `host_time` 的报告；此时校准 PVE 时钟后，在本机移除旧的 `/var/lib/zfs-autosnap/vault/vault.json`，下一轮汇报即会自动恢复更新。

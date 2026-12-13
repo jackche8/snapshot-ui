@@ -26,6 +26,7 @@ SNAP_PREFIX = "code-"
 RUN_MARKER_FILENAME = ".code-vault-run"
 ZFS_PROP_COMPLETE = "codevault:complete"
 ZFS_PROP_RUN_ID = "codevault:run_id"
+ZFS_PROP_AGE_CLOCK = "codevault:age_clock"
 REPORT_SCHEMA_VERSION = 2
 
 DEFAULT_VAULT_ROOT = "/data"

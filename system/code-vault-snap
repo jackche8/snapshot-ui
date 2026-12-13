@@ -15,11 +15,11 @@ Round 9 architecture (single contract source: vault-contract-r9.md):
          with hard 256KB stdout cap and 900s default timeout.
       6) Immediately re-scan /proc for host_uid processes -> SIGKILL + wait up to 10s.
       7) Strict exit-code & schema validation: pct rc != 0 => failed unconditionally.
-      8) Re-verify zero /proc writers -> `zfs snapshot -o codevault:complete=1|0 -o codevault:run_id=<id>`
-         -> persist state (`held=false`) -> `zfs hold vault` + verify -> persist `held=true`.
-      9) Retention cleanup ONLY after confirmed new snapshot+hold: 7d/30d hardcoded floors,
-         authoritative ZFS `creation` + `createtxg`, daily thinning prefers latest complete
-         snapshot over partial.
+      8) Re-verify zero /proc writers -> `zfs snapshot -o codevault:complete=1|0 -o codevault:run_id=<id>
+         -o codevault:age_clock=<sec>` -> persist state (`held=false`) -> `zfs hold vault` + verify -> persist `held=true`.
+      9) Retention cleanup ONLY after confirmed new snapshot+hold: 7d/30d hardcoded floors measured
+         by monotonic host uptime (`age_clock`, downtime excluded), ordering strictly by `createtxg`,
+         daily thinning by `floor(age_clock / 86400)` preferring latest complete snapshot over partial.
      10) On sync-attempt rounds ONLY, deliver compact <=256KB v2 contract report (`backed_up`,
          `partial`, `failed`) via `code-vault-sync report`.
 """
@@ -58,13 +58,12 @@ DEFAULT_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 DEFAULT_SYNC_TIMEOUT_SECONDS = 900
 WRITER_KILL_WAIT_SECONDS = 10.0
 MAX_CREATION_DRIFT_SECONDS = 300
-CLOCK_JUMP_TOLERANCE_SECONDS = 600
-SAME_ROUND_CLOCK_DRIFT_SECONDS = 60
-REBOOT_MAX_WALL_JUMP_SECONDS = 3 * 86400
+WALL_CLOCK_DRIFT_WARN_SECONDS = 600
 MAX_PRUNE_PER_RUN = 6
 HOLDS_BATCH_SIZE = 100
 MAX_BOOT_ID_BYTES = 128
-CLOCK_HOLD_CLIENT_ERROR = "宿主机时钟可能跳变，已暂停清理，需人工确认"
+AGE_CLOCK_UNREADABLE_CLIENT_ERROR = "宿主机无法读取单调时钟，本轮不清理"
+AGE_CLOCK_SAVE_FAIL_CLIENT_ERROR = "宿主机单调时钟状态写盘失败，本轮不清理"
 MAX_SNAP_CONFIG_BYTES = 256 * 1024
 MAX_HOST_STATE_BYTES = 16 * 1024 * 1024
 MAX_PCT_CONFIG_BYTES = 256 * 1024
@@ -352,12 +351,13 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "snapshots": {},
             "last_run_id": None,
             "last_snapshot_creation": None,
+            "last_snapshot_age_clock": None,
             "last_attempt_ts": None,
             "last_throttled_at": None,
             "unreachable_since_last_report": _empty_unreachable_counter(),
             "pending_report": None,
-            "clock_baseline": None,
-            "prune_hold": None,
+            "age_clock": None,
+            "last_wall_time": None,
         }, False, None
     try:
         with open(state_path, "rb") as fh:
@@ -374,13 +374,15 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         data.setdefault("snapshots", {})
         data.setdefault("last_run_id", None)
         data.setdefault("last_snapshot_creation", None)
+        data.setdefault("last_snapshot_age_clock", None)
         data.setdefault("last_attempt_ts", None)
         data.setdefault("last_throttled_at", None)
         if not isinstance(data.get("unreachable_since_last_report"), dict):
             data["unreachable_since_last_report"] = _empty_unreachable_counter()
         data.setdefault("pending_report", None)
-        data.setdefault("clock_baseline", None)
-        data.setdefault("prune_hold", None)
+        data.setdefault("age_clock", None)
+        data.setdefault("last_wall_time", None)
+        # Legacy `prune_hold` / `clock_baseline` fields from older versions are intentionally ignored.
         return data, False, None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return {}, True, f"corrupt host state {state_path}: {exc}"
@@ -425,31 +427,32 @@ def read_host_boot_id(boot_id_path: str) -> tuple[str | None, str | None]:
     return val, None
 
 
-def check_ntp_synchronized(timedatectl_bin: str) -> tuple[bool, str | None]:
-    """Check `timedatectl show -p NTPSynchronized --value` equals 'yes'."""
-    try:
-        rc, out_b, err_b, bound_err = cvc.run_bounded(
-            [timedatectl_bin, "show", "-p", "NTPSynchronized", "--value"],
-            timeout=10,
-        )
-    except OSError as exc:
-        return False, f"failed to run timedatectl: {exc}"
-    if bound_err or rc != 0:
-        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
-        return False, f"timedatectl NTPSynchronized check failed (rc={rc}): {err_txt}"
-    val = out_b.decode("utf-8", errors="replace").strip()
-    if val != "yes":
-        return False, f"timedatectl NTPSynchronized is {val!r} (expected 'yes')"
-    return True, None
+def _parse_age_clock_prop(raw: str) -> int | None:
+    """Parse ZFS `codevault:age_clock` property as non-negative integer seconds; None if missing or invalid."""
+    val = raw.strip()
+    if not val or val == "-" or not val.isascii() or not val.isdigit():
+        return None
+    parsed = int(val)
+    if parsed < 0 or parsed > 2**62:
+        return None
+    return parsed
 
 
-def _is_valid_clock_baseline(raw: Any) -> bool:
+def _extract_valid_seconds(raw: Any) -> float | None:
+    if isinstance(raw, dict):
+        sec = raw.get("seconds")
+        if not isinstance(sec, bool) and isinstance(sec, (int, float)) and math.isfinite(sec) and sec >= 0:
+            return float(sec)
+    return None
+
+
+def _is_valid_age_clock_record(raw: Any) -> bool:
     if not isinstance(raw, dict):
         return False
-    wt = raw.get("wall_time")
+    sec = raw.get("seconds")
     bt = raw.get("boottime")
     bid = raw.get("boot_id")
-    if isinstance(wt, bool) or not isinstance(wt, (int, float)) or not math.isfinite(wt) or wt <= 0:
+    if isinstance(sec, bool) or not isinstance(sec, (int, float)) or not math.isfinite(sec) or sec < 0:
         return False
     if isinstance(bt, bool) or not isinstance(bt, (int, float)) or not math.isfinite(bt) or bt < 0:
         return False
@@ -458,195 +461,142 @@ def _is_valid_clock_baseline(raw: Any) -> bool:
     return True
 
 
-def _activate_prune_hold(
-    state: dict[str, Any],
-    state_path: str,
-    now_ts: float,
-    boottime: float | None,
-    boot_id: str | None,
-    reason: str,
-) -> None:
-    state["prune_hold"] = {
-        "reason": reason,
-        "set_at": cvc.iso_utc(now_ts),
-        "wall_time": round(now_ts, 3),
-        "boottime": round(boottime, 3) if boottime is not None else None,
-        "boot_id": boot_id,
-    }
-    save_host_state(state_path, state)
-
-
-def check_same_round_clock_drift(
-    *,
-    verified_wall: float,
-    verified_boot: float | None,
-    state: dict[str, Any],
-    state_path: str,
-    boot_id_path: str,
-    context: str,
-) -> str | None:
-    """Round 16 #1: Re-read (wall2, boot2); if |(wall2-wall)-(boot2-boot)| > 60s (or boot2 unreadable/backwards),
-    persist prune_hold immediately (keeping clock_baseline untouched) and return error reason."""
-    wall2 = cvc.get_now()
-    boot2, bt_err = get_host_boottime()
-    boot_id, _ = read_host_boot_id(boot_id_path)
-    if verified_boot is None or boot2 is None:
-        reason = f"same-round clock verification failed ({context}): {bt_err or 'CLOCK_BOOTTIME unavailable'}"
-        _activate_prune_hold(state, state_path, wall2, boot2, boot_id, reason)
-        return reason
-    delta_boot = boot2 - verified_boot
-    delta_wall = wall2 - verified_wall
-    if delta_boot < 0:
-        reason = f"non-monotonic CLOCK_BOOTTIME detected ({context}: delta_boot={delta_boot:.1f}s)"
-        _activate_prune_hold(state, state_path, wall2, boot2, boot_id, reason)
-        return reason
-    drift = abs(delta_wall - delta_boot)
-    if drift > SAME_ROUND_CLOCK_DRIFT_SECONDS:
-        reason = (
-            f"same-round clock jump detected ({context}): "
-            f"|delta_wall({delta_wall:.1f}s) - delta_boottime({delta_boot:.1f}s)| = "
-            f"{drift:.1f}s > {SAME_ROUND_CLOCK_DRIFT_SECONDS}s"
-        )
-        _activate_prune_hold(state, state_path, wall2, boot2, boot_id, reason)
-        return reason
-    return None
-
-
-def evaluate_clock_trust_before_prune(
+def advance_age_clock(
     *,
     state: dict[str, Any],
     state_path: str,
-    state_corrupt: bool,
-    start_wall: float,
-    start_boot: float | None,
-    start_boot_err: str | None,
+    pre_snaps: list[dict[str, Any]],
+    run_start_ts: float,
     boot_id_path: str,
-    timedatectl_bin: str,
-    prev_last_snap_cr: int | None,
-) -> tuple[bool, bool, str | None, str | None, float, float | None]:
-    """Round 15 + Round 16 #1/#2: Independently verify host clock trust before ANY pruning.
+    logger_bin: str,
+    source_name: str,
+) -> tuple[int, bool, str | None, str | None]:
+    """Advance per-source monotonic `age_clock` ONCE at round start, before sync/snapshot/cleanup.
 
-    Returns (allow_prune, hold_active, hold_reason, ntp_skip_reason, verified_wall, verified_boot).
-    - Samples (check_wall, check_boot) once; verifies same-round consistency vs (start_wall, start_boot) (<=60s).
-    - Always runs cross-round jump detection (same-boot <=600s, cross-reboot <=3d) independent of NTP!
-    - Runs timedatectl NTPSynchronized check and re-verifies same-round drift (<=60s) immediately after it.
-    - Never advances an existing clock_baseline while NTP is unsynchronized; seeds initial baseline if None so
-      jumps occurring while NTP is off cannot be absorbed when NTP resyncs.
+    Returns `(current_age_sec, clock_readable, prune_skip_host_reason, prune_skip_client_reason)`.
+    - Always non-decreasing: seeded with max(state_seconds, max valid live snapshot `codevault:age_clock`).
+    - Same boot_id & boottime >= recorded: `seconds = max(prev_sec + (boottime - prev_bt), max_live)`.
+    - Different boot_id (reboot): `seconds = max(prev_sec, max_live)`, update `(boot_id, boottime)`.
+    - Same boot_id & boottime < recorded: do not increase `seconds`, keep recorded `boottime`, log warning.
+    - Unreadable boottime/boot_id: clear `(boot_id, boottime)` anchor so recovery never overestimates age,
+      keep `seconds = max(prev_sec, max_live)`, sync/snapshot proceed, cleanup skipped this round.
+    - Atomically persists `age_clock` immediately; write failure disables cleanup for this round.
+    - Optional logger-only warning if same-boot `|delta_wall - delta_boottime| > WALL_CLOCK_DRIFT_WARN_SECONDS`
+      (never affects cleanup or report status).
     """
-    check_wall = cvc.get_now()
-    check_boot, cb_err = get_host_boottime()
-    if state_corrupt:
-        return False, False, None, None, check_wall, check_boot
+    max_live = 0
+    for s in pre_snaps:
+        ac = s.get("age_clock")
+        if isinstance(ac, int) and not isinstance(ac, bool) and ac > max_live:
+            max_live = ac
 
-    existing_hold = state.get("prune_hold")
-    if existing_hold is not None:
-        if isinstance(existing_hold, dict) and isinstance(existing_hold.get("reason"), str) and existing_hold["reason"]:
-            return False, True, existing_hold["reason"], None, check_wall, check_boot
-        return False, True, "persistent prune_hold is active", None, check_wall, check_boot
+    prev_raw = state.get("age_clock")
+    prev_sec_opt = _extract_valid_seconds(prev_raw)
+    prev_sec = prev_sec_opt if prev_sec_opt is not None else 0.0
 
-    boot_id, bid_err = read_host_boot_id(boot_id_path)
-    if start_boot is None or check_boot is None or boot_id is None:
-        reason = start_boot_err or cb_err or bid_err or "cannot read host monotonic clock or boot_id"
-        _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
-        return False, True, reason, None, check_wall, check_boot
-
-    # Same-round check #1: start of round -> post-snapshot
-    start_db = check_boot - start_boot
-    start_dw = check_wall - start_wall
-    if start_db < 0 or abs(start_dw - start_db) > SAME_ROUND_CLOCK_DRIFT_SECONDS:
-        reason = (
-            f"same-round clock jump detected before prune: "
-            f"|delta_wall({start_dw:.1f}s) - delta_boottime({start_db:.1f}s)| = "
-            f"{abs(start_dw - start_db):.1f}s > {SAME_ROUND_CLOCK_DRIFT_SECONDS}s"
-        )
-        _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
-        return False, True, reason, None, check_wall, check_boot
-
-    # Cross-round jump check (ALWAYS runs regardless of NTP status!)
-    prev = state.get("clock_baseline")
-    if prev is not None:
-        if not _is_valid_clock_baseline(prev):
-            reason = "corrupt clock_baseline in host state"
-            _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
-            return False, True, reason, None, check_wall, check_boot
-        prev_wall = float(prev["wall_time"])
-        prev_boot = float(prev["boottime"])
-        prev_bid = str(prev["boot_id"])
-        delta_wall = check_wall - prev_wall
-        if prev_bid == boot_id:
-            delta_boot = check_boot - prev_boot
-            if delta_boot < 0:
-                reason = f"non-monotonic CLOCK_BOOTTIME within same boot (delta_boot={delta_boot:.1f}s)"
-                _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
-                return False, True, reason, None, check_wall, check_boot
-            drift = abs(delta_wall - delta_boot)
-            if drift > CLOCK_JUMP_TOLERANCE_SECONDS:
-                reason = (
-                    f"same-boot clock jump detected: |delta_wall({delta_wall:.1f}s) - "
-                    f"delta_boottime({delta_boot:.1f}s)| = {drift:.1f}s > {CLOCK_JUMP_TOLERANCE_SECONDS}s"
-                )
-                _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
-                return False, True, reason, None, check_wall, check_boot
-        else:
-            if delta_wall < 0 or delta_wall > REBOOT_MAX_WALL_JUMP_SECONDS:
-                reason = (
-                    f"cross-reboot wall clock jump detected: delta_wall={delta_wall:.1f}s "
-                    f"(allowed 0..{REBOOT_MAX_WALL_JUMP_SECONDS}s)"
-                )
-                _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
-                return False, True, reason, None, check_wall, check_boot
-    elif prev_last_snap_cr is not None:
-        delta_since_snap = check_wall - float(prev_last_snap_cr)
-        if delta_since_snap < 0 or delta_since_snap > REBOOT_MAX_WALL_JUMP_SECONDS:
-            reason = (
-                f"no clock_baseline yet and wall clock moved {delta_since_snap:.1f}s since last snapshot "
-                f"(allowed 0..{REBOOT_MAX_WALL_JUMP_SECONDS}s)"
-            )
-            _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
-            return False, True, reason, None, check_wall, check_boot
-
-    # Check #3: NTP synchronized (skip cleanup this round ONLY, do NOT set prune_hold!)
-    ntp_ok, ntp_err = check_ntp_synchronized(timedatectl_bin)
-
-    # Same-round check #2: immediately after timedatectl returned (catches jumps during NTP check!)
-    post_ntp_err = check_same_round_clock_drift(
-        verified_wall=check_wall,
-        verified_boot=check_boot,
-        state=state,
-        state_path=state_path,
-        boot_id_path=boot_id_path,
-        context="after timedatectl",
-    )
-    if post_ntp_err is not None:
-        return False, True, post_ntp_err, None, check_wall, check_boot
-
-    if not ntp_ok:
-        # Round 16 #2: Seed initial baseline ONLY if None (so jumps during NTP-off cannot be absorbed on resync),
-        # and NEVER advance an existing baseline while NTP is unsynchronized!
-        if state.get("clock_baseline") is None:
-            state["clock_baseline"] = {
-                "wall_time": round(check_wall, 3),
-                "boottime": round(check_boot, 3),
-                "boot_id": boot_id,
-            }
+    cur_boottime, bt_err = get_host_boottime()
+    cur_boot_id, bid_err = read_host_boot_id(boot_id_path)
+    if cur_boottime is None or cur_boot_id is None:
+        host_reason = bt_err or bid_err or "cannot read host CLOCK_BOOTTIME or boot_id"
+        eff_sec = max(prev_sec, float(max_live))
+        # Clear boot anchor so a future recovery on the same boot will not add an unknown gap to snapshots taken now.
+        state["age_clock"] = {
+            "seconds": eff_sec,
+            "boot_id": None,
+            "boottime": None,
+        }
+        try:
             save_host_state(state_path, state)
-        return (
-            False,
-            False,
-            None,
-            ntp_err or "timedatectl NTPSynchronized is not 'yes'",
-            check_wall,
-            check_boot,
-        )
+        except (OSError, ValueError) as exc:
+            cvc.log_msg(
+                logger_bin,
+                "code-vault-snap",
+                f"WARNING: [{source_name}] failed to persist age_clock anchor reset: {exc}",
+            )
+        return math.floor(eff_sec), False, host_reason, AGE_CLOCK_UNREADABLE_CLIENT_ERROR
 
-    # All 3 checks passed: advance trusted clock baseline!
-    state["clock_baseline"] = {
-        "wall_time": round(check_wall, 3),
-        "boottime": round(check_boot, 3),
-        "boot_id": boot_id,
-    }
-    save_host_state(state_path, state)
-    return True, False, None, None, check_wall, check_boot
+    if _is_valid_age_clock_record(prev_raw):
+        assert isinstance(prev_raw, dict)
+        prev_bid = str(prev_raw["boot_id"])
+        prev_bt = float(prev_raw["boottime"])
+        if prev_bid == cur_boot_id:
+            if cur_boottime >= prev_bt:
+                delta_bt = cur_boottime - prev_bt
+                prev_wall = state.get("last_wall_time")
+                if (
+                    not isinstance(prev_wall, bool)
+                    and isinstance(prev_wall, (int, float))
+                    and math.isfinite(prev_wall)
+                ):
+                    delta_wall = run_start_ts - float(prev_wall)
+                    drift = abs(delta_wall - delta_bt)
+                    if drift > WALL_CLOCK_DRIFT_WARN_SECONDS:
+                        cvc.log_msg(
+                            logger_bin,
+                            "code-vault-snap",
+                            f"WARNING: [{source_name}] wall clock drift detected within same boot: "
+                            f"|delta_wall({delta_wall:.1f}s) - delta_boottime({delta_bt:.1f}s)| = "
+                            f"{drift:.1f}s > {WALL_CLOCK_DRIFT_WARN_SECONDS}s (advisory only)",
+                        )
+                new_sec = max(prev_sec + delta_bt, float(max_live))
+                new_rec: dict[str, Any] = {
+                    "seconds": new_sec,
+                    "boot_id": cur_boot_id,
+                    "boottime": cur_boottime,
+                }
+            else:
+                cvc.log_msg(
+                    logger_bin,
+                    "code-vault-snap",
+                    f"WARNING: [{source_name}] CLOCK_BOOTTIME moved backwards within same boot "
+                    f"(recorded={prev_bt:.3f}, current={cur_boottime:.3f}); keeping monotonic age_clock unchanged",
+                )
+                new_sec = max(prev_sec, float(max_live))
+                new_rec = {
+                    "seconds": new_sec,
+                    "boot_id": prev_bid,
+                    "boottime": prev_bt,
+                }
+        else:
+            # Rebooted: downtime and pre-shutdown tail are not counted.
+            new_sec = max(prev_sec, float(max_live))
+            new_rec = {
+                "seconds": new_sec,
+                "boot_id": cur_boot_id,
+                "boottime": cur_boottime,
+            }
+    else:
+        is_unreadable_anchor = (
+            isinstance(prev_raw, dict)
+            and prev_sec_opt is not None
+            and prev_raw.get("boot_id") is None
+            and prev_raw.get("boottime") is None
+        )
+        if prev_raw is not None and not is_unreadable_anchor:
+            cvc.log_msg(
+                logger_bin,
+                "code-vault-snap",
+                f"WARNING: [{source_name}] invalid age_clock in host state; rebuilding conservatively from live snapshots (max={max_live}s)",
+            )
+        new_sec = max(prev_sec, float(max_live))
+        new_rec = {
+            "seconds": new_sec,
+            "boot_id": cur_boot_id,
+            "boottime": cur_boottime,
+        }
+
+    state["age_clock"] = new_rec
+    state["last_wall_time"] = round(run_start_ts, 3)
+    try:
+        save_host_state(state_path, state)
+    except (OSError, ValueError) as exc:
+        return (
+            math.floor(new_sec),
+            True,
+            f"failed to persist age_clock to {state_path}: {exc}",
+            AGE_CLOCK_SAVE_FAIL_CLIENT_ERROR,
+        )
+    return math.floor(new_sec), True, None, None
 
 
 def parse_lxc_config(
@@ -1249,8 +1199,11 @@ def get_dataset_space(zfs_bin: str, dataset: str) -> tuple[int | None, int | Non
 def list_code_snapshots(
     zfs_bin: str, dataset: str
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """B1 + Ruling #5: Return [{name, creation, createtxg, guid, complete, run_id}, ...] ordered by (createtxg, name)."""
-    props = f"name,creation,createtxg,guid,{cvc.ZFS_PROP_COMPLETE},{cvc.ZFS_PROP_RUN_ID}"
+    """B1 + Ruling #5: Return [{name, creation, createtxg, guid, complete, run_id, age_clock, age_clock_raw}, ...] ordered by (createtxg, name)."""
+    props = (
+        f"name,creation,createtxg,guid,{cvc.ZFS_PROP_COMPLETE},"
+        f"{cvc.ZFS_PROP_RUN_ID},{cvc.ZFS_PROP_AGE_CLOCK}"
+    )
     rc, out_b, err_b, bound_err = cvc.run_bounded(
         [
             zfs_bin,
@@ -1294,8 +1247,10 @@ def list_code_snapshots(
         guid = parts[3]
         raw_comp = parts[4].strip() if len(parts) >= 5 else "-"
         raw_rid = parts[5].strip() if len(parts) >= 6 else "-"
+        raw_age = parts[6].strip() if len(parts) >= 7 else "-"
         comp_val: bool | None = True if raw_comp == "1" else (False if raw_comp == "0" else None)
         rid_val: str | None = None if raw_rid in ("", "-") else raw_rid
+        age_val: int | None = _parse_age_clock_prop(raw_age)
         snaps.append(
             {
                 "name": short_name,
@@ -1304,6 +1259,8 @@ def list_code_snapshots(
                 "guid": guid,
                 "complete": comp_val,
                 "run_id": rid_val,
+                "age_clock": age_val,
+                "age_clock_raw": raw_age,
             }
         )
     snaps.sort(key=lambda item: (item["createtxg"], item["name"]))
@@ -1355,13 +1312,22 @@ def release_hold_if_present(zfs_bin: str, full_snap: str, tag: str) -> str | Non
 
 
 def create_snapshot_only(
-    zfs_bin: str, dataset: str, now_ts: float, run_id: str, *, complete: bool
+    zfs_bin: str,
+    dataset: str,
+    now_ts: float,
+    run_id: str,
+    *,
+    complete: bool,
+    age_clock: int,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Ruling #5 + #7: Create ZFS snapshot with `codevault:complete` and `codevault:run_id` properties (before hold)."""
+    """Ruling #5 + #7 + R17: Create ZFS snapshot with `codevault:complete`, `codevault:run_id`, and `codevault:age_clock`."""
     stamp = datetime.datetime.fromtimestamp(now_ts).strftime("%Y%m%d-%H%M%S")
     snap_name = f"{cvc.SNAP_PREFIX}{stamp}"
     full_snap = f"{dataset}@{snap_name}"
     comp_str = "1" if complete else "0"
+    age_int = int(age_clock)
+    if isinstance(age_clock, bool) or age_int < 0:
+        return None, f"invalid age_clock for snapshot {full_snap}: {age_clock!r}"
 
     rc, _out_b, err_b, bound_err = cvc.run_bounded(
         [
@@ -1371,6 +1337,8 @@ def create_snapshot_only(
             f"{cvc.ZFS_PROP_COMPLETE}={comp_str}",
             "-o",
             f"{cvc.ZFS_PROP_RUN_ID}={run_id}",
+            "-o",
+            f"{cvc.ZFS_PROP_AGE_CLOCK}={age_int}",
             full_snap,
         ],
         timeout=60,
@@ -1386,10 +1354,11 @@ def create_snapshot_only(
     if not match:
         return None, f"created snapshot {full_snap} not found in zfs list"
     item = match[0]
-    if item["complete"] is not complete or item["run_id"] != run_id:
+    if item["complete"] is not complete or item["run_id"] != run_id or item["age_clock"] != age_int:
         return (
             None,
-            f"snapshot {full_snap} property mismatch (complete={item['complete']!r}, run_id={item['run_id']!r})",
+            f"snapshot {full_snap} property mismatch (complete={item['complete']!r}, "
+            f"run_id={item['run_id']!r}, age_clock={item['age_clock']!r})",
         )
 
     return {
@@ -1399,6 +1368,7 @@ def create_snapshot_only(
         "guid": item["guid"],
         "run_id": run_id,
         "complete": complete,
+        "age_clock": age_int,
         "held": False,
     }, None
 
@@ -1437,33 +1407,60 @@ def complete_pending_holds(
 
 def select_snapshots_to_keep(
     ordered: list[dict[str, Any]],
-    now_ts: float,
+    current_age_seconds: int | float,
     effective_keep_all_days: int,
     effective_daily_days: int,
+    *,
+    logger_bin: str | None = None,
 ) -> set[str]:
-    """B1 + Ruling #5: Conservative strict retention preferring latest `complete=True` snapshot per calendar day."""
+    """B1 + Ruling #5 + R17: Conservative monotonic-age retention ordered strictly by createtxg.
+
+    - Keeps ALL snapshots with monotonic age <= keep_all_days * 86400 (floor 7d).
+    - For monotonic age <= daily_days * 86400 (floor 30d), groups by `floor(age_clock / 86400)`
+      and keeps the latest `complete=True` snapshot (by createtxg) per monotonic day, else latest any.
+    - Always keeps the newest snapshot by createtxg.
+    - Any snapshot with missing, invalid, or future (> current_age_seconds) `age_clock` is treated as
+      age 0 (never deleted) and logged.
+    """
     if not ordered:
         return set()
 
+    by_txg = sorted(ordered, key=lambda item: (item["createtxg"], item["name"]))
     eff_all = max(cvc.HOST_FLOOR_KEEP_ALL_DAYS, effective_keep_all_days)
     eff_daily = max(cvc.HOST_FLOOR_KEEP_DAILY_DAYS, effective_daily_days, eff_all)
 
-    keep_set: set[str] = set()
-    keep_set.add(ordered[-1]["name"])
+    keep_set: set[str] = {by_txg[-1]["name"]}
 
-    now_sec = math.floor(now_ts)
+    now_age = math.floor(current_age_seconds)
     keep_all_span = eff_all * 86400
     daily_span = eff_daily * 86400
-    day_latest_complete: dict[datetime.date, str] = {}
-    day_latest_any: dict[datetime.date, str] = {}
+    day_latest_complete: dict[int, str] = {}
+    day_latest_any: dict[int, str] = {}
 
-    for item in ordered:
-        cr = item["creation"]
-        age_sec = now_sec - cr
+    for item in by_txg:
+        snap_age = item.get("age_clock")
+        if (
+            isinstance(snap_age, bool)
+            or not isinstance(snap_age, int)
+            or snap_age < 0
+            or snap_age > now_age
+        ):
+            keep_set.add(item["name"])
+            raw_repr = item.get("age_clock_raw", snap_age)
+            if logger_bin is not None:
+                cvc.log_msg(
+                    logger_bin,
+                    "code-vault-snap",
+                    f"WARNING: snapshot {item['name']} has missing/invalid/future {cvc.ZFS_PROP_AGE_CLOCK} "
+                    f"({raw_repr!r}, current={now_age}); treating age as 0 and keeping snapshot",
+                )
+            continue
+
+        age_sec = now_age - snap_age
         if age_sec <= keep_all_span:
             keep_set.add(item["name"])
         if age_sec <= daily_span:
-            day_key = datetime.datetime.fromtimestamp(cr).date()
+            day_key = snap_age // 86400
             day_latest_any[day_key] = item["name"]
             if item.get("complete") is True:
                 day_latest_complete[day_key] = item["name"]
@@ -1502,11 +1499,10 @@ def verify_host_state_matches_zfs(
     dataset: str,
     state: dict[str, Any],
     state_corrupt: bool,
-    verified_now: float,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Round 16 #3: Verify host state matches live ZFS (name, guid, createtxg, creation, complete, AND live vault hold).
 
-    Runs on EVERY sync-attempted round independent of pruning, NTP, `--no-prune`, and `prune_hold`.
+    Runs on EVERY sync-attempted round independent of pruning and `--no-prune`.
     """
     actual_snaps, list_err = list_code_snapshots(zfs_bin, dataset)
     if list_err:
@@ -1534,7 +1530,6 @@ def verify_host_state_matches_zfs(
     if holds_err:
         return [], [holds_err]
 
-    now_sec = math.floor(verified_now)
     ordered: list[dict[str, Any]] = []
     for s in actual_snaps:
         short_name = s["name"]
@@ -1547,11 +1542,6 @@ def verify_host_state_matches_zfs(
             return [], [
                 f"invalid ZFS creation timestamp for {short_name} ({actual_creation}); "
                 "automatic snapshot deletion disabled"
-            ]
-        if actual_creation > now_sec:
-            return [], [
-                f"host clock rollback or future ZFS creation detected for {short_name} "
-                f"(creation={actual_creation} > now={now_sec}); automatic snapshot deletion disabled"
             ]
         if actual_complete is None:
             return [], [
@@ -1610,6 +1600,8 @@ def verify_host_state_matches_zfs(
                 "createtxg": actual_txg,
                 "guid": actual_guid,
                 "complete": actual_complete,
+                "age_clock": s["age_clock"],
+                "age_clock_raw": s["age_clock_raw"],
             }
         )
 
@@ -1623,53 +1615,39 @@ def cleanup_code_snapshots(
     state: dict[str, Any],
     state_path: str,
     state_corrupt: bool,
-    now_ts: float,
+    current_age_seconds: int,
     effective_keep_all_days: int,
     effective_daily_days: int,
     *,
     verified_ordered: list[dict[str, Any]] | None = None,
-    verified_boot: float | None = None,
-    boot_id_path: str = DEFAULT_BOOT_ID_PATH,
-) -> tuple[list[str], str | None]:
-    """B1 + Ruling #5/#7 + Round 16 #1/#3: Prune using ONLY verified `now_ts` and re-check clock drift <= 60s before every release/destroy.
-
-    Returns (hard_errors, same_round_hold_reason_or_none).
-    """
+) -> list[str]:
+    """B1 + Ruling #5/#7 + R17: Prune expired snapshots using monotonic age_clock (max MAX_PRUNE_PER_RUN per run)."""
     if verified_ordered is None:
         ordered, verify_errs = verify_host_state_matches_zfs(
             zfs_bin=zfs_bin,
             dataset=dataset,
             state=state,
             state_corrupt=state_corrupt,
-            verified_now=now_ts,
         )
         if verify_errs:
-            return verify_errs, None
+            return verify_errs
     else:
         ordered = verified_ordered
 
-    # Round 16 #1: Verify clock did not jump since baseline verification even before selecting deletions!
-    if verified_boot is not None:
-        pre_drift_err = check_same_round_clock_drift(
-            verified_wall=now_ts,
-            verified_boot=verified_boot,
-            state=state,
-            state_path=state_path,
-            boot_id_path=boot_id_path,
-            context="before prune",
-        )
-        if pre_drift_err is not None:
-            return [], pre_drift_err
-
     if len(ordered) <= 1:
-        return [], None
+        return []
 
+    by_txg = sorted(ordered, key=lambda item: (item["createtxg"], item["name"]))
     keep_set = select_snapshots_to_keep(
-        ordered, now_ts, effective_keep_all_days, effective_daily_days
+        by_txg,
+        current_age_seconds,
+        effective_keep_all_days,
+        effective_daily_days,
+        logger_bin=logger_bin,
     )
-    to_delete = [item["name"] for item in ordered if item["name"] not in keep_set]
+    to_delete = [item["name"] for item in by_txg if item["name"] not in keep_set]
     if not to_delete:
-        return [], None
+        return []
 
     deleted_count = 0
     for short_name in to_delete:
@@ -1684,24 +1662,13 @@ def cleanup_code_snapshots(
         full_snap = f"{dataset}@{short_name}"
         tags, hold_err = get_snapshot_holds(zfs_bin, full_snap)
         if hold_err:
-            return [hold_err], None
+            return [hold_err]
 
         other_holds = tags - {cvc.VAULT_HOLD_TAG}
         if cvc.VAULT_HOLD_TAG in tags:
-            if verified_boot is not None:
-                rel_drift_err = check_same_round_clock_drift(
-                    verified_wall=now_ts,
-                    verified_boot=verified_boot,
-                    state=state,
-                    state_path=state_path,
-                    boot_id_path=boot_id_path,
-                    context=f"before release {short_name}",
-                )
-                if rel_drift_err is not None:
-                    return [], rel_drift_err
             rel_err = release_hold_if_present(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
             if rel_err:
-                return [rel_err], None
+                return [rel_err]
 
         if other_holds:
             tag_str = ",".join(sorted(other_holds))
@@ -1712,45 +1679,47 @@ def cleanup_code_snapshots(
             )
             continue
 
-        if verified_boot is not None:
-            des_drift_err = check_same_round_clock_drift(
-                verified_wall=now_ts,
-                verified_boot=verified_boot,
-                state=state,
-                state_path=state_path,
-                boot_id_path=boot_id_path,
-                context=f"before destroy {short_name}",
-            )
-            if des_drift_err is not None:
-                return [], des_drift_err
-
         rc_d, _out_d, err_d, bound_d = cvc.run_bounded([zfs_bin, "destroy", full_snap], timeout=60)
         if bound_d or rc_d != 0:
             err_txt = bound_d or err_d.decode("utf-8", errors="replace").strip()
-            return [f"zfs destroy {full_snap} failed: {err_txt}"], None
+            return [f"zfs destroy {full_snap} failed: {err_txt}"]
 
         state["snapshots"].pop(short_name, None)
         save_host_state(state_path, state)
         deleted_count += 1
 
-    return [], None
+    return []
 
 
 def build_snapshot_report_summary(
     zfs_bin: str, dataset: str
 ) -> tuple[list[dict[str, Any]], str | None, str | None, bool, str | None]:
-    """Query live ZFS snapshots; returns (newest_first_items, last_success_iso, last_snapshot_iso, truncated, err)."""
+    """Query live ZFS snapshots; returns (newest_first_items, last_success_iso, last_snapshot_iso, truncated, err).
+
+    Orders snapshots newest-to-oldest by (creation, createtxg, name) and derives last_success / last_snapshot
+    from max creation so reports remain consistent with zfs-vault-agent and snapshot_ui/vault.py even after
+    a wall-clock rollback.
+    """
     actual_snaps, err = list_code_snapshots(zfs_bin, dataset)
     if err:
         return [], None, None, False, f"final snapshot list query failed: {err}"
 
-    last_snapshot_iso: str | None = cvc.iso_utc(actual_snaps[-1]["creation"]) if actual_snaps else None
-    complete_snaps = [s for s in actual_snaps if s["complete"] is True]
-    last_success_iso: str | None = cvc.iso_utc(complete_snaps[-1]["creation"]) if complete_snaps else None
+    by_creation_desc = sorted(
+        actual_snaps,
+        key=lambda s: (s["creation"], s["createtxg"], s["name"]),
+        reverse=True,
+    )
+    last_snapshot_iso: str | None = (
+        cvc.iso_utc(by_creation_desc[0]["creation"]) if by_creation_desc else None
+    )
+    complete_snaps = [s for s in by_creation_desc if s["complete"] is True]
+    last_success_iso: str | None = (
+        cvc.iso_utc(complete_snaps[0]["creation"]) if complete_snaps else None
+    )
 
-    truncated = len(actual_snaps) > cvc.MAX_REPORT_SNAPSHOTS
+    truncated = len(by_creation_desc) > cvc.MAX_REPORT_SNAPSHOTS
     # vault-contract-r9.md: snapshots[] ordered NEWEST-TO-OLDEST, max 200 entries!
-    newest_first = list(reversed(actual_snaps[-cvc.MAX_REPORT_SNAPSHOTS :]))
+    newest_first = by_creation_desc[: cvc.MAX_REPORT_SNAPSHOTS]
     items: list[dict[str, Any]] = [
         {
             "name": s["name"],
@@ -2017,7 +1986,6 @@ def _process_one_source(
     zfs_bin: str,
     zpool_bin: str,
     findmnt_bin: str,
-    timedatectl_bin: str,
     logger_bin: str,
     proc_root: str,
     boot_id_path: str,
@@ -2033,7 +2001,6 @@ def _process_one_source(
     state_path = os.path.join(cfg["host_state_dir"], f"{source_name}.json")
 
     run_start_ts = cvc.get_now()
-    run_start_boot, run_start_boot_err = get_host_boottime()
     started_at = cvc.iso_utc(run_start_ts)
     run_id = uuid.uuid4().hex
 
@@ -2122,6 +2089,27 @@ def _process_one_source(
             host_errors.append(pre_list_err)
             client_errors.append("failed to query vault snapshots on host")
 
+        # 1b) R17: Advance monotonic age_clock ONCE at round start (before pending holds, sync, snapshot, cleanup).
+        current_age_sec = 0
+        age_clock_readable = True
+        prune_skip_host_reason: str | None = None
+        prune_skip_client_reason: str | None = None
+        if not host_errors and not state_corrupt:
+            (
+                current_age_sec,
+                age_clock_readable,
+                prune_skip_host_reason,
+                prune_skip_client_reason,
+            ) = advance_age_clock(
+                state=state,
+                state_path=state_path,
+                pre_snaps=pre_snaps,
+                run_start_ts=run_start_ts,
+                boot_id_path=boot_id_path,
+                logger_bin=logger_bin,
+                source_name=source_name,
+            )
+
         # 2) Ruling #7: Retry any unfinished `held=false` holds from prior runs.
         if not state_corrupt and not pre_list_err:
             hold_retry_errs = complete_pending_holds(zfs_bin, dataset, state, state_path, pre_snaps)
@@ -2170,33 +2158,29 @@ def _process_one_source(
                     )
                     client_errors.append("同步进程未能结束")
 
-        # 4) Ruling #1: Pre-sync `min_interval_minutes` throttling & clock rollback check!
+        # 4) Ruling #1 + R17: Pre-sync `min_interval_minutes` throttling using monotonic age_clock ONLY!
+        #    Wall clock changes NEVER stop sync or snapshots.
         throttled = False
-        clock_rollback = False
-        prev_last_snap_cr: int | None = None
-        if not pre_check_errors and pre_writers_ok:
-            last_snap_cr: int | None = None
+        if not pre_check_errors and pre_writers_ok and age_clock_readable:
+            last_snap_age: int | None = None
             if pre_snaps:
-                last_snap_cr = pre_snaps[-1]["creation"]
-            elif not state_corrupt and isinstance(state.get("last_snapshot_creation"), int):
-                last_snap_cr = state["last_snapshot_creation"]
-            prev_last_snap_cr = last_snap_cr
+                cand_age = pre_snaps[-1].get("age_clock")
+                if isinstance(cand_age, int) and not isinstance(cand_age, bool) and cand_age >= 0:
+                    last_snap_age = cand_age
+            elif not state_corrupt:
+                cand_st_age = state.get("last_snapshot_age_clock")
+                if isinstance(cand_st_age, int) and not isinstance(cand_st_age, bool) and cand_st_age >= 0:
+                    last_snap_age = cand_st_age
 
-            if last_snap_cr is not None:
-                elapsed = math.floor(run_start_ts) - last_snap_cr
-                if elapsed < 0:
-                    clock_rollback = True
-                    host_errors.append(
-                        f"host clock rollback detected (now={math.floor(run_start_ts)} < "
-                        f"last_snapshot_creation={last_snap_cr}); skipping sync and cleanup"
-                    )
-                elif elapsed < cfg["min_interval_minutes"] * 60:
+            if last_snap_age is not None:
+                elapsed = current_age_sec - last_snap_age
+                if 0 <= elapsed < cfg["min_interval_minutes"] * 60:
                     throttled = True
                     if not state_corrupt:
                         state["last_throttled_at"] = started_at
                         save_host_state(state_path, state)
                     host_warnings.append(
-                        f"throttled by min_interval_minutes (elapsed={elapsed}s < {cfg['min_interval_minutes']}m); skipping sync"
+                        f"throttled by min_interval_minutes (monotonic_elapsed={elapsed}s < {cfg['min_interval_minutes']}m); skipping sync"
                     )
                     _flush_pending_report(
                         pct_bin=pct_bin,
@@ -2210,7 +2194,7 @@ def _process_one_source(
 
         # 5) Invoke container `code-vault-sync sync` and immediately ensure zero residual writers!
         post_writers_ok = True
-        if not pre_check_errors and pre_writers_ok and not throttled and not clock_rollback:
+        if not pre_check_errors and pre_writers_ok and not throttled:
             if not state_corrupt:
                 state["last_attempt_ts"] = math.floor(run_start_ts)
                 save_host_state(state_path, state)
@@ -2374,7 +2358,12 @@ def _process_one_source(
                     report_status = "failed"
                 else:
                     snap_rec, snap_err = create_snapshot_only(
-                        zfs_bin, dataset, cvc.get_now(), run_id, complete=snap_complete
+                        zfs_bin,
+                        dataset,
+                        cvc.get_now(),
+                        run_id,
+                        complete=snap_complete,
+                        age_clock=current_age_sec,
                     )
                     if snap_err or snap_rec is None:
                         host_errors.append(snap_err or "failed to create ZFS snapshot")
@@ -2386,6 +2375,7 @@ def _process_one_source(
                         state.setdefault("snapshots", {})[snap_rec["name"]] = snap_rec
                         state["last_run_id"] = run_id
                         state["last_snapshot_creation"] = snap_rec["creation"]
+                        state["last_snapshot_age_clock"] = snap_rec["age_clock"]
                         save_host_state(state_path, state)
 
                         h_err = add_hold_and_verify(
@@ -2400,87 +2390,53 @@ def _process_one_source(
                             state["snapshots"][snap_rec["name"]]["held"] = True
                             save_host_state(state_path, state)
 
-                            # Round 15 + Round 16 #1/#2: Independently verify host clock trust ONCE before ANY pruning!
-                            (
-                                allow_prune,
-                                hold_active,
-                                hold_reason,
-                                ntp_skip_reason,
-                                verified_wall,
-                                verified_boot,
-                            ) = evaluate_clock_trust_before_prune(
-                                state=state,
-                                state_path=state_path,
-                                state_corrupt=state_corrupt,
-                                start_wall=run_start_ts,
-                                start_boot=run_start_boot,
-                                start_boot_err=run_start_boot_err,
-                                boot_id_path=boot_id_path,
-                                timedatectl_bin=timedatectl_bin,
-                                prev_last_snap_cr=prev_last_snap_cr,
-                            )
-
                             # Round 16 #3: ALWAYS verify state-vs-ZFS consistency (guid, creation, live vault hold)
-                            # on EVERY round, independent of pruning, NTP, --no-prune, and prune_hold!
+                            # on EVERY round, independent of pruning and --no-prune!
                             verified_ordered, consistency_errs = verify_host_state_matches_zfs(
                                 zfs_bin=zfs_bin,
                                 dataset=dataset,
                                 state=state,
                                 state_corrupt=state_corrupt,
-                                verified_now=verified_wall,
                             )
 
                             cleanup_errs: list[str] = list(consistency_errs)
+                            prune_skipped_for_clock = False
                             if consistency_errs:
                                 pass
-                            elif hold_active:
+                            elif prune_skip_host_reason is not None:
+                                prune_skipped_for_clock = True
                                 host_warnings.append(
-                                    f"prune_hold active for {source_name}: {hold_reason}; skipping all cleanup"
+                                    f"skipping cleanup for {source_name} this round: {prune_skip_host_reason}"
                                 )
-                                if CLOCK_HOLD_CLIENT_ERROR not in client_errors:
-                                    client_errors.append(CLOCK_HOLD_CLIENT_ERROR)
-                            elif ntp_skip_reason is not None:
-                                host_warnings.append(
-                                    f"skipping cleanup for {source_name} this round (NTP not synchronized): {ntp_skip_reason}"
-                                )
+                                reason_msg = prune_skip_client_reason or AGE_CLOCK_UNREADABLE_CLIENT_ERROR
+                                if reason_msg not in client_errors:
+                                    client_errors.append(reason_msg)
                             elif no_prune:
                                 cvc.log_msg(
                                     logger_bin,
                                     "code-vault-snap",
                                     f"INFO: --no-prune set for {source_name}; skipping cleanup",
                                 )
-                            elif allow_prune:
-                                # Ruling #5 + Round 16 #1: Prune using ONLY verified_wall & re-check clock drift <= 60s
-                                # before every release/destroy!
-                                prune_errs, mid_hold_reason = cleanup_code_snapshots(
+                            else:
+                                prune_errs = cleanup_code_snapshots(
                                     zfs_bin=zfs_bin,
                                     logger_bin=logger_bin,
                                     dataset=dataset,
                                     state=state,
                                     state_path=state_path,
                                     state_corrupt=state_corrupt,
-                                    now_ts=verified_wall,
+                                    current_age_seconds=current_age_sec,
                                     effective_keep_all_days=effective_keep_all,
                                     effective_daily_days=effective_keep_daily,
                                     verified_ordered=verified_ordered,
-                                    verified_boot=verified_boot,
-                                    boot_id_path=boot_id_path,
                                 )
                                 cleanup_errs.extend(prune_errs)
-                                if mid_hold_reason is not None:
-                                    hold_active = True
-                                    hold_reason = mid_hold_reason
-                                    host_warnings.append(
-                                        f"prune_hold triggered mid-cleanup for {source_name}: {mid_hold_reason}; stopped cleanup"
-                                    )
-                                    if CLOCK_HOLD_CLIENT_ERROR not in client_errors:
-                                        client_errors.append(CLOCK_HOLD_CLIENT_ERROR)
 
                             if cleanup_errs:
                                 host_errors.extend(cleanup_errs)
                                 client_errors.append("snapshot retention check encountered an error on host")
                                 report_status = "failed"
-                            elif hold_active:
+                            elif prune_skipped_for_clock:
                                 report_status = "failed" if host_errors else "partial"
                             elif snap_complete and not host_errors and not enriched_anomalies:
                                 report_status = "backed_up"
@@ -2624,7 +2580,6 @@ def parse_cli_args(
     """Parse CLI args:
     - (empty)                                  -> ('run', None, False, None)
     - run [--source NAME] [--no-prune]         -> ('run', NAME|None, no_prune, None)
-    - approve-clock --source NAME              -> ('approve-clock', NAME, False, None)
     """
     if not argv:
         return "run", None, False, None
@@ -2650,90 +2605,12 @@ def parse_cli_args(
                 return None, None, False, f"unknown argument for run: {tok}"
         return "run", source_name, no_prune, None
 
-    if subcmd == "approve-clock":
-        source_name = None
-        i = 0
-        while i < len(rest):
-            tok = rest[i]
-            if tok == "--source":
-                if source_name is not None:
-                    return None, None, False, "duplicate --source argument"
-                if i + 1 >= len(rest):
-                    return None, None, False, "--source requires a value"
-                source_name = rest[i + 1]
-                i += 2
-            else:
-                return None, None, False, f"unknown argument for approve-clock: {tok}"
-        if not source_name:
-            return None, None, False, "usage: code-vault-snap approve-clock --source <name>"
-        return "approve-clock", source_name, False, None
-
     return (
         None,
         None,
         False,
-        "usage: code-vault-snap [run [--source <name>] [--no-prune] | approve-clock --source <name>]",
+        "usage: code-vault-snap [run [--source <name>] [--no-prune]]",
     )
-
-
-def cmd_approve_clock(
-    *,
-    cfg: dict[str, Any],
-    source_name: str,
-    boot_id_path: str,
-    logger_bin: str,
-) -> int:
-    """Round 15 Ruling #1: Explicitly clear prune_hold and record current time as new clock_baseline."""
-    if source_name not in cfg["sources"]:
-        msg = f"unknown source in snap.json: {source_name}"
-        print(f"ERROR: {msg}", file=sys.stderr)
-        cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
-        return 2
-
-    state_path = os.path.join(cfg["host_state_dir"], f"{source_name}.json")
-    if os.path.islink(state_path):
-        msg = f"refusing to modify symlink state file: {state_path}"
-        print(f"ERROR: {msg}", file=sys.stderr)
-        cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
-        return 1
-
-    state, state_corrupt, state_err = load_host_state(state_path)
-    if state_corrupt:
-        msg = state_err or f"corrupt host state {state_path}"
-        print(f"ERROR: {msg}", file=sys.stderr)
-        cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
-        return 1
-
-    now_ts = cvc.get_now()
-    boottime, bt_err = get_host_boottime()
-    boot_id, bid_err = read_host_boot_id(boot_id_path)
-    if boottime is None or boot_id is None:
-        msg = bt_err or bid_err or "cannot read host monotonic clock or boot_id"
-        print(f"ERROR: {msg}", file=sys.stderr)
-        cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
-        return 1
-
-    state["prune_hold"] = None
-    state["clock_baseline"] = {
-        "wall_time": round(now_ts, 3),
-        "boottime": round(boottime, 3),
-        "boot_id": boot_id,
-    }
-    try:
-        save_host_state(state_path, state)
-    except (OSError, ValueError) as exc:
-        msg = f"failed to write host state {state_path}: {exc}"
-        print(f"ERROR: {msg}", file=sys.stderr)
-        cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
-        return 1
-
-    msg = (
-        f"approved clock baseline for {source_name}: wall_time={state['clock_baseline']['wall_time']}, "
-        f"boottime={state['clock_baseline']['boottime']}, boot_id={boot_id}"
-    )
-    print(f"OK: {msg}")
-    cvc.log_msg(logger_bin, "code-vault-snap", f"INFO: {msg}")
-    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2748,9 +2625,6 @@ def main(argv: list[str] | None = None) -> int:
     zpool_bin = cvc.find_bin("ZPOOL_BIN", "zpool", ("/usr/sbin/zpool", "/sbin/zpool", "/usr/bin/zpool"))
     findmnt_bin = cvc.find_bin("FINDMNT_BIN", "findmnt", ("/usr/bin/findmnt", "/bin/findmnt"))
     lvs_bin = cvc.find_bin("LVS_BIN", "lvs", ("/usr/sbin/lvs", "/sbin/lvs", "/usr/bin/lvs"))
-    timedatectl_bin = cvc.find_bin(
-        "TIMEDATECTL_BIN", "timedatectl", ("/usr/bin/timedatectl", "/bin/timedatectl")
-    )
     logger_bin = cvc.find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
     admin_snap_param = os.environ.get("ZFS_ADMIN_SNAPSHOT_PARAM_PATH", DEFAULT_ZFS_ADMIN_SNAPSHOT_PARAM)
     subuid_path = os.environ.get("HOST_SUBUID_PATH", DEFAULT_HOST_SUBUID_PATH)
@@ -2781,25 +2655,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if subcmd == "approve-clock":
-                msg = "code-vault-snap is currently running; retry approve-clock after it finishes"
-                print(f"ERROR: {msg}", file=sys.stderr)
-                cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
-                return 1
             # Ruling #10: Skip overlapping run cleanly when previous instance is still running!
             msg = "code-vault-snap is already running; skipping overlapping run"
             print(f"INFO: {msg}", file=sys.stderr)
             cvc.log_msg(logger_bin, "code-vault-snap", f"INFO: {msg}")
             return 0
-
-        if subcmd == "approve-clock":
-            assert target_source is not None
-            return cmd_approve_clock(
-                cfg=cfg,
-                source_name=target_source,
-                boot_id_path=boot_id_path,
-                logger_bin=logger_bin,
-            )
 
         global_errors: list[str] = []
 
@@ -2858,7 +2718,6 @@ def main(argv: list[str] | None = None) -> int:
                 zfs_bin=zfs_bin,
                 zpool_bin=zpool_bin,
                 findmnt_bin=findmnt_bin,
-                timedatectl_bin=timedatectl_bin,
                 logger_bin=logger_bin,
                 proc_root=proc_root,
                 boot_id_path=boot_id_path,

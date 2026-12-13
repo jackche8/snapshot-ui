@@ -655,6 +655,35 @@ def _cmd_get(state: dict[str, Any], args: list[str]) -> int:
     targets = positional[1:]
     datasets = state.get("datasets", {})
     for tgt in targets:
+        if "@" in tgt:
+            _ds_name, snap, _ = _find_snap(state, tgt)
+            if snap is None:
+                print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
+                return 1
+            snap_props = snap.get("properties", {})
+            for prop in props:
+                if prop == "creation":
+                    val = str(int(snap["creation"]))
+                    src = "-"
+                elif prop == "createtxg":
+                    val = str(int(snap.get("createtxg", 100)))
+                    src = "-"
+                elif prop == "guid":
+                    val = str(snap["guid"])
+                    src = "-"
+                elif prop == "type":
+                    val = "snapshot"
+                    src = "-"
+                elif prop in snap_props:
+                    val = str(snap_props[prop])
+                    src = "local"
+                else:
+                    val = "-"
+                    src = "-"
+                row_map = {"name": tgt, "property": prop, "value": val, "source": src}
+                print("\t".join(row_map.get(c, "-") for c in cols))
+            continue
+
         if tgt not in datasets:
             print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
             return 1
@@ -676,6 +705,51 @@ def _cmd_get(state: dict[str, Any], args: list[str]) -> int:
                 val = str(ds.get(prop, "-"))
             row_map = {"name": tgt, "property": prop, "value": val, "source": "local"}
             print("\t".join(row_map.get(c, "-") for c in cols))
+    return 0
+
+
+def _cmd_set(state: dict[str, Any], args: list[str]) -> int:
+    if len(args) < 2 or "=" not in args[0]:
+        print("usage: zfs set <prop>=<val> <dataset|snapshot>...", file=sys.stderr)
+        return 2
+    prop, val = args[0].split("=", 1)
+    for tgt in args[1:]:
+        if "@" in tgt:
+            _ds_name, snap, _ = _find_snap(state, tgt)
+            if snap is None:
+                print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
+                return 1
+            if ":" not in prop:
+                print(f"cannot set property '{prop}' on snapshot '{tgt}': only user properties supported", file=sys.stderr)
+                return 1
+            snap.setdefault("properties", {})[prop] = val
+        else:
+            ds = state.get("datasets", {}).get(tgt)
+            if ds is None:
+                print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
+                return 1
+            ds[prop] = val
+    return 0
+
+
+def _cmd_inherit(state: dict[str, Any], args: list[str]) -> int:
+    if len(args) < 2:
+        print("usage: zfs inherit <prop> <dataset|snapshot>...", file=sys.stderr)
+        return 2
+    prop = args[0]
+    for tgt in args[1:]:
+        if "@" in tgt:
+            _ds_name, snap, _ = _find_snap(state, tgt)
+            if snap is None:
+                print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
+                return 1
+            snap.get("properties", {}).pop(prop, None)
+        else:
+            ds = state.get("datasets", {}).get(tgt)
+            if ds is None:
+                print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
+                return 1
+            ds.pop(prop, None)
     return 0
 
 
@@ -732,6 +806,8 @@ def main(argv: list[str] | None = None) -> int:
         handlers = {
             "list": _cmd_list,
             "get": _cmd_get,
+            "set": _cmd_set,
+            "inherit": _cmd_inherit,
             "snapshot": _cmd_snapshot,
             "hold": _cmd_hold,
             "holds": _cmd_holds,
