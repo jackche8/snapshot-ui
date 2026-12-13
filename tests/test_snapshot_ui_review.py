@@ -208,7 +208,7 @@ def test_b5_future_snapshot_is_clock_anomaly(env: Env) -> None:
 
 # ---------------- B6 异常数值 ----------------
 def test_b6_bad_numbers_degrade_to_unknown(env: Env) -> None:
-    env.write_vault("backed_up")
+    env.write_vault("partial")
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
     rep.update(host_time=1e308, last_success="9999-99-99", last_snapshot=10 ** 30)
     rep["snapshots"][0]["creation"] = 1e300
@@ -221,7 +221,7 @@ def test_b6_bad_numbers_degrade_to_unknown(env: Env) -> None:
     r = v["report"]
     assert r["host_time"] is None and r["last_success"] is None and r["last_snapshot"] is None and r["snapshots"][-1]["time"] is None  # 无效时间排在最后
     assert r["settings"]["every_minutes"] is None and r["unreachable_since_last_report"]["count"] == 0
-    assert v["verdict"] == "stale"  # last_success 无效：不能算成功
+    assert v["verdict"] == "partial" and "还没有完整的备份" in v["reason"]  # last_success 无效：不能算成功
     assert "NaN" not in text and "Infinity" not in text
 
 

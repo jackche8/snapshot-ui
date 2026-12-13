@@ -36,6 +36,7 @@ MAX_TEXT = 500
 REQUEST_FILE = "request"
 NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 SOURCE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+TRUNCATED_FIELDS = ("snapshots", "anomalies", "errors", "payload")  # 契约补充（第十轮）的固定枚举
 REQUEST_START_WINDOW = 10 * 60  # 限流时宿主机最多晚 10 分钟才执行请求
 REQUEST_DONE_SHOW = 30 * 60  # 完成后保留提示的时长
 CLOCK_MARGIN = 60  # PVE 与本机时钟的容差
@@ -170,6 +171,9 @@ def invalid(rep: dict) -> str | None:
         return f"报告的 status 无法识别：{json.dumps(st, ensure_ascii=False)[:40]}"
     if rep.get("ok") is not (st == "backed_up"):
         return "报告的 ok 与 status 不一致"
+    if st == "backed_up" and ts(rep.get("last_success")) is None:
+        # backed_up 表示本轮拍下了完整快照，last_success 必然存在；缺失或无效时无法确认成功，不能显示正常
+        return "报告说已备份，但 last_success 缺失或无效"
     return None
 
 
@@ -195,7 +199,8 @@ def parse(rep: dict) -> dict:
         "errors": _errors(rep.get("errors")),
         "settings": _settings(rep.get("effective_config")),
         "truncated": rep.get("truncated") is True,
-        "truncated_fields": [x[:40] for x in fields if isinstance(x, str) and x][:10] if isinstance(fields, list) else [],
+        # 只认契约枚举；不认识的值忽略
+        "truncated_fields": [x for x in TRUNCATED_FIELDS if isinstance(fields, list) and x in fields],
     }
 
 
@@ -311,9 +316,10 @@ def _limit_text(sec: int) -> str:
 
 
 def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
-    """verdict：ok 正常（backed_up 且 last_success 未超时）/ partial 部分 / failed 失败 / stale 超时未备份
-    （last_success 为空或太旧）。同时满足时按 failed、stale、partial 的顺序取最严重的，原因全部列出。
-    state 供防删保护汇总：ok → on，partial → partial，failed / stale → error。"""
+    """verdict：ok 正常（backed_up 且 last_success 未超时）/ partial 部分 / failed 失败 /
+    stale 超时未备份（last_success 不为空且已过旧）。同时满足时按 failed、stale、partial 的顺序取最严重的，原因全部列出。
+    last_success 为空时不算超时（契约补充，第十轮）：partial 显示「部分」并说明「还没有完整的备份」；
+    backed_up 不会走到这里（read_report 已拒收）。state 供防删保护汇总：ok → on，partial → partial，failed / stale → error。"""
     base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
     rep, err = read_report(s)
     req = request_state(s, now, rep)
@@ -324,13 +330,13 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     every = rep["settings"]["every_minutes"] or _int(cfg_vault.get("every_minutes"), 1, 10 ** 6) or 20
     limit = max_age(every)
     last = rep["last_success"]
-    stale = last is None or now - last > limit
+    stale = last is not None and now - last > limit
     first_err = rep["errors"][0] if rep["errors"] else None
     run = {"failed": f"最近一次备份失败：{first_err or '原因未知'}",
            "partial": f"最近一次备份部分完成：{first_err or '有目录没有同步成功'}"}.get(rep["status"])
-    late = None if not stale else "还没有完整的备份" if last is None else f"上次成功在 {dur(now - last)}前，超过 {_limit_text(limit)}"
+    late = "还没有完整的备份" if last is None else f"上次成功在 {dur(now - last)}前，超过 {_limit_text(limit)}" if stale else None
     verdict = "failed" if rep["status"] == "failed" else "stale" if stale else "partial" if rep["status"] == "partial" else "ok"
-    # 与结论对应的原因放在最前面：界面上原因过长时会截断
-    reasons = [late, run] if verdict == "stale" else [run, late]
+    # 关键的原因放在最前面（超时、或还没有完整备份）：界面上原因过长时会截断
+    reasons = [late, run] if stale or last is None else [run, late]
     state = {"ok": "on", "partial": "partial"}.get(verdict, "error")
     return {**base, "state": state, "verdict": verdict, "reason": "；".join(x for x in reasons if x), "report": rep, "max_age": limit, "now": req}

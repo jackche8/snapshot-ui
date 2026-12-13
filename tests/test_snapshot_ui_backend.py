@@ -234,14 +234,20 @@ def test_vault_only_partial_snapshots_never_count_as_success(env: Env) -> None:
     v = layer(status(env), "vault")
     r = v["report"]
     assert r["last_success"] is None and r["last_snapshot"] == NOW - 600 and r["complete_count"] == 0 and r["snapshot_count"] == 30
-    assert v["verdict"] == "stale" and v["state"] == "error"
-    assert v["reason"].startswith("还没有完整的备份；最近一次备份部分完成：rsync")  # 与结论对应的原因在前
-    # 即使报告说 backed_up，只要 last_success 为空也不算正常：有快照不代表备份成功
+    # 契约补充（第十轮）：第一次只有部分快照、last_success 为 null 时显示「部分」并说明还没有完整备份，不显示「超时」
+    assert v["verdict"] == "partial" and v["state"] == "partial"
+    assert v["reason"].startswith("还没有完整的备份；最近一次备份部分完成：rsync")
+    # last_success 不为空且过旧时才算超时
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(status="backed_up", ok=True, errors=[])
+    rep["last_success"] = iso(NOW - 5 * 3600)
     env.vault.write_text(json.dumps(rep), encoding="utf-8")
-    v = layer(status(env), "vault")
-    assert v["verdict"] == "stale" and v["reason"] == "还没有完整的备份"
+    assert layer(status(env), "vault")["verdict"] == "stale"
+    # 报告说 backed_up 却没有可用的 last_success：与契约矛盾（backed_up 必有完整快照），整份报告不可用，绝不显示正常
+    for bad in (None, "x", 12):
+        rep.update(status="backed_up", ok=True, errors=[], last_success=bad)
+        env.vault.write_text(json.dumps(rep), encoding="utf-8")
+        v = layer(status(env), "vault")
+        assert v["state"] == "error" and v["verdict"] is None and v["report"] is None and "last_success" in v["reason"], bad
 
 
 def test_vault_report_rejected_when_not_contract(env: Env) -> None:
@@ -262,7 +268,7 @@ def test_vault_report_garbage_does_not_crash(env: Env) -> None:
     env.write_vault("garbage")
     v = layer(status(env), "vault")
     r = v["report"]
-    assert v["state"] == "error" and v["verdict"] == "stale"  # last_success 无效：不能算成功
+    assert v["state"] == "partial" and v["verdict"] == "partial" and "还没有完整的备份" in v["reason"]  # last_success 无效：不能算成功
     assert r["last_success"] is None and r["host_time"] is None and r["last_snapshot"] is None and r["run_id"] is None
     assert r["snapshots"] == [{"name": "code-y", "time": None, "complete": None}]
     assert r["errors"] == [] and r["anomalies"] == [] and r["triggered_by_nonce"] is None
@@ -633,12 +639,13 @@ def test_vault_offline_count_since_last_report(env: Env) -> None:
 def test_vault_truncated_and_limits(env: Env) -> None:
     env.write_vault("backed_up")
     rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(truncated=True, truncated_fields=["snapshots", "errors", 3], errors=["x" * 2000, 7, None] + [f"e{i}" for i in range(40)],
+    rep.update(truncated=True, truncated_fields=["snapshots", "errors", 3, "dirs", "payload", "snapshots"], errors=["x" * 2000, 7, None] + [f"e{i}" for i in range(40)],
                triggered_by_nonce="a" * 65, source="../etc")
     rep["snapshots"] = rep["snapshots"] * 10
     env.vault.write_text(json.dumps(rep), encoding="utf-8")
     r = layer(status(env), "vault")["report"]
-    assert r["truncated"] is True and r["truncated_fields"] == ["snapshots", "errors"]
+    # 只认契约枚举 snapshots / anomalies / errors / payload；不认识的值和重复值忽略，不报错
+    assert r["truncated"] is True and r["truncated_fields"] == ["snapshots", "errors", "payload"]
     assert len(r["errors"]) == vault.MAX_ERRORS and len(r["errors"][0]) == vault.MAX_TEXT
     assert r["snapshot_count"] == len(r["snapshots"]) == vault.MAX_SNAPSHOTS
     assert r["triggered_by_nonce"] is None and r["source"] is None

@@ -228,7 +228,7 @@ class Env:
 
         kind：backed_up 正常 / partial 本轮快照已拍但有目录没同步成功 / failed 本轮失败（不拍快照）/
         stale 结果是 backed_up 但 last_success 已过 5 小时 / only_partial 只有部分快照、从没完整过（last_success 为 null）/
-        anomaly 检测到大规模删除（partial）/ garbage 必需字段正确、其余字段类型全错 / v1 旧格式 / mismatch ok 与 status 不一致 /
+        anomaly 检测到大规模删除（partial）/ garbage 必需字段正确（partial）、其余字段类型全错 / v1 旧格式 / mismatch ok 与 status 不一致 /
         None 删除报告。nonce：triggered_by_nonce；offline：unreachable_since_last_report.count。"""
         if kind is None:
             if self.vault.exists():
@@ -236,7 +236,7 @@ class Env:
             return
         if kind == "garbage":
             rep: dict = {
-                "schema_version": 2, "source": "desktop", "status": "backed_up", "ok": True,
+                "schema_version": 2, "source": "desktop", "status": "partial", "ok": False,
                 "run_id": 5, "host_time": "bad", "last_success": 12, "last_snapshot": "x", "triggered_by_nonce": "含空格 的值",
                 "unreachable_since_last_report": [], "snapshots": [1, "code-x", {"creation": "bad"}, {"name": "code-y", "complete": "yes"}],
                 "anomalies": "x", "errors": "注意", "effective_config": [], "truncated": "yes", "truncated_fields": "snapshots",

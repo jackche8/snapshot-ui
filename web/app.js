@@ -1127,6 +1127,7 @@ function vaultStepsBox(rep) {
     </dl>
     <small>落点必须是第 3 步新建的空目录；复制完核对内容，再手动挪回需要的位置。</small>`
 }
+const TRUNC_TEXT = { snapshots: '快照列表', anomalies: '异常', errors: '错误', payload: '报告内容' }
 const SNAP_TAG = { false: ['部分', 'part', '拍这个快照时有目录没有同步成功，内容可能不全'], null: ['未确认', '', '报告没有说明这个快照是否完整'] }
 function renderVault() {
   const p = vaultLayer(), rep = p?.report
@@ -1152,7 +1153,7 @@ function renderVault() {
     ${rep.anomalies.map((a) => `<div class="alert-box warnish">${icon('alertTriangle')}<div class="grow"><b>${esc(anomalyOne(a))}</b>${a.dir || a.reason ? `<small>${esc([a.dir, a.reason].filter(Boolean).join('：'))}</small>` : ''}</div></div>`).join('')}
     ${u.count ? `<div class="safe offline">${icon('wifiOff')}<div class="grow">${esc(offlineText(rep))}<small>${esc(offlineTip(rep))}</small></div></div>` : ''}
     <div class="warnlist">${errs.map((w) => `<div class="alert-box">${icon('alert')}<div class="grow">${esc(w)}</div></div>`).join('')}
-      ${rep.truncated ? `<div class="alert-box warnish">${icon('alert')}<div class="grow">报告内容过多，已截断${rep.truncated_fields.length ? `：${esc(rep.truncated_fields.join('、'))}` : ''}。下面只显示收到的部分。</div></div>` : ''}</div>
+      ${rep.truncated ? `<div class="alert-box warnish">${icon('alert')}<div class="grow">报告内容过多，已截断${rep.truncated_fields.length ? `：${esc(rep.truncated_fields.map((f) => TRUNC_TEXT[f] || f).join('、'))}` : ''}。下面只显示收到的部分。</div></div>` : ''}</div>
     ${eff ? `<small>${esc(eff)}</small>` : ''}
     ${stepsBox}
     <h4 class="vsnap-h" style="margin:14px 0 4px">快照列表 <small>${rep.snapshot_count} 个，完整 ${rep.complete_count} 个，PVE 时间</small></h4>

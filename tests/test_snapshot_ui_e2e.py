@@ -1262,7 +1262,7 @@ def test_r9_vault_verdicts_on_overview(env: Env, open_page) -> None:
         ("partial", "partial", "部分", "最近一次备份部分完成：rsync", "上次成功 今天 22:07"),
         ("failed", "error", "失败", "最近一次备份失败：rsync 连接中断", "上次成功 今天 22:07"),
         ("stale", "error", "超时未备份", "上次成功在 5 小时前，超过 75 分钟", "上次成功 今天 17:37"),
-        ("only_partial", "error", "超时未备份", "还没有完整的备份", "上次成功 无"),
+        ("only_partial", "partial", "部分", "还没有完整的备份", "上次成功 无"),  # 契约补充（第十轮）：不显示超时
     ]
     try:
         p = open_page()
