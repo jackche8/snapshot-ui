@@ -851,13 +851,16 @@ def test_r9_item5_same_day_complete_preferred_over_partial_on_day8_cleanup(tmp_p
     locked.chmod(0o000)
     try:
         assert run_snap(p, now_ts=ts_local(2026, 12, 2, 9)).returncode != 0
+        snap_d1_am = read_json(p["report_path"])["snapshots"][0]["name"]
         assert run_snap(p, now_ts=ts_local(2026, 12, 2, 21)).returncode != 0
+        snap_d1_pm = read_json(p["report_path"])["snapshots"][0]["name"]
     finally:
         locked.chmod(0o644)
 
     # Day 9 12:00 (both Day 0 and Day 1 are > 7 days old!) -> new complete snap triggers cleanup!
     t_d9 = ts_local(2026, 12, 10, 12)
     assert run_snap(p, now_ts=t_d9).returncode == 0
+    snap_d9 = read_json(p["report_path"])["snapshots"][0]["name"]
     rem = {
         s["name"]: s["properties"]["codevault:complete"]
         for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
@@ -866,9 +869,9 @@ def test_r9_item5_same_day_complete_preferred_over_partial_on_day8_cleanup(tmp_p
     assert snap_d0_complete in rem and rem[snap_d0_complete] == "1"
     assert snap_d0_partial not in rem
     # Day 1 (partial-only day): 21:00 latest partial kept, 09:00 partial pruned!
-    assert "code-20261202-210000" in rem and rem["code-20261202-210000"] == "0"
-    assert "code-20261202-090000" not in rem
-    assert "code-20261210-120000" in rem
+    assert snap_d1_pm in rem and rem[snap_d1_pm] == "0"
+    assert snap_d1_am not in rem
+    assert snap_d9 in rem
 
 
 def test_r9_item7_hold_failure_persists_held_false_and_recovers_next_round(tmp_path: Path) -> None:
@@ -1181,6 +1184,7 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
     assert any(c[0] == "destroy" for c in zfs_after["history"])
     rem_d = {s["name"]: s for s in zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]}
     assert "code-20261101-100000" in rem_d and "code-20261102-100000" in rem_d
+    assert "vault" in rem_d["code-20261101-100000"]["holds"], "B4: failed destroy must restore vault hold"
     assert "vault" in rem_d["code-20261102-100000"]["holds"]
 
 

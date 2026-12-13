@@ -838,14 +838,20 @@ DST_LAP_CODE="${VAULT_MNT_LAP}/home/alice/code"
 
 DESK_SNAP1="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
 LAP_SNAP1="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/laptop" | tail -n 1)"
+DESK_RUN1="$(cat "${VAULT_MNT_DESK}/.code-vault-run")"
+LAP_RUN1="$(cat "${VAULT_MNT_LAP}/.code-vault-run")"
+[[ "${DESK_SNAP1##*@}" =~ ^code-[0-9]{8}T[0-9]{6}Z-${DESK_RUN1:0:8}$ ]] \
+  || { echo "FAIL: B5 desktop snapshot name not UTC+run_id8 format: ${DESK_SNAP1}" >&2; exit 1; }
+[[ "${LAP_SNAP1##*@}" =~ ^code-[0-9]{8}T[0-9]{6}Z-${LAP_RUN1:0:8}$ ]] \
+  || { echo "FAIL: B5 laptop snapshot name not UTC+run_id8 format: ${LAP_SNAP1}" >&2; exit 1; }
 zfs holds -H "$DESK_SNAP1" | grep -q $'\tvault\t'
 zfs holds -H "$LAP_SNAP1" | grep -q $'\tvault\t'
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$DESK_SNAP1")" == "1" ]]
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$LAP_SNAP1")" == "1" ]]
 [[ "$(zfs list -H -t snapshot -o codevault:age_clock "$DESK_SNAP1")" =~ ^[0-9]+$ ]]
 [[ "$(zfs list -H -t snapshot -o codevault:age_clock "$LAP_SNAP1")" =~ ^[0-9]+$ ]]
-[[ "$(cat "${VAULT_MNT_DESK}/.code-vault-run")" == "$(zfs list -H -t snapshot -o codevault:run_id "$DESK_SNAP1")" ]]
-[[ "$(cat "${VAULT_MNT_LAP}/.code-vault-run")" == "$(zfs list -H -t snapshot -o codevault:run_id "$LAP_SNAP1")" ]]
+[[ "$DESK_RUN1" == "$(zfs list -H -t snapshot -o codevault:run_id "$DESK_SNAP1")" ]]
+[[ "$LAP_RUN1" == "$(zfs list -H -t snapshot -o codevault:run_id "$LAP_SNAP1")" ]]
 
 python3 - "$SRC_REPORT_DESK" "$SRC_REPORT_LAP" "${VAULT_MNT_DESK}/.code-vault-run" "${VAULT_MNT_LAP}/.code-vault-run" <<'PY'
 import json, sys
@@ -1058,6 +1064,8 @@ DESK_CNT_AFTER_RB1="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/source
 [[ "$DESK_CNT_AFTER_RB1" -eq $(( DESK_CNT_BEFORE_RB + 1 )) ]] \
   || { echo "FAIL: R17 wall-clock rollback skipped snapshot (${DESK_CNT_BEFORE_RB} -> ${DESK_CNT_AFTER_RB1})" >&2; exit 1; }
 DESK_SNAP_RB1="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
+[[ "${DESK_SNAP_RB1##*@}" =~ ^code-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{8}$ ]] \
+  || { echo "FAIL: B5 rolled-back snapshot name not UTC+run_id8 format: ${DESK_SNAP_RB1}" >&2; exit 1; }
 [[ "$(zfs list -H -t snapshot -o codevault:complete "$DESK_SNAP_RB1")" == "1" ]]
 zfs holds -H "$DESK_SNAP_RB1" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
   || { echo "FAIL: R17 rolled-back snapshot ${DESK_SNAP_RB1} missing vault hold!" >&2; exit 1; }

@@ -489,12 +489,14 @@ def test_r17_s6_state_lost_rebuilds_age_clock_from_live_snapshots_max(tmp_path: 
     live_before = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
     assert [s["properties"]["codevault:age_clock"] for s in live_before] == ["0", "50000", "200000"]
 
-    # Case A: Delete entire host state file, then run on a fresh boot with high boottime (999999)
+    # Case A: Delete entire host state file, then run on a fresh boot with high boottime (999999).
+    # age_clock rebuilds conservatively to max live snapshot age_clock (200000) BEFORE early consistency check,
+    # and B5 early consistency check reports failed because host state snapshot map is empty vs 3 live ZFS snaps!
     p["host_state"].unlink()
     p["boot_id_file"].write_text("44444444-5555-6666-7777-888888888888\n", encoding="utf-8")
     r_lost = run_snap(p, now_ts=t0 + 300_000, extra_env={"CODE_VAULT_BOOTTIME": "999999"})
-    # Elapsed since latest snap (200000 - 200000 = 0 < 600s) -> throttled cleanly, age_clock rebuilt to 200000!
-    assert r_lost.returncode == 0, r_lost.stderr
+    assert r_lost.returncode != 0
+    assert read_json(p["report_path"])["status"] == "failed"
     st_rebuilt = read_json(p["host_state"])
     assert st_rebuilt["age_clock"]["seconds"] == 200_000
     assert st_rebuilt["age_clock"]["boot_id"] == "44444444-5555-6666-7777-888888888888"

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import datetime
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -356,6 +357,7 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "last_throttled_at": None,
             "unreachable_since_last_report": _empty_unreachable_counter(),
             "pending_report": None,
+            "consistency_failure": None,
             "age_clock": None,
             "last_wall_time": None,
         }, False, None
@@ -380,6 +382,7 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         if not isinstance(data.get("unreachable_since_last_report"), dict):
             data["unreachable_since_last_report"] = _empty_unreachable_counter()
         data.setdefault("pending_report", None)
+        data.setdefault("consistency_failure", None)
         data.setdefault("age_clock", None)
         data.setdefault("last_wall_time", None)
         # Legacy `prune_hold` / `clock_baseline` fields from older versions are intentionally ignored.
@@ -1228,7 +1231,7 @@ def list_code_snapshots(
         err_txt = err_b.decode("utf-8", errors="replace").strip()
         return [], f"zfs list snapshots failed for {dataset}: {err_txt or rc}"
     snaps: list[dict[str, Any]] = []
-    prefix = f"{dataset}@{cvc.SNAP_PREFIX}"
+    ds_prefix = f"{dataset}@"
     for line in out_b.decode("utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
@@ -1236,9 +1239,11 @@ def list_code_snapshots(
         if len(parts) < 4:
             continue
         full_name = parts[0]
-        if not full_name.startswith(prefix):
+        if not full_name.startswith(ds_prefix):
             continue
-        short_name = full_name.split("@", 1)[1]
+        short_name = full_name[len(ds_prefix) :]
+        if not cvc.is_code_snapshot_name(short_name):
+            continue
         try:
             creation = int(parts[1])
             txg = int(parts[2])
@@ -1319,15 +1324,30 @@ def create_snapshot_only(
     *,
     complete: bool,
     age_clock: int,
+    recorded_snapshots: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Ruling #5 + #7 + R17: Create ZFS snapshot with `codevault:complete`, `codevault:run_id`, and `codevault:age_clock`."""
-    stamp = datetime.datetime.fromtimestamp(now_ts).strftime("%Y%m%d-%H%M%S")
-    snap_name = f"{cvc.SNAP_PREFIX}{stamp}"
+    """Ruling #5 + #7 + R17 B5: Create unique UTC ZFS snapshot `code-YYYYmmddTHHMMSSZ-<run_id[:8]>`
+    with `codevault:complete`, `codevault:run_id`, and `codevault:age_clock`.
+    Refuses to create or overwrite if the target snapshot name already exists in host state or ZFS.
+    """
+    try:
+        snap_name = cvc.format_code_snapshot_name(now_ts, run_id)
+    except ValueError as exc:
+        return None, str(exc)
     full_snap = f"{dataset}@{snap_name}"
     comp_str = "1" if complete else "0"
     age_int = int(age_clock)
     if isinstance(age_clock, bool) or age_int < 0:
         return None, f"invalid age_clock for snapshot {full_snap}: {age_clock!r}"
+
+    if recorded_snapshots is not None and snap_name in recorded_snapshots:
+        return None, f"refusing to overwrite already-recorded snapshot {snap_name} in host state"
+
+    existing_snaps, pre_list_err = list_code_snapshots(zfs_bin, dataset)
+    if pre_list_err:
+        return None, f"failed to check existing snapshots before creating {full_snap}: {pre_list_err}"
+    if any(s["name"] == snap_name for s in existing_snaps):
+        return None, f"snapshot {full_snap} already exists in ZFS; refusing to overwrite"
 
     rc, _out_b, err_b, bound_err = cvc.run_bounded(
         [
@@ -1579,19 +1599,49 @@ def verify_host_state_matches_zfs(
                 f"actual_complete={actual_complete!r}); automatic snapshot deletion disabled"
             ]
 
-        for tkey in ("creation", "pve_time"):
-            if tkey in rec and rec[tkey] is not None:
-                rt = rec[tkey]
-                if isinstance(rt, bool) or not isinstance(rt, int) or rt <= 0:
-                    return [], [
-                        f"corrupt recorded {tkey} for {short_name} ({rt!r}); "
-                        "automatic snapshot deletion disabled"
-                    ]
-                if abs(rt - actual_creation) > MAX_CREATION_DRIFT_SECONDS:
-                    return [], [
-                        f"recorded {tkey} mismatch for {short_name} (state={rt}, zfs_creation={actual_creation}); "
-                        "automatic snapshot deletion disabled"
-                    ]
+        if "creation" in rec:
+            rt = rec["creation"]
+            if isinstance(rt, bool) or not isinstance(rt, int) or rt <= 0:
+                return [], [
+                    f"corrupt recorded creation for {short_name} ({rt!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
+            if rt != actual_creation:
+                return [], [
+                    f"recorded creation mismatch for {short_name} (state={rt}, zfs_creation={actual_creation}); "
+                    "automatic snapshot deletion disabled"
+                ]
+        elif "pve_time" in rec and rec["pve_time"] is not None:
+            rt = rec["pve_time"]
+            if isinstance(rt, bool) or not isinstance(rt, int) or rt <= 0:
+                return [], [
+                    f"corrupt recorded pve_time for {short_name} ({rt!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
+            if abs(rt - actual_creation) > MAX_CREATION_DRIFT_SECONDS:
+                return [], [
+                    f"recorded pve_time mismatch for {short_name} (state={rt}, zfs_creation={actual_creation}); "
+                    "automatic snapshot deletion disabled"
+                ]
+        else:
+            return [], [
+                f"missing recorded creation for {short_name}; "
+                "automatic snapshot deletion disabled"
+            ]
+
+        if "age_clock" in rec:
+            rec_age = rec["age_clock"]
+            if isinstance(rec_age, bool) or not isinstance(rec_age, int) or rec_age < 0:
+                return [], [
+                    f"corrupt recorded age_clock for {short_name} ({rec_age!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
+            if s["age_clock"] != rec_age:
+                return [], [
+                    f"recorded age_clock mismatch for {short_name} "
+                    f"(state={rec_age}, zfs_age_clock={s['age_clock']!r}); "
+                    "automatic snapshot deletion disabled"
+                ]
 
         ordered.append(
             {
@@ -1664,25 +1714,59 @@ def cleanup_code_snapshots(
         if hold_err:
             return [hold_err]
 
+        # B4: Check other holds BEFORE releasing `vault`; if any other hold exists, skip without releasing!
         other_holds = tags - {cvc.VAULT_HOLD_TAG}
-        if cvc.VAULT_HOLD_TAG in tags:
-            rel_err = release_hold_if_present(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
-            if rel_err:
-                return [rel_err]
-
         if other_holds:
             tag_str = ",".join(sorted(other_holds))
             cvc.log_msg(
                 logger_bin,
                 "code-vault-snap",
-                f"INFO: skip destroy {full_snap}: held by other tags [{tag_str}]",
+                f"INFO: skip destroy {full_snap}: held by other tags [{tag_str}] (keeping '{cvc.VAULT_HOLD_TAG}' hold intact)",
             )
             continue
+
+        rec = state.get("snapshots", {}).get(short_name)
+        if cvc.VAULT_HOLD_TAG in tags:
+            # Mark held=False on disk BEFORE releasing so host state never claims held=True for an unheld snapshot.
+            if isinstance(rec, dict):
+                rec["held"] = False
+                save_host_state(state_path, state)
+            rel_err = release_hold_if_present(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
+            if rel_err:
+                tags_after, after_err = get_snapshot_holds(zfs_bin, full_snap)
+                if after_err is None and cvc.VAULT_HOLD_TAG in tags_after:
+                    if isinstance(rec, dict):
+                        rec["held"] = True
+                        save_host_state(state_path, state)
+                    return [rel_err]
+                rehold_err = add_hold_and_verify(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
+                if rehold_err is None:
+                    if isinstance(rec, dict):
+                        rec["held"] = True
+                        save_host_state(state_path, state)
+                    return [f"{rel_err} (vault hold verified/restored)"]
+                if isinstance(rec, dict):
+                    rec["held"] = False
+                    save_host_state(state_path, state)
+                return [f"{rel_err}; failed to restore vault hold: {rehold_err}"]
 
         rc_d, _out_d, err_d, bound_d = cvc.run_bounded([zfs_bin, "destroy", full_snap], timeout=60)
         if bound_d or rc_d != 0:
             err_txt = bound_d or err_d.decode("utf-8", errors="replace").strip()
-            return [f"zfs destroy {full_snap} failed: {err_txt}"]
+            # B4: destroy failed after release -> immediately restore & verify `vault` hold!
+            rehold_err = add_hold_and_verify(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
+            if rehold_err is None:
+                if isinstance(rec, dict):
+                    rec["held"] = True
+                    save_host_state(state_path, state)
+                return [f"zfs destroy {full_snap} failed: {err_txt} (vault hold restored)"]
+            if isinstance(rec, dict):
+                rec["held"] = False
+                save_host_state(state_path, state)
+            return [
+                f"zfs destroy {full_snap} failed: {err_txt}; "
+                f"failed to restore vault hold (marked held=false for retry): {rehold_err}"
+            ]
 
         state["snapshots"].pop(short_name, None)
         save_host_state(state_path, state)
@@ -2117,6 +2201,72 @@ def _process_one_source(
                 host_errors.extend(hold_retry_errs)
                 client_errors.append("failed to lock prior vault snapshot on host")
 
+        # 2b) B5: Pre-sync state-vs-ZFS consistency verification on EVERY round (including throttled,
+        #     skipped_not_due, and --no-prune), strictly BEFORE throttling and `_flush_pending_report`!
+        consistency_failed = False
+        consistency_sig: str | None = None
+        emit_report = False
+        if not host_errors and not state_corrupt:
+            _pre_ordered, pre_consistency_errs = verify_host_state_matches_zfs(
+                zfs_bin=zfs_bin,
+                dataset=dataset,
+                state=state,
+                state_corrupt=state_corrupt,
+            )
+            if pre_consistency_errs:
+                consistency_failed = True
+                consistency_sig = hashlib.sha256("\n".join(pre_consistency_errs).encode("utf-8")).hexdigest()
+                host_errors.extend(pre_consistency_errs)
+                client_errors.append("宿主机快照状态与 ZFS 不一致，已停止同步与清理（详情见 PVE 宿主机日志）")
+                report_status = "failed"
+                prev_cf = state.get("consistency_failure")
+                same_inconsistency = (
+                    isinstance(prev_cf, dict)
+                    and prev_cf.get("signature") == consistency_sig
+                    and isinstance(prev_cf.get("run_id"), str)
+                    and cvc.RUN_ID_RE.fullmatch(prev_cf["run_id"]) is not None
+                )
+                if same_inconsistency:
+                    assert isinstance(prev_cf, dict)
+                    if prev_cf.get("delivered") is True:
+                        pending_cur = state.get("pending_report")
+                        if isinstance(pending_cur, dict) and pending_cur.get("status") != "failed":
+                            state["pending_report"] = None
+                            save_host_state(state_path, state)
+                    else:
+                        pending_cur = state.get("pending_report")
+                        if (
+                            isinstance(pending_cur, dict)
+                            and pending_cur.get("status") == "failed"
+                            and pending_cur.get("run_id") == prev_cf["run_id"]
+                        ):
+                            _flush_pending_report(
+                                pct_bin=pct_bin,
+                                cfg=cfg,
+                                src_cfg=src_cfg,
+                                state=state,
+                                state_path=state_path,
+                                state_corrupt=state_corrupt,
+                                host_warnings=host_warnings,
+                            )
+                            if state.get("pending_report") is None:
+                                prev_cf["delivered"] = True
+                                save_host_state(state_path, state)
+                        else:
+                            if state.get("pending_report") is not None:
+                                state["pending_report"] = None
+                                save_host_state(state_path, state)
+                            emit_report = True
+                else:
+                    # Drop any old undelivered report (never resend or keep stale backed_up!) and emit a new failed report.
+                    if state.get("pending_report") is not None:
+                        state["pending_report"] = None
+                        save_host_state(state_path, state)
+                    emit_report = True
+            elif state.get("consistency_failure") is not None:
+                state["consistency_failure"] = None
+                save_host_state(state_path, state)
+
         pre_check_errors = bool(host_errors)
 
         # 3) Ruling #1 + Non-blocker (Round 10): Fail-closed procfs+cgroup scan BEFORE sync!
@@ -2364,15 +2514,22 @@ def _process_one_source(
                         run_id,
                         complete=snap_complete,
                         age_clock=current_age_sec,
+                        recorded_snapshots=state.get("snapshots", {}),
                     )
                     if snap_err or snap_rec is None:
                         host_errors.append(snap_err or "failed to create ZFS snapshot")
                         client_errors.append("failed to create backup snapshot on host")
                         report_status = "failed"
+                    elif snap_rec["name"] in state.setdefault("snapshots", {}):
+                        host_errors.append(
+                            f"refusing to overwrite already-recorded snapshot {snap_rec['name']} in host state"
+                        )
+                        client_errors.append("failed to create backup snapshot on host")
+                        report_status = "failed"
                     else:
                         snapshot_taken = True
                         # Ruling #7: Persist snapshot in state with held=False BEFORE calling zfs hold!
-                        state.setdefault("snapshots", {})[snap_rec["name"]] = snap_rec
+                        state["snapshots"][snap_rec["name"]] = snap_rec
                         state["last_run_id"] = run_id
                         state["last_snapshot_creation"] = snap_rec["creation"]
                         state["last_snapshot_age_clock"] = snap_rec["age_clock"]
@@ -2445,8 +2602,8 @@ def _process_one_source(
                             else:
                                 report_status = "failed"
 
-        # 8) Build and deliver v2 contract report ONLY on sync-attempt rounds (vault-contract-r9.md)!
-        if sync_attempted:
+        # 8) Build and deliver v2 contract report on sync-attempt rounds (or B5 pre-sync consistency failure)!
+        if sync_attempted or emit_report:
             report_snapshots, last_success_iso, last_snapshot_iso, snaps_trunc, snap_list_err = (
                 build_snapshot_report_summary(zfs_bin, dataset)
             )
@@ -2537,11 +2694,23 @@ def _process_one_source(
                 host_warnings.append(deliv_err)
                 if not state_corrupt:
                     state["pending_report"] = final_rep
+                    if consistency_failed and consistency_sig is not None:
+                        state["consistency_failure"] = {
+                            "signature": consistency_sig,
+                            "run_id": final_rep["run_id"],
+                            "delivered": False,
+                        }
                     save_host_state(state_path, state)
             else:
                 if not state_corrupt:
                     state["pending_report"] = None
                     state["unreachable_since_last_report"] = _empty_unreachable_counter()
+                    if consistency_failed and consistency_sig is not None:
+                        state["consistency_failure"] = {
+                            "signature": consistency_sig,
+                            "run_id": final_rep["run_id"],
+                            "delivered": True,
+                        }
                     save_host_state(state_path, state)
 
     except Exception as exc:
@@ -2556,7 +2725,7 @@ def _process_one_source(
         print(f"ERROR: [{source_name}] {e}", file=sys.stderr)
         cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: [{source_name}] {e}")
 
-    if sync_attempted:
+    if sync_attempted or emit_report:
         return len(host_errors) == 0 and report_status == "backed_up"
     return len(host_errors) == 0
 

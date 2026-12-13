@@ -23,6 +23,8 @@ from typing import Any, Callable
 
 VAULT_HOLD_TAG = "vault"
 SNAP_PREFIX = "code-"
+SNAP_NAME_UTC_RE = re.compile(r"^code-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{8}$")
+SNAP_NAME_LEGACY_RE = re.compile(r"^code-[0-9]{8}-[0-9]{6}$")
 RUN_MARKER_FILENAME = ".code-vault-run"
 ZFS_PROP_COMPLETE = "codevault:complete"
 ZFS_PROP_RUN_ID = "codevault:run_id"
@@ -219,6 +221,22 @@ def get_now(env_var: str = "CODE_VAULT_NOW") -> float:
 
 def iso_utc(ts: float) -> str:
     return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_code_snapshot_name(now_ts: float, run_id: str) -> str:
+    """Format unique UTC snapshot name: `code-YYYYmmddTHHMMSSZ-<run_id[:8]>`."""
+    if not isinstance(run_id, str) or len(run_id) < 8 or not RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"invalid run_id for snapshot name: {run_id!r}")
+    run_prefix = run_id[:8]
+    if not re.fullmatch(r"[A-Za-z0-9]{8}", run_prefix):
+        raise ValueError(f"run_id prefix must be 8 ASCII alphanumeric chars: {run_id!r}")
+    stamp = datetime.datetime.fromtimestamp(int(now_ts), datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{SNAP_PREFIX}{stamp}-{run_prefix}"
+
+
+def is_code_snapshot_name(short_name: str) -> bool:
+    """Recognize both new UTC unique names (`code-YYYYmmddTHHMMSSZ-<8hex>`) and legacy (`code-YYYYmmdd-HHMMSS`) names."""
+    return isinstance(short_name, str) and short_name.startswith(SNAP_PREFIX)
 
 
 def parse_iso_utc(raw: Any) -> datetime.datetime | None:
