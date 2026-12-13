@@ -382,41 +382,66 @@ def test_vault_dir_subcommands_and_limits(
     config_path = tmp_path / "config.json"
     log_path = tmp_path / "logger.jsonl"
 
-    # Relative path and root '/' (directly and via symlink / '..') rejected.
+    # Relative path, root '/', '/data' itself, paths outside '/data/', globs, '..' all rejected.
     root_link = tmp_path / "to_root"
     root_link.symlink_to("/")
-    reg_file = tmp_path / "not_a_dir.txt"
-    reg_file.write_text("x", encoding="utf-8")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
 
-    for bad_path in ("rel/dir", "/", "/data/..", str(root_link), str(reg_file)):
+    for bad_path in (
+        "rel/dir",
+        "/",
+        "/data",
+        "/data/..",
+        "/data2/foo",
+        "/home/spp",
+        "/etc/ssh",
+        "/data/proj*",
+        "/data/a?b",
+        str(root_link),
+        str(outside_dir),
+    ):
         rc, p = _call_admin_as_root(
             monkeypatch, capsys, ["vault-add-dir", bad_path], state_path, config_path, log_path
         )
-        assert rc != 0 and p["ok"] is False
+        assert rc != 0 and p["ok"] is False, f"should reject {bad_path}"
 
-    # Add valid vault dir and reject duplicate.
-    new_dir = tmp_path / "code"
-    new_dir.mkdir()
+    # P1-3: child of existing '/data/projects' rejected!
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-add-dir", str(new_dir)], state_path, config_path, log_path
+        monkeypatch, capsys, ["vault-add-dir", "/data/projects/sub"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert "overlap" in p["error"].lower()
+
+    # Add valid vault dir under /data/ and reject duplicate and parent of it.
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-dir", "/data/work/repo"], state_path, config_path, log_path
     )
     assert rc == 0 and p["ok"] is True
-    assert str(new_dir.resolve()) in p["config"]["vault"]["dirs"]
+    assert "/data/work/repo" in p["config"]["vault"]["dirs"]
 
+    # Duplicate rejected.
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-add-dir", f"{new_dir}/"], state_path, config_path, log_path
+        monkeypatch, capsys, ["vault-add-dir", "/data/work/repo/"], state_path, config_path, log_path
     )
     assert rc != 0 and p["ok"] is False
 
+    # P1-3: parent of existing '/data/work/repo' rejected!
+    rc, p = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-dir", "/data/work"], state_path, config_path, log_path
+    )
+    assert rc != 0 and p["ok"] is False
+    assert "overlap" in p["error"].lower()
+
     # Remove existing dir succeeds; removing unknown dir fails.
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-remove-dir", str(new_dir)], state_path, config_path, log_path
+        monkeypatch, capsys, ["vault-remove-dir", "/data/work/repo"], state_path, config_path, log_path
     )
     assert rc == 0 and p["ok"] is True
-    assert str(new_dir.resolve()) not in p["config"]["vault"]["dirs"]
+    assert "/data/work/repo" not in p["config"]["vault"]["dirs"]
 
     rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-remove-dir", "/no/such/dir"], state_path, config_path, log_path
+        monkeypatch, capsys, ["vault-remove-dir", "/data/no_such_dir"], state_path, config_path, log_path
     )
     assert rc != 0 and p["ok"] is False
 
@@ -547,4 +572,76 @@ def test_vault_set_subcommand_bounds_and_types(
             monkeypatch, capsys, ["vault-set", key, raw], state_path, config_path, log_path
         )
         assert rc != 0 and p["ok"] is False, f"vault-set {key} {raw} should fail"
+
+
+def test_p1_6_repro_symlink_remove_dir_exact_match_ambiguous_reject_and_trusted_retire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Repro review P1-6: A becomes symlink to B; remove-dir B must remove B & retire DS_B, not A/DS_A."""
+    dir_b = tmp_path / "dir_b"
+    dir_b.mkdir()
+    # A is listed FIRST in config, and later turned into a symlink pointing to B!
+    dir_a = tmp_path / "dir_a"
+    dir_a.symlink_to(dir_b)
+    # Third symlink C also points to B -> ambiguous via realpath!
+    link_c = tmp_path / "link_c"
+    link_c.symlink_to(dir_b)
+
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DS_A", mountpoint=str(tmp_path / "orig_a"), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/DS_B", mountpoint=str(dir_b), mounted="yes")
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    base_cfg = {
+        "dirs": [str(dir_a), str(dir_b)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "dir_datasets": {
+            str(dir_a): "rpool/DS_A",
+            str(dir_b): "rpool/DS_B",
+        },
+    }
+    write_json(config_path, base_cfg)
+    log_path = tmp_path / "logger.jsonl"
+
+    # 1) Ambiguous realpath removal via link_c (matches both dir_a and dir_b) MUST be rejected!
+    rc_amb, p_amb = _call_admin_as_root(
+        monkeypatch, capsys, ["remove-dir", str(link_c)], state_path, config_path, log_path
+    )
+    assert rc_amb != 0 and p_amb["ok"] is False
+    assert "ambiguous" in p_amb["error"].lower()
+    assert read_json(config_path)["dirs"] == [str(dir_a), str(dir_b)]
+
+    # 2) Exact removal of dir_b MUST remove dir_b (NOT dir_a!), retire rpool/DS_B (NOT rpool/DS_A!),
+    #    and preserve dir_datasets[dir_a] == "rpool/DS_A"!
+    rc_b, p_b = _call_admin_as_root(
+        monkeypatch, capsys, ["remove-dir", str(dir_b)], state_path, config_path, log_path
+    )
+    assert rc_b == 0 and p_b["ok"] is True
+    assert p_b["path"] == str(dir_b)
+    assert p_b["retired_dataset"] == "rpool/DS_B"
+    assert p_b["config"]["dirs"] == [str(dir_a)]
+    assert "rpool/DS_B" in p_b["config"]["retired"]
+    assert "rpool/DS_A" not in p_b["config"]["retired"]
+    assert p_b["config"]["dir_datasets"][str(dir_a)] == "rpool/DS_A"
+    assert str(dir_b) not in p_b["config"]["dir_datasets"]
+
+    # 3) Test vault-remove-dir ambiguous realpath rejection & exact match priority too!
+    vault_b = tmp_path / "vb"
+    vault_b.mkdir()
+    vault_a = tmp_path / "va"
+    vault_a.symlink_to(vault_b)
+    vault_c = tmp_path / "vc"
+    vault_c.symlink_to(vault_b)
+
+    # Bypass validate_vault_section on load by using valid /data paths for vault-remove-dir exact match test
+    # and test find_dir_index directly on symlinked paths!
+    mod = load_script_module(Path(ADMIN_BIN), "zfs_autosnap_admin_p16")
+    idx_amb, err_amb = mod.find_dir_index([str(vault_a), str(vault_b)], str(vault_c))
+    assert idx_amb is None and err_amb is not None and "ambiguous" in err_amb.lower()
+    idx_exact, err_exact = mod.find_dir_index([str(vault_a), str(vault_b)], str(vault_b))
+    assert err_exact is None and idx_exact == 1
+
 

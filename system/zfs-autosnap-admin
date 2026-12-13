@@ -24,9 +24,11 @@ KEEP_MIN = {
 }
 KEEP_MAX = 1000
 
+VAULT_ROOT_PREFIX = "/data/"
 VAULT_MAX_DIRS = 50
 VAULT_MAX_EXCLUDES = 200
 VAULT_MAX_PATTERN_LEN = 200
+GLOB_CHARS = set("*?[]{}")
 VAULT_INT_BOUNDS = {
     "every_minutes": (10, 1440),
     "keep_last": (1, 1000),
@@ -111,11 +113,11 @@ def atomic_write_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
         dir=parent,
     )
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -143,20 +145,28 @@ def validate_exclude_pattern(pattern: Any) -> str | None:
     return None
 
 
+def paths_overlap(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
 def validate_vault_dir_path(raw_path: Any, check_disk_type: bool = True) -> tuple[str | None, str | None]:
     if not isinstance(raw_path, str) or not raw_path:
         return None, "vault directory path must be a non-empty string"
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
         return None, "vault directory path must not contain control or NUL characters"
+    if any(ch in GLOB_CHARS for ch in raw_path):
+        return None, f"vault directory path must not contain glob characters: {raw_path}"
     if not os.path.isabs(raw_path):
         return None, f"vault directory must be an absolute path: {raw_path}"
+    if ".." in raw_path.split("/"):
+        return None, f"vault directory must not contain '..': {raw_path}"
     if check_disk_type and os.path.exists(raw_path) and not os.path.isdir(raw_path):
         return None, f"vault directory path exists and is not a directory: {raw_path}"
     real_path = os.path.realpath(raw_path)
     if real_path == "/":
         return None, "vault directory cannot resolve to '/'"
-    if not real_path.startswith("/"):
-        return None, f"invalid resolved vault directory path: {real_path}"
+    if not real_path.startswith(VAULT_ROOT_PREFIX):
+        return None, f"vault directory must be under {VAULT_ROOT_PREFIX}: {raw_path}"
     return real_path, None
 
 
@@ -168,14 +178,15 @@ def validate_vault_section(raw_vault: Any) -> tuple[dict[str, Any] | None, str |
     if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
         return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
     dirs: list[str] = []
-    seen_dirs: set[str] = set()
+    real_dirs: list[str] = []
     for d in raw_dirs:
         real_d, err = validate_vault_dir_path(d, check_disk_type=False)
         if err or real_d is None:
             return None, err or "invalid vault directory"
-        if real_d in seen_dirs:
-            return None, f"duplicate vault directory: {real_d}"
-        seen_dirs.add(real_d)
+        for existing_real in real_dirs:
+            if paths_overlap(real_d, existing_real):
+                return None, f"vault directory overlaps with existing directory: {real_d} vs {existing_real}"
+        real_dirs.append(real_d)
         dirs.append(d)
 
     raw_excl = raw_vault.get("exclude")
@@ -438,6 +449,35 @@ def cmd_add_dir(config_path: str, zfs_bin: str, logger_bin: str, raw_path: str) 
     return 0
 
 
+def find_dir_index(entries: list[str], raw_path: str) -> tuple[int | None, str | None]:
+    """Match configured directory strictly: exact string first, then normpath, then unambiguous realpath."""
+    exact = [i for i, e in enumerate(entries) if e == raw_path]
+    if len(exact) == 1:
+        return exact[0], None
+    if len(exact) > 1:
+        return None, f"ambiguous exact directory match: {raw_path}"
+
+    norm_target = os.path.normpath(raw_path)
+    norm_matches = [i for i, e in enumerate(entries) if os.path.normpath(e) == norm_target]
+    if len(norm_matches) == 1:
+        return norm_matches[0], None
+    if len(norm_matches) > 1:
+        return None, f"ambiguous directory match: {raw_path}"
+
+    if os.path.isabs(raw_path):
+        real_target = os.path.realpath(raw_path)
+        real_matches = [i for i, e in enumerate(entries) if os.path.realpath(e) == real_target]
+        if len(real_matches) == 1:
+            return real_matches[0], None
+        if len(real_matches) > 1:
+            return (
+                None,
+                f"ambiguous path {raw_path}: matches multiple configured directories via realpath",
+            )
+
+    return None, f"directory not found in config: {raw_path}"
+
+
 def cmd_remove_dir(
     config_path: str, status_path: str, zfs_bin: str, logger_bin: str, raw_path: str
 ) -> int:
@@ -450,20 +490,9 @@ def cmd_remove_dir(
         emit_json({"ok": False, "error": err or "failed to load config"})
         return 1
 
-    norm_target = os.path.normpath(raw_path)
-    real_target = os.path.realpath(raw_path) if os.path.isabs(raw_path) else None
-
-    match_idx: int | None = None
-    for idx, entry in enumerate(config["dirs"]):
-        if entry == raw_path or os.path.normpath(entry) == norm_target:
-            match_idx = idx
-            break
-        if real_target is not None and os.path.realpath(entry) == real_target:
-            match_idx = idx
-            break
-
-    if match_idx is None:
-        emit_json({"ok": False, "error": f"directory not found in config: {raw_path}"})
+    match_idx, match_err = find_dir_index(config["dirs"], raw_path)
+    if match_err or match_idx is None:
+        emit_json({"ok": False, "error": match_err or f"directory not found in config: {raw_path}"})
         return 1
 
     if len(config["dirs"]) <= 1:
@@ -472,32 +501,30 @@ def cmd_remove_dir(
 
     removed = config["dirs"].pop(match_idx)
 
-    # Determine dataset associated with removed dir and datasets still covered by remaining dirs.
+    # P1-6: determine retired dataset strictly from saved trusted mappings, never by following changed symlinks.
     dir_datasets: dict[str, str] = config.get("dir_datasets", {})
     status_map = load_status_dir_datasets(status_path)
+    trusted_map: dict[str, str] = dict(status_map)
+    trusted_map.update(dir_datasets)
     mounted_fs, _ = list_mounted_zfs(zfs_bin)
 
-    def lookup_ds(path_entry: str) -> str | None:
-        real_e = os.path.realpath(path_entry) if os.path.isabs(path_entry) else path_entry
-        if path_entry in dir_datasets:
-            return dir_datasets[path_entry]
-        if real_e in dir_datasets:
-            return dir_datasets[real_e]
-        if path_entry in status_map:
-            return status_map[path_entry]
-        if real_e in status_map:
-            return status_map[real_e]
-        if mounted_fs and os.path.isabs(path_entry):
-            ds_name, _ = resolve_zfs_dataset_from_list(real_e, mounted_fs, require_st_dev=True)
+    def lookup_trusted_ds(path_entry: str) -> str | None:
+        norm_e = os.path.normpath(path_entry)
+        if path_entry in trusted_map:
+            return trusted_map[path_entry]
+        if norm_e in trusted_map:
+            return trusted_map[norm_e]
+        # Fallback ONLY if path_entry contains no symlinks (never infer from a symlink!).
+        if mounted_fs and os.path.isabs(path_entry) and os.path.realpath(path_entry) == norm_e:
+            ds_name, _ = resolve_zfs_dataset_from_list(norm_e, mounted_fs, require_st_dev=True)
             return ds_name
         return None
 
-    removed_ds = lookup_ds(removed)
+    removed_ds = lookup_trusted_ds(removed)
     dir_datasets.pop(removed, None)
-    if os.path.isabs(removed):
-        dir_datasets.pop(os.path.realpath(removed), None)
+    dir_datasets.pop(os.path.normpath(removed), None)
 
-    remaining_ds = {ds for d in config["dirs"] if (ds := lookup_ds(d)) is not None}
+    remaining_ds = {ds for d in config["dirs"] if (ds := lookup_trusted_ds(d)) is not None}
     retired_ds: str | None = None
     if removed_ds is not None and removed_ds not in remaining_ds:
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -585,10 +612,16 @@ def cmd_vault_add_dir(config_path: str, logger_bin: str, raw_path: str) -> int:
         emit_json({"ok": False, "error": f"maximum {VAULT_MAX_DIRS} vault directories allowed"})
         return 1
 
-    existing_real = {os.path.realpath(d) for d in vault_dirs}
-    if real_path in vault_dirs or real_path in existing_real:
-        emit_json({"ok": False, "error": f"vault directory already configured: {real_path}"})
-        return 1
+    for existing in vault_dirs:
+        existing_real = os.path.realpath(existing)
+        if paths_overlap(real_path, existing_real):
+            emit_json(
+                {
+                    "ok": False,
+                    "error": f"vault directory overlaps with existing directory: {real_path} vs {existing}",
+                }
+            )
+            return 1
 
     vault_dirs.append(real_path)
     try:
@@ -620,20 +653,9 @@ def cmd_vault_remove_dir(config_path: str, logger_bin: str, raw_path: str) -> in
         return 1
 
     vault_dirs: list[str] = config["vault"]["dirs"]
-    norm_target = os.path.normpath(raw_path)
-    real_target = os.path.realpath(raw_path) if os.path.isabs(raw_path) else None
-
-    match_idx: int | None = None
-    for idx, entry in enumerate(vault_dirs):
-        if entry == raw_path or os.path.normpath(entry) == norm_target:
-            match_idx = idx
-            break
-        if real_target is not None and os.path.realpath(entry) == real_target:
-            match_idx = idx
-            break
-
-    if match_idx is None:
-        emit_json({"ok": False, "error": f"vault directory not found in config: {raw_path}"})
+    match_idx, match_err = find_dir_index(vault_dirs, raw_path)
+    if match_err or match_idx is None:
+        emit_json({"ok": False, "error": match_err or f"vault directory not found in config: {raw_path}"})
         return 1
 
     if len(vault_dirs) <= 1:

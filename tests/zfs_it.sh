@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real OpenZFS + real rsync + real rrsync integration drill using temporary file-backed pools.
+# Real OpenZFS + real findmnt + real rsync + real rrsync integration drill using temporary file-backed pools.
 # Pool names strictly start with `snapui-it-` and backing files live under `/var/tmp/snapui-it/`.
 # Run as root by supervisor: `sudo bash tests/zfs_it.sh`
 set -euo pipefail
@@ -9,7 +9,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-for bin in zfs zpool rsync rrsync python3 truncate setpriv; do
+for bin in zfs zpool findmnt rsync rrsync python3 truncate setpriv; do
   command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: missing required command: $bin" >&2; exit 1; }
 done
 
@@ -46,17 +46,16 @@ trap cleanup EXIT
 
 mkdir -p /var/tmp/snapui-it
 chmod 0755 /var/tmp/snapui-it
-mkdir -p "${WORK_DIR}/mnt-src" "${WORK_DIR}/mnt-vault" "${WORK_DIR}/var/vault" "${WORK_DIR}/var/pve" "${WORK_DIR}/etc-pve" "${WORK_DIR}/bin"
-chmod 0755 "${WORK_DIR}" "${WORK_DIR}/mnt-src" "${WORK_DIR}/mnt-vault" "${WORK_DIR}/bin"
+mkdir -p "${WORK_DIR}/mnt-src" "${WORK_DIR}/mnt-vault" "${WORK_DIR}/etc-src" "${WORK_DIR}/var/vault" "${WORK_DIR}/var/pve" "${WORK_DIR}/etc-pve" "${WORK_DIR}/bin"
+chmod 0755 "${WORK_DIR}" "${WORK_DIR}/mnt-src" "${WORK_DIR}/mnt-vault" "${WORK_DIR}/bin" "${WORK_DIR}/etc-src"
 
 truncate -s 128M "${WORK_DIR}/src.img" "${WORK_DIR}/vault.img"
 
-echo "[1/7] Creating temporary file-backed ZFS pools: ${SRC_POOL}, ${VAULT_POOL}"
+echo "[1/8] Creating temporary file-backed ZFS pools: ${SRC_POOL}, ${VAULT_POOL}"
 zpool create -f -o ashift=12 -R "${WORK_DIR}/mnt-src" "$SRC_POOL" "${WORK_DIR}/src.img"
 zfs create -o mountpoint=/data "${SRC_POOL}/data"
 zfs create -o mountpoint=/home "${SRC_POOL}/home"
-mkdir -p "${WORK_DIR}/mnt-src/etc/zfs-autosnap" \
-         "${WORK_DIR}/mnt-src/data/projects/demo/vendor" \
+mkdir -p "${WORK_DIR}/mnt-src/data/projects/demo/vendor" \
          "${WORK_DIR}/mnt-src/data/projects/demo/build" \
          "${WORK_DIR}/mnt-src/data/projects/demo/node_modules/pkg" \
          "${WORK_DIR}/mnt-src/data/projects/demo/.pp/tmp" \
@@ -69,7 +68,7 @@ zfs create -o mountpoint="${VAULT_MNT}" -o quota=100M "${VAULT_POOL}/desktop-cod
 chown "${RUN_AS_USER}:${RUN_AS_GROUP}" "${VAULT_MNT}"
 chmod 0755 "${VAULT_MNT}"
 
-SRC_CONFIG="${WORK_DIR}/mnt-src/etc/zfs-autosnap/config.json"
+SRC_CONFIG="${WORK_DIR}/etc-src/config.json"
 SRC_STATUS="${WORK_DIR}/var/status.json"
 SRC_REPORT="${WORK_DIR}/var/vault/vault.json"
 PVE_CONFIG="${WORK_DIR}/etc-pve/config.json"
@@ -87,14 +86,14 @@ cat > "$SRC_CONFIG" <<EOF
     "keep_env": true,
     "respect_gitignore": true,
     "every_minutes": 20,
-    "keep_last": 2,
+    "keep_last": 1,
     "keep_daily_days": 7
   }
 }
 EOF
 chmod 0644 "$SRC_CONFIG"
 
-echo "[2/7] Testing zfs-autosnap-admin (local + vault subcommands & validations)"
+echo "[2/8] Testing zfs-autosnap-admin (local + vault /data/ scope + P1-3 overlap + exclude rules)"
 PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" ZFS_AUTOSNAP_STATUS="$SRC_STATUS" \
   "${SYS_DIR}/zfs-autosnap-admin" add-dir "${WORK_DIR}/mnt-src/home/spp" >/dev/null
 [[ -f "${SRC_CONFIG}.bak" ]] || { echo "FAIL: config.json.bak missing" >&2; exit 1; }
@@ -103,12 +102,18 @@ PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
   "${SYS_DIR}/zfs-autosnap-admin" set-keep hourly 2 >/dev/null
 PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
   "${SYS_DIR}/zfs-autosnap-admin" vault-add-exclude ".tox/" >/dev/null
-PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
-  "${SYS_DIR}/zfs-autosnap-admin" vault-set keep_last 2 >/dev/null
 
 if PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
   "${SYS_DIR}/zfs-autosnap-admin" add-dir /tmp >/dev/null 2>&1; then
   echo "FAIL: admin should reject non-ZFS /tmp" >&2; exit 1
+fi
+if PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
+  "${SYS_DIR}/zfs-autosnap-admin" vault-add-dir /home/spp >/dev/null 2>&1; then
+  echo "FAIL: admin should reject vault dir outside /data/" >&2; exit 1
+fi
+if PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
+  "${SYS_DIR}/zfs-autosnap-admin" vault-add-dir /data/projects/demo >/dev/null 2>&1; then
+  echo "FAIL: admin should reject overlapping child vault dir" >&2; exit 1
 fi
 if PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
   "${SYS_DIR}/zfs-autosnap-admin" vault-add-exclude "+ .env" >/dev/null 2>&1; then
@@ -116,7 +121,7 @@ if PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
 fi
 echo "PASS: zfs-autosnap-admin"
 
-echo "[3/7] Testing zfs-autosnap migration, holds, createtxg, P1-5 unmount guard, P1-6 clock rollback"
+echo "[3/8] Testing zfs-autosnap migration, holds, createtxg, P1-5 unmount guard, P1-6 clock rollback"
 zfs snapshot "${SRC_POOL}/data@auto-hourly-20261201-0000"
 sleep 1
 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" ZFS_AUTOSNAP_STATUS="$SRC_STATUS" \
@@ -125,7 +130,7 @@ ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" ZFS_AUTOSNAP_STATUS="$SRC_STATUS" \
 zfs holds -H "${SRC_POOL}/data@auto-hourly-20261201-0000" | grep -q $'\tautosnap\t' \
   || { echo "FAIL: migration did not hold pre-existing snapshot" >&2; exit 1; }
 
-# P1-6: simulated clock rollback (now = real_now - 1 day) must exit non-zero and delete nothing.
+# P1-6: clock rollback must skip all cleanup and exit non-zero.
 BEFORE_CNT="$(zfs list -H -t snapshot -o name -d 1 "${SRC_POOL}/data" | wc -l)"
 set +e
 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" ZFS_AUTOSNAP_STATUS="$SRC_STATUS" \
@@ -137,7 +142,7 @@ set -e
 AFTER_CNT="$(zfs list -H -t snapshot -o name -d 1 "${SRC_POOL}/data" | wc -l)"
 [[ "$AFTER_CNT" -ge "$BEFORE_CNT" ]] || { echo "FAIL: clock rollback deleted snapshots" >&2; exit 1; }
 
-# P1-5: temporarily unmount home dataset -> must fail and delete ZERO snapshots on home.
+# P1-5: temporarily unmount home dataset -> must fail and delete ZERO snapshots.
 zfs unmount "${SRC_POOL}/home"
 HOME_BEFORE="$(zfs list -H -t snapshot -o name -d 1 "${SRC_POOL}/home" | wc -l)"
 set +e
@@ -151,16 +156,27 @@ HOME_AFTER="$(zfs list -H -t snapshot -o name -d 1 "${SRC_POOL}/home" | wc -l)"
 zfs mount "${SRC_POOL}/home"
 echo "PASS: zfs-autosnap"
 
-echo "[4/7] Testing zfs-vault-report validation"
-printf '{"ok": true}\n' | ZFS_VAULT_REPORT="$SRC_REPORT" "${SYS_DIR}/zfs-vault-report"
-set +e
-printf '[1, 2, 3]\n' | ZFS_VAULT_REPORT="$SRC_REPORT" "${SYS_DIR}/zfs-vault-report" >/dev/null 2>&1
-rc_rep=$?
-set -e
-[[ "$rc_rep" -eq 2 ]] || { echo "FAIL: zfs-vault-report should exit 2 for non-object JSON" >&2; exit 1; }
-echo "PASS: zfs-vault-report"
+echo "[4/8] Testing zfs-vault-agent (config, report, and disallowed command rejection)"
+SSH_ORIGINAL_COMMAND="config" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" ZFS_VAULT_REPORT="$SRC_REPORT" \
+  "${SYS_DIR}/zfs-vault-agent" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["dirs"] == ["/data/projects"]'
 
-echo "[5/7] Setting up local rrsync/report SSH wrapper and seeding code tree"
+printf '{"ok": true}\n' | SSH_ORIGINAL_COMMAND="report" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" \
+  ZFS_VAULT_REPORT="$SRC_REPORT" "${SYS_DIR}/zfs-vault-agent"
+[[ -f "$SRC_REPORT" ]]
+
+set +e
+printf '[1, 2, 3]\n' | SSH_ORIGINAL_COMMAND="report" ZFS_VAULT_REPORT="$SRC_REPORT" \
+  "${SYS_DIR}/zfs-vault-agent" >/dev/null 2>&1
+rc_rep=$?
+SSH_ORIGINAL_COMMAND="id" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG" ZFS_VAULT_REPORT="$SRC_REPORT" \
+  "${SYS_DIR}/zfs-vault-agent" >/dev/null 2>&1
+rc_cmd=$?
+set -e
+[[ "$rc_rep" -eq 2 ]] || { echo "FAIL: zfs-vault-agent report should exit 2 for array JSON" >&2; exit 1; }
+[[ "$rc_cmd" -eq 2 ]] || { echo "FAIL: zfs-vault-agent should exit 2 for disallowed command" >&2; exit 1; }
+echo "PASS: zfs-vault-agent"
+
+echo "[5/8] Setting up local rrsync -ro <test-pool-data> wrapper and seeding 35 code files"
 DEMO="${WORK_DIR}/mnt-src/data/projects/demo"
 printf '*.log\n.env\n' > "${DEMO}/.gitignore"
 printf 'print("hello")\n' > "${DEMO}/app.py"
@@ -170,8 +186,20 @@ printf 'SECRET=1\n' > "${DEMO}/.env"
 printf 'ignore me\n' > "${DEMO}/debug.log"
 printf 'exclude me\n' > "${DEMO}/node_modules/pkg/index.js"
 printf 'exclude me\n' > "${DEMO}/.pp/tmp/scratch.txt"
+for i in $(seq -w 1 35); do
+  printf 'mod=%s\n' "$i" > "${DEMO}/mod_${i}.py"
+done
 chmod -R a+rX "${WORK_DIR}/mnt-src"
 
+# Fake lvs stub because desktop host does not have PVE LVM thinpool pve/data.
+FAKE_LVS="${WORK_DIR}/bin/fake-lvs"
+cat > "$FAKE_LVS" <<'EOF'
+#!/usr/bin/env bash
+echo "  20.00  10.00"
+EOF
+chmod 0755 "$FAKE_LVS"
+
+# Local SSH wrapper: zfsbackup@ -> real zfs-vault-agent; root@ -> real rrsync -ro <test_pool_data>.
 LOCAL_SSH="${WORK_DIR}/bin/local-ssh"
 cat > "$LOCAL_SSH" <<EOF
 #!/usr/bin/python3
@@ -190,14 +218,14 @@ while i < len(args):
 target = args[i]
 rest = args[i + 1 :]
 env = dict(os.environ)
+env["SSH_ORIGINAL_COMMAND"] = " ".join(rest)
 
 if target.startswith("zfsbackup@"):
+    env["ZFS_AUTOSNAP_CONFIG"] = "${SRC_CONFIG}"
     env["ZFS_VAULT_REPORT"] = "${SRC_REPORT}"
-    env.pop("SSH_ORIGINAL_COMMAND", None)
-    sys.exit(subprocess.run(["${SYS_DIR}/zfs-vault-report"], env=env, check=False).returncode)
+    sys.exit(subprocess.run(["${SYS_DIR}/zfs-vault-agent"], env=env, check=False).returncode)
 
-env["SSH_ORIGINAL_COMMAND"] = " ".join(rest)
-sys.exit(subprocess.run(["/usr/bin/rrsync", "-ro", "${WORK_DIR}/mnt-src"], env=env, check=False).returncode)
+sys.exit(subprocess.run(["/usr/bin/rrsync", "-ro", "${WORK_DIR}/mnt-src/data"], env=env, check=False).returncode)
 EOF
 chmod 0755 "$LOCAL_SSH"
 
@@ -210,17 +238,22 @@ cat > "$PVE_CONFIG" <<EOF
   "dataset": "${VAULT_POOL}/desktop-code",
   "mountpoint": "${VAULT_MNT}",
   "run_as": "${RUN_AS_USER}",
+  "thinpool": "pve/data",
+  "thinpool_stop_percent": 90,
   "floor_days": 7,
+  "anchor_days": 30,
+  "delete_alert_min": 20,
+  "delete_alert_ratio": 0.10,
   "rsync_timeout": 60,
   "max_delete_ratio": 0.2,
   "pool_stop_percent": 95
 }
 EOF
 
-echo "[6/7] Running code-vault-pull with real rsync + real rrsync -ro + real ZFS"
+echo "[6/8] Running code-vault-pull normal run (real findmnt, zfs get, setpriv, rsync, rrsync -ro data, zfs-vault-agent)"
 T_NOW="$(date +%s)"
-SSH_BIN="$LOCAL_SSH" CODE_VAULT_CONFIG="$PVE_CONFIG" CODE_VAULT_STATE="$PVE_STATE" \
-  CODE_VAULT_LOCK="$PVE_LOCK" CODE_VAULT_NOW="$T_NOW" \
+SSH_BIN="$LOCAL_SSH" LVS_BIN="$FAKE_LVS" CODE_VAULT_CONFIG="$PVE_CONFIG" \
+  CODE_VAULT_STATE="$PVE_STATE" CODE_VAULT_LOCK="$PVE_LOCK" CODE_VAULT_NOW="$T_NOW" \
   "${SYS_DIR}/code-vault-pull"
 
 DST_DEMO="${VAULT_MNT}/data/projects/demo"
@@ -233,6 +266,7 @@ DST_DEMO="${VAULT_MNT}/data/projects/demo"
 [[ ! -e "${DST_DEMO}/.pp/tmp" ]]
 
 SNAP1="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/desktop-code" | tail -n 1)"
+SNAP1_SHORT="${SNAP1#*@}"
 zfs holds -H "$SNAP1" | grep -q $'\tvault\t' \
   || { echo "FAIL: PVE snapshot missing vault hold" >&2; exit 1; }
 
@@ -242,39 +276,56 @@ rep = json.load(open(sys.argv[1]))
 assert rep["ok"] is True, rep
 assert rep["dataset_quota"] > 0, rep
 assert len(rep["snapshots"]) == 1, rep
-assert rep["effective_config"]["floor_days"] == 7, rep
+assert rep["effective_config"]["anchor_days"] == 30, rep
 PY
-echo "PASS: code-vault-pull sync + snapshot + hold + report (${SNAP1})"
+echo "PASS: code-vault-pull normal sync + snapshot + hold + report (${SNAP1})"
 
-echo "[7/7] Testing code-vault-pull retention cleanup (release vault + destroy old snapshot)"
-# Backdate SNAP1 in PVE state.json by 20 days so it exceeds floor_days=7, then run 2 more syncs.
-python3 - "$PVE_STATE" "$(( T_NOW - 20 * 86400 ))" <<'PY'
+echo "[7/8] Testing P0-1 anomaly anchor on real ZFS (delete 30 files -> rc=0 rsync, vault-anchor on SNAP1, ok=false)"
+for i in $(seq -w 1 30); do
+  rm -f "${DEMO}/mod_${i}.py"
+done
+sleep 1
+
+set +e
+SSH_BIN="$LOCAL_SSH" LVS_BIN="$FAKE_LVS" CODE_VAULT_CONFIG="$PVE_CONFIG" \
+  CODE_VAULT_STATE="$PVE_STATE" CODE_VAULT_LOCK="$PVE_LOCK" CODE_VAULT_NOW="$(( T_NOW + 1800 ))" \
+  "${SYS_DIR}/code-vault-pull"
+rc_anom=$?
+set -e
+[[ "$rc_anom" -ne 0 ]] || { echo "FAIL: anomaly run must exit non-zero" >&2; exit 1; }
+
+# SNAP1 must STILL exist (not cleaned even with keep_last=1) and have BOTH vault and vault-anchor holds!
+zfs list -H -t snapshot -o name "$SNAP1" >/dev/null
+zfs holds -H "$SNAP1" | grep -q $'\tvault\t'
+zfs holds -H "$SNAP1" | grep -q $'\tvault-anchor\t' \
+  || { echo "FAIL: SNAP1 missing vault-anchor hold after mass delete" >&2; exit 1; }
+
+python3 - "$SRC_REPORT" "$SNAP1_SHORT" <<'PY'
 import json, sys
-p, old_ts = sys.argv[1], int(sys.argv[2])
-st = json.load(open(p))
-for k, v in st["snapshots"].items():
-    v["pve_time"] = old_ts
-st["last_success"] = old_ts
-st["last_success_start"] = old_ts
-json.dump(st, open(p, "w"), indent=2)
+rep = json.load(open(sys.argv[1]))
+s1 = sys.argv[2]
+assert rep["ok"] is False, rep
+assert any(f"检测到大规模删除，已锁定 {s1} 保留 30 天" in w for w in rep["warnings"]), rep["warnings"]
+assert s1 in rep["anchors"], rep
 PY
+echo "PASS: P0-1 anomaly anchor locked ${SNAP1} with vault-anchor"
 
+echo "[8/8] Testing anchor expiry (>30 days) releases vault-anchor and resumes normal cleanup"
+for i in $(seq -w 1 30); do
+  printf 'restored=%s\n' "$i" > "${DEMO}/mod_${i}.py"
+done
+chmod -R a+rX "${WORK_DIR}/mnt-src"
 sleep 1
-printf 'print("v2")\n' > "${DEMO}/app.py"
-SSH_BIN="$LOCAL_SSH" CODE_VAULT_CONFIG="$PVE_CONFIG" CODE_VAULT_STATE="$PVE_STATE" \
-  CODE_VAULT_LOCK="$PVE_LOCK" CODE_VAULT_NOW="$(( T_NOW + 1800 ))" \
+
+SSH_BIN="$LOCAL_SSH" LVS_BIN="$FAKE_LVS" CODE_VAULT_CONFIG="$PVE_CONFIG" \
+  CODE_VAULT_STATE="$PVE_STATE" CODE_VAULT_LOCK="$PVE_LOCK" \
+  CODE_VAULT_NOW="$(( T_NOW + 32 * 86400 ))" \
   "${SYS_DIR}/code-vault-pull"
 
-sleep 1
-printf 'print("v3")\n' > "${DEMO}/app.py"
-SSH_BIN="$LOCAL_SSH" CODE_VAULT_CONFIG="$PVE_CONFIG" CODE_VAULT_STATE="$PVE_STATE" \
-  CODE_VAULT_LOCK="$PVE_LOCK" CODE_VAULT_NOW="$(( T_NOW + 3600 ))" \
-  "${SYS_DIR}/code-vault-pull"
-
-# With keep_last=2 and SNAP1 backdated 20 days ago, SNAP1 must have been released and destroyed, leaving 2 snapshots!
 if zfs list -H -t snapshot -o name "$SNAP1" >/dev/null 2>&1; then
-  echo "FAIL: expired snapshot ${SNAP1} was not cleaned up" >&2; exit 1
+  echo "FAIL: expired anchor snapshot ${SNAP1} should have been cleaned up after 32 days" >&2
+  exit 1
 fi
 REMAIN_CNT="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/desktop-code" | wc -l)"
-[[ "$REMAIN_CNT" -eq 2 ]] || { echo "FAIL: expected 2 snapshots remaining, got ${REMAIN_CNT}" >&2; exit 1; }
-echo "PASS: code-vault-pull retention cleanup"
+[[ "$REMAIN_CNT" -eq 1 ]] || { echo "FAIL: expected 1 snapshot remaining (keep_last=1), got ${REMAIN_CNT}" >&2; exit 1; }
+echo "PASS: anchor expiry + retention cleanup on real ZFS"

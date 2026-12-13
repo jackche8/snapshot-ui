@@ -81,7 +81,7 @@ def log_info(logger_bin: str, message: str) -> None:
         pass
 
 
-def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
+def atomic_write_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(
@@ -90,12 +90,11 @@ def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> Non
         dir=parent,
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -103,6 +102,11 @@ def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> Non
         except OSError:
             pass
         raise
+
+
+def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
+    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    atomic_write_bytes(path, payload, mode=mode)
 
 
 def load_config(config_path: str, label: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -163,17 +167,38 @@ def load_config(config_path: str, label: str) -> tuple[dict[str, Any] | None, st
     }, None
 
 
-def load_status(status_path: str) -> tuple[dict[str, Any], str | None]:
+def backup_corrupt_status(status_path: str, now_ts: float) -> str | None:
+    backup_path = f"{status_path}.corrupt.{int(now_ts)}"
+    try:
+        with open(status_path, "rb") as fh:
+            raw = fh.read()
+        atomic_write_bytes(backup_path, raw, mode=0o644)
+        return backup_path
+    except OSError:
+        return None
+
+
+def load_status(status_path: str, now_ts: float) -> tuple[dict[str, Any], bool, str | None, str | None]:
+    """Return (status_dict, mapping_untrusted, corrupt_backup_path, error_or_none)."""
     if not os.path.exists(status_path):
-        return {}, None
+        return {}, False, None, None
     try:
         with open(status_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
-            return {}, f"corrupt status file {status_path}: root is not JSON object"
-        return data, None
+            bak = backup_corrupt_status(status_path, now_ts)
+            return {}, True, bak, f"corrupt status file {status_path} (backed up to {bak}): root is not JSON object"
+        if data.get("mapping_untrusted") is True:
+            return (
+                data,
+                True,
+                data.get("corrupt_backup") if isinstance(data.get("corrupt_backup"), str) else None,
+                f"status file {status_path} marked mapping_untrusted after prior corruption; skipping cleanup",
+            )
+        return data, False, None, None
     except (OSError, json.JSONDecodeError) as exc:
-        return {}, f"corrupt status file {status_path}: {exc}"
+        bak = backup_corrupt_status(status_path, now_ts)
+        return {}, True, bak, f"corrupt status file {status_path} (backed up to {bak}): {exc}"
 
 
 def list_filesystems(zfs_bin: str) -> tuple[set[str], list[tuple[str, str]], str | None]:
@@ -509,9 +534,13 @@ def _run_locked(
     errors: list[str] = []
     snapshots_status: dict[str, str] = {}
 
-    status, status_err = load_status(status_path)
+    status, mapping_untrusted, corrupt_backup, status_err = load_status(status_path, now_ts)
     if status_err:
         errors.append(status_err)
+    if mapping_untrusted:
+        status["mapping_untrusted"] = True
+        if corrupt_backup:
+            status["corrupt_backup"] = corrupt_backup
 
     existing_known = {
         d for d in status.get("datasets_known", []) if isinstance(d, str) and d
@@ -583,7 +612,8 @@ def _run_locked(
             mapping_anomaly = True
             continue
 
-        updated_dir_datasets[dir_path] = ds
+        if not mapping_untrusted:
+            updated_dir_datasets[dir_path] = ds
         if ds not in active_set:
             active_set.add(ds)
             active_datasets.append(ds)
@@ -625,7 +655,9 @@ def _run_locked(
             errors.append(snap_err)
 
     keep = config["keep"][label]
-    skip_all_cleanup = mapping_anomaly or clock_rollback
+    # P1-5: skip ALL cleanup (active & retired) whenever ANY error occurred during
+    # status load, mapping, missing known dataset, clock check, migration, snapshot, or hold.
+    skip_all_cleanup = bool(errors) or mapping_anomaly or clock_rollback or mapping_untrusted
 
     if skip_all_cleanup:
         for ds in active_datasets:

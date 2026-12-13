@@ -856,3 +856,217 @@ def test_keep_min_one_supported(tmp_path: Path) -> None:
     assert len(st_after["datasets"]["rpool/DATA"]["snapshots"]) == 1
 
 
+def test_p1_5_repro_case1_missing_known_dataset_without_dir_map_skips_all_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Repro review P1-5 case 1: known sub-dataset missing with no prior dir_datasets must block ALL cleanup."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(data_dir), mounted="yes")
+    fakezfs.add_dataset(state, "rpool/RETIRED", mountpoint=str(tmp_path / "ret"), mounted="yes")
+    base_ts = 1797000000
+    for i in range(3):
+        fakezfs.add_snapshot(
+            state,
+            "rpool/DATA",
+            f"auto-hourly-20261210-0{i}00",
+            creation=base_ts + i * 3600,
+            holds={"autosnap": base_ts + i * 3600},
+        )
+        fakezfs.add_snapshot(
+            state,
+            "rpool/RETIRED",
+            f"auto-hourly-20261201-0{i}00",
+            creation=base_ts - (50 - i) * 3600,
+            holds={"autosnap": base_ts - (50 - i) * 3600},
+        )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(data_dir)],
+            "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
+            "retired": {"rpool/RETIRED": "2026-12-01T00:00:00+00:00"},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    # Note: rpool/GONE is in datasets_known, and old status has NO dir_datasets!
+    write_json(
+        status_path,
+        {
+            "datasets_known": ["rpool/DATA", "rpool/GONE"],
+            "migrated_datasets": ["rpool/DATA"],
+        },
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    res = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=base_ts + 10 * 3600)
+    assert res.returncode != 0
+    st = fakezfs.load_state(str(state_path))
+    assert not any(c[0] in ("release", "destroy") for c in st["history"])
+    assert len(st["datasets"]["rpool/DATA"]["snapshots"]) == 4
+    assert len(st["datasets"]["rpool/RETIRED"]["snapshots"]) == 3
+
+
+def test_p1_5_repro_case2_corrupt_status_backs_up_preserves_mapping_and_skips_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Repro review P1-5 case 2: corrupt status.json backs up file, does not overwrite trusted map, skips all cleanup."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(data_dir), mounted="yes")
+    base_ts = 1797000000
+    for i in range(3):
+        fakezfs.add_snapshot(
+            state,
+            "rpool/DATA",
+            f"auto-hourly-20261210-0{i}00",
+            creation=base_ts + i * 3600,
+            holds={"autosnap": base_ts + i * 3600},
+        )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(data_dir)],
+            "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
+            "retired": {},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    status_path.write_text("{corrupt-json-bytes", encoding="utf-8")
+    log_path = tmp_path / "logger.jsonl"
+
+    now_ts = base_ts + 10 * 3600
+    res = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=now_ts)
+    assert res.returncode != 0
+
+    # Corrupt backup preserved with exact original bytes.
+    bak = tmp_path / f"status.json.corrupt.{now_ts}"
+    assert bak.exists()
+    assert bak.read_text(encoding="utf-8") == "{corrupt-json-bytes"
+
+    # Trusted mapping was NOT populated from current resolution, and ZERO snapshots released/destroyed!
+    status = read_json(status_path)
+    assert status["hourly"]["ok"] is False
+    assert status["mapping_untrusted"] is True
+    assert status["dir_datasets"] == {}
+    st = fakezfs.load_state(str(state_path))
+    assert not any(c[0] in ("release", "destroy") for c in st["history"])
+
+    # Subsequent run STILL refuses cleanup and does NOT overwrite dir_datasets while mapping_untrusted is set!
+    res2 = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=now_ts + 3600)
+    assert res2.returncode != 0
+    assert read_json(status_path)["dir_datasets"] == {}
+    st2 = fakezfs.load_state(str(state_path))
+    assert not any(c[0] in ("release", "destroy") for c in st2["history"])
+
+
+def test_p1_5_repro_case3_clock_check_query_failure_skips_all_cleanup(tmp_path: Path) -> None:
+    """Repro review P1-5 case 3: zfs list failure during clock rollback check must skip ALL cleanup."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(data_dir), mounted="yes")
+    base_ts = 1797000000
+    for i in range(3):
+        fakezfs.add_snapshot(
+            state,
+            "rpool/DATA",
+            f"auto-hourly-20261210-0{i}00",
+            creation=base_ts + i * 3600,
+            holds={"autosnap": base_ts + i * 3600},
+        )
+    # Fail the snapshot list call during detect_clock_rollback once (subsequent calls succeed).
+    state["fail_rules"].append(
+        {"cmd": "list", "target": "snapshot", "rc": 1, "stderr": "transient list error", "once": True}
+    )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(data_dir)],
+            "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
+            "retired": {},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    write_json(
+        status_path,
+        {
+            "datasets_known": ["rpool/DATA"],
+            "migrated_datasets": ["rpool/DATA"],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
+        },
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    res = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=base_ts + 10 * 3600)
+    assert res.returncode != 0
+    assert any("transient list error" in e for e in read_json(status_path)["hourly"]["errors"])
+    st = fakezfs.load_state(str(state_path))
+    assert not any(c[0] in ("release", "destroy") for c in st["history"])
+
+
+def test_p1_5_repro_case4_new_snapshot_hold_failure_skips_all_cleanup(tmp_path: Path) -> None:
+    """Repro review P1-5 case 4: hold failure on new snapshot with keep=1 must NOT delete older locked backups."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    state_path = tmp_path / "zfs.json"
+    state = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(state, "rpool/DATA", mountpoint=str(data_dir), mounted="yes")
+    base_ts = 1797000000
+    for i in range(2):
+        fakezfs.add_snapshot(
+            state,
+            "rpool/DATA",
+            f"auto-hourly-20261210-0{i}00",
+            creation=base_ts + i * 3600,
+            holds={"autosnap": base_ts + i * 3600},
+        )
+    state["fail_rules"].append(
+        {"cmd": "hold", "target": "rpool/DATA@", "rc": 1, "stderr": "hold failed"}
+    )
+    fakezfs.save_state(str(state_path), state)
+
+    config_path = tmp_path / "config.json"
+    write_json(
+        config_path,
+        {
+            "dirs": [str(data_dir)],
+            "keep": {"frequent": 1, "hourly": 1, "daily": 1, "weekly": 1},
+            "retired": {},
+        },
+    )
+    status_path = tmp_path / "status.json"
+    write_json(
+        status_path,
+        {
+            "datasets_known": ["rpool/DATA"],
+            "migrated_datasets": ["rpool/DATA"],
+            "dir_datasets": {str(data_dir): "rpool/DATA"},
+        },
+    )
+    log_path = tmp_path / "logger.jsonl"
+
+    res = _run_autosnap("hourly", state_path, config_path, status_path, log_path, now_ts=base_ts + 10 * 3600)
+    assert res.returncode != 0
+    assert any("hold failed" in e for e in read_json(status_path)["hourly"]["errors"])
+    st = fakezfs.load_state(str(state_path))
+    # Existing 2 locked snapshots MUST remain untouched!
+    assert not any(c[0] in ("release", "destroy") for c in st["history"])
+    assert len(st["datasets"]["rpool/DATA"]["snapshots"]) == 3
+
+
+

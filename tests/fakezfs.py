@@ -608,6 +608,56 @@ def _cmd_recv(state: dict[str, Any], args: list[str]) -> int:
     return 0
 
 
+def _cmd_get(state: dict[str, Any], args: list[str]) -> int:
+    cols = ["name", "property", "value", "source"]
+    i = 0
+    positional: list[str] = []
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-H", "-p"):
+            i += 1
+        elif tok == "-o" and i + 1 < len(args):
+            cols = args[i + 1].split(",")
+            i += 2
+        elif tok.startswith("-"):
+            print(f"invalid option {tok}", file=sys.stderr)
+            return 2
+        else:
+            positional.append(tok)
+            i += 1
+
+    if len(positional) < 2:
+        print(f"invalid get arguments: {args}", file=sys.stderr)
+        return 2
+
+    props = positional[0].split(",")
+    targets = positional[1:]
+    datasets = state.get("datasets", {})
+    for tgt in targets:
+        if tgt not in datasets:
+            print(f"cannot open '{tgt}': dataset does not exist", file=sys.stderr)
+            return 1
+        ds = datasets[tgt]
+        for prop in props:
+            if prop == "mounted":
+                val = ds.get("mounted", "yes")
+            elif prop == "mountpoint":
+                val = ds.get("mountpoint", "none")
+            elif prop == "quota":
+                val = str(int(ds.get("quota", 0)))
+            elif prop == "used":
+                val = str(int(ds.get("used", 0)))
+            elif prop == "canmount":
+                val = ds.get("canmount", "on")
+            elif prop == "readonly":
+                val = ds.get("readonly", "off")
+            else:
+                val = str(ds.get(prop, "-"))
+            row_map = {"name": tgt, "property": prop, "value": val, "source": "local"}
+            print("\t".join(row_map.get(c, "-") for c in cols))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if not args:
@@ -635,6 +685,7 @@ def main(argv: list[str] | None = None) -> int:
 
         handlers = {
             "list": _cmd_list,
+            "get": _cmd_get,
             "snapshot": _cmd_snapshot,
             "hold": _cmd_hold,
             "holds": _cmd_holds,

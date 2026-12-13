@@ -16,11 +16,13 @@ TESTS_DIR = PROJECT_ROOT / "tests"
 
 AUTOSNAP_BIN = str(SYSTEM_DIR / "zfs-autosnap")
 ADMIN_BIN = str(SYSTEM_DIR / "zfs-autosnap-admin")
-REPORT_BIN = str(SYSTEM_DIR / "zfs-vault-report")
+AGENT_BIN = str(SYSTEM_DIR / "zfs-vault-agent")
 CODE_VAULT_PULL_BIN = str(SYSTEM_DIR / "code-vault-pull")
 
 FAKEZFS_BIN = str(TESTS_DIR / "fakezfs.py")
 FAKEZPOOL_BIN = str(TESTS_DIR / "fakezpool.py")
+FAKEFINDMNT_BIN = str(TESTS_DIR / "fakefindmnt.py")
+FAKELVS_BIN = str(TESTS_DIR / "fakelvs.py")
 FAKELOGGER_BIN = str(TESTS_DIR / "fakelogger.py")
 
 
@@ -62,6 +64,8 @@ def base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "ZFS_BIN": FAKEZFS_BIN,
         "ZPOOL_BIN": FAKEZPOOL_BIN,
+        "FINDMNT_BIN": FAKEFINDMNT_BIN,
+        "LVS_BIN": FAKELVS_BIN,
         "LOGGER_BIN": FAKELOGGER_BIN,
     }
     if extra:
