@@ -59,8 +59,10 @@ DEFAULT_SYNC_TIMEOUT_SECONDS = 900
 WRITER_KILL_WAIT_SECONDS = 10.0
 MAX_CREATION_DRIFT_SECONDS = 300
 CLOCK_JUMP_TOLERANCE_SECONDS = 600
+SAME_ROUND_CLOCK_DRIFT_SECONDS = 60
 REBOOT_MAX_WALL_JUMP_SECONDS = 3 * 86400
 MAX_PRUNE_PER_RUN = 6
+HOLDS_BATCH_SIZE = 100
 MAX_BOOT_ID_BYTES = 128
 CLOCK_HOLD_CLIENT_ERROR = "宿主机时钟可能跳变，已暂停清理，需人工确认"
 MAX_SNAP_CONFIG_BYTES = 256 * 1024
@@ -456,95 +458,195 @@ def _is_valid_clock_baseline(raw: Any) -> bool:
     return True
 
 
+def _activate_prune_hold(
+    state: dict[str, Any],
+    state_path: str,
+    now_ts: float,
+    boottime: float | None,
+    boot_id: str | None,
+    reason: str,
+) -> None:
+    state["prune_hold"] = {
+        "reason": reason,
+        "set_at": cvc.iso_utc(now_ts),
+        "wall_time": round(now_ts, 3),
+        "boottime": round(boottime, 3) if boottime is not None else None,
+        "boot_id": boot_id,
+    }
+    save_host_state(state_path, state)
+
+
+def check_same_round_clock_drift(
+    *,
+    verified_wall: float,
+    verified_boot: float | None,
+    state: dict[str, Any],
+    state_path: str,
+    boot_id_path: str,
+    context: str,
+) -> str | None:
+    """Round 16 #1: Re-read (wall2, boot2); if |(wall2-wall)-(boot2-boot)| > 60s (or boot2 unreadable/backwards),
+    persist prune_hold immediately (keeping clock_baseline untouched) and return error reason."""
+    wall2 = cvc.get_now()
+    boot2, bt_err = get_host_boottime()
+    boot_id, _ = read_host_boot_id(boot_id_path)
+    if verified_boot is None or boot2 is None:
+        reason = f"same-round clock verification failed ({context}): {bt_err or 'CLOCK_BOOTTIME unavailable'}"
+        _activate_prune_hold(state, state_path, wall2, boot2, boot_id, reason)
+        return reason
+    delta_boot = boot2 - verified_boot
+    delta_wall = wall2 - verified_wall
+    if delta_boot < 0:
+        reason = f"non-monotonic CLOCK_BOOTTIME detected ({context}: delta_boot={delta_boot:.1f}s)"
+        _activate_prune_hold(state, state_path, wall2, boot2, boot_id, reason)
+        return reason
+    drift = abs(delta_wall - delta_boot)
+    if drift > SAME_ROUND_CLOCK_DRIFT_SECONDS:
+        reason = (
+            f"same-round clock jump detected ({context}): "
+            f"|delta_wall({delta_wall:.1f}s) - delta_boottime({delta_boot:.1f}s)| = "
+            f"{drift:.1f}s > {SAME_ROUND_CLOCK_DRIFT_SECONDS}s"
+        )
+        _activate_prune_hold(state, state_path, wall2, boot2, boot_id, reason)
+        return reason
+    return None
+
+
 def evaluate_clock_trust_before_prune(
     *,
     state: dict[str, Any],
     state_path: str,
     state_corrupt: bool,
-    now_ts: float,
+    start_wall: float,
+    start_boot: float | None,
+    start_boot_err: str | None,
     boot_id_path: str,
     timedatectl_bin: str,
     prev_last_snap_cr: int | None,
-) -> tuple[bool, bool, str | None, str | None]:
-    """Round 15 Ruling #1: Independently verify host clock trust before ANY pruning.
+) -> tuple[bool, bool, str | None, str | None, float, float | None]:
+    """Round 15 + Round 16 #1/#2: Independently verify host clock trust before ANY pruning.
 
-    Returns (allow_prune, hold_active, hold_reason, ntp_skip_reason).
-    - Same-boot |delta_wall - delta_boottime| > 600s, cross-reboot delta_wall > 3d (or < 0),
-      or unreadable boottime/boot_id -> sets persistent `prune_hold` (only cleared by `approve-clock`).
-    - timedatectl NTPSynchronized != 'yes' -> skips pruning THIS round ONLY (no `prune_hold`).
+    Returns (allow_prune, hold_active, hold_reason, ntp_skip_reason, verified_wall, verified_boot).
+    - Samples (check_wall, check_boot) once; verifies same-round consistency vs (start_wall, start_boot) (<=60s).
+    - Always runs cross-round jump detection (same-boot <=600s, cross-reboot <=3d) independent of NTP!
+    - Runs timedatectl NTPSynchronized check and re-verifies same-round drift (<=60s) immediately after it.
+    - Never advances an existing clock_baseline while NTP is unsynchronized; seeds initial baseline if None so
+      jumps occurring while NTP is off cannot be absorbed when NTP resyncs.
     """
+    check_wall = cvc.get_now()
+    check_boot, cb_err = get_host_boottime()
     if state_corrupt:
-        return False, False, None, None
-
-    def _activate_hold(reason: str) -> tuple[bool, bool, str | None, str | None]:
-        state["prune_hold"] = {
-            "reason": reason,
-            "set_at": cvc.iso_utc(now_ts),
-            "wall_time": round(now_ts, 3),
-            "boottime": round(boottime, 3) if boottime is not None else None,
-            "boot_id": boot_id,
-        }
-        save_host_state(state_path, state)
-        return False, True, reason, None
+        return False, False, None, None, check_wall, check_boot
 
     existing_hold = state.get("prune_hold")
     if existing_hold is not None:
         if isinstance(existing_hold, dict) and isinstance(existing_hold.get("reason"), str) and existing_hold["reason"]:
-            return False, True, existing_hold["reason"], None
-        return False, True, "persistent prune_hold is active", None
+            return False, True, existing_hold["reason"], None, check_wall, check_boot
+        return False, True, "persistent prune_hold is active", None, check_wall, check_boot
 
-    boottime, bt_err = get_host_boottime()
     boot_id, bid_err = read_host_boot_id(boot_id_path)
-    if boottime is None or boot_id is None:
-        return _activate_hold(bt_err or bid_err or "cannot read host monotonic clock or boot_id")
+    if start_boot is None or check_boot is None or boot_id is None:
+        reason = start_boot_err or cb_err or bid_err or "cannot read host monotonic clock or boot_id"
+        _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
+        return False, True, reason, None, check_wall, check_boot
 
+    # Same-round check #1: start of round -> post-snapshot
+    start_db = check_boot - start_boot
+    start_dw = check_wall - start_wall
+    if start_db < 0 or abs(start_dw - start_db) > SAME_ROUND_CLOCK_DRIFT_SECONDS:
+        reason = (
+            f"same-round clock jump detected before prune: "
+            f"|delta_wall({start_dw:.1f}s) - delta_boottime({start_db:.1f}s)| = "
+            f"{abs(start_dw - start_db):.1f}s > {SAME_ROUND_CLOCK_DRIFT_SECONDS}s"
+        )
+        _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
+        return False, True, reason, None, check_wall, check_boot
+
+    # Cross-round jump check (ALWAYS runs regardless of NTP status!)
     prev = state.get("clock_baseline")
     if prev is not None:
         if not _is_valid_clock_baseline(prev):
-            return _activate_hold("corrupt clock_baseline in host state")
+            reason = "corrupt clock_baseline in host state"
+            _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
+            return False, True, reason, None, check_wall, check_boot
         prev_wall = float(prev["wall_time"])
         prev_boot = float(prev["boottime"])
         prev_bid = str(prev["boot_id"])
-        delta_wall = now_ts - prev_wall
+        delta_wall = check_wall - prev_wall
         if prev_bid == boot_id:
-            delta_boot = boottime - prev_boot
+            delta_boot = check_boot - prev_boot
             if delta_boot < 0:
-                return _activate_hold(
-                    f"non-monotonic CLOCK_BOOTTIME within same boot (delta_boot={delta_boot:.1f}s)"
-                )
+                reason = f"non-monotonic CLOCK_BOOTTIME within same boot (delta_boot={delta_boot:.1f}s)"
+                _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
+                return False, True, reason, None, check_wall, check_boot
             drift = abs(delta_wall - delta_boot)
             if drift > CLOCK_JUMP_TOLERANCE_SECONDS:
-                return _activate_hold(
+                reason = (
                     f"same-boot clock jump detected: |delta_wall({delta_wall:.1f}s) - "
                     f"delta_boottime({delta_boot:.1f}s)| = {drift:.1f}s > {CLOCK_JUMP_TOLERANCE_SECONDS}s"
                 )
+                _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
+                return False, True, reason, None, check_wall, check_boot
         else:
             if delta_wall < 0 or delta_wall > REBOOT_MAX_WALL_JUMP_SECONDS:
-                return _activate_hold(
+                reason = (
                     f"cross-reboot wall clock jump detected: delta_wall={delta_wall:.1f}s "
                     f"(allowed 0..{REBOOT_MAX_WALL_JUMP_SECONDS}s)"
                 )
+                _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
+                return False, True, reason, None, check_wall, check_boot
     elif prev_last_snap_cr is not None:
-        delta_since_snap = now_ts - float(prev_last_snap_cr)
+        delta_since_snap = check_wall - float(prev_last_snap_cr)
         if delta_since_snap < 0 or delta_since_snap > REBOOT_MAX_WALL_JUMP_SECONDS:
-            return _activate_hold(
+            reason = (
                 f"no clock_baseline yet and wall clock moved {delta_since_snap:.1f}s since last snapshot "
                 f"(allowed 0..{REBOOT_MAX_WALL_JUMP_SECONDS}s)"
             )
+            _activate_prune_hold(state, state_path, check_wall, check_boot, boot_id, reason)
+            return False, True, reason, None, check_wall, check_boot
 
     # Check #3: NTP synchronized (skip cleanup this round ONLY, do NOT set prune_hold!)
     ntp_ok, ntp_err = check_ntp_synchronized(timedatectl_bin)
+
+    # Same-round check #2: immediately after timedatectl returned (catches jumps during NTP check!)
+    post_ntp_err = check_same_round_clock_drift(
+        verified_wall=check_wall,
+        verified_boot=check_boot,
+        state=state,
+        state_path=state_path,
+        boot_id_path=boot_id_path,
+        context="after timedatectl",
+    )
+    if post_ntp_err is not None:
+        return False, True, post_ntp_err, None, check_wall, check_boot
+
     if not ntp_ok:
-        return False, False, None, ntp_err or "timedatectl NTPSynchronized is not 'yes'"
+        # Round 16 #2: Seed initial baseline ONLY if None (so jumps during NTP-off cannot be absorbed on resync),
+        # and NEVER advance an existing baseline while NTP is unsynchronized!
+        if state.get("clock_baseline") is None:
+            state["clock_baseline"] = {
+                "wall_time": round(check_wall, 3),
+                "boottime": round(check_boot, 3),
+                "boot_id": boot_id,
+            }
+            save_host_state(state_path, state)
+        return (
+            False,
+            False,
+            None,
+            ntp_err or "timedatectl NTPSynchronized is not 'yes'",
+            check_wall,
+            check_boot,
+        )
 
     # All 3 checks passed: advance trusted clock baseline!
     state["clock_baseline"] = {
-        "wall_time": round(now_ts, 3),
-        "boottime": round(boottime, 3),
+        "wall_time": round(check_wall, 3),
+        "boottime": round(check_boot, 3),
         "boot_id": boot_id,
     }
     save_host_state(state_path, state)
-    return True, False, None, None
+    return True, False, None, None, check_wall, check_boot
 
 
 def parse_lxc_config(
@@ -1372,40 +1474,67 @@ def select_snapshots_to_keep(
     return keep_set
 
 
-def cleanup_code_snapshots(
+def get_batch_snapshot_holds(
+    zfs_bin: str, full_snaps: list[str]
+) -> tuple[dict[str, set[str]], str | None]:
+    """Query holds for a list of snapshots in batches of HOLDS_BATCH_SIZE."""
+    result: dict[str, set[str]] = {s: set() for s in full_snaps}
+    for idx in range(0, len(full_snaps), HOLDS_BATCH_SIZE):
+        batch = full_snaps[idx : idx + HOLDS_BATCH_SIZE]
+        rc, out_b, err_b, bound_err = cvc.run_bounded([zfs_bin, "holds", "-H", *batch], timeout=30)
+        if bound_err:
+            return {}, f"zfs holds failed: {bound_err}"
+        if rc != 0:
+            err_txt = err_b.decode("utf-8", errors="replace").strip()
+            return {}, f"zfs holds failed for batch: {err_txt or rc}"
+        for line in out_b.decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0] in result:
+                result[parts[0]].add(parts[1])
+    return result, None
+
+
+def verify_host_state_matches_zfs(
+    *,
     zfs_bin: str,
-    logger_bin: str,
     dataset: str,
     state: dict[str, Any],
-    state_path: str,
     state_corrupt: bool,
-    now_ts: float,
-    effective_keep_all_days: int,
-    effective_daily_days: int,
-) -> list[str]:
-    """B1 + Ruling #5/#7: Cross-check ZFS attrs & state (all registered & held=True); prune with complete-first daily selection."""
+    verified_now: float,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Round 16 #3: Verify host state matches live ZFS (name, guid, createtxg, creation, complete, AND live vault hold).
+
+    Runs on EVERY sync-attempted round independent of pruning, NTP, `--no-prune`, and `prune_hold`.
+    """
     actual_snaps, list_err = list_code_snapshots(zfs_bin, dataset)
     if list_err:
-        return [list_err]
+        return [], [list_err]
 
     if state_corrupt:
-        return ["host snapshot state file is corrupt; automatic snapshot deletion disabled"]
+        return [], ["host snapshot state file is corrupt; automatic snapshot deletion disabled"]
 
     recorded = state.get("snapshots", {})
     if not isinstance(recorded, dict):
-        return ["host snapshot state is invalid; automatic snapshot deletion disabled"]
+        return [], ["host snapshot state is invalid; automatic snapshot deletion disabled"]
 
     actual_map = {s["name"]: s for s in actual_snaps}
     if set(actual_map.keys()) != set(recorded.keys()):
         missing_in_state = sorted(set(actual_map.keys()) - set(recorded.keys()))
         missing_in_zfs = sorted(set(recorded.keys()) - set(actual_map.keys()))
-        return [
+        return [], [
             "host snapshot state does not match ZFS snapshots "
             f"(missing_in_state={missing_in_state[:5]}, missing_in_zfs={missing_in_zfs[:5]}); "
             "automatic snapshot deletion disabled"
         ]
 
-    now_sec = math.floor(now_ts)
+    full_snaps = [f"{dataset}@{s['name']}" for s in actual_snaps]
+    live_holds_map, holds_err = get_batch_snapshot_holds(zfs_bin, full_snaps)
+    if holds_err:
+        return [], [holds_err]
+
+    now_sec = math.floor(verified_now)
     ordered: list[dict[str, Any]] = []
     for s in actual_snaps:
         short_name = s["name"]
@@ -1415,26 +1544,31 @@ def cleanup_code_snapshots(
         actual_complete = s["complete"]
 
         if actual_creation <= 0:
-            return [
+            return [], [
                 f"invalid ZFS creation timestamp for {short_name} ({actual_creation}); "
                 "automatic snapshot deletion disabled"
             ]
         if actual_creation > now_sec:
-            return [
+            return [], [
                 f"host clock rollback or future ZFS creation detected for {short_name} "
                 f"(creation={actual_creation} > now={now_sec}); automatic snapshot deletion disabled"
             ]
         if actual_complete is None:
-            return [
+            return [], [
                 f"snapshot {short_name} missing {cvc.ZFS_PROP_COMPLETE} property; "
                 "automatic snapshot deletion disabled"
             ]
 
         rec = recorded.get(short_name)
         if not isinstance(rec, dict):
-            return [f"corrupt host state entry for {short_name}; automatic snapshot deletion disabled"]
+            return [], [f"corrupt host state entry for {short_name}; automatic snapshot deletion disabled"]
         if rec.get("held") is not True:
-            return [f"snapshot {short_name} is not confirmed held in host state; automatic snapshot deletion disabled"]
+            return [], [f"snapshot {short_name} is not confirmed held in host state; automatic snapshot deletion disabled"]
+        if cvc.VAULT_HOLD_TAG not in live_holds_map.get(f"{dataset}@{short_name}", set()):
+            return [], [
+                f"snapshot {dataset}@{short_name} missing live '{cvc.VAULT_HOLD_TAG}' hold in ZFS; "
+                "automatic snapshot deletion disabled"
+            ]
         rec_name = rec.get("name")
         rec_txg = rec.get("createtxg")
         rec_guid = rec.get("guid")
@@ -1449,7 +1583,7 @@ def cleanup_code_snapshots(
             or not isinstance(rec_comp, bool)
             or rec_comp != actual_complete
         ):
-            return [
+            return [], [
                 f"state mismatch for {short_name} (state_txg={rec_txg}, actual_txg={actual_txg}, "
                 f"state_guid={rec_guid!r}, actual_guid={actual_guid!r}, state_complete={rec_comp!r}, "
                 f"actual_complete={actual_complete!r}); automatic snapshot deletion disabled"
@@ -1459,12 +1593,12 @@ def cleanup_code_snapshots(
             if tkey in rec and rec[tkey] is not None:
                 rt = rec[tkey]
                 if isinstance(rt, bool) or not isinstance(rt, int) or rt <= 0:
-                    return [
+                    return [], [
                         f"corrupt recorded {tkey} for {short_name} ({rt!r}); "
                         "automatic snapshot deletion disabled"
                     ]
                 if abs(rt - actual_creation) > MAX_CREATION_DRIFT_SECONDS:
-                    return [
+                    return [], [
                         f"recorded {tkey} mismatch for {short_name} (state={rt}, zfs_creation={actual_creation}); "
                         "automatic snapshot deletion disabled"
                     ]
@@ -1479,15 +1613,63 @@ def cleanup_code_snapshots(
             }
         )
 
+    return ordered, []
+
+
+def cleanup_code_snapshots(
+    zfs_bin: str,
+    logger_bin: str,
+    dataset: str,
+    state: dict[str, Any],
+    state_path: str,
+    state_corrupt: bool,
+    now_ts: float,
+    effective_keep_all_days: int,
+    effective_daily_days: int,
+    *,
+    verified_ordered: list[dict[str, Any]] | None = None,
+    verified_boot: float | None = None,
+    boot_id_path: str = DEFAULT_BOOT_ID_PATH,
+) -> tuple[list[str], str | None]:
+    """B1 + Ruling #5/#7 + Round 16 #1/#3: Prune using ONLY verified `now_ts` and re-check clock drift <= 60s before every release/destroy.
+
+    Returns (hard_errors, same_round_hold_reason_or_none).
+    """
+    if verified_ordered is None:
+        ordered, verify_errs = verify_host_state_matches_zfs(
+            zfs_bin=zfs_bin,
+            dataset=dataset,
+            state=state,
+            state_corrupt=state_corrupt,
+            verified_now=now_ts,
+        )
+        if verify_errs:
+            return verify_errs, None
+    else:
+        ordered = verified_ordered
+
+    # Round 16 #1: Verify clock did not jump since baseline verification even before selecting deletions!
+    if verified_boot is not None:
+        pre_drift_err = check_same_round_clock_drift(
+            verified_wall=now_ts,
+            verified_boot=verified_boot,
+            state=state,
+            state_path=state_path,
+            boot_id_path=boot_id_path,
+            context="before prune",
+        )
+        if pre_drift_err is not None:
+            return [], pre_drift_err
+
     if len(ordered) <= 1:
-        return []
+        return [], None
 
     keep_set = select_snapshots_to_keep(
         ordered, now_ts, effective_keep_all_days, effective_daily_days
     )
     to_delete = [item["name"] for item in ordered if item["name"] not in keep_set]
     if not to_delete:
-        return []
+        return [], None
 
     deleted_count = 0
     for short_name in to_delete:
@@ -1502,13 +1684,24 @@ def cleanup_code_snapshots(
         full_snap = f"{dataset}@{short_name}"
         tags, hold_err = get_snapshot_holds(zfs_bin, full_snap)
         if hold_err:
-            return [hold_err]
+            return [hold_err], None
 
         other_holds = tags - {cvc.VAULT_HOLD_TAG}
         if cvc.VAULT_HOLD_TAG in tags:
+            if verified_boot is not None:
+                rel_drift_err = check_same_round_clock_drift(
+                    verified_wall=now_ts,
+                    verified_boot=verified_boot,
+                    state=state,
+                    state_path=state_path,
+                    boot_id_path=boot_id_path,
+                    context=f"before release {short_name}",
+                )
+                if rel_drift_err is not None:
+                    return [], rel_drift_err
             rel_err = release_hold_if_present(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
             if rel_err:
-                return [rel_err]
+                return [rel_err], None
 
         if other_holds:
             tag_str = ",".join(sorted(other_holds))
@@ -1519,16 +1712,28 @@ def cleanup_code_snapshots(
             )
             continue
 
+        if verified_boot is not None:
+            des_drift_err = check_same_round_clock_drift(
+                verified_wall=now_ts,
+                verified_boot=verified_boot,
+                state=state,
+                state_path=state_path,
+                boot_id_path=boot_id_path,
+                context=f"before destroy {short_name}",
+            )
+            if des_drift_err is not None:
+                return [], des_drift_err
+
         rc_d, _out_d, err_d, bound_d = cvc.run_bounded([zfs_bin, "destroy", full_snap], timeout=60)
         if bound_d or rc_d != 0:
             err_txt = bound_d or err_d.decode("utf-8", errors="replace").strip()
-            return [f"zfs destroy {full_snap} failed: {err_txt}"]
+            return [f"zfs destroy {full_snap} failed: {err_txt}"], None
 
         state["snapshots"].pop(short_name, None)
         save_host_state(state_path, state)
         deleted_count += 1
 
-    return []
+    return [], None
 
 
 def build_snapshot_report_summary(
@@ -1828,6 +2033,7 @@ def _process_one_source(
     state_path = os.path.join(cfg["host_state_dir"], f"{source_name}.json")
 
     run_start_ts = cvc.get_now()
+    run_start_boot, run_start_boot_err = get_host_boottime()
     started_at = cvc.iso_utc(run_start_ts)
     run_id = uuid.uuid4().hex
 
@@ -2194,20 +2400,40 @@ def _process_one_source(
                             state["snapshots"][snap_rec["name"]]["held"] = True
                             save_host_state(state_path, state)
 
-                            # Round 15 Ruling #1: Independently verify host clock trust before ANY pruning!
-                            allow_prune, hold_active, hold_reason, ntp_skip_reason = (
-                                evaluate_clock_trust_before_prune(
-                                    state=state,
-                                    state_path=state_path,
-                                    state_corrupt=state_corrupt,
-                                    now_ts=cvc.get_now(),
-                                    boot_id_path=boot_id_path,
-                                    timedatectl_bin=timedatectl_bin,
-                                    prev_last_snap_cr=prev_last_snap_cr,
-                                )
+                            # Round 15 + Round 16 #1/#2: Independently verify host clock trust ONCE before ANY pruning!
+                            (
+                                allow_prune,
+                                hold_active,
+                                hold_reason,
+                                ntp_skip_reason,
+                                verified_wall,
+                                verified_boot,
+                            ) = evaluate_clock_trust_before_prune(
+                                state=state,
+                                state_path=state_path,
+                                state_corrupt=state_corrupt,
+                                start_wall=run_start_ts,
+                                start_boot=run_start_boot,
+                                start_boot_err=run_start_boot_err,
+                                boot_id_path=boot_id_path,
+                                timedatectl_bin=timedatectl_bin,
+                                prev_last_snap_cr=prev_last_snap_cr,
                             )
-                            cleanup_errs: list[str] = []
-                            if hold_active:
+
+                            # Round 16 #3: ALWAYS verify state-vs-ZFS consistency (guid, creation, live vault hold)
+                            # on EVERY round, independent of pruning, NTP, --no-prune, and prune_hold!
+                            verified_ordered, consistency_errs = verify_host_state_matches_zfs(
+                                zfs_bin=zfs_bin,
+                                dataset=dataset,
+                                state=state,
+                                state_corrupt=state_corrupt,
+                                verified_now=verified_wall,
+                            )
+
+                            cleanup_errs: list[str] = list(consistency_errs)
+                            if consistency_errs:
+                                pass
+                            elif hold_active:
                                 host_warnings.append(
                                     f"prune_hold active for {source_name}: {hold_reason}; skipping all cleanup"
                                 )
@@ -2224,19 +2450,32 @@ def _process_one_source(
                                     f"INFO: --no-prune set for {source_name}; skipping cleanup",
                                 )
                             elif allow_prune:
-                                # Ruling #5: Cleanup runs after ANY new confirmed snapshot (complete OR partial),
-                                # as long as clock trust, hold, & state checks have no host-level errors!
-                                cleanup_errs = cleanup_code_snapshots(
+                                # Ruling #5 + Round 16 #1: Prune using ONLY verified_wall & re-check clock drift <= 60s
+                                # before every release/destroy!
+                                prune_errs, mid_hold_reason = cleanup_code_snapshots(
                                     zfs_bin=zfs_bin,
                                     logger_bin=logger_bin,
                                     dataset=dataset,
                                     state=state,
                                     state_path=state_path,
                                     state_corrupt=state_corrupt,
-                                    now_ts=cvc.get_now(),
+                                    now_ts=verified_wall,
                                     effective_keep_all_days=effective_keep_all,
                                     effective_daily_days=effective_keep_daily,
+                                    verified_ordered=verified_ordered,
+                                    verified_boot=verified_boot,
+                                    boot_id_path=boot_id_path,
                                 )
+                                cleanup_errs.extend(prune_errs)
+                                if mid_hold_reason is not None:
+                                    hold_active = True
+                                    hold_reason = mid_hold_reason
+                                    host_warnings.append(
+                                        f"prune_hold triggered mid-cleanup for {source_name}: {mid_hold_reason}; stopped cleanup"
+                                    )
+                                    if CLOCK_HOLD_CLIENT_ERROR not in client_errors:
+                                        client_errors.append(CLOCK_HOLD_CLIENT_ERROR)
+
                             if cleanup_errs:
                                 host_errors.extend(cleanup_errs)
                                 client_errors.append("snapshot retention check encountered an error on host")

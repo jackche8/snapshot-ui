@@ -2772,3 +2772,397 @@ def test_r15_item2_readme_reset_script_verifies_isolation_and_item3_run_source_n
     pct_calls = [json.loads(ln) for ln in ctx["pct_log"].read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert all(c["source"] == "desktop" for c in pct_calls)
     assert read_json(ctx["sources"]["desktop"]["report_path"])["status"] == "backed_up"
+
+
+def test_r16_bug1_same_round_clock_jump_after_baseline_and_during_ntp_and_before_release_destroy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 16 #1 (review-snap13 TRACE 22 & 24):
+    1A) Wall jumps +100y or +5d RIGHT AFTER clock_baseline is persisted in the same round ->
+        MUST NOT prune oldest snapshot (uses verified_wall + re-checks drift > 60s), sets prune_hold, reports partial!
+    1B) Wall jumps +100y DURING timedatectl check -> MUST NOT persist jumped baseline or prune, sets prune_hold!
+    1C) Wall jumps +120s (>60s) mid-cleanup right before `zfs release` -> MUST stop before release/destroy, set prune_hold!
+    """
+    t0 = 1797150000
+    day = 86400
+
+    # 1A) Exact TRACE 24 repro: (+100y after 1200s, and +5d after 3d with two Day 0 snaps)
+    for tag, extra_jump, elapsed in (("jump_100y", 36524 * day, 1200), ("jump_5d", 5 * day, 3 * day)):
+        p = setup_single_snap_env(tmp_path / tag, min_interval_minutes=10)
+        (p["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+        assert run_snap(p, now_ts=t0).returncode == 0
+        if extra_jump == 5 * day:
+            (p["remote_data"] / "projects" / "app.py").write_text("v2\n", encoding="utf-8")
+            assert run_snap(p, now_ts=t0 + 1200).returncode == 0
+            t_cur = t0 + 1200 + elapsed
+        else:
+            t_cur = t0 + elapsed
+        orig_oldest = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+
+        (p["remote_data"] / "projects" / "app.py").write_text("v3\n", encoding="utf-8")
+        boot_cur = t_cur - 1700000000
+        env = _build_snap_env(p, t_cur, extra_env={"CODE_VAULT_BOOTTIME": str(boot_cur)})
+        with monkeypatch.context() as mp:
+            for k, v in env.items():
+                mp.setenv(k, v)
+            snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), f"snap_r16_1a_{tag}")
+            clock_box = {"now": float(t_cur)}
+            orig_save = snap_mod.save_host_state
+
+            def _jump_after_baseline(sp: str, st: dict[str, Any]) -> None:
+                orig_save(sp, st)
+                cb = st.get("clock_baseline")
+                if clock_box["now"] == float(t_cur) and isinstance(cb, dict) and cb.get("wall_time") == float(t_cur):
+                    clock_box["now"] = float(t_cur + extra_jump)
+
+            mp.setattr(snap_mod.cvc, "get_now", lambda: clock_box["now"])
+            mp.setattr(snap_mod, "save_host_state", _jump_after_baseline)
+            rc = snap_mod.main([])
+            capsys.readouterr()
+
+        assert clock_box["now"] == float(t_cur + extra_jump)
+        assert rc != 0
+        zfs_after = fakezfs.load_state(str(p["zfs_state"]))
+        snaps_after = {s["name"]: s for s in zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]}
+        assert orig_oldest in snaps_after, f"{tag}: oldest snapshot {orig_oldest} was wrongly destroyed!"
+        assert "vault" in snaps_after[orig_oldest]["holds"]
+        assert not any(c[0] in ("release", "destroy") for c in zfs_after["history"])
+        assert isinstance(read_json(p["host_state"]).get("prune_hold"), dict)
+        rep = read_json(p["report_path"])
+        assert rep["status"] == "partial" and rep["ok"] is False
+        assert "宿主机时钟可能跳变，已暂停清理，需人工确认" in rep["errors"]
+
+    # 1B) Exact TRACE 22 `jump_at_ntp`: wall jumps +100y DURING check_ntp_synchronized -> prune_hold, 0 deletes!
+    p_ntp = setup_single_snap_env(tmp_path / "jump_at_ntp", min_interval_minutes=10)
+    (p_ntp["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    assert run_snap(p_ntp, now_ts=t0).returncode == 0
+    orig_ntp = fakezfs.load_state(str(p_ntp["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+
+    t_n2 = t0 + 1200
+    (p_ntp["remote_data"] / "projects" / "app.py").write_text("v2\n", encoding="utf-8")
+    env_n = _build_snap_env(p_ntp, t_n2, extra_env={"CODE_VAULT_BOOTTIME": str(t_n2 - 1700000000)})
+    with monkeypatch.context() as mp:
+        for k, v in env_n.items():
+            mp.setenv(k, v)
+        snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r16_1b_ntp")
+        clock_box = {"now": float(t_n2)}
+
+        def _ntp_with_jump(_bin: str) -> tuple[bool, str | None]:
+            clock_box["now"] = float(t_n2 + 36524 * day)
+            return True, None
+
+        mp.setattr(snap_mod.cvc, "get_now", lambda: clock_box["now"])
+        mp.setattr(snap_mod, "check_ntp_synchronized", _ntp_with_jump)
+        rc_n = snap_mod.main([])
+        capsys.readouterr()
+
+    assert rc_n != 0
+    zfs_n = fakezfs.load_state(str(p_ntp["zfs_state"]))
+    assert any(s["name"] == orig_ntp and "vault" in s["holds"] for s in zfs_n["datasets"]["vault/sources/desktop"]["snapshots"])
+    assert not any(c[0] in ("release", "destroy") for c in zfs_n["history"])
+    assert isinstance(read_json(p_ntp["host_state"]).get("prune_hold"), dict)
+    assert read_json(p_ntp["report_path"])["status"] == "partial"
+
+    # 1C) Mid-cleanup jump (+120s > 60s) right before `release` on Day 8 -> stops BEFORE release & destroy, sets prune_hold!
+    p_mid = setup_single_snap_env(tmp_path / "jump_mid_cleanup", min_interval_minutes=10)
+    (p_mid["remote_data"] / "projects" / "app.py").write_text("d0_1\n", encoding="utf-8")
+    assert run_snap(p_mid, now_ts=t0).returncode == 0
+    (p_mid["remote_data"] / "projects" / "app.py").write_text("d0_2\n", encoding="utf-8")
+    assert run_snap(p_mid, now_ts=t0 + 1800).returncode == 0
+    d0_oldest = fakezfs.load_state(str(p_mid["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+
+    t_d8 = t0 + 8 * day + 3600
+    (p_mid["remote_data"] / "projects" / "app.py").write_text("d8\n", encoding="utf-8")
+    env_m = _build_snap_env(p_mid, t_d8, extra_env={"CODE_VAULT_BOOTTIME": str(t_d8 - 1700000000)})
+    with monkeypatch.context() as mp:
+        for k, v in env_m.items():
+            mp.setenv(k, v)
+        snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r16_1c_mid")
+        clock_box = {"now": float(t_d8)}
+        orig_get_holds = snap_mod.get_snapshot_holds
+
+        def _jump_before_release(zb: str, full_s: str) -> tuple[set[str], str | None]:
+            res = orig_get_holds(zb, full_s)
+            if full_s.endswith("@" + d0_oldest):
+                clock_box["now"] = float(t_d8 + 120)  # +120s > 60s drift right before release!
+            return res
+
+        mp.setattr(snap_mod.cvc, "get_now", lambda: clock_box["now"])
+        mp.setattr(snap_mod, "get_snapshot_holds", _jump_before_release)
+        rc_m = snap_mod.main([])
+        capsys.readouterr()
+
+    assert rc_m != 0
+    zfs_m = fakezfs.load_state(str(p_mid["zfs_state"]))
+    snaps_m = {s["name"]: s for s in zfs_m["datasets"]["vault/sources/desktop"]["snapshots"]}
+    assert d0_oldest in snaps_m and "vault" in snaps_m[d0_oldest]["holds"]
+    assert not any(c[0] in ("release", "destroy") for c in zfs_m["history"])
+    assert isinstance(read_json(p_mid["host_state"]).get("prune_hold"), dict)
+    assert read_json(p_mid["report_path"])["status"] == "partial"
+
+
+def test_r16_bug2_ntp_off_clock_jump_not_absorbed_on_resync(tmp_path: Path) -> None:
+    """Round 16 #2 (review-snap13 TRACE 22 'NTP resync'):
+    1) Starting with NTP=no across multiple rounds, then wall jumps +2 days (only 1200s boottime) as NTP becomes yes ->
+       MUST NOT absorb jump into missing baseline; MUST set prune_hold, delete 0 snapshots, report partial!
+    2) Slow cumulative drift during NTP=no (+400s on round 1, +400s on round 2 when NTP=yes -> 800s > 600s) ->
+       because NTP=no never advances existing baseline, cumulative drift MUST be caught & set prune_hold!
+    """
+    t0 = 1797150000
+    day = 86400
+    boot0 = 50000
+
+    # 2A) Exact TRACE 22 'NTP resync' scenario!
+    p = setup_single_snap_env(tmp_path / "ntp_resync_jump", min_interval_minutes=10)
+    t_cur = t0
+    b_cur = boot0
+    (p["remote_data"] / "projects" / "a.py").write_text("r0\n", encoding="utf-8")
+    assert run_snap(p, now_ts=t_cur, extra_env={"CODE_VAULT_BOOTTIME": str(b_cur), "FAKE_NTP_SYNC": "no"}).returncode == 0
+    t_cur += 1200
+    b_cur += 1200
+    (p["remote_data"] / "projects" / "a.py").write_text("r1\n", encoding="utf-8")
+    assert run_snap(p, now_ts=t_cur, extra_env={"CODE_VAULT_BOOTTIME": str(b_cur), "FAKE_NTP_SYNC": "no"}).returncode == 0
+    for idx in range(3):
+        t_cur += 2 * day
+        b_cur += 2 * day
+        (p["remote_data"] / "projects" / "a.py").write_text(f"r_d{idx}\n", encoding="utf-8")
+        assert run_snap(p, now_ts=t_cur, extra_env={"CODE_VAULT_BOOTTIME": str(b_cur), "FAKE_NTP_SYNC": "no"}).returncode == 0
+
+    snaps_before = [s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]]
+    assert len(snaps_before) == 5
+
+    # Now boottime advances only 1200s, while wall jumps +2 days AND NTP becomes yes!
+    b_cur += 1200
+    t_cur += 2 * day
+    (p["remote_data"] / "projects" / "a.py").write_text("r_resync_jump\n", encoding="utf-8")
+    r_resync = run_snap(p, now_ts=t_cur, extra_env={"CODE_VAULT_BOOTTIME": str(b_cur), "FAKE_NTP_SYNC": "yes"})
+    assert r_resync.returncode != 0
+    zfs_after = fakezfs.load_state(str(p["zfs_state"]))
+    assert len(zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]) == 6
+    assert not any(c[0] in ("release", "destroy") for c in zfs_after["history"])
+    assert isinstance(read_json(p["host_state"]).get("prune_hold"), dict)
+    rep = read_json(p["report_path"])
+    assert rep["status"] == "partial" and rep["ok"] is False
+    assert "宿主机时钟可能跳变，已暂停清理，需人工确认" in rep["errors"]
+
+    # 2B) Cumulative drift across NTP=no (+400s then +400s -> 800s > 600s) MUST NOT be absorbed by NTP=no advancing baseline!
+    p2 = setup_single_snap_env(tmp_path / "ntp_off_creep", min_interval_minutes=10)
+    (p2["remote_data"] / "projects" / "a.py").write_text("c0\n", encoding="utf-8")
+    assert run_snap(p2, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0), "FAKE_NTP_SYNC": "yes"}).returncode == 0
+    # Round 1 (NTP=no): boottime +1200, wall +1600 (+400s drift, <=600s, baseline MUST NOT advance!)
+    (p2["remote_data"] / "projects" / "a.py").write_text("c1\n", encoding="utf-8")
+    assert run_snap(p2, now_ts=t0 + 1600, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1200), "FAKE_NTP_SYNC": "no"}).returncode == 0
+    assert read_json(p2["host_state"])["clock_baseline"]["wall_time"] == t0
+    # Round 2 (NTP=yes): boottime +1200 more, wall +1600 more -> cumulative drift +800s > 600s -> MUST set prune_hold!
+    (p2["remote_data"] / "projects" / "a.py").write_text("c2\n", encoding="utf-8")
+    r_c2 = run_snap(p2, now_ts=t0 + 3200, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 2400), "FAKE_NTP_SYNC": "yes"})
+    assert r_c2.returncode != 0
+    assert isinstance(read_json(p2["host_state"]).get("prune_hold"), dict)
+    assert read_json(p2["report_path"])["status"] == "partial"
+
+
+def test_r16_bug3_state_zfs_inconsistency_fails_even_with_ntp_off_and_no_prune(tmp_path: Path) -> None:
+    """Round 16 #3 (review-snap13 TRACE 23):
+    State-vs-ZFS consistency (missing snapshot, GUID/creation mismatch, missing live `vault` hold) MUST be checked
+    on EVERY round independent of pruning, NTP=no, and `--no-prune`; inconsistency MUST report `failed` (never `backed_up`).
+    """
+    t0 = 1797150000
+
+    # 3A) Out-of-band renamed snapshot (missing from ZFS `@code-*`) fails on normal, NTP=no, AND `--no-prune`!
+    for mode in ("normal", "ntpoff", "no_prune"):
+        p = setup_single_snap_env(tmp_path / f"inconsist_{mode}", min_interval_minutes=10)
+        (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+        assert run_snap(p, now_ts=t0).returncode == 0
+        orig_snap = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+        r_ren = subprocess.run(
+            [FAKEZFS_BIN, "rename", f"vault/sources/desktop@{orig_snap}", f"vault/sources/desktop@clock-anomaly-{orig_snap[5:]}"],
+            env={"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p["zfs_state"])},
+            check=False,
+        )
+        assert r_ren.returncode == 0
+
+        (p["remote_data"] / "projects" / "a.py").write_text("v2\n", encoding="utf-8")
+        extra = {"FAKE_NTP_SYNC": "no"} if mode == "ntpoff" else None
+        argv = ["run", "--source", "desktop", "--no-prune"] if mode == "no_prune" else None
+        res = run_snap(p, now_ts=t0 + 1200, argv=argv, extra_env=extra)
+        assert res.returncode != 0, f"{mode}: inconsistent state MUST exit non-zero!"
+        rep = read_json(p["report_path"])
+        assert rep["status"] == "failed" and rep["ok"] is False, f"{mode}: got {rep['status']}"
+        assert not any(c[0] == "destroy" for c in fakezfs.load_state(str(p["zfs_state"]))["history"])
+
+    # 3B) Out-of-band `zfs release vault` on existing snapshot (missing live hold) MUST fail even on NTP=no and `--no-prune`!
+    for mode in ("ntpoff", "no_prune"):
+        p = setup_single_snap_env(tmp_path / f"missing_hold_{mode}", min_interval_minutes=10)
+        (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+        assert run_snap(p, now_ts=t0).returncode == 0
+        orig_snap = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+        assert subprocess.run(
+            [FAKEZFS_BIN, "release", "vault", f"vault/sources/desktop@{orig_snap}"],
+            env={"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p["zfs_state"])},
+            check=False,
+        ).returncode == 0
+
+        (p["remote_data"] / "projects" / "a.py").write_text("v2\n", encoding="utf-8")
+        extra = {"FAKE_NTP_SYNC": "no"} if mode == "ntpoff" else None
+        argv = ["run", "--source", "desktop", "--no-prune"] if mode == "no_prune" else None
+        res = run_snap(p, now_ts=t0 + 1200, argv=argv, extra_env=extra)
+        assert res.returncode != 0, f"{mode}: missing live vault hold MUST fail!"
+        rep = read_json(p["report_path"])
+        assert rep["status"] == "failed" and rep["ok"] is False
+
+
+def test_r16_bug4_readme_late_recovery_reset_and_unrecorded_zfs_snap_bijection(tmp_path: Path) -> None:
+    """Round 16 #4 (review-snap13 TRACE 22 'late recovery reset'):
+    1) Clock jumps +15m (+900s), snapshot created at t0+2100, clock fixed (-900s -> t0+1200), admin renames
+       snapshot to `@clock-anomaly-*`, then waits 17m (+1020s so now = t0+2220 > snap.creation!) before running
+       README `reset_clock_baseline_state` -> MUST verify `@clock-anomaly-*` (GUID/creation/hold) and REMOVE the
+       renamed entry cleanly (NO dangling record!), and subsequent approve-clock + no-prune + regular run ALL succeed!
+    2) Bijection enforcement: `reset_clock_baseline_state` MUST refuse (leaving state untouched) if:
+       - an old state record (`creation <= now`) is missing in ZFS with NO `@clock-anomaly-*` counterpart;
+       - ZFS has an extra live `@code-*` snapshot missing from host state;
+       - a remaining live `@code-*` snapshot in ZFS is missing its `vault` hold!
+    """
+    readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
+    sec8 = readme.split("## 八、时钟异常的恢复", 1)[1]
+    reset_fn = sec8.split("# BEGIN reset_clock_baseline_state", 1)[1].split(
+        "# END reset_clock_baseline_state", 1
+    )[0]
+
+    # 4A) Exact TRACE 22 'late recovery reset' end-to-end flow!
+    t0 = 1797150000
+    boot0 = 50000
+    p = setup_single_snap_env(tmp_path / "late_reset", min_interval_minutes=10)
+    (p["remote_data"] / "projects" / "a.py").write_text("v0\n", encoding="utf-8")
+    assert run_snap(p, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+    snap0 = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+
+    # Jump +900s (15m fast) after 1200s real boottime -> snap1 created at t0+2100, prune_hold set!
+    (p["remote_data"] / "projects" / "a.py").write_text("v1_fast\n", encoding="utf-8")
+    r_jump = run_snap(p, now_ts=t0 + 1200 + 900, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1200)})
+    assert r_jump.returncode != 0
+    assert isinstance(read_json(p["host_state"]).get("prune_hold"), dict)
+    snaps_j = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    snap1 = next(s["name"] for s in snaps_j if s["name"] != snap0)
+
+    # Admin corrects clock (-900s -> t0+1200), renames snap1 -> @clock-anomaly-*, then waits 17m (+1020s -> t0+2220 > t0+2100!)
+    iso1 = "clock-anomaly-" + snap1[len("code-") :]
+    assert subprocess.run(
+        [FAKEZFS_BIN, "rename", f"vault/sources/desktop@{snap1}", f"vault/sources/desktop@{iso1}"],
+        env={"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p["zfs_state"])},
+        check=False,
+    ).returncode == 0
+
+    t_late = t0 + 1200 + 1020  # t0 + 2220 > snap1.creation (t0 + 2100)!
+    boot_late = boot0 + 1200 + 1020
+    r_reset = subprocess.run(
+        [
+            "/usr/bin/bash",
+            "-c",
+            f"set -euo pipefail\n{reset_fn}\nreset_clock_baseline_state desktop \"$1\" \"$2\"\n",
+            "t",
+            str(p["snap_cfg"]),
+            FAKEZFS_BIN,
+        ],
+        env={"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p["zfs_state"]), "CODE_VAULT_NOW": str(t_late)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert r_reset.returncode == 0, r_reset.stderr
+    st_after = read_json(p["host_state"])
+    assert snap1 not in st_after["snapshots"], "late reset MUST NOT leave dangling snap1 in state!"
+    assert set(st_after["snapshots"].keys()) == {snap0}
+
+    # Approve clock, move vault.json, run --no-prune AND next regular run -> BOTH MUST succeed with backed_up!
+    assert run_snap(
+        p, now_ts=t_late, argv=["approve-clock", "--source", "desktop"], extra_env={"CODE_VAULT_BOOTTIME": str(boot_late)}
+    ).returncode == 0
+    p["report_path"].unlink()
+    (p["remote_data"] / "projects" / "a.py").write_text("v2_rec\n", encoding="utf-8")
+    r_np = run_snap(
+        p,
+        now_ts=t_late + 1200,
+        argv=["run", "--source", "desktop", "--no-prune"],
+        extra_env={"CODE_VAULT_BOOTTIME": str(boot_late + 1200)},
+    )
+    assert r_np.returncode == 0, r_np.stderr
+    assert read_json(p["report_path"])["status"] == "backed_up"
+
+    (p["remote_data"] / "projects" / "a.py").write_text("v3_reg\n", encoding="utf-8")
+    r_reg = run_snap(
+        p, now_ts=t_late + 2400, extra_env={"CODE_VAULT_BOOTTIME": str(boot_late + 2400)}
+    )
+    assert r_reg.returncode == 0, r_reg.stderr
+    assert read_json(p["report_path"])["status"] == "backed_up"
+
+    # 4B) Negative bijection cases -> reset_clock_baseline_state MUST refuse & leave host state untouched!
+    def run_bijection_case(cname: str, setup_fn: Any) -> tuple[subprocess.CompletedProcess[str], bytes, bytes]:
+        cdir = tmp_path / cname
+        cdir.mkdir()
+        sdir = cdir / "state"
+        sdir.mkdir()
+        zpath = cdir / "zfs.json"
+        zst = fakezfs.init_state(str(zpath))
+        fakezfs.add_dataset(zst, "vault/sources/desktop", mountpoint=str(cdir / "mnt"), mounted="yes")
+        st_obj: dict[str, Any] = {
+            "snapshots": {},
+            "last_snapshot_creation": t0,
+            "last_attempt_ts": t0,
+            "last_throttled_at": None,
+            "pending_report": None,
+            "unreachable_since_last_report": {"count": 0, "first": None, "last": None},
+        }
+        setup_fn(zst, st_obj)
+        fakezfs.save_state(str(zpath), zst)
+        scfg = cdir / "snap.json"
+        write_json(scfg, {"host_state_dir": str(sdir), "sources": {"desktop": {"dataset": "vault/sources/desktop"}}})
+        hst = sdir / "desktop.json"
+        write_json(hst, st_obj)
+        before = hst.read_bytes()
+        proc = subprocess.run(
+            [
+                "/usr/bin/bash",
+                "-c",
+                f"set -euo pipefail\n{reset_fn}\nreset_clock_baseline_state desktop \"$1\" \"$2\"\n",
+                "t",
+                str(scfg),
+                FAKEZFS_BIN,
+            ],
+            env={"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(zpath), "CODE_VAULT_NOW": str(t0 + 5000)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        return proc, before, hst.read_bytes()
+
+    # 4B-1: Old dangling state entry (creation <= now) with NO @clock-anomaly-* snapshot in ZFS -> REFUSED!
+    def _dangling_old(z: dict, s: dict) -> None:
+        s["snapshots"]["code-20261213-000000"] = {
+            "name": "code-20261213-000000", "creation": t0, "createtxg": 100, "guid": "G100", "complete": True, "held": True
+        }
+
+    p_d, b_d, a_d = run_bijection_case("bij_dangling_old", _dangling_old)
+    assert p_d.returncode != 0 and b_d == a_d
+
+    # 4B-2: Extra live @code-* snapshot in ZFS missing from state -> REFUSED!
+    def _extra_in_zfs(z: dict, s: dict) -> None:
+        fakezfs.add_snapshot(z, "vault/sources/desktop", "code-20261213-000000", creation=t0, guid="G100", createtxg=100, holds={"vault": t0})
+        fakezfs.add_snapshot(z, "vault/sources/desktop", "code-20261213-001000", creation=t0 + 600, guid="G101", createtxg=101, holds={"vault": t0 + 600})
+        s["snapshots"]["code-20261213-000000"] = {
+            "name": "code-20261213-000000", "creation": t0, "createtxg": 100, "guid": "G100", "complete": True, "held": True
+        }
+
+    p_e, b_e, a_e = run_bijection_case("bij_extra_zfs", _extra_in_zfs)
+    assert p_e.returncode != 0 and b_e == a_e
+
+    # 4B-3: Remaining live @code-* snapshot missing `vault` hold in ZFS -> REFUSED!
+    def _missing_live_hold(z: dict, s: dict) -> None:
+        fakezfs.add_snapshot(z, "vault/sources/desktop", "code-20261213-000000", creation=t0, guid="G100", createtxg=100, holds={})
+        s["snapshots"]["code-20261213-000000"] = {
+            "name": "code-20261213-000000", "creation": t0, "createtxg": 100, "guid": "G100", "complete": True, "held": True
+        }
+
+    p_h, b_h, a_h = run_bijection_case("bij_missing_live_hold", _missing_live_hold)
+    assert p_h.returncode != 0 and b_h == a_h

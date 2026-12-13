@@ -1034,7 +1034,8 @@ assert "宿主机时钟可能跳变，已暂停清理，需人工确认" in rep[
 assert isinstance(st.get("prune_hold"), dict) and st["prune_hold"].get("reason"), st
 PY
 
-# Real OpenZFS `zfs rename` of the anomaly snapshot -> verify real `vault` hold survives rename!
+# Real OpenZFS `zfs rename` of the anomaly snapshot -> verify real `vault` hold survives rename,
+# then run the REAL README `reset_clock_baseline_state` (verifies GUID, creation, live vault hold, & 1:1 bijection on real OpenZFS)!
 DESK_SNAP_JUMP="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
 [[ "$DESK_SNAP_JUMP" != "$DESK_SNAP_PRE_JUMP" ]]
 DESK_SNAP_ISO="${VAULT_POOL}/sources/desktop@clock-anomaly-${DESK_SNAP_JUMP#*@code-}"
@@ -1042,9 +1043,19 @@ zfs rename "$DESK_SNAP_JUMP" "$DESK_SNAP_ISO"
 zfs holds -H "$DESK_SNAP_ISO" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
   || { echo "FAIL: R15 real zfs rename did not preserve vault hold on ${DESK_SNAP_ISO}!" >&2; exit 1; }
 
-# Clear prune_hold via explicit `approve-clock`, backup/remove client report, then verify `run --source desktop --no-prune`!
 T_RECOVER="$(( T_DAY35 + 3600 ))"
 BOOT_RECOVER="$(( BOOT_PRE_JUMP + 1800 ))"
+RESET_HELPER_SH="${WORK_DIR}/readme_reset_helper.sh"
+python3 - "${ORIG_SYS_DIR}/README.md" "$RESET_HELPER_SH" <<'PY'
+import sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+sec8 = txt.split("## 八、时钟异常的恢复", 1)[1]
+fn = sec8.split("# BEGIN reset_clock_baseline_state", 1)[1].split("# END reset_clock_baseline_state", 1)[0]
+open(sys.argv[2], "w", encoding="utf-8").write("set -euo pipefail\n" + fn + "\nreset_clock_baseline_state \"$@\"\n")
+PY
+CODE_VAULT_NOW="$T_RECOVER" /usr/bin/bash "$RESET_HELPER_SH" desktop "$SNAP_CONFIG" zfs
+
+# Clear prune_hold via explicit `approve-clock`, remove client report, then verify `run --source desktop --no-prune`!
 run_snap_subcmd "$T_RECOVER" "$BOOT_RECOVER" approve-clock --source desktop
 rm -f "$SRC_REPORT_DESK"
 : > "$PCT_CALL_LOG"

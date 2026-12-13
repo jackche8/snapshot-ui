@@ -1160,9 +1160,9 @@ OpenZFS 快照的 `creation` 属性是只读的。如果时钟拨快期间已经
 | `pending_report` | 待重发的旧报告（可能携带未来 `host_time`） | 重置为 `null` |
 | `unreachable_since_last_report` | 离线计数与首尾时间（可能携带未来时间） | 重置为 `{"count": 0, "first": null, "last": null}` |
 | `clock_baseline` / `prune_hold` | 时钟基准 `(wall_time, boottime, boot_id)` 与持久暂停清理标记 | 重置脚本将 `clock_baseline` 置空，随后由显式命令 `code-vault-snap approve-clock --source <name>` 解除 `prune_hold` 并写入当前可信基准 |
-| `snapshots` | 已登记的 `@code-*` 快照映射 | **逐项核对**对应的 `@clock-anomaly-*` 快照存在、GUID 一致、创建时间一致且带 `vault` hold 后，才移除已隔离的未来条目；任一项不符立即停止，原状态不变 |
+| `snapshots` | 已登记的 `@code-*` 快照映射 | 对所有已不在实时 `@code-*` 中的记录（含晚重置后当前时间已晚于原记录 `creation` 的情形），**逐项核对**对应 `@clock-anomaly-*` 存在、GUID 与创建时间一致且带 `vault` hold 后移除；同时核对全部保留的实时 `@code-*` 快照与状态 **1:1 精确对应**（含 GUID、createtxg、creation 与实时 `vault` hold）。任一项不符立即停止，原状态不变 |
 
-在 **PVE 宿主机**执行以下只改状态文件的安全脚本（先校验 ZFS 中已无未来 `@code-*` 快照，再逐项核对每个隔离快照的 `@clock-anomaly-*` 存在性、GUID、创建时间与 `zfs holds` 实际 `vault` 锁；全部通过后再排他备份旧状态文件并同目录 `mktemp` + `fsync` 原子替换，绝不删除快照、绝不动 hold）：
+在 **PVE 宿主机**执行以下只改状态文件的安全脚本（先校验 ZFS 中已无未来 `@code-*` 快照，再逐项核对每个隔离快照的 `@clock-anomaly-*` 存在性、GUID、创建时间与 `zfs holds` 实际 `vault` 锁，并确保重置后状态记录与实时 ZFS `@code-*` 快照完全 1:1 对应；全部通过后再排他备份旧状态文件并同目录 `mktemp` + `fsync` 原子替换，绝不删除快照、绝不动 hold）：
 
 ```bash
 set -euo pipefail
@@ -1196,22 +1196,22 @@ proc = subprocess.run(
     [zfs_cmd, "list", "-H", "-p", "-t", "snapshot", "-o", "name,creation,createtxg,guid", "-s", "createtxg", "-d", "1", dataset],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
 )
-live_all: dict[str, tuple[int, str]] = {}
-live_code: dict[str, int] = {}
+live_all: dict[str, tuple[int, int, str]] = {}
+live_code: dict[str, tuple[int, int, str]] = {}
 future_code: list[tuple[str, int]] = []
 for line in proc.stdout.splitlines():
     if not line.strip():
         continue
-    full, cr_s, _txg, guid = line.split("\t")[:4]
+    full, cr_s, txg_s, guid = line.split("\t")[:4]
     short = full.split("@", 1)[1]
-    cr = int(cr_s)
-    live_all[short] = (cr, guid.strip())
+    cr, txg, g = int(cr_s), int(txg_s), guid.strip()
+    live_all[short] = (cr, txg, g)
     if not short.startswith("code-"):
         continue
     if cr > now_sec:
         future_code.append((short, cr))
     else:
-        live_code[short] = cr
+        live_code[short] = (cr, txg, g)
 
 if future_code:
     names = ", ".join(f"{dataset}@{n} (creation={cr})" for n, cr in future_code)
@@ -1220,32 +1220,56 @@ if future_code:
         f"rename them with 'zfs rename' to @clock-anomaly-... first"
     )
 
+def require_vault_hold(full_snap: str) -> None:
+    hproc = subprocess.run(
+        [zfs_cmd, "holds", "-H", full_snap],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+    )
+    if hproc.returncode != 0:
+        raise SystemExit(
+            f"ERROR: zfs holds failed for {full_snap}: {hproc.stderr.strip()}; aborting without modifying state"
+        )
+    has_hold = any(
+        len(cols) >= 2 and cols[0] == full_snap and cols[1] == "vault"
+        for cols in (ln.split("\t") for ln in hproc.stdout.splitlines() if ln.strip())
+    )
+    if not has_hold:
+        raise SystemExit(
+            f"ERROR: snapshot {full_snap} is missing 'vault' hold; aborting without modifying state"
+        )
+
 with open(state_path, "r", encoding="utf-8") as fh:
     st = json.load(fh)
 
-# Verify EVERY candidate future record has a matching isolated @clock-anomaly-* snapshot
-# (exists, GUID matches, creation matches, and `zfs holds` confirms `vault` hold) BEFORE touching state!
 snaps = st.get("snapshots")
+if not isinstance(snaps, dict):
+    raise SystemExit("ERROR: host state snapshots is not a JSON object; aborting without modifying state")
+
+# 1) Every state entry NOT in live_code (even if now_sec already passed rec.creation in a late reset!)
+#    MUST correspond to a verified isolated @clock-anomaly-* snapshot (exists, GUID, creation, vault hold).
+# 2) Every state entry IN live_code MUST match ZFS (name, held=True, createtxg, GUID, creation, live vault hold).
+# 3) Remaining state keys MUST equal live_code keys 1-to-1 (ZERO dangling entries, ZERO unrecorded ZFS snaps!).
 verified_remove: list[str] = []
-if isinstance(snaps, dict):
-    for k, rec in snaps.items():
-        if k in live_code:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        rec_cr = rec.get("creation")
-        if not isinstance(rec_cr, int) or isinstance(rec_cr, bool) or rec_cr <= now_sec:
-            continue
-        if not isinstance(k, str) or not k.startswith("code-"):
+for k, rec in snaps.items():
+    if not isinstance(k, str) or not isinstance(rec, dict):
+        raise SystemExit(f"ERROR: corrupt snapshot record {k!r}; aborting without modifying state")
+    rec_cr = rec.get("creation")
+    rec_guid = rec.get("guid")
+    if not isinstance(rec_cr, int) or isinstance(rec_cr, bool) or rec_cr <= 0:
+        raise SystemExit(f"ERROR: invalid recorded creation for {k!r}; aborting without modifying state")
+    if not isinstance(rec_guid, str) or not rec_guid:
+        raise SystemExit(f"ERROR: invalid recorded guid for {k!r}; aborting without modifying state")
+
+    if k not in live_code:
+        if not k.startswith("code-"):
             raise SystemExit(f"ERROR: unexpected non-code snapshot record {k!r}; aborting without modifying state")
         iso_name = "clock-anomaly-" + k[len("code-"):]
         if iso_name not in live_all:
             raise SystemExit(
                 f"ERROR: isolated snapshot {dataset}@{iso_name} missing for record {k}; aborting without modifying state"
             )
-        iso_cr, iso_guid = live_all[iso_name]
-        rec_guid = rec.get("guid")
-        if not isinstance(rec_guid, str) or not rec_guid or iso_guid != rec_guid:
+        iso_cr, _iso_txg, iso_guid = live_all[iso_name]
+        if iso_guid != rec_guid:
             raise SystemExit(
                 f"ERROR: GUID mismatch for isolated snapshot {dataset}@{iso_name}: "
                 f"expected {rec_guid!r}, got {iso_guid!r}; aborting without modifying state"
@@ -1255,24 +1279,34 @@ if isinstance(snaps, dict):
                 f"ERROR: creation mismatch for isolated snapshot {dataset}@{iso_name}: "
                 f"expected {rec_cr}, got {iso_cr}; aborting without modifying state"
             )
-        iso_full = f"{dataset}@{iso_name}"
-        hproc = subprocess.run(
-            [zfs_cmd, "holds", "-H", iso_full],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
-        )
-        if hproc.returncode != 0:
-            raise SystemExit(
-                f"ERROR: zfs holds failed for {iso_full}: {hproc.stderr.strip()}; aborting without modifying state"
-            )
-        has_vault_hold = any(
-            len(cols) >= 2 and cols[0] == iso_full and cols[1] == "vault"
-            for cols in (ln.split("\t") for ln in hproc.stdout.splitlines() if ln.strip())
-        )
-        if not has_vault_hold:
-            raise SystemExit(
-                f"ERROR: isolated snapshot {iso_full} is missing 'vault' hold; aborting without modifying state"
-            )
+        require_vault_hold(f"{dataset}@{iso_name}")
         verified_remove.append(k)
+    else:
+        live_cr, live_txg, live_guid = live_code[k]
+        rec_txg = rec.get("createtxg")
+        if (
+            rec.get("name") != k
+            or rec.get("held") is not True
+            or not isinstance(rec_txg, int)
+            or isinstance(rec_txg, bool)
+            or rec_txg != live_txg
+            or rec_guid != live_guid
+            or abs(rec_cr - live_cr) > 300
+        ):
+            raise SystemExit(
+                f"ERROR: live snapshot {dataset}@{k} does not match state record; aborting without modifying state"
+            )
+        require_vault_hold(f"{dataset}@{k}")
+
+remaining_keys = set(snaps.keys()) - set(verified_remove)
+if remaining_keys != set(live_code.keys()):
+    missing_in_state = sorted(set(live_code.keys()) - remaining_keys)
+    dangling_in_state = sorted(remaining_keys - set(live_code.keys()))
+    raise SystemExit(
+        f"ERROR: post-reset state would not match ZFS live @code-* snapshots "
+        f"(missing_in_state={missing_in_state[:5]}, dangling_in_state={dangling_in_state[:5]}); "
+        f"aborting without modifying state"
+    )
 
 ts_tag = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_sec))
 bak_fd, bak_path = tempfile.mkstemp(prefix=f"{src_name}.json.clock-bak.{ts_tag}.", dir=state_dir)
@@ -1280,11 +1314,10 @@ os.close(bak_fd)
 shutil.copy2(state_path, bak_path)
 os.chmod(bak_path, 0o600)
 
-if isinstance(snaps, dict):
-    for k in verified_remove:
-        del snaps[k]
+for k in verified_remove:
+    del snaps[k]
 
-st["last_snapshot_creation"] = max(live_code.values()) if live_code else None
+st["last_snapshot_creation"] = max((v[0] for v in live_code.values()), default=None)
 st["last_attempt_ts"] = None
 st["last_throttled_at"] = None
 st["pending_report"] = None
