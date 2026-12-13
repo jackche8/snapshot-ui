@@ -1455,7 +1455,7 @@ def test_r11_item2_agent_only_enoent_means_missing_eio_and_symlink_fail_closed(
     - `os.lstat` returning EIO OR `os.open` returning EIO/EACCES/ELOOP MUST reject (rc=2) and NEVER let older backed_up overwrite newer failed!
     """
     agent_src = Path(AGENT_BIN).read_text(encoding="utf-8")
-    read_meta_src = agent_src.split("def _read_prev_report_meta", 1)[1].split("def validate_source_name", 1)[0]
+    read_meta_src = agent_src.split("def _read_prev_report_meta", 1)[1].split("def read_request_nonce", 1)[0]
     assert "lexists" not in read_meta_src and "exists(" not in read_meta_src and "islink(" not in read_meta_src
 
     cfg_path = tmp_path / "config.json"

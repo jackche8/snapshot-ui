@@ -3,7 +3,7 @@
 报告由宿主机给出结论、经容器发回本机，zfs-vault-agent 校验后写入。宿主机只在真正尝试过同步的轮次发报告，
 status 只有 backed_up / partial / failed；ok 当且仅当 status == backed_up。
 
-报告能不能用，只由 system/zfs-vault-agent 的 load_json_strict 和 validate_vault_report 决定（契约只有一个权威来源），
+报告能不能用，只由 agent 所用的 load_json_no_dup_keys 和 validate_vault_report 决定（契约只有 system/code_vault_common.py 一份），
 界面不另写校验规则；本机电脑名取配置里的 vault.source_name，没有设置时整份报告不可用。
 校验通过后 parse() 只把字段转成界面要用的格式，不再做判断。「上次成功」只取 last_success。
 
@@ -17,7 +17,6 @@ from __future__ import annotations
 import datetime
 import math
 import os
-import re
 import secrets
 import stat
 import tempfile
@@ -27,7 +26,6 @@ from .contract import vault_agent
 from .settings import Settings
 
 REQUEST_FILE = "request"
-NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")  # 本机写入的 nonce 格式（与 agent 的 REQUEST_NONCE_RE 相同）
 REQUEST_START_WINDOW = 10 * 60  # 限流时宿主机最多晚 10 分钟才执行请求
 REQUEST_DONE_SHOW = 30 * 60  # 完成后保留提示的时长
 CLOCK_SKEW = 300  # 允许的时钟偏差（秒）：时间比本机晚超过这么多即判为时钟异常。保险库报告、本地快照、请求窗口共用
@@ -174,7 +172,7 @@ def read_report(s: Settings, source: str | None) -> tuple[dict | None, str | Non
             data = fh.read(agent.MAX_REPORT_BYTES + 1)
         if len(data) > agent.MAX_REPORT_BYTES:
             raise ValueError(f"超过 {agent.MAX_REPORT_BYTES} 字节")
-        raw = agent.load_json_strict(data.decode("utf-8", errors="strict"))
+        raw = agent.load_json_no_dup_keys(data.decode("utf-8", errors="strict"))
     except (OSError, ValueError, RecursionError) as exc:  # UnicodeDecodeError、JSONDecodeError 都是 ValueError
         return None, f"保险库报告无法读取：{exc}"
     why = invalid(raw, source)

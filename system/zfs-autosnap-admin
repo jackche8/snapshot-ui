@@ -10,7 +10,6 @@ import json
 import os
 import posixpath
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -18,6 +17,30 @@ import sys
 import tempfile
 import time
 from typing import Any
+
+sys.dont_write_bytecode = True
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+# Vault config contract: one copy in code_vault_common.py, installed next to this script.
+# VAULT_MAX_PATTERN_LEN is not used here; it is re-exported for snapshot_ui (input limits).
+from code_vault_common import (  # noqa: E402,F401
+    DEFAULT_VAULT_ROOT,
+    GLOB_CHARS,
+    MAX_REQUEST_NONCE_BYTES,
+    VAULT_BOOL_KEYS,
+    VAULT_INT_BOUNDS,
+    VAULT_MAX_DIRS,
+    VAULT_MAX_EXCLUDES,
+    VAULT_MAX_PATTERN_LEN,
+    find_bin,
+    has_surrogate_or_unencodable,
+    paths_overlap,
+    validate_exclude_pattern,
+    validate_vault_config,
+    validate_vault_root,
+)
 
 LABELS = ("frequent", "hourly", "daily", "weekly")
 KEEP_MIN = {
@@ -28,36 +51,8 @@ KEEP_MIN = {
 }
 KEEP_MAX = 1000
 
-DEFAULT_VAULT_ROOT = "/data"
-VAULT_ROOT_PREFIX = "/data/"
-VAULT_MAX_DIRS = 50
-VAULT_MAX_EXCLUDES = 200
-VAULT_MAX_PATTERN_LEN = 200
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_VAULT_CONFIG_OUT_BYTES = 64 * 1024
-MAX_REQUEST_NONCE_BYTES = 64
-GLOB_CHARS = set("*?[]{}")
-VAULT_INT_BOUNDS = {
-    "every_minutes": (10, 1440),
-    "keep_all_days": (7, 3650),
-    "keep_daily_days": (7, 3650),
-}
-VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
-ALLOWED_VAULT_KEYS = frozenset(
-    {
-        "source_name",
-        "root",
-        "dirs",
-        "exclude",
-        "dir_excludes",
-        "keep_env",
-        "respect_gitignore",
-        "every_minutes",
-        "keep_all_days",
-        "keep_daily_days",
-    }
-)
-SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 DEFAULT_VAULT_CONFIG: dict[str, Any] = {
     "root": DEFAULT_VAULT_ROOT,
@@ -100,19 +95,6 @@ DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
 INT_RE = re.compile(r"^-?[0-9]+$")
 
 
-def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
-    override = os.environ.get(env_name)
-    if override:
-        return override
-    found = shutil.which(cmd_name)
-    if found:
-        return found
-    for path in fallbacks:
-        if os.path.exists(path):
-            return path
-    return cmd_name
-
-
 def emit_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
@@ -151,95 +133,6 @@ def atomic_write_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
         raise
 
 
-def has_surrogate_or_unencodable(obj: Any, *, depth: int = 0) -> str | None:
-    if depth > 24:
-        return "nesting exceeds max depth"
-    if isinstance(obj, str):
-        for ch in obj:
-            code = ord(ch)
-            if 0xD800 <= code <= 0xDFFF:
-                return f"string contains lone Unicode surrogate U+{code:04X}"
-        try:
-            obj.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            return f"string is not valid UTF-8: {exc}"
-        return None
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            err = has_surrogate_or_unencodable(k, depth=depth + 1)
-            if err:
-                return err
-            err = has_surrogate_or_unencodable(v, depth=depth + 1)
-            if err:
-                return err
-        return None
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            err = has_surrogate_or_unencodable(item, depth=depth + 1)
-            if err:
-                return err
-        return None
-    return None
-
-
-def validate_source_name(raw_name: Any) -> tuple[str | None, str | None]:
-    if not isinstance(raw_name, str) or not raw_name:
-        return None, "source name must be a non-empty string"
-    if not SOURCE_NAME_RE.fullmatch(raw_name):
-        return (
-            None,
-            f"invalid source name {raw_name!r}: must match ^[a-z0-9][a-z0-9-]{{0,31}}$",
-        )
-    return raw_name, None
-
-
-def validate_exclude_pattern(pattern: Any) -> str | None:
-    if not isinstance(pattern, str) or not pattern:
-        return "exclude pattern must be a non-empty string"
-    surr = has_surrogate_or_unencodable(pattern)
-    if surr:
-        return f"exclude pattern invalid unicode: {surr}"
-    if len(pattern) > VAULT_MAX_PATTERN_LEN:
-        return f"exclude pattern length exceeds {VAULT_MAX_PATTERN_LEN}"
-    if "\x00" in pattern or "\n" in pattern or "\r" in pattern:
-        return "exclude pattern must not contain NUL or newline characters"
-    if pattern[0].isspace():
-        return "exclude pattern must not start with whitespace"
-    if pattern[0] in ("+", "-", ":", "!"):
-        return f"exclude pattern must not start with {pattern[0]!r}"
-    if pattern.startswith(".") and len(pattern) >= 2 and pattern[1].isspace():
-        return "exclude pattern must not start with '.' followed by whitespace"
-    if ".." in pattern:
-        return "exclude pattern must not contain '..'"
-    return None
-
-
-def paths_overlap(a: str, b: str) -> bool:
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
-
-
-def validate_vault_root(raw_root: Any) -> tuple[str | None, str | None]:
-    if not isinstance(raw_root, str) or not raw_root:
-        return None, "vault root must be a non-empty string"
-    surr = has_surrogate_or_unencodable(raw_root)
-    if surr:
-        return None, f"vault root invalid unicode: {surr}"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root):
-        return None, "vault root must not contain control or NUL characters"
-    if any(ch in GLOB_CHARS for ch in raw_root):
-        return None, f"vault root must not contain glob characters: {raw_root}"
-    if not raw_root.startswith("/"):
-        return None, f"vault root must be absolute: {raw_root}"
-    if ".." in raw_root.split("/"):
-        return None, f"vault root must not contain '..': {raw_root}"
-    norm = posixpath.normpath(raw_root)
-    if norm != raw_root:
-        return None, f"vault root must be normalized (got {raw_root!r}, expected {norm!r})"
-    if norm == "/":
-        return None, "vault root cannot be '/'"
-    return norm, None
-
-
 def validate_strict_existing_dir(raw_path: Any, *, vault_root: str | None = None) -> str | None:
     """C.2 strict path check: absolute, normalized, no '..' or symlinks, exists and is a directory."""
     if not isinstance(raw_path, str) or not raw_path:
@@ -272,160 +165,6 @@ def validate_strict_existing_dir(raw_path: Any, *, vault_root: str | None = None
     if not os.path.isdir(raw_path):
         return f"路径不是目录: {raw_path}"
     return None
-
-
-def validate_vault_dir(
-    raw_path: Any, vault_root: str | None = DEFAULT_VAULT_ROOT
-) -> tuple[str | None, str | None]:
-    if not isinstance(raw_path, str) or not raw_path:
-        return None, "vault directory must be a non-empty string"
-    surr = has_surrogate_or_unencodable(raw_path)
-    if surr:
-        return None, f"vault directory invalid unicode: {surr}"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
-        return None, "vault directory must not contain control or NUL characters"
-    if any(ch in GLOB_CHARS for ch in raw_path):
-        return None, f"vault directory must not contain glob characters: {raw_path}"
-    if not raw_path.startswith("/"):
-        return None, f"vault directory must be absolute: {raw_path}"
-    if ".." in raw_path.split("/"):
-        return None, f"vault directory must not contain '..': {raw_path}"
-    norm = posixpath.normpath(raw_path)
-    if norm != raw_path:
-        return None, f"vault directory must be normalized (got {raw_path!r}, expected {norm!r})"
-    if norm == "/":
-        return None, "vault directory cannot be '/'"
-    if vault_root is not None:
-        clean_root, r_err = validate_vault_root(vault_root)
-        if r_err or clean_root is None:
-            return None, r_err or "invalid vault root"
-        prefix = f"{clean_root}/"
-        if not raw_path.startswith(prefix):
-            return None, f"vault directory must be under {prefix}: {raw_path}"
-    return raw_path, None
-
-
-def validate_vault_config(
-    raw_vault: Any, *, expected_root: str | None = None
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Canonical vault config validator (identical across admin, agent, sync, and snap)."""
-    if not isinstance(raw_vault, dict):
-        return None, "vault section must be a JSON object"
-    surr_err = has_surrogate_or_unencodable(raw_vault)
-    if surr_err:
-        return None, f"vault config invalid unicode: {surr_err}"
-
-    unknown_keys = sorted(set(raw_vault.keys()) - ALLOWED_VAULT_KEYS)
-    if unknown_keys:
-        return None, f"unknown vault config keys: {unknown_keys}"
-
-    source_name_val: str | None = None
-    if "source_name" in raw_vault and raw_vault["source_name"] is not None:
-        sn, sn_err = validate_source_name(raw_vault["source_name"])
-        if sn_err or sn is None:
-            return None, f"vault.source_name: {sn_err}"
-        source_name_val = sn
-
-    raw_root = raw_vault.get("root", DEFAULT_VAULT_ROOT)
-    cfg_root, root_err = validate_vault_root(raw_root)
-    if root_err or cfg_root is None:
-        return None, root_err or "invalid vault.root"
-
-    if expected_root is not None:
-        clean_expected, exp_err = validate_vault_root(expected_root)
-        if exp_err or clean_expected is None:
-            return None, exp_err or "invalid expected_root"
-        if "root" in raw_vault and cfg_root != clean_expected:
-            return (
-                None,
-                f"vault.root ({cfg_root}) does not match expected rrsync_root ({clean_expected})",
-            )
-        effective_root = clean_expected
-    else:
-        effective_root = cfg_root
-
-    raw_dirs = raw_vault.get("dirs")
-    if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
-        return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
-    dirs: list[str] = []
-    for d in raw_dirs:
-        norm_d, err = validate_vault_dir(d, vault_root=effective_root)
-        if err or norm_d is None:
-            return None, err or "invalid vault directory"
-        for existing in dirs:
-            if paths_overlap(norm_d, existing):
-                return None, f"vault directories overlap: {norm_d} and {existing}"
-        dirs.append(norm_d)
-    dir_set = set(dirs)
-
-    raw_excl = raw_vault.get("exclude")
-    if not isinstance(raw_excl, list) or len(raw_excl) > VAULT_MAX_EXCLUDES:
-        return None, f"vault.exclude must be a list of at most {VAULT_MAX_EXCLUDES} patterns"
-    excludes: list[str] = []
-    seen_excl: set[str] = set()
-    for pat in raw_excl:
-        err = validate_exclude_pattern(pat)
-        if err:
-            return None, err
-        if pat in seen_excl:
-            return None, f"duplicate exclude pattern: {pat}"
-        seen_excl.add(pat)
-        excludes.append(pat)
-
-    raw_dir_excl = raw_vault.get("dir_excludes", {})
-    if not isinstance(raw_dir_excl, dict):
-        return None, "vault.dir_excludes must be a JSON object"
-    dir_excludes: dict[str, list[str]] = {}
-    for d_key, pat_list in raw_dir_excl.items():
-        if not isinstance(d_key, str) or d_key not in dir_set:
-            return None, f"vault.dir_excludes key is not a configured directory: {d_key!r}"
-        if not isinstance(pat_list, list) or len(pat_list) > VAULT_MAX_EXCLUDES:
-            return (
-                None,
-                f"vault.dir_excludes[{d_key!r}] must be a list of at most {VAULT_MAX_EXCLUDES} patterns",
-            )
-        seen_dp: set[str] = set()
-        clean_dp: list[str] = []
-        for pat in pat_list:
-            err = validate_exclude_pattern(pat)
-            if err:
-                return None, f"vault.dir_excludes[{d_key!r}]: {err}"
-            if pat in seen_dp:
-                return None, f"duplicate exclude pattern for {d_key}: {pat}"
-            seen_dp.add(pat)
-            clean_dp.append(pat)
-        if clean_dp:
-            dir_excludes[d_key] = clean_dp
-
-    result: dict[str, Any] = {
-        "root": effective_root,
-        "dirs": dirs,
-        "exclude": excludes,
-        "dir_excludes": dir_excludes,
-    }
-    if source_name_val is not None:
-        result["source_name"] = source_name_val
-
-    for bkey in VAULT_BOOL_KEYS:
-        val = raw_vault.get(bkey)
-        if not isinstance(val, bool):
-            return None, f"vault.{bkey} must be a boolean"
-        result[bkey] = val
-
-    for ikey, (lo, hi) in VAULT_INT_BOUNDS.items():
-        val = raw_vault.get(ikey)
-        if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
-            return None, f"vault.{ikey} must be an integer in [{lo}, {hi}]"
-        result[ikey] = val
-
-    if result["keep_daily_days"] < result["keep_all_days"]:
-        return (
-            None,
-            f"vault.keep_daily_days ({result['keep_daily_days']}) must be >= "
-            f"vault.keep_all_days ({result['keep_all_days']})",
-        )
-
-    return result, None
 
 
 def load_config(config_path: str) -> tuple[dict[str, Any] | None, bool, str | None]:

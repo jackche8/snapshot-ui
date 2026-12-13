@@ -1,6 +1,6 @@
 """契约补充：backed_up 必有完整快照，last_success 等于 snapshots[] 中第一个 complete 条目的 creation（按 createtxg 从新到旧顺序）。
 
-宿主机/容器侧（code_vault_common）与本机 agent（zfs-vault-agent）两份校验必须一致。
+宿主机/容器侧（code_vault_common）与本机 agent（zfs-vault-agent，从 code_vault_common 导入）两个入口都要满足。
 """
 
 from __future__ import annotations

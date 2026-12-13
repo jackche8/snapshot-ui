@@ -1,7 +1,8 @@
-"""Shared constants, bounded subprocess runner, atomic I/O, and schema validators for code-vault-sync and code-vault-snap.
+"""Shared constants, bounded subprocess runner, atomic I/O, and schema validators.
 
-Installed identically to `/usr/local/sbin/code_vault_common.py` on the PVE host and
-`/usr/local/bin/code_vault_common.py` inside the LXC sync container.
+The single copy of the vault config/report contract, imported by code-vault-snap, code-vault-sync,
+zfs-autosnap-admin and zfs-vault-agent. Installed identically to `/usr/local/sbin/code_vault_common.py`
+on the PVE host and on each client PC, and `/usr/local/bin/code_vault_common.py` inside the LXC sync container.
 Pure Python 3.11+ standard library.
 """
 
@@ -740,7 +741,7 @@ def validate_vault_dir(
 def validate_vault_config(
     raw_vault: Any, *, expected_root: str | None = None
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Canonical vault config validator (identical across admin, agent, sync, and snap)."""
+    """Canonical vault config validator (the one copy used by admin, agent, sync, and snap)."""
     if not isinstance(raw_vault, dict):
         return None, "vault section must be a JSON object"
     surr_err = has_surrogate_or_unencodable(raw_vault)
