@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import stat
 import subprocess
 from pathlib import Path
@@ -1321,6 +1322,51 @@ def test_p1_6_repro_autosnap_never_writes_or_promotes_untrusted_mapping_on_unmou
     # Neither config.json nor status.json has any promoted parent mapping!
     assert read_json(config_path) == orig_cfg
     assert "dir_datasets" not in read_json(status_path)
+
+
+def test_r12_oversized_config_and_status_fail_closed(tmp_path: Path) -> None:
+    """Round 12: Oversized config.json (>256KB) or status.json (>4MB) MUST fail closed, never truncate or cleanup."""
+    d1 = tmp_path / "d1"
+    d1.mkdir()
+    base_ts = 1797100000
+    state_path = tmp_path / "zfs.json"
+    st = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(st, "rpool/D1", mountpoint=str(d1), mounted="yes")
+    for i in range(3):
+        fakezfs.add_snapshot(
+            st, "rpool/D1", f"auto-hourly-20261210-0{i}00", creation=base_ts + i * 3600, holds={"autosnap": base_ts}
+        )
+    fakezfs.save_state(str(state_path), st)
+
+    # 1) Oversized config.json (> 256KB) -> non-zero exit, 0 snapshots taken/destroyed!
+    big_cfg = tmp_path / "big_config.json"
+    base_cfg_txt = json.dumps(
+        {
+            "dirs": [str(d1)],
+            "keep": {"frequent": 96, "hourly": 1, "daily": 90, "weekly": 52},
+            "dir_datasets": {str(d1): "rpool/D1"},
+        }
+    )
+    big_cfg.write_text(base_cfg_txt + (" " * (256 * 1024 + 32)), encoding="utf-8")
+    status_path = tmp_path / "status.json"
+    r_cfg = _run_autosnap("hourly", state_path, big_cfg, status_path, tmp_path / "log1.jsonl", now_ts=base_ts + 10 * 3600)
+    assert r_cfg.returncode != 0
+    assert "exceeds" in r_cfg.stderr.lower()
+    assert len(fakezfs.load_state(str(state_path))["datasets"]["rpool/D1"]["snapshots"]) == 3
+
+    # 2) Oversized status.json (> 4MB) -> non-zero exit, NO cleanup performed!
+    ok_cfg = tmp_path / "ok_config.json"
+    ok_cfg.write_text(base_cfg_txt, encoding="utf-8")
+    big_status = tmp_path / "big_status.json"
+    big_status.write_text('{"datasets_known":["rpool/D1"]}' + (" " * (4 * 1024 * 1024 + 32)), encoding="utf-8")
+    r_st = _run_autosnap("hourly", state_path, ok_cfg, big_status, tmp_path / "log2.jsonl", now_ts=base_ts + 10 * 3600)
+    assert r_st.returncode != 0
+    assert "exceeds" in r_st.stderr.lower()
+    st_after = fakezfs.load_state(str(state_path))
+    # New snapshot taken (3 -> 4), ZERO old snapshots destroyed!
+    assert len(st_after["datasets"]["rpool/D1"]["snapshots"]) == 4
+    assert not any(c[0] == "destroy" for c in st_after["history"])
+
 
 
 

@@ -1660,6 +1660,25 @@ def test_b9_repro_vault_preview_marks_incomplete_on_rsync_23_and_24(
     assert out24["incomplete_reason"] and "24" in out24["incomplete_reason"]
 
 
+def test_r12_admin_oversized_config_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 12: zfs-autosnap-admin MUST fail closed when config.json exceeds 256KB."""
+    state_path = tmp_path / "zfs.json"
+    st = fakezfs.init_state(str(state_path))
+    fakezfs.save_state(str(state_path), st)
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text('{"dirs":[]}' + (" " * (256 * 1024 + 32)), encoding="utf-8")
+    log_path = tmp_path / "log.jsonl"
+    rc, payload = _call_admin_as_root(
+        monkeypatch, capsys, ["show"], state_path, cfg_path, log_path
+    )
+    assert rc != 0
+    assert payload["ok"] is False
+    assert "exceeds" in payload["error"].lower()
+
+
+
 
 
 

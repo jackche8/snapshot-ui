@@ -57,6 +57,10 @@ DEFAULT_PROC_ROOT = "/proc"
 DEFAULT_SYNC_TIMEOUT_SECONDS = 900
 WRITER_KILL_WAIT_SECONDS = 10.0
 MAX_CREATION_DRIFT_SECONDS = 300
+MAX_SNAP_CONFIG_BYTES = 256 * 1024
+MAX_HOST_STATE_BYTES = 16 * 1024 * 1024
+MAX_PCT_CONFIG_BYTES = 256 * 1024
+MAX_ADMIN_SNAP_PARAM_BYTES = 64
 
 ALLOWED_SNAP_CONFIG_KEYS = frozenset(
     {
@@ -103,9 +107,12 @@ def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
     if not os.path.exists(config_path):
         return None, f"snap config file not found: {config_path}"
     try:
-        with open(config_path, "r", encoding="utf-8") as fh:
-            raw = cvc.load_json_no_dup_keys(fh.read())
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        with open(config_path, "rb") as fh:
+            raw_bytes = fh.read(MAX_SNAP_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_SNAP_CONFIG_BYTES:
+            return None, f"snap config {config_path} exceeds {MAX_SNAP_CONFIG_BYTES} bytes limit"
+        raw = cvc.load_json_no_dup_keys(raw_bytes.decode("utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return None, f"failed to read snap config {config_path}: {exc}"
 
     if not isinstance(raw, dict):
@@ -343,8 +350,15 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "pending_report": None,
         }, False, None
     try:
-        with open(state_path, "r", encoding="utf-8") as fh:
-            data = cvc.load_json_no_dup_keys(fh.read())
+        with open(state_path, "rb") as fh:
+            raw_bytes = fh.read(MAX_HOST_STATE_BYTES + 1)
+        if len(raw_bytes) > MAX_HOST_STATE_BYTES:
+            return (
+                {},
+                True,
+                f"corrupt host state {state_path}: exceeds {MAX_HOST_STATE_BYTES} bytes limit",
+            )
+        data = cvc.load_json_no_dup_keys(raw_bytes.decode("utf-8", errors="strict"))
         if not isinstance(data, dict):
             return {}, True, f"corrupt host state {state_path}: root is not JSON object"
         data.setdefault("snapshots", {})
@@ -356,7 +370,7 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             data["unreachable_since_last_report"] = _empty_unreachable_counter()
         data.setdefault("pending_report", None)
         return data, False, None
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return {}, True, f"corrupt host state {state_path}: {exc}"
 
 
@@ -365,17 +379,40 @@ def parse_lxc_config(
 ) -> tuple[bool, dict[str, tuple[str, str]], list[tuple[int, int, int]], str | None]:
     """Parse active LXC <ctid>.conf returning (unprivileged, {mpN: (volume_or_host_path, ct_mp)}, idmaps, err).
 
-    Recognizes ALL mpN volume formats (absolute host paths, storage:vol, explicit volume=..., any key order)
+    Recognizes ALL mpN volume formats (absolute host paths, storage:vol, explicit volume=..., any key order),
+    fails closed if file exceeds MAX_PCT_CONFIG_BYTES (reads limit+1 bytes; NO silent truncation!),
     and fails closed on duplicate or malformed mpN lines. Stops at Proxmox `[snapshot]` section headers.
     """
+    fd = -1
     try:
-        st = os.lstat(pct_config_path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(pct_config_path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             return False, {}, [], f"LXC config must be a regular non-symlink file: {pct_config_path}"
-        with open(pct_config_path, "r", encoding="utf-8") as fh:
-            text = fh.read(256 * 1024)
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(MAX_PCT_CONFIG_BYTES + 1)
     except OSError as exc:
         return False, {}, [], f"failed to read LXC config {pct_config_path}: {exc}"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(raw_bytes) > MAX_PCT_CONFIG_BYTES:
+        return (
+            False,
+            {},
+            [],
+            f"LXC config {pct_config_path} exceeds {MAX_PCT_CONFIG_BYTES} bytes limit",
+        )
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        return False, {}, [], f"LXC config {pct_config_path} is not valid UTF-8: {exc}"
 
     unprivileged = False
     mounts: dict[str, tuple[str, str]] = {}
@@ -738,7 +775,17 @@ def verify_run_marker(mountpoint: str, expected_run_id: str) -> str | None:
             return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} is not a regular file"
         if st.st_size > 256:
             return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} exceeds 256 bytes ({st.st_size})"
-        raw = os.read(fd, 257)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 257 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > 256:
+                break
+        raw = b"".join(chunks)
     except OSError as exc:
         return f"failed to read run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME}: {exc}"
     finally:
@@ -764,10 +811,18 @@ def verify_run_marker(mountpoint: str, expected_run_id: str) -> str | None:
 
 def check_zfs_admin_snapshot_disabled(param_path: str) -> str | None:
     try:
-        with open(param_path, "r", encoding="utf-8") as fh:
-            val = fh.read(64).strip()
+        with open(param_path, "rb") as fh:
+            raw = fh.read(MAX_ADMIN_SNAP_PARAM_BYTES + 1)
     except OSError as exc:
         return f"failed to read {param_path}: {exc}"
+    if len(raw) > MAX_ADMIN_SNAP_PARAM_BYTES:
+        return (
+            f"unsafe ZFS setting: {param_path} exceeds {MAX_ADMIN_SNAP_PARAM_BYTES} bytes limit"
+        )
+    try:
+        val = raw.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        return f"failed to decode {param_path}: {exc}"
     if val != "0":
         return (
             f"unsafe ZFS setting: {param_path} is {val!r} (must be '0' so container cannot "

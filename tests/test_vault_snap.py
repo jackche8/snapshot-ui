@@ -1911,3 +1911,64 @@ sys.exit(mod.main())
     ud_calls = fake_userdel_log.read_text(encoding="utf-8").splitlines()
     assert ud_calls == ["zfsbackup"]
     assert all("-r" not in line for line in ud_calls)
+
+
+def test_r12_oversized_pct_conf_snap_json_and_admin_param_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 12 counterexamples (review-snap9 #1 + host config audit):
+    - pct <ctid>.conf > 256KB with nested `mp1:` past 256KB MUST fail closed (NO silent truncation -> backed_up!);
+    - snap.json > 256KB MUST fail closed (rc!=0, 0 pct calls, 0 snapshots);
+    - zfs_admin_snapshot param > 64 bytes (`0` + 80 spaces + `1`) MUST fail closed (NO read(64) silent truncation!);
+    - oversized host state file -> marked corrupt (automatic cleanup disabled).
+    """
+    t0 = 1797150000
+
+    # 1) Exact code-vault-snap:376 counterexample:
+    #    Valid pct config padded with > 256KB of comments, followed by nested `mp1:` past byte 262144!
+    p_pct = setup_single_snap_env(tmp_path / "pct_over_256k")
+    (p_pct["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    orig_pct = p_pct["pct_conf"].read_text(encoding="utf-8")
+    comment_pad = ("# " + "x" * 98 + "\n") * 2700  # ~272KB
+    nested_after_pad = "mp1: local-lvm:vm-120-disk-1,mp=/mirror/desktop/data\n"
+    p_pct["pct_conf"].write_text(orig_pct + comment_pad + nested_after_pad, encoding="utf-8")
+    assert p_pct["pct_conf"].stat().st_size > 256 * 1024
+
+    r_pct = run_snap(p_pct, now_ts=t0)
+    assert r_pct.returncode != 0
+    assert "exceeds" in r_pct.stderr.lower()
+    assert not p_pct["pct_log"].exists(), "oversized pct config MUST fail before invoking pct"
+    assert fakezfs.load_state(str(p_pct["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+
+    # 2) Oversized snap.json (> 256KB) -> fail closed, 0 pct calls, 0 snapshots!
+    p_cfg = setup_single_snap_env(tmp_path / "snap_cfg_over_256k")
+    (p_cfg["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    orig_snap_json = p_cfg["snap_cfg"].read_text(encoding="utf-8")
+    p_cfg["snap_cfg"].write_text(orig_snap_json + (" " * (256 * 1024 + 32)), encoding="utf-8")
+    assert p_cfg["snap_cfg"].stat().st_size > 256 * 1024
+
+    r_cfg = run_snap(p_cfg, now_ts=t0)
+    assert r_cfg.returncode != 0
+    assert "exceeds" in r_cfg.stderr.lower()
+    assert not p_cfg["pct_log"].exists()
+    assert fakezfs.load_state(str(p_cfg["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+
+    # 3) zfs_admin_snapshot param > 64 bytes (`0` followed by 80 spaces and `1`) -> MUST NOT truncate at 64!
+    p_adm = setup_single_snap_env(tmp_path / "adm_param_over_64")
+    (p_adm["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    p_adm["param_file"].write_text("0" + (" " * 80) + "1\n", encoding="utf-8")
+
+    r_adm = run_snap(p_adm, now_ts=t0)
+    assert r_adm.returncode != 0
+    assert "exceeds" in r_adm.stderr.lower()
+    assert not p_adm["pct_log"].exists()
+    assert fakezfs.load_state(str(p_adm["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
+
+    # 4) Oversized host state file -> marked corrupt cleanly!
+    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r12_state_mod")
+    big_st = tmp_path / "big_state.json"
+    big_st.write_text('{"snapshots":{}}' + (" " * 2048), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(snap_mod, "MAX_HOST_STATE_BYTES", 1024)
+        _st, corrupt, err = snap_mod.load_host_state(str(big_st))
+    assert corrupt is True and err is not None and "exceeds" in err.lower()

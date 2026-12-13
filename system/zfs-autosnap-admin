@@ -33,6 +33,7 @@ VAULT_ROOT_PREFIX = "/data/"
 VAULT_MAX_DIRS = 50
 VAULT_MAX_EXCLUDES = 200
 VAULT_MAX_PATTERN_LEN = 200
+MAX_CONFIG_BYTES = 256 * 1024
 GLOB_CHARS = set("*?[]{}")
 VAULT_INT_BOUNDS = {
     "every_minutes": (10, 1440),
@@ -429,9 +430,12 @@ def load_config(config_path: str) -> tuple[dict[str, Any] | None, bool, str | No
     if not os.path.exists(config_path):
         return copy.deepcopy(DEFAULT_CONFIG), True, None
     try:
-        with open(config_path, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
+        with open(config_path, "rb") as fh:
+            raw_bytes = fh.read(MAX_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_CONFIG_BYTES:
+            return None, False, f"config {config_path} exceeds {MAX_CONFIG_BYTES} bytes limit"
+        raw = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, False, f"failed to read config {config_path}: {exc}"
 
     if not isinstance(raw, dict):

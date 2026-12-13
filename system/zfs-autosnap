@@ -39,6 +39,8 @@ DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
 DEFAULT_STATUS_PATH = "/var/lib/zfs-autosnap/status.json"
 HOLD_TAG = "autosnap"
 HOLDS_BATCH_SIZE = 100
+MAX_CONFIG_BYTES = 256 * 1024
+MAX_STATUS_BYTES = 4 * 1024 * 1024
 
 
 def find_bin(env_name: str, cmd_name: str, fallbacks: tuple[str, ...]) -> str:
@@ -113,9 +115,12 @@ def load_config(config_path: str, label: str) -> tuple[dict[str, Any] | None, st
     if not os.path.exists(config_path):
         return copy.deepcopy(DEFAULT_CONFIG), None
     try:
-        with open(config_path, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
+        with open(config_path, "rb") as fh:
+            raw_bytes = fh.read(MAX_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_CONFIG_BYTES:
+            return None, f"config {config_path} exceeds {MAX_CONFIG_BYTES} bytes limit"
+        raw = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, f"failed to read config {config_path}: {exc}"
 
     if not isinstance(raw, dict):
@@ -183,8 +188,16 @@ def load_status(status_path: str, now_ts: float) -> tuple[dict[str, Any], bool, 
     if not os.path.exists(status_path):
         return {}, False, None, None
     try:
-        with open(status_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        with open(status_path, "rb") as fh:
+            raw_bytes = fh.read(MAX_STATUS_BYTES + 1)
+        if len(raw_bytes) > MAX_STATUS_BYTES:
+            return (
+                {},
+                True,
+                None,
+                f"corrupt status file {status_path}: exceeds {MAX_STATUS_BYTES} bytes limit",
+            )
+        data = json.loads(raw_bytes.decode("utf-8", errors="strict"))
         if not isinstance(data, dict):
             bak = backup_corrupt_status(status_path, now_ts)
             return {}, True, bak, f"corrupt status file {status_path} (backed up to {bak}): root is not JSON object"
@@ -196,7 +209,7 @@ def load_status(status_path: str, now_ts: float) -> tuple[dict[str, Any], bool, 
                 f"status file {status_path} marked mapping_untrusted after prior corruption; skipping cleanup",
             )
         return data, False, None, None
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         bak = backup_corrupt_status(status_path, now_ts)
         return {}, True, bak, f"corrupt status file {status_path} (backed up to {bak}): {exc}"
 

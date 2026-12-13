@@ -39,6 +39,10 @@ DEFAULT_STATE_DIR = "/var/lib/code-vault-sync"
 DEFAULT_PULL_USER = "root"
 DEFAULT_REPORT_USER = "zfsbackup"
 MAX_WALK_ENTRIES = 1_000_000
+MAX_SYNC_CONFIG_BYTES = 256 * 1024
+MAX_SYNC_STATE_BYTES = 4 * 1024 * 1024
+MAX_MOUNTINFO_LINES = 200_000
+MAX_MOUNTINFO_BYTES = 64 * 1024 * 1024
 OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 
 ALLOWED_SYNC_CONFIG_KEYS = frozenset(
@@ -152,9 +156,12 @@ def load_sync_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
     if not os.path.exists(config_path):
         return None, f"sync config file not found: {config_path}"
     try:
-        with open(config_path, "r", encoding="utf-8") as fh:
-            raw = cvc.load_json_no_dup_keys(fh.read())
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        with open(config_path, "rb") as fh:
+            raw_bytes = fh.read(MAX_SYNC_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_SYNC_CONFIG_BYTES:
+            return None, f"sync config {config_path} exceeds {MAX_SYNC_CONFIG_BYTES} bytes limit"
+        raw = cvc.load_json_no_dup_keys(raw_bytes.decode("utf-8", errors="strict"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return None, f"failed to read sync config {config_path}: {exc}"
 
     if not isinstance(raw, dict):
@@ -336,8 +343,15 @@ def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "unreachable": None,
         }, False, None
     try:
-        with open(state_path, "r", encoding="utf-8") as fh:
-            data = cvc.load_json_no_dup_keys(fh.read())
+        with open(state_path, "rb") as fh:
+            raw_bytes = fh.read(MAX_SYNC_STATE_BYTES + 1)
+        if len(raw_bytes) > MAX_SYNC_STATE_BYTES:
+            return (
+                {},
+                True,
+                f"corrupt sync state file {state_path}: exceeds {MAX_SYNC_STATE_BYTES} bytes limit",
+            )
+        data = cvc.load_json_no_dup_keys(raw_bytes.decode("utf-8", errors="strict"))
         if not isinstance(data, dict):
             return {}, True, f"corrupt sync state file {state_path}: root is not JSON object"
         data.setdefault("last_request_nonce", None)
@@ -352,7 +366,7 @@ def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         ):
             return {}, True, f"corrupt sync state file {state_path}: invalid field types"
         return data, False, None
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return {}, True, f"corrupt sync state file {state_path}: {exc}"
 
 
@@ -498,7 +512,11 @@ def _unescape_mountinfo_path(raw: str) -> str:
 def check_no_nested_mounts(
     mirror_root: str, *, mountinfo_path: str | None = None
 ) -> str | None:
-    """Round 11 Ruling #1: Fail-closed `/proc/self/mountinfo` check rejecting ANY mount strictly under mirror_root."""
+    """Round 11 + Round 12 Ruling: Stream `/proc/self/mountinfo` line-by-line to EOF (NO silent truncation!).
+
+    Rejects ANY mount strictly under mirror_root, AND fails closed with '挂载表过大，无法确认'
+    if total bytes exceed MAX_MOUNTINFO_BYTES or total lines exceed MAX_MOUNTINFO_LINES.
+    """
     try:
         st_base = os.lstat(mirror_root)
     except OSError as exc:
@@ -513,24 +531,38 @@ def check_no_nested_mounts(
         return f"invalid mirror root path: {mirror_root}"
 
     mi_path = MOUNTINFO_PATH if mountinfo_path is None else mountinfo_path
+    total_bytes = 0
+    line_count = 0
+    non_empty_lines = 0
     try:
-        with open(mi_path, "r", encoding="utf-8", errors="replace") as fh:
-            text = fh.read(4 * 1024 * 1024)
+        with open(mi_path, "rb") as fh:
+            while True:
+                remaining = (MAX_MOUNTINFO_BYTES + 1) - total_bytes
+                raw_line = fh.readline(remaining)
+                if not raw_line:
+                    break
+                total_bytes += len(raw_line)
+                if total_bytes > MAX_MOUNTINFO_BYTES:
+                    return f"挂载表过大，无法确认（超过 {MAX_MOUNTINFO_BYTES} 字节上限）"
+                line_count += 1
+                if line_count > MAX_MOUNTINFO_LINES:
+                    return f"挂载表过大，无法确认（超过 {MAX_MOUNTINFO_LINES} 行上限）"
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                non_empty_lines += 1
+                fields = line.split(" ")
+                if len(fields) < 7 or "-" not in fields[6:]:
+                    return f"malformed mountinfo entry in {mi_path}; refusing sync"
+                mp = posixpath.normpath(_unescape_mountinfo_path(fields[4]))
+                for pref in prefixes:
+                    if mp.startswith(pref):
+                        return f"nested mountpoint detected under mirror root {mirror_root}: {mp}"
     except OSError as exc:
         return f"failed to read mountinfo {mi_path}: {exc}"
 
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines:
+    if non_empty_lines == 0:
         return f"mountinfo {mi_path} is empty; refusing sync"
-
-    for line in lines:
-        fields = line.split(" ")
-        if len(fields) < 7 or "-" not in fields[6:]:
-            return f"malformed mountinfo entry in {mi_path}; refusing sync"
-        mp = posixpath.normpath(_unescape_mountinfo_path(fields[4]))
-        for pref in prefixes:
-            if mp.startswith(pref):
-                return f"nested mountpoint detected under mirror root {mirror_root}: {mp}"
     return None
 
 

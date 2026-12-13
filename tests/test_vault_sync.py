@@ -1537,3 +1537,115 @@ def test_r11_item2_agent_only_enoent_means_missing_eio_and_symlink_fail_closed(
     )
     assert call_cmd_report(next_ok) == 2
     assert read_json(report_path)["run_id"] == "run_r11_ok00"
+
+
+def test_r12_mountinfo_beyond_4mb_detects_nested_mount_and_overlimit_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 12 counterexample (review-snap9 #1):
+    - mountinfo > 4,194,304 bytes with a nested mount at the end MUST be detected (NO silent truncation -> synced!);
+    - mountinfo exceeding MAX_MOUNTINFO_LINES or MAX_MOUNTINFO_BYTES (incl. giant no-newline line) -> failed ('挂载表过大，无法确认'), rsync NEVER runs;
+    - oversized sync.json (> 256KB) -> rejected cleanly.
+    """
+    paths = setup_sync_env(tmp_path / "mi_big", vault_dirs=["/data/projects"])
+    (paths["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    t0 = 1797150000
+    mirror_dir = str(paths["mirror_dir"])
+
+    rsync_spy_log = tmp_path / "rsync_r12_spy.log"
+    rsync_spy = tmp_path / "rsync_r12_spy.sh"
+    rsync_spy.write_text(f'#!/bin/sh\necho "$@" >> "{rsync_spy_log}"\nexec /usr/bin/rsync "$@"\n', encoding="utf-8")
+    rsync_spy.chmod(0o755)
+
+    # 1) Build > 4,194,304 bytes mountinfo ALIGNED on a newline boundary at exactly byte 4,194,304,
+    #    with a nested mount strictly AFTER byte 4,194,304!
+    #    (Before fix: read(4*1024*1024) silently truncates right at a valid line boundary -> returns synced!)
+    mi_over4m = tmp_path / "mountinfo_over_4mb"
+    first_line = f"40 27 0:50 / {mirror_dir} rw,relatime - zfs vault/sources/desktop rw\n"
+    pad_line = "27 2 0:24 / /unrelated/mount/padding/path/to/push/past/four/megabytes rw,relatime - tmpfs tmpfs rw\n"
+    target_boundary = 4 * 1024 * 1024
+    nested_tail = f"99999 40 0:99 / {mirror_dir}/data/projects/deep_sub rw,relatime - ext4 /dev/sdb9 rw\n"
+    with open(mi_over4m, "w", encoding="utf-8") as fh:
+        fh.write(first_line)
+        written = len(first_line.encode("utf-8"))
+        # Fill with pad_line up to exact boundary, adjusting the last filler line length to hit 4,194,304 exactly!
+        pad_len = len(pad_line.encode("utf-8"))
+        while target_boundary - written > pad_len + 128:
+            fh.write(pad_line)
+            written += pad_len
+        rem = target_boundary - written
+        # Exact valid mountinfo line of byte length `rem` ending with '\n' at byte 4,194,304:
+        base_prefix = "27 2 0:24 / /pad/"
+        base_suffix = " rw,relatime - tmpfs tmpfs rw\n"
+        fill_n = rem - len(base_prefix) - len(base_suffix)
+        assert fill_n >= 1
+        fh.write(base_prefix + ("x" * fill_n) + base_suffix)
+        written += rem
+        assert written == target_boundary
+        fh.write(nested_tail)
+    assert mi_over4m.stat().st_size > 4 * 1024 * 1024
+
+    p_big, sr_big = run_sync_cmd(
+        paths,
+        now_ts=t0,
+        run_id="run_r12_mi4m",
+        extra_env={"TEST_MOUNTINFO_PATH": str(mi_over4m), "RSYNC_BIN": str(rsync_spy)},
+    )
+    assert p_big.returncode != 0
+    assert sr_big["outcome"] == "failed" and sr_big["synced"] is False and sr_big["ok"] is False
+    assert any("nested mountpoint" in e.lower() and "deep_sub" in e for e in sr_big["errors"])
+    assert not rsync_spy_log.exists(), "rsync MUST NOT run when nested mount sits past 4MB in mountinfo"
+    assert not (paths["mirror_dir"] / ".code-vault-run").exists()
+
+    # 2) Exceeding MAX_MOUNTINFO_LINES or MAX_MOUNTINFO_BYTES (including single huge line without '\n') ->
+    #    MUST fail closed with '挂载表过大，无法确认' and NEVER run rsync!
+    sync_mod = load_script_module(Path(CODE_VAULT_SYNC_BIN), "code_vault_sync_r12_mod")
+    mi_many_lines = tmp_path / "mountinfo_many_lines"
+    mi_many_lines.write_text("27 2 0:24 / / rw,relatime - zfs rpool rw\n" * 60, encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(sync_mod, "MAX_MOUNTINFO_LINES", 50)
+        err_lines = sync_mod.check_no_nested_mounts(mirror_dir, mountinfo_path=str(mi_many_lines))
+    assert err_lines is not None and "挂载表过大，无法确认" in err_lines
+
+    mi_many_bytes = tmp_path / "mountinfo_many_bytes"
+    mi_many_bytes.write_text("27 2 0:24 / /" + ("a" * 2048) + " rw,relatime - zfs rpool rw", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(sync_mod, "MAX_MOUNTINFO_BYTES", 1024)
+        err_bytes = sync_mod.check_no_nested_mounts(mirror_dir, mountinfo_path=str(mi_many_bytes))
+    assert err_bytes is not None and "挂载表过大，无法确认" in err_bytes
+
+    # End-to-end cmd_sync with over-limit mountinfo -> outcome="failed", zero rsync!
+    cfg_s, cfg_err = sync_mod.load_sync_config(str(paths["sync_cfg"]))
+    assert cfg_err is None and cfg_s is not None
+    with monkeypatch.context() as mp:
+        mp.setattr(sync_mod, "MIRROR_BASE_DIR", str(paths["mirror_base"]))
+        mp.setattr(sync_mod, "MOUNTINFO_PATH", str(mi_many_lines))
+        mp.setattr(sync_mod, "MAX_MOUNTINFO_LINES", 50)
+        for k, v in {
+            "CODE_VAULT_NOW": str(t0),
+            "TEST_AGENT_BIN": AGENT_BIN,
+            "TEST_HOSTS_MAP_JSON": json.dumps(paths["hosts_map"]),
+            "FAKELOGGER_LOG": str(paths["sync_log"]),
+        }.items():
+            mp.setenv(k, v)
+        rc_lim = sync_mod.cmd_sync(
+            cfg_s,
+            "desktop",
+            "run_r12_overlim",
+            rsync_bin=str(rsync_spy),
+            ssh_bin=str(paths["ssh_wrapper"]),
+            logger_bin=FAKELOGGER_BIN,
+        )
+    out_lim = capsys.readouterr().out
+    assert rc_lim != 0
+    sr_lim = json.loads(out_lim)
+    assert sr_lim["outcome"] == "failed" and sr_lim["synced"] is False
+    assert any("挂载表过大，无法确认" in e for e in sr_lim["errors"])
+    assert not rsync_spy_log.exists()
+
+    # 3) Oversized sync.json (> 256KB) -> rejected cleanly (no silent truncation)!
+    big_sync_cfg = tmp_path / "oversized_sync.json"
+    orig_sync_text = paths["sync_cfg"].read_text(encoding="utf-8")
+    big_sync_cfg.write_text(orig_sync_text + (" " * (256 * 1024 + 32)), encoding="utf-8")
+    parsed_big, err_big = sync_mod.load_sync_config(str(big_sync_cfg))
+    assert parsed_big is None and err_big is not None and "exceeds" in err_big.lower()
