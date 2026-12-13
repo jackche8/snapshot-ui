@@ -655,19 +655,19 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
     s0 = fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
 
     # Wait 2 days in reality, boottime is unreadable -> sync & snap S1 succeed, report=partial with reason, 0 destroys!
-    # Note: because boottime is unreadable, age_clock stays at 0 (== prior vault.json host_seq=0), so agent rejects
-    # same-host_seq overwrite and host persists the partial report in pending_report until clock recovers.
+    # With last_report_seq, host_seq advances to max(0, 0+1)=1 so real agent ACCEPTS the partial report directly!
     (p1["remote_data"] / "projects" / "app.py").write_text("v1_unreadable\n", encoding="utf-8")
     r_unr = run_snap(p1, now_ts=t0 + 2 * day, extra_env={"CODE_VAULT_BOOTTIME": "not_a_float"})
     assert r_unr.returncode != 0  # partial returns non-zero
     snaps_u = fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
     assert len(snaps_u) == 2
     s1_unr = snaps_u[1]["name"]
-    rep_u = read_json(p1["host_state"])["pending_report"]
-    assert rep_u is not None and rep_u["status"] == "partial" and rep_u["ok"] is False
+    rep_u = read_json(p1["report_path"])
+    assert rep_u["status"] == "partial" and rep_u["ok"] is False and rep_u["host_seq"] == 1
     assert any("单调时钟" in e and "不清理" in e for e in rep_u["errors"]), rep_u["errors"]
+    assert read_json(p1["host_state"])["pending_report"] is None
 
-    # Also test missing boot_id file with an expired snapshot present -> NO cleanup!
+    # Also test missing boot_id file with an expired snapshot present -> NO cleanup, 2nd partial report ALSO accepted (host_seq=2)!
     (p1["remote_data"] / "projects" / "app.py").write_text("v2_nobid\n", encoding="utf-8")
     r_nobid = run_snap(
         p1,
@@ -679,8 +679,9 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
     )
     assert r_nobid.returncode != 0
     assert len(fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
-    rep_nb = read_json(p1["host_state"])["pending_report"]
-    assert rep_nb is not None and rep_nb["status"] == "partial" and any("不清理" in e for e in rep_nb["errors"])
+    rep_nb = read_json(p1["report_path"])
+    assert rep_nb["status"] == "partial" and rep_nb["host_seq"] == 2 and any("不清理" in e for e in rep_nb["errors"])
+    assert read_json(p1["host_state"])["pending_report"] is None
 
     # Fresh source with unreadable boottime on its very first run delivers partial directly to vault.json!
     p1_fresh = setup_single_snap_env(tmp_path / "unreadable_boot_first", min_interval_minutes=10)

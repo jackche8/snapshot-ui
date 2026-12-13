@@ -358,6 +358,7 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "unreachable_since_last_report": _empty_unreachable_counter(),
             "pending_report": None,
             "consistency_failure": None,
+            "last_report_seq": None,
             "age_clock": None,
             "last_wall_time": None,
         }, False, None
@@ -383,6 +384,7 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             data["unreachable_since_last_report"] = _empty_unreachable_counter()
         data.setdefault("pending_report", None)
         data.setdefault("consistency_failure", None)
+        data.setdefault("last_report_seq", None)
         data.setdefault("age_clock", None)
         data.setdefault("last_wall_time", None)
         # Legacy `prune_hold` / `clock_baseline` fields from older versions are intentionally ignored.
@@ -1954,6 +1956,17 @@ def send_report_via_container(
     return None
 
 
+def _next_report_seq(state: dict[str, Any], current_age_sec: int) -> int:
+    """Compute strictly increasing `host_seq` for a newly generated report:
+    `max(current_age_sec, last_report_seq + 1)` when `last_report_seq` is a valid non-negative int,
+    else `current_age_sec`.
+    """
+    prev = state.get("last_report_seq")
+    if not isinstance(prev, bool) and isinstance(prev, int) and 0 <= prev < 2**62:
+        return max(current_age_sec, prev + 1)
+    return current_age_sec
+
+
 def _build_bounded_client_report(
     report_obj: dict[str, Any],
     *,
@@ -2650,12 +2663,14 @@ def _process_one_source(
                         "last": raw_uc["last"],
                     }
 
+            report_seq = _next_report_seq(state, current_age_sec)
+
             raw_report: dict[str, Any] = {
                 "schema_version": cvc.REPORT_SCHEMA_VERSION,
                 "source": source_name,
                 "run_id": run_id,
                 "host_time": host_time_iso,
-                "host_seq": current_age_sec,
+                "host_seq": report_seq,
                 "status": report_status,
                 "ok": report_status == "backed_up",
                 "triggered_by_nonce": triggered_nonce,
@@ -2683,13 +2698,16 @@ def _process_one_source(
                 source_name=source_name,
                 run_id=run_id,
                 host_time=host_time_iso,
-                host_seq=current_age_sec,
+                host_seq=report_seq,
                 last_success=last_success_iso,
                 last_snapshot=last_snapshot_iso,
                 unreachable_counter=unreach_cnt,
                 host_floor_all=host_floor_all,
                 host_floor_daily=host_floor_daily,
             )
+            if not state_corrupt:
+                state["last_report_seq"] = report_seq
+                save_host_state(state_path, state)
             if rep_used_fb:
                 host_errors.append(
                     f"client report for {source_name} exceeded {cvc.MAX_REPORT_BYTES} bytes; sent minimal failure report"

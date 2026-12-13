@@ -31,6 +31,7 @@ from conftest import (
     AGENT_BIN,
     CODE_VAULT_SNAP_BIN,
     FAKELOGGER_BIN,
+    FAKEZFS_BIN,
     PROJECT_ROOT,
     SYSTEM_DIR,
     read_json,
@@ -69,13 +70,14 @@ def _run_routed_snap(
     p: dict[str, Any],
     *,
     now_ts: int,
+    pct_faults: dict[str, dict[str, Any]] | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     sdir = _sys_dir()
     merged = {"TEST_AGENT_BIN": str(sdir / "zfs-vault-agent")}
     if extra_env:
         merged.update(extra_env)
-    env = _build_snap_env(p, now_ts=now_ts, extra_env=merged)
+    env = _build_snap_env(p, now_ts=now_ts, pct_faults=pct_faults, extra_env=merged)
     snap_bin = str(sdir / "code-vault-snap") if os.environ.get("TEST_SYSTEM_DIR_OVERRIDE") else CODE_VAULT_SNAP_BIN
     return subprocess.run(
         [sys.executable, snap_bin],
@@ -335,3 +337,127 @@ def test_r17_agent_host_seq_ordering_retry_and_state_loss_catchup(tmp_path: Path
     r_bad_order = {**r_catchup, "run_id": "run_seq_1300", "host_seq": 1300, "last_success": "2126-12-13T10:00:00Z"}
     assert send(r_bad_order).returncode == 2
     assert read_json(report_path)["run_id"] == "run_seq_1200"
+
+
+# ---------------------------------------------------------------------------
+# last_report_seq edge cases: reboot first-round failure & unreadable clock reports
+# ---------------------------------------------------------------------------
+
+
+def test_r17_reboot_first_round_failed_report_accepted_by_agent_and_ui_shows_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After PVE reboots (boot_id changes, age_clock does NOT advance), the very first round's
+    failed report MUST receive host_seq = max(current_age_sec, last_report_seq + 1), be accepted
+    immediately by real zfs-vault-agent, and make snapshot_ui.vault.layer() report verdict='failed'
+    (NEVER staying on the pre-reboot backed_up report!).
+    """
+    from snapshot_ui.settings import Settings
+
+    ui_vault = _bind_ui_agent(monkeypatch)
+    p = _setup_routed_env(tmp_path / "reboot_first_fail", min_interval_minutes=10)
+    settings = Settings(vault_path=str(p["report_path"]), vault_request_dir=str(tmp_path / "req-none"))
+    cfg_vault = {"source_name": "desktop", "every_minutes": 20}
+
+    t0 = int(datetime.datetime(2026, 12, 13, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+    boot0 = 10_000
+
+    # Round 0 & 1 before reboot -> vault.json holds backed_up with host_seq=1200
+    (p["remote_data"] / "projects" / "app.py").write_text("v0\n", encoding="utf-8")
+    assert _run_routed_snap(p, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+    (p["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    assert _run_routed_snap(p, now_ts=t0 + 1200, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1200)}).returncode == 0
+
+    rep_pre = read_json(p["report_path"])
+    assert rep_pre["status"] == "backed_up" and rep_pre["host_seq"] == 1200
+    assert ui_vault.layer(settings, now=t0 + 1260, cfg_vault=cfg_vault)["verdict"] == "ok"
+
+    # Reboot: change boot_id & reset boottime, AND trigger a failure on the very first round (missing live vault hold)
+    p["boot_id_file"].write_text("99999999-aaaa-bbbb-cccc-dddddddddddd\n", encoding="utf-8")
+    snap_name = next(iter(read_json(p["host_state"])["snapshots"]))
+    assert subprocess.run(
+        [FAKEZFS_BIN, "release", "vault", f"vault/sources/desktop@{snap_name}"],
+        env={"PATH": "/usr/bin:/bin", "FAKEZFS_STATE": str(p["zfs_state"])},
+        check=False,
+    ).returncode == 0
+
+    r_fail = _run_routed_snap(p, now_ts=t0 + 1800, extra_env={"CODE_VAULT_BOOTTIME": "300"})
+    assert r_fail.returncode != 0
+
+    # Real zfs-vault-agent MUST have accepted the post-reboot failed report immediately!
+    rep_post = read_json(p["report_path"])
+    assert rep_post["status"] == "failed" and rep_post["ok"] is False, (
+        f"Post-reboot failed report rejected by agent; UI would still show stale {rep_post['status']!r}!"
+    )
+    assert rep_post["host_seq"] == 1201
+    assert rep_post["run_id"] != rep_pre["run_id"]
+    st_post = read_json(p["host_state"])
+    assert st_post["age_clock"]["seconds"] == 1200
+    assert st_post["last_report_seq"] == 1201
+    assert st_post["pending_report"] is None
+
+    # UI layer() MUST judge failed (error), NOT ok!
+    lay_post = ui_vault.layer(settings, now=t0 + 1860, cfg_vault=cfg_vault)
+    assert lay_post["verdict"] == "failed" and lay_post["state"] == "error", lay_post
+
+
+def test_r17_unreadable_age_clock_two_consecutive_reports_both_accepted_by_agent(
+    tmp_path: Path,
+) -> None:
+    """When boottime/boot_id is unreadable (age_clock cannot advance), two consecutive rounds
+    producing new reports MUST both increment host_seq via last_report_seq and BOTH be accepted
+    by real zfs-vault-agent; also verifies last_report_seq persists even if report delivery fails.
+    """
+    p = _setup_routed_env(tmp_path / "unreadable_two_reports", min_interval_minutes=10)
+    t0 = int(datetime.datetime(2026, 12, 13, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+    boot0 = 50_000
+
+    # Round 0: normal backed_up (host_seq=0)
+    (p["remote_data"] / "projects" / "app.py").write_text("v0\n", encoding="utf-8")
+    assert _run_routed_snap(p, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)}).returncode == 0
+    rep0 = read_json(p["report_path"])
+    assert rep0["status"] == "backed_up" and rep0["host_seq"] == 0
+
+    # Round 1: unreadable boottime -> age_clock stays 0, host_seq=1 -> ACCEPTED by real agent!
+    (p["remote_data"] / "projects" / "app.py").write_text("v1_unr\n", encoding="utf-8")
+    r1 = _run_routed_snap(p, now_ts=t0 + 1200, extra_env={"CODE_VAULT_BOOTTIME": "not_a_float"})
+    assert r1.returncode != 0
+    rep1 = read_json(p["report_path"])
+    assert rep1["status"] == "partial" and rep1["run_id"] != rep0["run_id"], (
+        f"1st unreadable-clock report rejected by agent! vault.json={rep1}"
+    )
+    assert rep1["host_seq"] == 1
+    assert read_json(p["host_state"])["last_report_seq"] == 1
+    assert read_json(p["host_state"])["pending_report"] is None
+
+    # Round 2: missing boot_id -> age_clock stays 0, host_seq=2 -> ALSO ACCEPTED by real agent!
+    (p["remote_data"] / "projects" / "app.py").write_text("v2_unr\n", encoding="utf-8")
+    r2 = _run_routed_snap(
+        p,
+        now_ts=t0 + 2400,
+        extra_env={
+            "CODE_VAULT_BOOTTIME": str(boot0 + 2400),
+            "CODE_VAULT_BOOT_ID_PATH": str(tmp_path / "missing_boot_id"),
+        },
+    )
+    assert r2.returncode != 0
+    rep2 = read_json(p["report_path"])
+    assert rep2["status"] == "partial" and rep2["run_id"] != rep1["run_id"], (
+        f"2nd unreadable-clock report rejected by agent! vault.json={rep2}"
+    )
+    assert rep2["host_seq"] == 2
+    assert read_json(p["host_state"])["last_report_seq"] == 2
+    assert read_json(p["host_state"])["pending_report"] is None
+
+    # Round 3: unreadable clock AND delivery fails -> last_report_seq=3 MUST still be persisted on disk!
+    (p["remote_data"] / "projects" / "app.py").write_text("v3_unr_fail_deliv\n", encoding="utf-8")
+    r3 = _run_routed_snap(
+        p,
+        now_ts=t0 + 3600,
+        pct_faults={"desktop": {"report_rc": 1}},
+        extra_env={"CODE_VAULT_BOOTTIME": "not_a_float"},
+    )
+    assert r3.returncode != 0
+    st3 = read_json(p["host_state"])
+    assert st3["last_report_seq"] == 3
+    assert st3["pending_report"]["host_seq"] == 3
