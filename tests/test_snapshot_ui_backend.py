@@ -1,0 +1,894 @@
+"""「备份与找回」后端测试：状态汇总、三层保护、浏览与对比、找回、管理命令、HTTP 访问控制。
+
+全部使用 tests/snapui_env.py 在临时目录搭的假环境，不读写真实的 /etc、/var/lib、/data。
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from snapui_env import NOW, PROJECT_ROOT, Env
+
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from snapshot_ui import admin, files, restore, state, vault  # noqa: E402
+from snapshot_ui.server import make_server  # noqa: E402
+from snapshot_ui.settings import Settings  # noqa: E402
+
+
+@pytest.fixture()
+def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Env:
+    e = Env(tmp_path).build(frequent=12, hourly=8, daily=2)
+    for k, v in e.env().items():
+        monkeypatch.setenv(k, v)
+    return e
+
+
+def status(e: Env) -> dict:
+    return state.build_status(Settings())
+
+
+def layer(st: dict, key: str) -> dict:
+    return next(p for p in st["protection"] if p["key"] == key)
+
+
+# ---------------- 状态 ----------------
+def test_status_normal_and_roots(env: Env) -> None:
+    st = status(env)
+    assert st["status"]["ok"] is True
+    assert st["errors"] == []
+    labels = [(r["label"], r["dataset"], r["start_rel"]) for r in st["roots"]]
+    assert labels == [("数据", "rpool/DATA", ""), ("家目录", "rpool/USERDATA/home", "spp")]
+    home = st["roots"][1]
+    # 手动快照单独成类，不计入计划类别
+    assert home["counts"] == {"frequent": 12, "hourly": 8, "daily": 2, "weekly": 0, "manual": 1}
+    assert any(s["label"] == "manual" and s["name"] == "pre-move-20261211-1540" for s in home["snapshots"])
+    assert st["timers"]["frequent"] == NOW - NOW % 900 + 900
+    assert st["pools"][0]["name"] == "rpool" and st["pools"][0]["cap"] == 13
+    assert st["runs"]["source"] == "status.json"
+
+
+def test_status_stale_when_no_new_frequent(env: Env) -> None:
+    env.shift_snapshots(3 * 3600)
+    st = status(env)
+    assert st["status"]["ok"] is False
+    assert "超过 20 分钟没有新快照" in st["status"]["reason"]
+
+
+def test_status_without_status_json_falls_back_to_zfs(env: Env) -> None:
+    env.status.unlink()
+    st = status(env)
+    assert st["runs"] == {"source": "zfs", "runs": None, "error": None}
+    assert st["status"]["ok"] is True
+
+
+def test_config_missing_uses_script_defaults(env: Env) -> None:
+    env.config.unlink()
+    cfg = state.load_config(Settings())
+    assert cfg["using_default"] is True
+    assert cfg["dirs"] == ["/data", "/home/spp"]
+    assert cfg["keep"] == state.DEFAULT_CONFIG["keep"]
+    assert cfg["vault"]["dirs"] == ["/data/projects", "/data/desktop", "/data/backup"]
+    assert cfg["vault"]["every_minutes"] == 20
+
+
+def test_config_corrupt_reports_error(env: Env) -> None:
+    env.config.write_text("{not json", encoding="utf-8")
+    cfg = state.load_config(Settings())
+    assert cfg["error"] and cfg["using_default"] is True
+
+
+def test_config_vault_section_tolerates_bad_fields(env: Env) -> None:
+    env.write_config(vault={"dirs": "oops", "every_minutes": "x", "keep_env": False})
+    cfg = state.load_config(Settings())
+    assert cfg["vault"]["dirs"] == state.VAULT_DEFAULT["dirs"]
+    assert cfg["vault"]["every_minutes"] == 20
+    assert cfg["vault"]["keep_env"] is False
+
+
+def test_roots_follow_config(env: Env) -> None:
+    # 添加一个其他数据集里的目录后，浏览位置多出一个根
+    env.write_config(dirs=[str(env.data), str(env.home / "spp"), str(env.srv / "app")])
+    st = status(env)
+    assert [r["label"] for r in st["roots"]] == ["数据", "家目录", "服务"]
+    assert st["roots"][2]["snapshots"] == []
+    # 同一数据集里的两个目录：如实标出同数据集
+    env.write_config(dirs=[str(env.data / "projects"), str(env.data / "desktop")])
+    st = status(env)
+    assert len(st["roots"]) == 1
+    assert st["dirs"][0]["peers"] == [str(env.data / "desktop")]
+    # 不在 ZFS 上的目录
+    outside = env.base / "outside"
+    outside.mkdir()
+    env.write_config(dirs=[str(outside)])
+    st = status(env)
+    assert st["roots"] == [] and st["dirs"][0]["error"]
+    assert st["status"]["ok"] is False
+
+
+# ---------------- 三层保护 ----------------
+def test_hold_layer_states(env: Env) -> None:
+    assert layer(status(env), "hold")["state"] == "off"
+    env.set_holds("partial")
+    h = layer(status(env), "hold")
+    assert h["state"] == "partial" and all(m.startswith("rpool/USERDATA/home@") for m in h["missing"])
+    env.set_holds("all")
+    assert layer(status(env), "hold")["state"] == "on"
+
+
+def test_hold_layer_batches_queries(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+    real_run = state.zfs.run
+
+    def spy(cmd, *a, **k):
+        if "holds" in cmd:
+            calls.append(cmd)
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(state.zfs, "run", spy)
+    status(env)
+    assert len(calls) == 1  # 两个数据集 × 三个类别的最新快照，一次查完
+
+
+def test_guard_layer_each_tool(env: Env) -> None:
+    assert layer(status(env), "guard")["state"] == "off"
+    env.set_guard(True, False, True)
+    g = layer(status(env), "guard")
+    assert g["state"] == "partial"
+    assert {i["key"]: i["ok"] for i in g["items"]} == {"claude": True, "codex": False, "agy": True}
+    # Claude 的文件存在但没有引用 backup_guard，不算启用
+    env.claude.write_text("{}", encoding="utf-8")
+    assert {i["key"]: i["ok"] for i in layer(status(env), "guard")["items"]}["claude"] is False
+    env.set_guard(True, True, True)
+    assert layer(status(env), "guard")["state"] == "on"
+
+
+def test_vault_layer_states(env: Env) -> None:
+    v = layer(status(env), "vault")
+    assert v["state"] == "off" and v["report"] is None
+    env.write_vault("fresh", ["疑似大规模删除，已暂停镜像删除"])
+    v = layer(status(env), "vault")
+    assert v["state"] == "on"
+    r = v["report"]
+    assert r["snapshot_count"] == 30 and r["used"] == 1_503_238_553
+    # 字段按 system/code-vault-pull 的 report：dirs 以目录为键，rsync_rc=25 是“已暂停镜像删除”的警告
+    assert r["dirs"][0]["bytes"] == 5_242_880 and r["dirs"][0]["rc"] == 25
+    assert r["dirs"][0]["ok"] is True and r["dirs"][0]["warn"] is True
+    assert r["dataset_name"] == "tank/vault/ppbox" and r["quota"] == 21_474_836_480 and r["pool_percent"] == 41
+    assert r["last_success"] == NOW - 600 and r["snapshots"][0]["time"] == NOW - 600
+    assert r["warnings"] == ["疑似大规模删除，已暂停镜像删除"]
+    st = r["settings"]
+    assert (st["keep_all_days"], st["keep_daily_days"], st["keep_all_days_floor"], st["keep_daily_days_floor"]) == (7, 30, 7, 30)
+    assert r["snapshots"][0]["guid"] == "1234567890152" and r["host"]["last_run"] == NOW - 540
+    assert r["stale_subtrees"] == {"count": 1, "examples": [str(env.data / "old-notes")]}
+    assert r["anomalies"] == [] and r["unreachable"] is None and r["triggered_by_nonce"] is None
+    env.write_vault("stale")
+    v = layer(status(env), "vault")
+    assert v["state"] == "error" and "超过 1 小时" in v["reason"]
+    # 最近一次失败，但上次成功在 30 分钟前：仍算正常，并说明失败原因
+    env.write_vault("failed")
+    v = layer(status(env), "vault")
+    assert v["state"] == "on" and "最近一次运行失败" in v["reason"]
+    assert v["report"]["last_success"] == NOW - 30 * 60  # 取最新保险库快照的时间
+    assert v["report"]["dirs"][2]["ok"] is False
+
+
+def test_vault_threshold_scales_with_frequency(env: Env) -> None:
+    env.write_vault("stale")  # 5 小时前
+    rep = json.loads(env.vault.read_text(encoding="utf-8"))
+    rep["effective_config"]["every_minutes"] = 120  # 3 倍 = 6 小时
+    env.vault.write_text(json.dumps(rep), encoding="utf-8")
+    assert layer(status(env), "vault")["state"] == "on"
+
+
+def test_vault_report_garbage_does_not_crash(env: Env) -> None:
+    env.write_vault("garbage")
+    v = layer(status(env), "vault")
+    assert v["state"] == "error"
+    assert v["report"]["dirs"] == [] and v["report"]["warnings"] == ["注意"]
+    env.vault.write_text("[1, 2]", encoding="utf-8")
+    assert layer(status(env), "vault")["state"] == "error"
+    assert vault.parse({})["snapshot_count"] == 0
+
+
+# ---------------- 浏览与对比 ----------------
+def ctx_for(env: Env, ds: str, when: int) -> files.Ctx:
+    name = max((n for n, t in env.snaps[ds] if t <= when and n.startswith("auto-")), key=lambda n: dict(env.snaps[ds])[n])
+    mp = env.data if ds == "rpool/DATA" else env.home
+    return files.Ctx(str(mp), name)
+
+
+def test_list_compares_with_now(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/DATA", NOW - 6 * 3600)
+    items = {i["name"]: i for i in files.list_dir(ctx, "projects")["items"]}
+    assert items["AccountHub"]["state"] == "deleted" and items["AccountHub"]["kind"] == "dir"
+    assert items["notes.md"]["state"] == "modified"
+    assert items["snapshot-ui"]["state"] == "same"
+    assert "new-after-snapshots.txt" not in items
+    assert list(items)[0] == "AccountHub"  # 文件夹在前
+
+
+def test_symlink_is_listed_not_followed(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/USERDATA/home", NOW)
+    items = {i["name"]: i for i in files.list_dir(ctx, "spp")["items"]}
+    assert items["外部链接"]["kind"] == "link" and items["外部链接"]["link"] == "/etc"
+    with pytest.raises(files.FileError) as exc:
+        files.list_dir(ctx, "spp/外部链接")
+    assert exc.value.code == "link"
+
+
+@pytest.mark.parametrize("bad", ["..", "spp/../..", "/etc", "spp//x", "./spp"])
+def test_path_cannot_escape(env: Env, bad: str) -> None:
+    ctx = ctx_for(env, "rpool/USERDATA/home", NOW)
+    with pytest.raises(files.FileError):
+        files.list_dir(ctx, bad)
+
+
+@pytest.mark.parametrize("bad", ["../x", "a/b", "", "."])
+def test_snapshot_name_validated(bad: str) -> None:
+    with pytest.raises(files.FileError):
+        files.Ctx("/tmp", bad)
+
+
+def test_missing_snapshot_reports_gone(env: Env) -> None:
+    with pytest.raises(files.FileError) as exc:
+        files.list_dir(files.Ctx(str(env.data), "auto-frequent-19990101-0000"), "")
+    assert exc.value.code == "gone"
+
+
+def test_unreadable_entries_are_skipped_and_counted(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/DATA", NOW)
+    locked = Path(ctx.snap_root) / "projects"
+    os.chmod(locked, 0o444)  # 能列名字、不能 stat
+    try:
+        res = files.list_dir(ctx, "projects")
+        assert res["items"] == [] and res["skipped"] > 0
+        res = files.search(ctx, "", "md", files.Budget(1000, 10, 100))
+        assert res["skipped"] >= 1
+    finally:
+        os.chmod(locked, 0o755)
+
+
+def test_search_and_limits(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/DATA", NOW - 6 * 3600)
+    res = files.search(ctx, "", "main", files.Budget(1000, 10, 100))
+    assert [i["rel"] for i in res["items"]] == ["projects/image-api/main.py"] and res["truncated"] == ""
+    res = files.search(ctx, "", "e", files.Budget(2, 10, 100))
+    assert "上限" in res["truncated"]
+    res = files.search(ctx, "", "e", files.Budget(1000, 10, 1))
+    assert res["truncated"] and len(res["items"]) == 1
+    res = files.search(ctx, "", "e", files.Budget(1000, 0, 100))
+    assert "秒" in res["truncated"]
+
+
+def test_deleted_since_lists_outermost_only(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/DATA", NOW - 6 * 3600)
+    rels = [i["rel"] for i in files.deleted_since(ctx, "", files.Budget(1000, 10, 100))["items"]]
+    assert rels == ["desktop/AGENT.PPWIKI.MD", "projects/AccountHub", "projects/image-api"]
+    ctx = ctx_for(env, "rpool/DATA", NOW - 3600)
+    rels = [i["rel"] for i in files.deleted_since(ctx, "desktop", files.Budget(1000, 10, 100))["items"]]
+    assert rels == []
+
+
+# ---------------- 找回 ----------------
+def wait_job(job: restore.Job) -> dict:
+    for _ in range(200):
+        pub = job.public()
+        if pub["state"] in ("done", "error"):
+            return pub
+        time.sleep(0.02)
+    raise AssertionError("找回任务没有结束")
+
+
+def test_restore_copies_with_metadata_and_numbering(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/USERDATA/home", NOW - 6 * 3600)
+    r = restore.Restorer(str(env.restore))
+    src = Path(ctx.snap_root) / "spp" / "文档" / "报告.docx"
+    os.chmod(src, 0o640)
+    pub = wait_job(r.start(ctx, ["spp/文档/报告.docx", "spp/文档/计划.md", "spp/外部链接"]))
+    assert pub["state"] == "done" and pub["error_count"] == 0
+    base = env.restore / ctx.snapshot / str(env.home).lstrip("/") / "spp"
+    dst = base / "文档" / "报告.docx"
+    assert dst.read_text(encoding="utf-8") == src.read_text(encoding="utf-8")
+    assert int(dst.stat().st_mtime) == int(src.stat().st_mtime)
+    assert stat.S_IMODE(dst.stat().st_mode) == 0o640
+    assert os.readlink(base / "外部链接") == "/etc"
+    assert pub["folder"] == str(base)
+    # 再找回一次：同名自动加序号，不覆盖
+    pub = wait_job(r.start(ctx, ["spp/文档/报告.docx"]))
+    assert pub["items"][0]["renamed"] is True
+    assert pub["items"][0]["target"].endswith("文档/报告 (2).docx")
+    pub = wait_job(r.start(ctx, ["spp/文档/报告.docx"]))
+    assert pub["items"][0]["target"].endswith("报告 (3).docx")
+
+
+def test_restore_directory_and_nested_selection(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/DATA", NOW - 6 * 3600)
+    r = restore.Restorer(str(env.restore))
+    pub = wait_job(r.start(ctx, ["projects/AccountHub", "projects/AccountHub/package.json"]))
+    assert len(pub["items"]) == 1 and pub["done_files"] == 2 and pub["total_files"] == 2
+    target = Path(pub["items"][0]["target"])
+    assert (target / "src" / "index.js").exists()
+    pub = wait_job(r.start(ctx, ["projects/AccountHub"]))
+    assert pub["items"][0]["target"].endswith("AccountHub (2)")
+
+
+def test_restore_refuses_symlinked_target_component(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/DATA", NOW)
+    elsewhere = env.base / "elsewhere"
+    elsewhere.mkdir()
+    (env.restore / ctx.snapshot).mkdir(parents=True)
+    os.symlink(elsewhere, env.restore / ctx.snapshot / str(env.data).lstrip("/").split("/")[0])
+    pub = wait_job(restore.Restorer(str(env.restore)).start(ctx, ["desktop/todo.txt"]))
+    assert pub["state"] == "error" and "不是普通文件夹" in pub["message"]
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_restore_rejects_bad_input(env: Env) -> None:
+    ctx = ctx_for(env, "rpool/DATA", NOW)
+    r = restore.Restorer(str(env.restore))
+    for bad in ([], ["../etc"], ["nope.txt"], "x"):
+        with pytest.raises(files.FileError):
+            r.start(ctx, bad)
+
+
+def test_numbered_names() -> None:
+    assert restore.numbered("/nonexistent/x") == "/nonexistent/x"
+
+
+# ---------------- 管理命令 ----------------
+def test_admin_call_modes(env: Env) -> None:
+    s = Settings()
+    assert admin.call(s, "add-dir", [str(env.srv / "app")])["ok"] is True
+    assert env.pk_calls()[-1] == {"action": "add-dir", "args": [str(env.srv / "app")]}
+    env.set_pkexec("cancel")
+    assert admin.call(s, "remove-dir", [str(env.data)]) == {"ok": False, "canceled": True, "error": "已取消，配置未变"}
+    env.set_pkexec("authfail")
+    assert admin.call(s, "set-keep", ["daily", 3])["canceled"] is True
+    env.set_pkexec("error", "path does not exist: /x")
+    r = admin.call(s, "vault-add-dir", ["/x"])
+    assert r["ok"] is False and "path does not exist" in r["error"]
+    env.set_pkexec("garbage")
+    assert "没有返回结果" in admin.call(s, "vault-set", ["keep_all_days", 10])["error"]
+
+
+def test_admin_args_validation(env: Env) -> None:
+    s = Settings()
+    before = len(env.pk_calls())
+    for action, args in [
+        ("add-dir", ["relative"]), ("add-dir", ["/a\nb"]), ("set-keep", ["yearly", 1]), ("set-keep", ["daily", 0]),
+        ("vault-set", ["rm_rf", 1]), ("vault-set", ["keep_env", "yes"]), ("vault-add-exclude", ["--delete"]),
+        ("destroy", ["x"]), ("vault-set", ["every_minutes", True]), ("vault-set", ["keep_last", 3]),
+        ("vault-add-dir", []), ("vault-add-dir", ["rel/x"]), ("vault-add-dir", ["/data/x", "-delete"]),
+        ("vault-add-dir", ["/data/x", "/a\nb/"]), ("vault-set-dir-excludes", ["/data/x", "--exclude"]),
+        ("vault-set-dir-excludes", ["/data/x", *[f"/d{i}/" for i in range(201)]]), ("vault-add-exclude", ["x" * 201]),
+    ]:
+        assert admin.call(s, action, args)["ok"] is False, (action, args)
+    assert len(env.pk_calls()) == before  # 不合法的参数不会交给 pkexec
+    assert admin.call(s, "vault-set", ["keep_env", False])["ok"] is True
+    assert env.pk_calls()[-1] == {"action": "vault-set", "args": ["keep_env", "false"]}
+    assert admin.call(s, "set-keep", ["frequent", 1])["ok"] is True  # 下限 1
+
+
+def test_admin_dir_pattern_args(env: Env) -> None:
+    """新目录连同排除一次提交：vault-add-dir DIR --exclude P ...；已有目录整体替换：vault-set-dir-excludes DIR P ...。"""
+    assert admin.validate("vault-add-dir", ["/data/w", "/data/", "/logs/", "/data/"]) == (
+        ["/data/w", "--exclude", "/data/", "--exclude", "/logs/"], "")
+    assert admin.validate("vault-add-dir", ["/data/w"]) == (["/data/w"], "")
+    assert admin.validate("vault-set-dir-excludes", ["/data/w", "/a b/", "*.log"]) == (["/data/w", "/a b/", "*.log"], "")
+    assert admin.validate("vault-set-dir-excludes", ["/data/w"]) == (["/data/w"], "")  # 清空
+    # 取值范围与 admin 同源：没有 keep_last，新增 keep_all_days
+    assert admin.LIMITS["vault"]["keep_all_days"] == {"min": 7, "max": 3650}
+    assert admin.LIMITS["vault"]["keep_daily_days"] == {"min": 7, "max": 3650}
+    assert "keep_last" not in admin.LIMITS["vault"] and admin.LIMITS["keep"]["max"] == 1000
+    env.write_config()
+    s = Settings()
+    assert admin.call(s, "vault-add-dir", [str(env.data / "work"), "/tmp/"])["ok"] is True
+    assert env.pk_calls()[-1] == {"action": "vault-add-dir", "args": [str(env.data / "work"), "--exclude", "/tmp/"]}
+    assert state.load_config(s)["vault"]["dir_excludes"] == {str(env.data / "work"): ["/tmp/"]}
+
+
+# ---------------- HTTP 访问控制 ----------------
+@pytest.fixture()
+def server(env: Env):
+    httpd, app = make_server(Settings(), 0)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    yield app
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def req(app, method: str, path: str, headers: dict | None = None, body: object = None) -> tuple[int, dict | str]:
+    conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=10)
+    h = {"Host": f"localhost:{app.port}", **(headers or {})}
+    data = json.dumps(body).encode() if body is not None else None
+    if data is not None:
+        h.setdefault("Content-Type", "application/json")
+    conn.request(method, path, body=data, headers=h)
+    res = conn.getresponse()
+    raw = res.read().decode()
+    try:
+        return res.status, json.loads(raw)
+    except ValueError:
+        return res.status, raw
+
+
+def test_http_guards(server) -> None:
+    app = server
+    tok = {"X-Snapshot-Token": app.token}
+    code, html = req(app, "GET", "/")
+    assert code == 200 and app.token in html and "__SNAPSHOT_UI_TOKEN__" not in html
+    assert req(app, "GET", "/", {"Host": f"evil.example:{app.port}"})[0] == 421
+    assert req(app, "GET", "/api/status")[0] == 403
+    assert req(app, "GET", "/api/status", {"X-Snapshot-Token": "wrong"})[0] == 403
+    assert req(app, "GET", "/api/status", tok)[0] == 200
+    assert req(app, "GET", "/api/status", {**tok, "Sec-Fetch-Site": "cross-site"})[0] == 403
+    assert req(app, "POST", "/api/open-folder", {**tok, "Origin": "http://evil.example"}, {"job": "x"})[0] == 403
+    assert req(app, "POST", "/api/open-folder", {"Origin": f"http://localhost:{app.port}"}, {"job": "x"})[0] == 403
+    assert req(app, "POST", "/api/open-folder", {**tok, "Content-Type": "text/plain"}, {"job": "x"})[0] == 415
+    assert req(app, "GET", "/../web/index.html")[0] == 404
+    assert req(app, "GET", "/snapshot_ui/server.py")[0] == 404
+    code, body = req(app, "GET", "/api/list?ds=rpool/OTHER&snap=x&path=", tok)
+    assert code == 404 and body["code"] == "bad_root"
+    code, body = req(app, "GET", "/api/list?ds=rpool/DATA&snap=../../etc&path=", tok)
+    assert code == 400
+
+
+def test_http_restore_flow_and_open_folder(server, env: Env) -> None:
+    app = server
+    tok = {"X-Snapshot-Token": app.token}
+    snap = max(n for n, _ in env.snaps["rpool/DATA"] if n.startswith("auto-frequent"))
+    code, job = req(app, "POST", "/api/restore", tok, {"ds": "rpool/DATA", "snap": snap, "paths": ["desktop/todo.txt"]})
+    assert code == 200
+    for _ in range(100):
+        code, job = req(app, "GET", f"/api/restore/{job['id']}", tok)
+        if job["state"] == "done":
+            break
+        time.sleep(0.02)
+    assert job["state"] == "done"
+    code, res = req(app, "POST", "/api/open-folder", tok, {"job": job["id"]})
+    assert res["ok"] is True
+    for _ in range(50):
+        if env.xdg_log.exists():
+            break
+        time.sleep(0.02)
+    assert env.xdg_log.read_text(encoding="utf-8").strip() == res["folder"]
+    assert req(app, "POST", "/api/open-folder", tok, {"job": "nope"})[1]["ok"] is False
+
+
+def test_http_config_and_check_dir(server, env: Env) -> None:
+    app = server
+    tok = {"X-Snapshot-Token": app.token}
+    code, r = req(app, "POST", "/api/config/check-dir", tok, {"path": str(env.data / "projects")})
+    assert r["ok"] is True and r["dataset"] == "rpool/DATA" and r["already_covered_by"] == [str(env.data)]
+    code, r = req(app, "POST", "/api/config/check-dir", tok, {"path": str(env.data)})
+    assert r["ok"] is False and "已经在备份里" in r["error"]
+    code, r = req(app, "POST", "/api/config", tok, {"action": "add-dir", "args": [str(env.srv / "app")]})
+    assert r["ok"] is True
+    code, st = req(app, "GET", "/api/status", tok)
+    assert [x["label"] for x in st["roots"]] == ["数据", "家目录", "服务"]
+
+
+def test_entrypoint_runs_isolated(env: Env, tmp_path: Path) -> None:
+    """服务单元用 `python3 -I <项目>/snapshot_ui serve`：隔离模式下也能找到本包并监听 127.0.0.1。"""
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.Popen(
+        [sys.executable, "-I", str(PROJECT_ROOT / "snapshot_ui"), "serve", "--port", str(port)],
+        cwd=str(tmp_path), env={**os.environ, **env.env()}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        line = proc.stdout.readline()
+        assert f"http://localhost:{port}/" in line
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+        assert conn.getresponse().status == 200
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+# ---------------- 与真实 zfs-autosnap-admin 的参数约定 ----------------
+@pytest.mark.parametrize(
+    "action,args",
+    [
+        ("set-keep", ["frequent", 1]),
+        ("set-keep", ["weekly", 52]),
+        ("vault-set", ["keep_env", False]),
+        ("vault-set", ["respect_gitignore", True]),
+        ("vault-set", ["every_minutes", 30]),
+        ("vault-set", ["keep_all_days", 10]),
+        ("vault-set", ["keep_daily_days", 40]),
+        ("vault-add-exclude", ["dist/"]),
+        ("vault-remove-exclude", ["node_modules/"]),
+        ("vault-remove-dir", ["/data/backup"]),
+    ],
+)
+def test_ui_args_accepted_by_real_admin(env: Env, monkeypatch: pytest.MonkeyPatch, capsys, action: str, args: list) -> None:
+    """界面生成的参数原样交给编码员实现的 admin（以 root 身份的模拟，不经 pkexec），必须被接受并生效。"""
+    from conftest import ADMIN_BIN, FAKELOGGER_BIN, load_script_module
+
+    env.config.unlink()  # 从默认配置开始，vault 段取 admin 的默认值
+    clean, err = admin.validate(action, args)
+    assert clean is not None, err
+    mod = load_script_module(Path(ADMIN_BIN), "zfs_autosnap_admin_contract")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setenv("LOGGER_BIN", FAKELOGGER_BIN)
+    monkeypatch.setenv("FAKELOGGER_LOG", str(env.base / "logger.jsonl"))
+    rc = mod.main([action, *clean])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["ok"] is True, payload
+    cfg = state.load_config(Settings())
+    assert cfg["error"] is None
+    if action == "vault-set":
+        assert cfg["vault"][args[0]] == args[1]
+    if action == "set-keep":
+        assert cfg["keep"][args[0]] == args[1]
+
+
+# ---------------- 保险库：大规模删除、电脑离线、新字段（df0d85c / 第六轮） ----------------
+def test_vault_anomaly_and_thinpool(env: Env) -> None:
+    env.write_vault("anomaly")
+    v = layer(status(env), "vault")
+    r = v["report"]
+    newest = r["snapshots"][0]
+    assert r["anomalies"] == [{"dir": str(env.data / "projects"), "reason": "rsync hit --max-delete=500 (rc=25)",
+                               "last_snapshot_before": newest["name"], "recoverable_until": newest["time"] + 7 * 86400}]
+    assert r["thinpool_data_percent"] == 63.2 and r["thinpool_metadata_percent"] == 12.0
+    # 本轮 ok=false 但没有错误、仍在 3 倍间隔内：保持启用，异常在提示里单独显示
+    assert r["ok"] is False and v["state"] == "on" and v["reason"] == ""
+
+
+def test_vault_unreachable_is_not_a_failure(env: Env) -> None:
+    env.write_vault("fresh", unreachable=4)
+    rep = json.loads(env.vault.read_text(encoding="utf-8"))
+    for snap in rep["snapshots"]:  # 离线期间没有新快照：最新快照在 5 小时前
+        snap["pve_time"] -= 5 * 3600
+        snap["pve_time_iso"] = None
+    env.vault.write_text(json.dumps(rep), encoding="utf-8")
+    v = layer(status(env), "vault")
+    assert v["state"] == "on" and v["reason"] == ""
+    assert v["report"]["unreachable"] == {"since": NOW - 3 * 3600, "count": 4, "last_attempt": NOW - 640}
+    assert v["report"]["last_success"] == NOW - 600 - 5 * 3600
+    # 报告本身也旧了：仍按故障处理
+    env.write_vault("stale", unreachable=4)
+    v = layer(status(env), "vault")
+    assert v["state"] == "error" and "最近一次报告" in v["reason"]
+
+
+def test_vault_new_fields_are_tolerated() -> None:
+    base = {"ok": True, "finished_at": "2026-12-13T06:27:00+00:00", "snapshots": [{"name": "code-a", "pve_time": NOW - 60, "guid": 77}]}
+    for bad in (None, 5, "x", [1, None, {}], {"k": 3}):
+        r = vault.parse({**base, "anomalies": bad, "unreachable": bad, "host": bad, "stale_subtrees": bad,
+                         "triggered_by_nonce": bad, "thinpool_data_percent": "x", "thinpool_metadata_percent": True})
+        assert r["thinpool_data_percent"] is None and r["thinpool_metadata_percent"] is None
+        assert isinstance(r["anomalies"], list) and r["triggered_by_nonce"] in (None, "x")  # "x" 本身是合法的 nonce
+        assert r["unreachable"] is None or isinstance(r["unreachable"]["count"], int)
+        assert all(isinstance(a["reason"], str) for a in r["anomalies"])
+    assert vault.parse(base)["snapshots"][0]["guid"] == "77"
+    assert vault.parse({"anomalies": ["整个目录被清空"]})["anomalies"][0] == {
+        "dir": None, "reason": "整个目录被清空", "last_snapshot_before": None, "recoverable_until": None}
+    assert vault.parse({"unreachable": {"count": 0}})["unreachable"] is None
+    assert vault.parse({"triggered_by_nonce": "a" * 65})["triggered_by_nonce"] is None
+    assert vault.parse({"thinpool_data_percent": "71.25%"})["thinpool_data_percent"] == 71.2
+
+
+# ---------------- 立即备份：写请求文件，状态按报告的 triggered_by_nonce 和时间判断 ----------------
+def now_state(env: Env) -> dict:
+    return layer(status(env), "vault")["now"]
+
+
+def test_vault_request_states(env: Env) -> None:
+    s = Settings()
+    env.write_vault("fresh")
+    assert now_state(env) == {"state": "idle"}
+    r = vault.request_now(s, NOW)
+    nonce = env.request_nonce()
+    assert r["ok"] is True and r["now"] == {"state": "requested", "requested_at": NOW}
+    assert vault.NONCE_RE.fullmatch(nonce) and len(nonce) <= 64
+    st = (env.request_dir / "request").stat()
+    assert oct(st.st_mode & 0o777) == "0o644" and int(st.st_mtime) == NOW
+    assert sorted(os.listdir(env.request_dir)) == ["request"]  # 原子替换，不留临时文件
+    # 已请求、未超时：不重复写
+    r = vault.request_now(s, NOW + 30)
+    assert r["repeated"] is True and env.request_nonce() == nonce
+    # 超过 5 分钟还没有按它触发的报告
+    env.write_request(nonce, at=NOW - 6 * 60)
+    assert now_state(env)["state"] == "late"
+    # 报告回填了这个 nonce：成功 / 有错误或异常
+    env.write_request(nonce, at=NOW - 12 * 60)
+    env.write_vault("fresh", nonce=nonce)
+    assert now_state(env) == {"state": "done", "requested_at": NOW - 720, "finished_at": NOW - 600}
+    env.write_vault("anomaly", nonce=nonce)
+    assert now_state(env)["state"] == "failed"
+    # 完成超过 30 分钟后不再提示
+    env.write_request(nonce, at=NOW - 6 * 3600)
+    env.write_vault("stale", nonce=nonce)
+    assert now_state(env) == {"state": "idle"}
+    # 请求之后 PVE 已开始过新一轮、却没有按它触发：早已处理过，被后来的定时报告覆盖
+    env.write_request(nonce, at=NOW - 3600)
+    env.write_vault("fresh")
+    assert now_state(env) == {"state": "idle"}
+    # late 时可以再次请求：换一个新的 nonce
+    env.write_request(nonce, at=NOW - 6 * 60)
+    env.write_vault(None)
+    assert now_state(env)["state"] == "late"
+    assert vault.request_now(s, NOW)["now"]["state"] == "requested" and env.request_nonce() != nonce
+
+
+def test_vault_request_not_installed_and_symlink(env: Env, tmp_path: Path) -> None:
+    s = Settings()
+    (env.request_dir).rmdir()
+    assert now_state(env) == {"state": "not_installed"}
+    assert vault.request_now(s, NOW) == {"ok": False, "error": "保险库尚未安装", "now": {"state": "not_installed"}}
+    # 请求目录是符号链接：按未安装处理，不写入
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    env.request_dir.symlink_to(target)
+    assert vault.request_now(s, NOW)["ok"] is False and list(target.iterdir()) == []
+    env.request_dir.unlink()
+    env.request_dir.mkdir()
+    # request 是指向别处的符号链接：读取时忽略，写入时替换链接本身，不写穿
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    (env.request_dir / "request").symlink_to(outside)
+    assert now_state(env) == {"state": "idle"}
+    assert vault.request_now(s, NOW)["ok"] is True
+    assert outside.read_text(encoding="utf-8") == "keep" and not (env.request_dir / "request").is_symlink()
+
+
+# ---------------- 修改目录：与真实 zfs-autosnap-admin 的约定（a0fa369） ----------------
+def _real_admin(env: Env, monkeypatch: pytest.MonkeyPatch):
+    from conftest import ADMIN_BIN, FAKELOGGER_BIN, load_script_module
+
+    mod = load_script_module(Path(ADMIN_BIN), "zfs_autosnap_admin_replace")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setenv("LOGGER_BIN", FAKELOGGER_BIN)
+    monkeypatch.setenv("FAKELOGGER_LOG", str(env.base / "logger.jsonl"))
+    return mod
+
+
+def _write_trusted_config(env: Env) -> None:
+    """replace-dir 需要已保存的“目录→数据集”映射（正常运行时由 zfs-autosnap 写入）。"""
+    cfg = json.loads(env.config.read_text(encoding="utf-8"))
+    cfg["dir_datasets"] = {str(env.data): "rpool/DATA", str(env.home / "spp"): "rpool/USERDATA/home"}
+    cfg["vault"] = dict(state.VAULT_DEFAULT)  # 真实 admin 会校验整个配置：保险库目录必须在 /data 下
+    env.config.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def test_replace_dir_with_real_admin(env: Env, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    mod = _real_admin(env, monkeypatch)
+    _write_trusted_config(env)
+    old, new = str(env.home / "spp"), str(env.srv / "app")
+    # 被拒绝：新目录不存在；配置文件一个字节都不变
+    before = env.config.read_bytes()
+    clean, _ = admin.validate("replace-dir", [old, str(env.srv / "nope")])
+    assert mod.main(["replace-dir", *clean]) != 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False and "路径不存在" in payload["error"]
+    assert env.config.read_bytes() == before
+    # 成功：一次调用完成替换，旧数据集不再被覆盖时标记为逐步过期
+    clean, _ = admin.validate("replace-dir", [old, new])
+    assert mod.main(["replace-dir", *clean]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["retired_dataset"] == "rpool/USERDATA/home"
+    cfg = state.load_config(Settings())
+    assert cfg["error"] is None and cfg["dirs"] == [str(env.data), new]
+
+
+def test_vault_replace_dir_with_real_admin(env: Env, real_data: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    mod = _real_admin(env, monkeypatch)
+    proj, other = str(real_data / "proj"), str(real_data / "other")
+    _vault_config(env, [proj, other])
+    before = env.config.read_bytes()
+    for bad_new, why in ((f"{proj}/src", "overlaps"), ("/tmp", "保险库目录必须位于 /data/ 下"), (f"{other}/nope", "路径不存在"),
+                         (f"{other}/sub/", "路径必须为规范形式"), (str(real_data / "link"), "路径含符号链接")):
+        clean, err = admin.validate("vault-replace-dir", [other, bad_new])
+        assert clean is not None, err
+        assert mod.main(["vault-replace-dir", *clean]) != 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False and why in payload["error"], payload
+        assert env.config.read_bytes() == before  # 被拒绝时不写配置
+    clean, _ = admin.validate("vault-replace-dir", [other, f"{other}/sub"])
+    assert mod.main(["vault-replace-dir", *clean]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert state.load_config(Settings())["vault"]["dirs"] == [proj, f"{other}/sub"]
+
+
+def test_replace_args_validation(env: Env) -> None:
+    s = Settings()
+    for args in (["/a"], ["/a", "rel"], ["/a", "/a"], ["/a", "/b\nc"], ["/a", "/b", "/c"]):
+        assert admin.call(s, "replace-dir", args)["ok"] is False
+    assert env.pk_calls() == []
+    r = admin.call(s, "vault-replace-dir", ["/data/a", "/data/b"])
+    assert r["ok"] is True and env.pk_calls()[-1] == {"action": "vault-replace-dir", "args": ["/data/a", "/data/b"]}
+
+
+# ---------------- 保险库目录：真实 admin 要求在 /data/ 下、实际存在、不含符号链接 ----------------
+@pytest.fixture()
+def real_data() -> Path:
+    """在本项目的 .pp/tmp 里建一次性目录（位于 /data 下的真实路径），测完删除。"""
+    parent = PROJECT_ROOT / ".pp" / "tmp"
+    parent.mkdir(parents=True, exist_ok=True)
+    if not str(parent).startswith("/data/") or os.path.realpath(parent) != str(parent):
+        pytest.skip("项目不在 /data 下的真实路径中，无法满足 admin 对保险库目录的要求")
+    base = parent / f"contract-{os.getpid()}-{os.urandom(4).hex()}"
+    for d in ("proj/src", "proj/data", "proj/logs", "proj/web/node_modules/react", "proj/.venv-x/bin", "other/sub"):
+        (base / d).mkdir(parents=True)
+    (base / "proj" / "src" / "main.py").write_text("print(1)\n" * 100, encoding="utf-8")
+    (base / "proj" / "data" / "db.bin").write_bytes(b"d" * 50_000)
+    (base / "proj" / "logs" / "app.log").write_text("log\n" * 300, encoding="utf-8")
+    (base / "proj" / "web" / "node_modules" / "react" / "index.js").write_text("r" * 7000, encoding="utf-8")
+    (base / "proj" / ".gitignore").write_text("logs/\n", encoding="utf-8")
+    (base / "link").symlink_to(base / "other")
+    yield base
+    import shutil
+
+    shutil.rmtree(base)
+
+
+def _vault_config(env: Env, dirs: list[str], dir_excludes: dict | None = None) -> None:
+    cfg = json.loads(env.config.read_text(encoding="utf-8"))
+    cfg["vault"] = {**state.VAULT_DEFAULT, "dirs": dirs, "dir_excludes": dir_excludes or {}}
+    env.config.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def test_vault_dir_patterns_with_real_admin(env: Env, real_data: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    """界面勾选生成的 vault-add-dir DIR --exclude /sub/ 与 vault-set-dir-excludes DIR /sub/ 被真实 admin 接受；报错为中文原文。"""
+    mod = _real_admin(env, monkeypatch)
+    proj, other = str(real_data / "proj"), str(real_data / "other")
+    _vault_config(env, [other])
+
+    def run(action: str, args: list) -> tuple[int, dict]:
+        clean, err = admin.validate(action, args)
+        assert clean is not None, err
+        rc = mod.main([action, *clean])
+        return rc, json.loads(capsys.readouterr().out)
+
+    rc, out = run("vault-add-dir", [proj, "/data/", "/logs/"])
+    assert rc == 0 and out["ok"] is True, out
+    v = state.load_config(Settings())["vault"]
+    assert v["dirs"] == [other, proj] and v["dir_excludes"] == {proj: ["/data/", "/logs/"]}
+    rc, out = run("vault-set-dir-excludes", [proj, "/data/"])
+    assert rc == 0 and state.load_config(Settings())["vault"]["dir_excludes"] == {proj: ["/data/"]}
+    rc, out = run("vault-set-dir-excludes", [proj])
+    assert rc == 0 and state.load_config(Settings())["vault"]["dir_excludes"] == {}
+    before = env.config.read_bytes()
+    for action, args, why in (
+        ("vault-add-dir", [str(real_data / "nope")], "路径不存在"),
+        ("vault-add-dir", [str(real_data / "link")], "路径含符号链接"),
+        ("vault-add-dir", [f"{real_data}/other/../other"], "路径不能包含"),
+        ("vault-add-dir", [f"{other}/sub"], "overlaps"),
+        ("vault-set-dir-excludes", [proj, "/a..b/"], ".."),
+    ):
+        rc, out = run(action, args)
+        assert rc != 0 and out["ok"] is False and why in out["error"], (args, out)
+    assert env.config.read_bytes() == before
+
+
+def _has_readonly_admin() -> bool:
+    from conftest import ADMIN_BIN
+
+    text = Path(ADMIN_BIN).read_text(encoding="utf-8")
+    return "vault-check-dir DIR" in text and "vault-preview DIR" in text
+
+
+@pytest.mark.skipif(not _has_readonly_admin(), reason="真实 admin 还没有第六轮的只读子命令 vault-check-dir / vault-preview")
+def test_readonly_commands_with_real_admin(env: Env, real_data: Path) -> None:
+    """以本机用户身份直接运行真实 admin（不经 pkexec、不模拟 root），界面后端能解析它的输出。"""
+    from conftest import ADMIN_BIN
+
+    s = Settings()
+    s.admin = ADMIN_BIN
+    proj, other = str(real_data / "proj"), str(real_data / "other")
+    _vault_config(env, [other])
+    assert admin.check_dir(s, proj) == {"ok": True, "error": None, "path": proj, "overlaps": [], "contained_in": None, "same": False}
+    r = admin.check_dir(s, f"{other}/sub")
+    assert r["ok"] is False and r["contained_in"] == other and r["same"] is False and r["overlaps"] == [other]
+    r = admin.check_dir(s, other)
+    assert r["ok"] is False and r["same"] is True
+    r = admin.check_dir(s, "/tmp")
+    assert r["ok"] is False and "保险库目录必须位于 /data/ 下" in r["error"]
+    r = admin.preview(s, proj, 2)
+    assert r["ok"] is True and r["parent"] is None and r["tree"]["name"] == "proj", r
+    kids = {c["name"]: c for c in r["tree"]["children"]}
+    assert kids[".venv-x"]["excluded_by"] == "全局 .venv*/"
+    assert kids["logs"]["excluded_by"] == ".gitignore" and kids["logs"]["included_bytes"] == 0
+    assert kids["src"]["excluded_by"] is None and kids["src"]["included_bytes"] == 900
+    web = {c["name"]: c for c in kids["web"]["children"]}
+    assert web["node_modules"]["excluded_by"] == "全局 node_modules/" and web["node_modules"]["total_bytes"] == 7000
+    assert r["tree"]["total_bytes"] >= r["tree"]["included_bytes"] >= 50_900
+    # 已在保险库里的目录：按父目录的单独排除预演，标出是哪条规则
+    _vault_config(env, [proj], {proj: ["/data/"]})
+    r = admin.preview(s, proj, 1)
+    assert {c["name"]: c["excluded_by"] for c in r["tree"]["children"]}["data"] == "本目录 /data/"
+    r = admin.preview(s, f"{proj}/src", 2)
+    assert r["ok"] is True and r["parent"] == proj and r["tree"]["included_bytes"] == 900
+
+
+# ---------------- 新接口：检查、预演、找候选、立即备份 ----------------
+def test_http_vault_check_and_preview(server, env: Env) -> None:
+    from urllib.parse import urlencode
+
+    app = server
+    tok = {"X-Snapshot-Token": app.token}
+    work = env.add_vault_fixture()
+
+    def get(url: str, **q) -> dict:
+        code, body = req(app, "GET", f"{url}?{urlencode(q)}", tok)
+        assert code == 200
+        return body
+
+    r = get("/api/vault/check", path=str(work))
+    assert r["ok"] is True and r["contained_in"] is None and r["same"] is False
+    r = get("/api/vault/check", path=str(env.data / "projects" / "snapshot-ui"))
+    assert r["ok"] is False and r["contained_in"] == str(env.data / "projects") and r["same"] is False
+    assert get("/api/vault/check", path=str(env.data / "desktop"))["same"] is True
+    assert "路径不存在" in get("/api/vault/check", path=str(work / "nope"))["error"]
+    assert get("/api/vault/check", path="relative")["error"] == "请输入以 / 开头的完整路径"
+    r = get("/api/vault/preview", path=str(work), depth="2")
+    assert r["ok"] is True and r["tree"]["name"] == "cc-relay" and r["depth"] == 2
+    kids = {c["name"]: c for c in r["tree"]["children"]}
+    assert kids[".venv-linux"]["excluded_by"] == "全局 .venv*/" and kids["logs"]["excluded_by"] == ".gitignore"
+    assert kids["data"]["included_bytes"] == 2 * 1024**3 + 460 * 1024**2
+    assert {c["name"]: c["excluded_by"] for c in kids["frontend"]["children"]}["node_modules"] == "全局 node_modules/"
+    # depth 限制在 1–5；只读命令不经 pkexec
+    get("/api/vault/preview", path=str(work), depth="99")
+    get("/api/vault/preview", path=str(work), depth="x")
+    calls = [json.loads(x) for x in env.admin_log.read_text(encoding="utf-8").splitlines()]
+    assert [c[c.index("--depth") + 1] for c in calls if c[0] == "vault-preview"] == ["2", "5", "2"]
+    assert all(c[c.index("--timeout") + 1] == "8" for c in calls if c[0] == "vault-preview")
+    assert env.pk_calls() == []
+    env.set_admin(preview_error="rsync preview timed out after 8.0s")
+    assert get("/api/vault/preview", path=str(work)) == {"ok": False, "error": "rsync preview timed out after 8.0s"}
+
+
+def test_http_vault_candidates_and_now(server, env: Env) -> None:
+    app = server
+    tok = {"X-Snapshot-Token": app.token}
+    work = env.add_vault_fixture()
+    (env.data / "backup" / "old").mkdir()
+    write_partial = env.data / "backup" / "old" / "cc-relay"
+    write_partial.mkdir()
+    for n in ("README.md", "docs", "unrelated"):
+        (write_partial / n).mkdir()
+    (env.data / "links").mkdir()
+    (env.data / "links" / "cc-relay").symlink_to(work)  # 符号链接不算候选
+    kids = sorted(os.listdir(work))
+    code, r = req(app, "POST", "/api/vault/candidates", tok, {"name": "cc-relay", "children": kids})
+    assert code == 200 and r["ok"] is True
+    assert [c["path"] for c in r["candidates"]] == [str(work), str(write_partial)]
+    assert r["candidates"][0]["exact"] is True and r["candidates"][0]["matched"] == len(kids)
+    assert r["candidates"][1]["matched"] == 2 and r["candidates"][1]["exact"] is False
+    for bad in ("../x", "a/b", "", ".."):
+        assert req(app, "POST", "/api/vault/candidates", tok, {"name": bad, "children": []})[1]["ok"] is False
+    assert req(app, "POST", "/api/vault/candidates", tok, {"name": "没有这个", "children": []})[1]["candidates"] == []
+    # 立即备份：要 token，只接受 JSON
+    assert req(app, "POST", "/api/vault/now", {}, {})[0] == 403
+    code, r = req(app, "POST", "/api/vault/now", tok, {})
+    assert r["ok"] is True and r["now"]["state"] == "requested"
+    code, st = req(app, "GET", "/api/status", tok)
+    assert layer(st, "vault")["now"]["state"] == "requested"
+
+
+def test_candidates_scan_is_bounded(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from snapshot_ui import locate
+
+    env.add_vault_fixture()
+    monkeypatch.setattr(locate, "MAX_SECONDS", -1)
+    r = locate.find(Settings(), str(env.data), "cc-relay", [])
+    assert r["ok"] is True and r["complete"] is False and r["candidates"] == []
