@@ -29,6 +29,7 @@ MAX_REPORT_BYTES = 256 * 1024
 MAX_REQUEST_NONCE_BYTES = 64
 MAX_JSON_DEPTH = 20
 
+DEFAULT_VAULT_ROOT = "/data"
 VAULT_ROOT_PREFIX = "/data/"
 VAULT_MAX_DIRS = 50
 VAULT_MAX_EXCLUDES = 200
@@ -41,6 +42,7 @@ VAULT_INT_BOUNDS = {
 VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
 ALLOWED_VAULT_KEYS = frozenset(
     {
+        "root",
         "dirs",
         "exclude",
         "dir_excludes",
@@ -147,7 +149,28 @@ def validate_exclude_pattern(pattern: Any) -> str | None:
     return None
 
 
-def validate_vault_dir(raw_path: Any) -> tuple[str | None, str | None]:
+def validate_vault_root(raw_root: Any) -> tuple[str | None, str | None]:
+    if not isinstance(raw_root, str) or not raw_root:
+        return None, "vault root must be a non-empty string"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root):
+        return None, "vault root must not contain control or NUL characters"
+    if any(ch in GLOB_CHARS for ch in raw_root):
+        return None, f"vault root must not contain glob characters: {raw_root}"
+    if not raw_root.startswith("/"):
+        return None, f"vault root must be absolute: {raw_root}"
+    if ".." in raw_root.split("/"):
+        return None, f"vault root must not contain '..': {raw_root}"
+    norm = posixpath.normpath(raw_root)
+    if norm != raw_root:
+        return None, f"vault root must be normalized (got {raw_root!r}, expected {norm!r})"
+    if norm == "/":
+        return None, "vault root cannot be '/'"
+    return norm, None
+
+
+def validate_vault_dir(
+    raw_path: Any, vault_root: str | None = DEFAULT_VAULT_ROOT
+) -> tuple[str | None, str | None]:
     if not isinstance(raw_path, str) or not raw_path:
         return None, "vault directory must be a non-empty string"
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
@@ -161,13 +184,22 @@ def validate_vault_dir(raw_path: Any) -> tuple[str | None, str | None]:
     norm = posixpath.normpath(raw_path)
     if norm != raw_path:
         return None, f"vault directory must be normalized (got {raw_path!r}, expected {norm!r})"
-    if not raw_path.startswith(VAULT_ROOT_PREFIX):
-        return None, f"vault directory must be under {VAULT_ROOT_PREFIX}: {raw_path}"
+    if norm == "/":
+        return None, "vault directory cannot be '/'"
+    if vault_root is not None:
+        clean_root, r_err = validate_vault_root(vault_root)
+        if r_err or clean_root is None:
+            return None, r_err or "invalid vault root"
+        prefix = f"{clean_root}/"
+        if not raw_path.startswith(prefix):
+            return None, f"vault directory must be under {prefix}: {raw_path}"
     return raw_path, None
 
 
-def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Canonical vault config validator (identical across admin, agent, and code-vault-pull)."""
+def validate_vault_config(
+    raw_vault: Any, *, expected_root: str | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Canonical vault config validator (identical across admin, agent, sync, and snap)."""
     if not isinstance(raw_vault, dict):
         return None, "vault section must be a JSON object"
 
@@ -175,12 +207,30 @@ def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | 
     if unknown_keys:
         return None, f"unknown vault config keys: {unknown_keys}"
 
+    raw_root = raw_vault.get("root", DEFAULT_VAULT_ROOT)
+    cfg_root, root_err = validate_vault_root(raw_root)
+    if root_err or cfg_root is None:
+        return None, root_err or "invalid vault.root"
+
+    if expected_root is not None:
+        clean_expected, exp_err = validate_vault_root(expected_root)
+        if exp_err or clean_expected is None:
+            return None, exp_err or "invalid expected_root"
+        if "root" in raw_vault and cfg_root != clean_expected:
+            return (
+                None,
+                f"vault.root ({cfg_root}) does not match expected rrsync_root ({clean_expected})",
+            )
+        effective_root = clean_expected
+    else:
+        effective_root = cfg_root
+
     raw_dirs = raw_vault.get("dirs")
     if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
         return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
     dirs: list[str] = []
     for d in raw_dirs:
-        norm_d, err = validate_vault_dir(d)
+        norm_d, err = validate_vault_dir(d, vault_root=effective_root)
         if err or norm_d is None:
             return None, err or "invalid vault directory"
         for existing in dirs:
@@ -229,6 +279,7 @@ def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | 
             dir_excludes[d_key] = clean_dp
 
     result: dict[str, Any] = {
+        "root": effective_root,
         "dirs": dirs,
         "exclude": excludes,
         "dir_excludes": dir_excludes,

@@ -1,4 +1,4 @@
-"""Tests for system/code-vault-sync (LXC container side, real rsync + real rrsync -ro /data) and zfs-vault-agent."""
+"""Tests for system/code-vault-sync (multi-source LXC container side, real rsync + real rrsync) and zfs-vault-agent."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import json
 import os
 import stat
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +27,7 @@ from conftest import (
 )
 
 DEFAULT_VAULT_CFG: dict[str, Any] = {
+    "root": "/data",
     "dirs": ["/data/projects", "/data/desktop", "/data/backup"],
     "exclude": [
         ".pp/tmp/",
@@ -53,15 +53,19 @@ DEFAULT_VAULT_CFG: dict[str, Any] = {
 
 
 def create_ssh_wrapper(wrapper_path: Path) -> Path:
-    """Route zfsbackup@ -> real zfs-vault-agent and root@ -> real /usr/bin/rrsync -ro <remote_data>."""
+    """Multi-host SSH wrapper routing zfsbackup@<host> -> real zfs-vault-agent and root@<host> -> real rrsync -ro."""
     script = """#!/usr/bin/python3
-import os, subprocess, sys
+import json, os, subprocess, sys
 
 args = sys.argv[1:]
+port = 22
 i = 0
 while i < len(args):
     tok = args[i]
-    if tok in ("-i", "-o", "-l", "-p") and i + 1 < len(args):
+    if tok == "-p" and i + 1 < len(args):
+        port = int(args[i + 1])
+        i += 2
+    elif tok in ("-i", "-o", "-l") and i + 1 < len(args):
         i += 2
     elif tok.startswith("-"):
         i += 1
@@ -76,21 +80,38 @@ target = args[i]
 remote_args = args[i + 1 :]
 remote_cmd = " ".join(remote_args)
 
-sim_unreach = os.environ.get("TEST_SSH_UNREACHABLE", "")
-if sim_unreach:
-    print(f"ssh: connect to host 10.0.0.176 port 22: {sim_unreach}", file=sys.stderr)
+user, host = target.split("@", 1) if "@" in target else ("", target)
+hosts_map = json.loads(os.environ["TEST_HOSTS_MAP_JSON"])
+key_hp = f"{host}:{port}"
+hcfg = hosts_map.get(key_hp) or hosts_map.get(host)
+if not hcfg:
+    print(f"ssh: Could not resolve hostname {host}: Name or service not known", file=sys.stderr)
     sys.exit(255)
 
-sim_auth = os.environ.get("TEST_SSH_AUTH_FAIL", "")
+overrides_raw = os.environ.get("TEST_HOST_OVERRIDES_JSON", "")
+if overrides_raw:
+    ov_map = json.loads(overrides_raw)
+    src_name = hcfg.get("name", "")
+    if src_name in ov_map:
+        hcfg = {**hcfg, **ov_map[src_name]}
+    if host in ov_map:
+        hcfg = {**hcfg, **ov_map[host]}
+
+sim_unreach = hcfg.get("unreachable", "")
+if sim_unreach:
+    print(f"ssh: connect to host {host} port {port}: {sim_unreach}", file=sys.stderr)
+    sys.exit(255)
+
+sim_auth = hcfg.get("auth_fail", "")
 if sim_auth:
     print(sim_auth, file=sys.stderr)
     sys.exit(255)
 
-if target.startswith("zfsbackup@"):
-    if remote_cmd.strip() == "report" and os.environ.get("TEST_REPORT_SSH_FAIL") == "1":
+if user == "zfsbackup":
+    if remote_cmd.strip() == "report" and hcfg.get("report_ssh_fail"):
         print("fake-ssh: simulated report ssh failure", file=sys.stderr)
         sys.exit(255)
-    if remote_cmd.strip() == "report" and os.environ.get("TEST_REPORT_FLOOD") == "1":
+    if remote_cmd.strip() == "report" and hcfg.get("report_flood"):
         _ = sys.stdin.buffer.read()
         try:
             sys.stdout.buffer.write(b"F" * (3 * 1024 * 1024))
@@ -98,37 +119,167 @@ if target.startswith("zfsbackup@"):
         except BrokenPipeError:
             pass
         sys.exit(0)
-    if remote_cmd.strip() == "config" and os.environ.get("TEST_RAW_CONFIG_JSON"):
-        sys.stdout.write(os.environ["TEST_RAW_CONFIG_JSON"])
+    if remote_cmd.strip() == "config" and hcfg.get("raw_config_json"):
+        sys.stdout.write(hcfg["raw_config_json"])
         sys.stdout.flush()
         sys.exit(0)
     env = dict(os.environ)
-    env["ZFS_AUTOSNAP_CONFIG"] = os.environ["TEST_DESKTOP_CONFIG"]
-    env["ZFS_VAULT_REPORT"] = os.environ["TEST_REPORT_PATH"]
-    env["ZFS_VAULT_REQUEST_FILE"] = os.environ["TEST_REQUEST_FILE"]
-    env["FAKELOGGER_LOG"] = os.environ["TEST_AGENT_LOG"]
+    env["ZFS_AUTOSNAP_CONFIG"] = hcfg["config_path"]
+    env["ZFS_VAULT_REPORT"] = hcfg["report_path"]
+    env["ZFS_VAULT_REQUEST_FILE"] = hcfg["request_file"]
+    env["FAKELOGGER_LOG"] = hcfg["agent_log"]
     env["SSH_ORIGINAL_COMMAND"] = remote_cmd
     rc = subprocess.run([os.environ["TEST_AGENT_BIN"]], env=env, check=False).returncode
     sys.exit(rc)
 
-sim_pull_unreach = os.environ.get("TEST_PULL_UNREACHABLE", "")
+sim_pull_unreach = hcfg.get("pull_unreachable", "")
 if sim_pull_unreach:
-    print(f"ssh: connect to host 10.0.0.176 port 22: {sim_pull_unreach}", file=sys.stderr)
+    print(f"ssh: connect to host {host} port {port}: {sim_pull_unreach}", file=sys.stderr)
     sys.exit(255)
 
-sim_pull_auth = os.environ.get("TEST_PULL_AUTH_FAIL", "")
+sim_pull_auth = hcfg.get("pull_auth_fail", "")
 if sim_pull_auth:
     print(sim_pull_auth, file=sys.stderr)
     sys.exit(255)
 
 env = dict(os.environ)
 env["SSH_ORIGINAL_COMMAND"] = remote_cmd
-rc = subprocess.run(["/usr/bin/rrsync", "-ro", os.environ["TEST_REMOTE_DATA"]], env=env, check=False).returncode
+rc = subprocess.run(["/usr/bin/rrsync", "-ro", hcfg["remote_root"]], env=env, check=False).returncode
 sys.exit(rc)
 """
     wrapper_path.write_text(script, encoding="utf-8")
     wrapper_path.chmod(0o755)
     return wrapper_path
+
+
+def setup_multi_sync_env(
+    tmp_path: Path,
+    source_specs: list[dict[str, Any]],
+    *,
+    delete_alert_min: int = 20,
+    delete_alert_ratio: float = 0.10,
+    max_delete_ratio: float = 0.2,
+) -> dict[str, Any]:
+    """Create a multi-source LXC sync environment with shared keys/known_hosts and per-source mounts."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    mirror_base = tmp_path / "ct_mirror"
+    state_base = tmp_path / "ct_state"
+    hoststatus_base = tmp_path / "ct_hoststatus"
+    known_hosts = tmp_path / "known_hosts"
+    known_hosts.write_text("", encoding="utf-8")
+    for p in (mirror_base, state_base, hoststatus_base):
+        p.mkdir(parents=True, exist_ok=True)
+
+    sync_sources_cfg: list[dict[str, Any]] = []
+    hosts_map: dict[str, dict[str, Any]] = {}
+    per_source: dict[str, dict[str, Path]] = {}
+
+    for spec in source_specs:
+        name = spec["name"]
+        host = spec.get("host", f"{name}.test")
+        port = spec.get("port", 22)
+        rrsync_root = spec.get("rrsync_root", "/data")
+        vault_dirs = spec.get("vault_dirs", [f"{rrsync_root}/projects"])
+        write_remote_config = spec.get("write_remote_config", True)
+        vault_overrides = spec.get("vault_overrides")
+
+        src_root = tmp_path / f"remote_{name}"
+        src_root.mkdir(parents=True, exist_ok=True)
+        root_prefix = f"{rrsync_root}/"
+        for d in vault_dirs:
+            if d.startswith(root_prefix):
+                (src_root / d[len(root_prefix) :]).mkdir(parents=True, exist_ok=True)
+
+        cfg_path = tmp_path / f"etc_{name}" / "config.json"
+        if write_remote_config:
+            vault_section = dict(DEFAULT_VAULT_CFG)
+            vault_section["root"] = rrsync_root
+            vault_section["dirs"] = list(vault_dirs)
+            vault_section["dir_excludes"] = {}
+            if vault_overrides:
+                vault_section.update(vault_overrides)
+            write_json(
+                cfg_path,
+                {
+                    "dirs": [rrsync_root],
+                    "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+                    "retired": {},
+                    "vault": vault_section,
+                },
+            )
+
+        src_mirror = mirror_base / name
+        src_state = state_base / name
+        src_hoststatus = hoststatus_base / name
+        req_dir = tmp_path / f"req_{name}"
+        for d in (src_mirror, src_state, src_hoststatus, req_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        report_path = tmp_path / f"vault_rep_{name}" / "vault.json"
+        agent_log = tmp_path / f"agent_{name}.jsonl"
+        req_file = req_dir / "request"
+
+        sync_sources_cfg.append(
+            {
+                "name": name,
+                "host": host,
+                "port": port,
+                "rrsync_root": rrsync_root,
+                "ssh_connect_timeout": spec.get("ssh_connect_timeout", 10),
+            }
+        )
+        hosts_map[f"{host}:{port}"] = {
+            "name": name,
+            "remote_root": str(src_root),
+            "config_path": str(cfg_path),
+            "report_path": str(report_path),
+            "request_file": str(req_file),
+            "agent_log": str(agent_log),
+        }
+        per_source[name] = {
+            "remote_data": src_root,
+            "desktop_cfg": cfg_path,
+            "mirror_dir": src_mirror,
+            "state_dir": src_state,
+            "sync_state": src_state / "sync-state.json",
+            "sync_result": src_state / "sync-result.json",
+            "host_status": src_hoststatus / "host-status.json",
+            "report_path": report_path,
+            "request_file": req_file,
+            "agent_log": agent_log,
+        }
+
+    sync_cfg_path = tmp_path / "sync.json"
+    write_json(
+        sync_cfg_path,
+        {
+            "pull_key": "/dev/null",
+            "report_key": "/dev/null",
+            "known_hosts": str(known_hosts),
+            "mirror_dir": str(mirror_base),
+            "state_dir": str(state_base),
+            "hoststatus_dir": str(hoststatus_base),
+            "delete_alert_min": delete_alert_min,
+            "delete_alert_ratio": delete_alert_ratio,
+            "rsync_timeout": 60,
+            "max_delete_ratio": max_delete_ratio,
+            "ssh_connect_timeout": 10,
+            "sources": sync_sources_cfg,
+        },
+    )
+
+    ssh_wrapper = create_ssh_wrapper(tmp_path / "fake_ssh.py")
+    return {
+        "mirror_base": mirror_base,
+        "state_base": state_base,
+        "hoststatus_base": hoststatus_base,
+        "sync_cfg": sync_cfg_path,
+        "sync_lock": state_base / ".code-vault-sync.lock",
+        "sync_log": tmp_path / "sync_logger.jsonl",
+        "ssh_wrapper": ssh_wrapper,
+        "hosts_map": hosts_map,
+        "sources": per_source,
+    }
 
 
 def setup_sync_env(
@@ -140,97 +291,52 @@ def setup_sync_env(
     max_delete_ratio: float = 0.2,
     write_remote_config: bool = True,
     vault_overrides: dict[str, Any] | None = None,
-) -> dict[str, Path]:
-    remote_data = tmp_path / "remote_data"
-    remote_data.mkdir(parents=True, exist_ok=True)
-    dirs = vault_dirs if vault_dirs is not None else ["/data/projects"]
-    for d in dirs:
-        if d.startswith("/data/"):
-            (remote_data / d[len("/data/") :]).mkdir(parents=True, exist_ok=True)
-
-    desktop_cfg = tmp_path / "desktop_etc" / "config.json"
-    if write_remote_config:
-        vault_section = dict(DEFAULT_VAULT_CFG)
-        vault_section["dirs"] = list(dirs)
-        vault_section["dir_excludes"] = {}
-        if vault_overrides:
-            vault_section.update(vault_overrides)
-        write_json(
-            desktop_cfg,
+) -> dict[str, Any]:
+    """Convenience single-source ('desktop') wrapper built on top of setup_multi_sync_env."""
+    multi = setup_multi_sync_env(
+        tmp_path,
+        [
             {
-                "dirs": ["/data"],
-                "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
-                "retired": {},
-                "vault": vault_section,
-            },
-        )
-
-    mirror_dir = tmp_path / "ct_mirror"
-    state_dir = tmp_path / "ct_state"
-    hoststatus_dir = tmp_path / "ct_hoststatus"
-    req_dir = tmp_path / "vault_request"
-    for p in (mirror_dir, state_dir, hoststatus_dir, req_dir):
-        p.mkdir(parents=True, exist_ok=True)
-
-    sync_cfg_path = tmp_path / "sync.json"
-    write_json(
-        sync_cfg_path,
-        {
-            "source": "root@10.0.0.176",
-            "pull_key": "/dev/null",
-            "report_target": "zfsbackup@10.0.0.176",
-            "report_key": "/dev/null",
-            "mirror_dir": str(mirror_dir),
-            "state_dir": str(state_dir),
-            "hoststatus_dir": str(hoststatus_dir),
-            "delete_alert_min": delete_alert_min,
-            "delete_alert_ratio": delete_alert_ratio,
-            "rsync_timeout": 60,
-            "max_delete_ratio": max_delete_ratio,
-            "ssh_connect_timeout": 10,
-        },
+                "name": "desktop",
+                "host": "10.0.0.176",
+                "port": 22,
+                "rrsync_root": "/data",
+                "vault_dirs": vault_dirs if vault_dirs is not None else ["/data/projects"],
+                "write_remote_config": write_remote_config,
+                "vault_overrides": vault_overrides,
+            }
+        ],
+        delete_alert_min=delete_alert_min,
+        delete_alert_ratio=delete_alert_ratio,
+        max_delete_ratio=max_delete_ratio,
     )
-
-    ssh_wrapper = create_ssh_wrapper(tmp_path / "fake_ssh.py")
+    desk = multi["sources"]["desktop"]
     return {
-        "remote_data": remote_data,
-        "desktop_cfg": desktop_cfg,
-        "mirror_dir": mirror_dir,
-        "state_dir": state_dir,
-        "hoststatus_dir": hoststatus_dir,
-        "sync_cfg": sync_cfg_path,
-        "sync_state": state_dir / "sync-state.json",
-        "sync_result": state_dir / "sync-result.json",
-        "host_status": hoststatus_dir / "host-status.json",
-        "sync_lock": state_dir / ".code-vault-sync.lock",
-        "sync_log": tmp_path / "sync_logger.jsonl",
-        "report_path": tmp_path / "desktop_vault" / "vault.json",
-        "request_file": req_dir / "request",
-        "agent_log": tmp_path / "agent_logger.jsonl",
-        "ssh_wrapper": ssh_wrapper,
+        **multi,
+        **desk,
     }
 
 
 def run_sync(
-    paths: dict[str, Path],
+    env_ctx: dict[str, Any],
     now_ts: int,
+    *,
+    host_overrides: dict[str, dict[str, Any]] | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = base_env(
         {
-            "CODE_VAULT_SYNC_CONFIG": str(paths["sync_cfg"]),
+            "CODE_VAULT_SYNC_CONFIG": str(env_ctx["sync_cfg"]),
             "CODE_VAULT_NOW": str(now_ts),
-            "SSH_BIN": str(paths["ssh_wrapper"]),
+            "SSH_BIN": str(env_ctx["ssh_wrapper"]),
             "LOGGER_BIN": FAKELOGGER_BIN,
-            "FAKELOGGER_LOG": str(paths["sync_log"]),
-            "TEST_REMOTE_DATA": str(paths["remote_data"]),
-            "TEST_DESKTOP_CONFIG": str(paths["desktop_cfg"]),
+            "FAKELOGGER_LOG": str(env_ctx["sync_log"]),
             "TEST_AGENT_BIN": AGENT_BIN,
-            "TEST_REPORT_PATH": str(paths["report_path"]),
-            "TEST_REQUEST_FILE": str(paths["request_file"]),
-            "TEST_AGENT_LOG": str(paths["agent_log"]),
+            "TEST_HOSTS_MAP_JSON": json.dumps(env_ctx["hosts_map"]),
         }
     )
+    if host_overrides:
+        env["TEST_HOST_OVERRIDES_JSON"] = json.dumps(host_overrides)
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -284,6 +390,18 @@ def test_zfs_vault_agent_config_report_nonce_and_rejections(tmp_path: Path) -> N
     assert out_cfg["request_nonce"] is None
     assert {k: v for k, v in out_cfg.items() if k != "request_nonce"} == DEFAULT_VAULT_CFG
 
+    # Custom vault.root (e.g. /home/alice on another Linux host) works cleanly!
+    custom_vault = {
+        **DEFAULT_VAULT_CFG,
+        "root": "/home/alice",
+        "dirs": ["/home/alice/code"],
+    }
+    write_json(cfg_path, {"vault": custom_vault})
+    r_custom = run_agent("config")
+    assert r_custom.returncode == 0
+    assert json.loads(r_custom.stdout.decode())["root"] == "/home/alice"
+
+    write_json(cfg_path, {"vault": DEFAULT_VAULT_CFG})
     request_file.write_text("nonce-20261213-xyz\n", encoding="utf-8")
     assert json.loads(run_agent("config").stdout.decode())["request_nonce"] == "nonce-20261213-xyz"
 
@@ -300,6 +418,8 @@ def test_zfs_vault_agent_config_report_nonce_and_rejections(tmp_path: Path) -> N
 
     for bad_vault in (
         {**DEFAULT_VAULT_CFG, "dirs": ["/etc"]},
+        {**DEFAULT_VAULT_CFG, "root": "/"},
+        {**DEFAULT_VAULT_CFG, "root": "/home/alice", "dirs": ["/data/projects"]},
         {**DEFAULT_VAULT_CFG, "dirs": ["/data/a", "/data/a/b"]},
         {**DEFAULT_VAULT_CFG, "dirs": ["/data/projects/"]},
         {**DEFAULT_VAULT_CFG, "keep_all_days": 6},
@@ -310,7 +430,7 @@ def test_zfs_vault_agent_config_report_nonce_and_rejections(tmp_path: Path) -> N
         write_json(cfg_path, {"vault": bad_vault})
         assert run_agent("config").returncode != 0
 
-    good = {"ok": True, "pool_percent": 15, "snapshots": []}
+    good = {"source": "desktop", "ok": True, "pool_percent": 15, "snapshots": []}
     assert run_agent("report", json.dumps(good).encode("utf-8")).returncode == 0
     assert read_json(report_path) == good
     assert stat.S_IMODE(report_path.stat().st_mode) == 0o644
@@ -322,6 +442,201 @@ def test_zfs_vault_agent_config_report_nonce_and_rejections(tmp_path: Path) -> N
     for bad_cmd in (None, "", "id", "config extra", "report extra"):
         assert run_agent(bad_cmd).returncode == 2
     assert len(read_logger_lines(log_path)) >= 14
+
+
+def test_sync_multi_host_isolation_offline_schedule_and_report_privacy(tmp_path: Path) -> None:
+    """Two hosts (desktop:/data + laptop:/home/alice): independent sync, offline, nonce, and zero cross-host report leakage."""
+    ctx = setup_multi_sync_env(
+        tmp_path,
+        [
+            {
+                "name": "desktop",
+                "host": "10.0.0.176",
+                "port": 22,
+                "rrsync_root": "/data",
+                "vault_dirs": ["/data/projects"],
+                "vault_overrides": {"every_minutes": 20},
+            },
+            {
+                "name": "laptop",
+                "host": "10.0.0.180",
+                "port": 2222,
+                "rrsync_root": "/home/alice",
+                "vault_dirs": ["/home/alice/code"],
+                "vault_overrides": {"every_minutes": 30},
+            },
+        ],
+    )
+    desk = ctx["sources"]["desktop"]
+    lap = ctx["sources"]["laptop"]
+
+    (desk["remote_data"] / "projects" / "desk_secret.py").write_text("desktop=1\n", encoding="utf-8")
+    (lap["remote_data"] / "code" / "laptop_secret.py").write_text("laptop=1\n", encoding="utf-8")
+
+    t0 = 1797150000
+    # Pre-seed distinct host-status.json per source with unique snapshot names & datasets.
+    for s_name, s_obj, snap_tag in (
+        ("desktop", desk, "code-20261201-111111"),
+        ("laptop", lap, "code-20261201-222222"),
+    ):
+        write_json(
+            s_obj["host_status"],
+            {
+                "schema_version": 1,
+                "source": s_name,
+                "ok": True,
+                "started_at": "2026-12-01T00:00:00+00:00",
+                "finished_at": "2026-12-01T00:00:05+00:00",
+                "last_run_id": f"prev_{s_name}_0001",
+                "snapshot_taken": True,
+                "latest_snapshot": snap_tag,
+                "dataset": f"vault/sources/{s_name}",
+                "dataset_used": 1000,
+                "dataset_quota": 50 * 1024**3,
+                "pool": "vault",
+                "pool_percent": 15,
+                "thinpool": "pve/data",
+                "thinpool_data_percent": 20.0,
+                "thinpool_metadata_percent": 10.0,
+                "snapshots": [
+                    {
+                        "name": snap_tag,
+                        "createtxg": 101,
+                        "guid": f"G_{s_name}",
+                        "pve_time": t0 - 3600,
+                        "pve_time_iso": datetime.datetime.fromtimestamp(t0 - 3600, datetime.timezone.utc).isoformat(),
+                    }
+                ],
+                "effective_retention": {
+                    "keep_all_days": 7,
+                    "keep_daily_days": 30,
+                    "keep_all_days_floor": 7,
+                    "keep_daily_days_floor": 30,
+                    "min_interval_minutes": 10,
+                },
+                "anomalies": [],
+                "warnings": [],
+                "errors": [],
+            },
+        )
+
+    # 1) Both online -> sync independently into /mirror/<name>, write /state/<name>/sync-result.json, report isolated!
+    r0 = run_sync(ctx, now_ts=t0)
+    assert r0.returncode == 0, r0.stderr
+    assert (desk["mirror_dir"] / "data" / "projects" / "desk_secret.py").exists()
+    assert not (desk["mirror_dir"] / "home").exists()
+    assert (lap["mirror_dir"] / "home" / "alice" / "code" / "laptop_secret.py").exists()
+    assert not (lap["mirror_dir"] / "data").exists()
+
+    rep_desk_raw = desk["report_path"].read_text(encoding="utf-8")
+    rep_lap_raw = lap["report_path"].read_text(encoding="utf-8")
+    # Strict privacy/isolation: desktop report contains ZERO laptop identifiers, and vice versa!
+    for forbidden in ("laptop", "alice", "code-20261201-222222", "vault/sources/laptop"):
+        assert forbidden not in rep_desk_raw, f"leaked {forbidden!r} into desktop report"
+    for forbidden in ("desktop", "/data/projects", "code-20261201-111111", "vault/sources/desktop"):
+        assert forbidden not in rep_lap_raw, f"leaked {forbidden!r} into laptop report"
+
+    rep_desk = json.loads(rep_desk_raw)
+    rep_lap = json.loads(rep_lap_raw)
+    assert rep_desk["source"] == "desktop" and rep_desk["dataset"] == "vault/sources/desktop"
+    assert rep_lap["source"] == "laptop" and rep_lap["dataset"] == "vault/sources/laptop"
+
+    # 2) At t0 + 25m: desktop due (every 20m) & online; laptop offline (Connection timed out) ->
+    #    overall rc=0, desktop syncs fresh run_id, laptop records unreachable!
+    desk_rid0 = read_json(desk["sync_result"])["run_id"]
+    r1 = run_sync(ctx, now_ts=t0 + 25 * 60, host_overrides={"laptop": {"unreachable": "Connection timed out"}})
+    assert r1.returncode == 0, r1.stderr
+    sr_desk1 = read_json(desk["sync_result"])
+    sr_lap1 = read_json(lap["sync_result"])
+    assert sr_desk1["run_id"] != desk_rid0 and sr_desk1["synced"] is True and sr_desk1["unreachable"] is None
+    assert sr_lap1["source"] == "laptop" and sr_lap1["synced"] is False and sr_lap1["ok"] is True
+    assert sr_lap1["unreachable"]["count"] == 1
+
+    # 3) At t0 + 30m: laptop comes back online with its own nonce while desktop is NOT due (only 5m since last run) ->
+    #    ONLY laptop syncs; desktop stays untouched!
+    lap["request_file"].write_text("lap-nonce-01", encoding="utf-8")
+    desk_rid1 = sr_desk1["run_id"]
+    r2 = run_sync(ctx, now_ts=t0 + 30 * 60)
+    assert r2.returncode == 0, r2.stderr
+    assert read_json(desk["sync_result"])["run_id"] == desk_rid1
+    sr_lap2 = read_json(lap["sync_result"])
+    assert sr_lap2["synced"] is True and sr_lap2["unreachable"] is None
+    assert sr_lap2["triggered_by_nonce"] == "lap-nonce-01"
+
+
+def test_sync_source_name_validation_collision_and_rrsync_root_enforcement(tmp_path: Path) -> None:
+    """Validate source name regex, duplicate name collisions, and per-source rrsync_root directory enforcement."""
+    # 1) Invalid source names & duplicate collisions rejected by load_sync_config!
+    sync_mod = load_script_module(Path(CODE_VAULT_SYNC_BIN), "code_vault_sync_val_mod")
+    base_cfg: dict[str, Any] = {
+        "pull_key": "/dev/null",
+        "report_key": "/dev/null",
+        "sources": [{"name": "desktop", "host": "10.0.0.176", "port": 22, "rrsync_root": "/data"}],
+    }
+    cfg_p = tmp_path / "sync_val.json"
+
+    for bad_name in ("", "Desktop", "my_pc", "-lead", "a" * 33, "a/b", "../etc", "pc.1"):
+        bad_cfg = {
+            **base_cfg,
+            "sources": [{"name": bad_name, "host": "10.0.0.176", "port": 22, "rrsync_root": "/data"}],
+        }
+        write_json(cfg_p, bad_cfg)
+        parsed, err = sync_mod.load_sync_config(str(cfg_p))
+        assert parsed is None and err is not None, f"should reject source name {bad_name!r}"
+
+    # Duplicate source name collision rejected!
+    dup_cfg = {
+        **base_cfg,
+        "sources": [
+            {"name": "desktop", "host": "10.0.0.176", "port": 22, "rrsync_root": "/data"},
+            {"name": "desktop", "host": "10.0.0.177", "port": 22, "rrsync_root": "/home/u"},
+        ],
+    }
+    write_json(cfg_p, dup_cfg)
+    assert sync_mod.load_sync_config(str(cfg_p))[0] is None
+
+    # Illegal rrsync_root ('/', trailing '/', '..', relative) rejected!
+    for bad_root in ("/", "/data/", "/home/../etc", "relative/dir", "/data/*"):
+        bad_r_cfg = {
+            **base_cfg,
+            "sources": [{"name": "desktop", "host": "10.0.0.176", "port": 22, "rrsync_root": bad_root}],
+        }
+        write_json(cfg_p, bad_r_cfg)
+        assert sync_mod.load_sync_config(str(cfg_p))[0] is None, f"should reject rrsync_root {bad_root!r}"
+
+    # 2) Runtime rrsync_root enforcement: laptop has rrsync_root=/home/alice; remote config trying
+    #    dirs outside /home/alice/ (e.g. /data/projects, /home/bob/code, /home/alice itself, or wrong root) MUST be rejected!
+    ctx = setup_multi_sync_env(
+        tmp_path / "rr_run",
+        [
+            {
+                "name": "laptop",
+                "host": "10.0.0.180",
+                "port": 22,
+                "rrsync_root": "/home/alice",
+                "vault_dirs": ["/home/alice/code"],
+            }
+        ],
+    )
+    lap = ctx["sources"]["laptop"]
+    (lap["remote_data"] / "code" / "a.py").write_text("ok\n", encoding="utf-8")
+
+    t0 = 1797150000
+    for evil_vault in (
+        {**DEFAULT_VAULT_CFG, "root": "/data", "dirs": ["/data/projects"]},
+        {**DEFAULT_VAULT_CFG, "root": "/home/alice", "dirs": ["/home/bob/code"]},
+        {**DEFAULT_VAULT_CFG, "root": "/home/alice", "dirs": ["/home/alice"]},
+        {**DEFAULT_VAULT_CFG, "root": "/home/alice", "dirs": ["/home/alice/a", "/home/alice/a/sub"]},
+    ):
+        r = run_sync(
+            ctx,
+            now_ts=t0,
+            host_overrides={"laptop": {"raw_config_json": json.dumps(evil_vault)}},
+        )
+        assert r.returncode != 0
+        sr = read_json(lap["sync_result"])
+        assert sr["ok"] is False and sr["synced"] is False
+        assert not (lap["mirror_dir"] / "home" / "alice" / "code" / "a.py").exists()
 
 
 def test_sync_gitignore_dir_excludes_env_and_symlinks(tmp_path: Path) -> None:
@@ -394,41 +709,38 @@ def test_sync_gitignore_dir_excludes_env_and_symlinks(tmp_path: Path) -> None:
     assert os.readlink(dst_proj / "escape_link") == "/etc/hostname"
 
     sr = read_json(paths["sync_result"])
+    assert sr["source"] == "desktop"
     assert sr["ok"] is True and sr["synced"] is True and sr["unreachable"] is None
     assert sr["keep_all_days"] == 7 and sr["keep_daily_days"] == 30
     assert sr["anomalies"] == []
 
 
 def test_sync_unreachable_exits_0_tracks_count_and_clears_on_recovery(tmp_path: Path) -> None:
-    """When desktop is unreachable (timeout/refused/no route), exit 0, record unreachable, clear once back."""
+    """When host is unreachable (timeout/refused/no route), exit 0, record unreachable, clear once back."""
     paths = setup_sync_env(tmp_path, vault_dirs=["/data/projects"])
     (paths["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
 
     t0 = 1797150000
-    # 1) Connection timed out during config fetch -> rc=0, count=1, synced=False!
-    r1 = run_sync(paths, now_ts=t0, extra_env={"TEST_SSH_UNREACHABLE": "Connection timed out"})
+    r1 = run_sync(paths, now_ts=t0, host_overrides={"desktop": {"unreachable": "Connection timed out"}})
     assert r1.returncode == 0, r1.stderr
     sr1 = read_json(paths["sync_result"])
     assert sr1["ok"] is True and sr1["synced"] is False
     assert sr1["unreachable"]["count"] == 1
     first_since = sr1["unreachable"]["since"]
 
-    # 2) Connection refused 10 minutes later -> rc=0, count=2, since preserved!
-    r2 = run_sync(paths, now_ts=t0 + 600, extra_env={"TEST_SSH_UNREACHABLE": "Connection refused"})
+    r2 = run_sync(paths, now_ts=t0 + 600, host_overrides={"desktop": {"unreachable": "Connection refused"}})
     assert r2.returncode == 0, r2.stderr
     sr2 = read_json(paths["sync_result"])
     assert sr2["unreachable"]["count"] == 2
     assert sr2["unreachable"]["since"] == first_since
 
-    # 3) No route to host during rsync (config succeeded, pull unreachable) -> rc=0, count=3!
-    r3 = run_sync(paths, now_ts=t0 + 1200, extra_env={"TEST_PULL_UNREACHABLE": "No route to host"})
+    r3 = run_sync(paths, now_ts=t0 + 1200, host_overrides={"desktop": {"pull_unreachable": "No route to host"}})
     assert r3.returncode == 0, r3.stderr
     sr3 = read_json(paths["sync_result"])
     assert sr3["ok"] is True and sr3["synced"] is False
     assert sr3["unreachable"]["count"] == 3
     assert sr3["unreachable"]["since"] == first_since
 
-    # 4) Desktop comes back online -> sync runs, unreachable cleared to None!
     r4 = run_sync(paths, now_ts=t0 + 1800)
     assert r4.returncode == 0, r4.stderr
     sr4 = read_json(paths["sync_result"])
@@ -442,7 +754,6 @@ def test_sync_auth_and_protocol_failure_is_real_error(tmp_path: Path) -> None:
     paths = setup_sync_env(tmp_path, vault_dirs=["/data/projects"])
     (paths["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
 
-    # Seed valid cached config first to verify auth failure is NEVER hidden behind cache!
     t0 = 1797150000
     assert run_sync(paths, now_ts=t0).returncode == 0
 
@@ -450,17 +761,16 @@ def test_sync_auth_and_protocol_failure_is_real_error(tmp_path: Path) -> None:
         "zfsbackup@10.0.0.176: Permission denied (publickey).",
         "Host key verification failed.",
     ):
-        r = run_sync(paths, now_ts=t0 + 1800, extra_env={"TEST_SSH_AUTH_FAIL": auth_err})
+        r = run_sync(paths, now_ts=t0 + 1800, host_overrides={"desktop": {"auth_fail": auth_err}})
         assert r.returncode != 0
         sr = read_json(paths["sync_result"])
         assert sr["ok"] is False and sr["synced"] is False and sr["unreachable"] is None
         assert sr["errors"]
 
-    # Auth failure on root@ pull channel is also a real error!
     r_pull = run_sync(
         paths,
         now_ts=t0 + 3600,
-        extra_env={"TEST_PULL_AUTH_FAIL": "root@10.0.0.176: Permission denied (publickey)."},
+        host_overrides={"desktop": {"pull_auth_fail": "root@10.0.0.176: Permission denied (publickey)."}},
     )
     assert r_pull.returncode != 0
     sr_p = read_json(paths["sync_result"])
@@ -469,7 +779,6 @@ def test_sync_auth_and_protocol_failure_is_real_error(tmp_path: Path) -> None:
 
 def test_sync_rc23_deleted_30_and_rc25_anomalies(tmp_path: Path) -> None:
     """Real rsync rc=23 with deleted=30 AND rc=25 max-delete both produce anomalies in sync-result.json."""
-    # Case 1: rc=23 + deleted=30
     paths = setup_sync_env(tmp_path / "rc23", vault_dirs=["/data/projects"])
     src = paths["remote_data"] / "projects"
     for i in range(40):
@@ -496,7 +805,6 @@ def test_sync_rc23_deleted_30_and_rc25_anomalies(tmp_path: Path) -> None:
     assert len(sr1["anomalies"]) == 1
     assert "rc=23" in sr1["anomalies"][0]["reason"] and "deleted_files=30" in sr1["anomalies"][0]["reason"]
 
-    # Case 2: rc=25 (max-delete=50) -> synced=True (snapshot still eligible), ok=False, anomalies non-empty!
     paths2 = setup_sync_env(tmp_path / "rc25", vault_dirs=["/data/projects"])
     src2 = paths2["remote_data"] / "projects"
     for i in range(120):
@@ -521,24 +829,20 @@ def test_sync_immediate_backup_request_nonce_and_schedule_gate(tmp_path: Path) -
     assert run_sync(paths, now_ts=t0).returncode == 0
     run_id_0 = read_json(paths["sync_result"])["run_id"]
 
-    # Within every_minutes (20m) without nonce -> quiet skip (sync-result unchanged).
     assert run_sync(paths, now_ts=t0 + 5 * 60).returncode == 0
     assert read_json(paths["sync_result"])["run_id"] == run_id_0
 
-    # Oversized / illegal nonces ignored.
     for bad in ("x" * 65, "bad space", "line\n2"):
         paths["request_file"].write_text(bad, encoding="utf-8")
         assert run_sync(paths, now_ts=t0 + 6 * 60).returncode == 0
         assert read_json(paths["sync_result"])["run_id"] == run_id_0
 
-    # Valid nonce -> runs immediately!
     paths["request_file"].write_text("nonce-001", encoding="utf-8")
     assert run_sync(paths, now_ts=t0 + 7 * 60).returncode == 0
     sr_imm = read_json(paths["sync_result"])
     assert sr_imm["run_id"] != run_id_0
     assert sr_imm["triggered_by_nonce"] == "nonce-001"
 
-    # Same nonce 2 minutes later -> quiet skip.
     assert run_sync(paths, now_ts=t0 + 9 * 60).returncode == 0
     assert read_json(paths["sync_result"])["run_id"] == sr_imm["run_id"]
 
@@ -550,12 +854,11 @@ def test_sync_fallback_config_and_both_invalid_stops(tmp_path: Path) -> None:
     assert run_sync(paths, now_ts=t0).returncode == 0
 
     evil_low = json.dumps({**DEFAULT_VAULT_CFG, "dirs": ["/data/projects"], "keep_all_days": 3})
-    r_fb = run_sync(paths, now_ts=t0 + 25 * 60, extra_env={"TEST_RAW_CONFIG_JSON": evil_low})
+    r_fb = run_sync(paths, now_ts=t0 + 25 * 60, host_overrides={"desktop": {"raw_config_json": evil_low}})
     assert r_fb.returncode == 0, r_fb.stderr
     sr = read_json(paths["sync_result"])
     assert sr["effective_config"]["using_fallback_config"] is True
 
-    # Both remote AND cache invalid -> stop sync, ok=False, rc!=0.
     paths2 = setup_sync_env(tmp_path / "both_bad", vault_dirs=["/data/projects"])
     (paths2["remote_data"] / "projects" / "keep.py").write_text("x\n", encoding="utf-8")
     write_json(
@@ -571,7 +874,7 @@ def test_sync_fallback_config_and_both_invalid_stops(tmp_path: Path) -> None:
         },
     )
     evil_remote = json.dumps({**DEFAULT_VAULT_CFG, "dirs": ["/etc"]})
-    r_bad = run_sync(paths2, now_ts=t0, extra_env={"TEST_RAW_CONFIG_JSON": evil_remote})
+    r_bad = run_sync(paths2, now_ts=t0, host_overrides={"desktop": {"raw_config_json": evil_remote}})
     assert r_bad.returncode != 0
     assert not (paths2["mirror_dir"] / "data" / "projects" / "keep.py").exists()
 
@@ -580,21 +883,21 @@ def test_sync_merges_host_status_into_vault_json_with_unreachable_and_host(tmp_p
     paths = setup_sync_env(tmp_path, vault_dirs=["/data/projects"])
     (paths["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
 
-    # Pre-populate host-status.json as written by PVE host code-vault-snap.
     t0 = 1797150000
     write_json(
         paths["host_status"],
         {
             "schema_version": 1,
+            "source": "desktop",
             "ok": True,
             "started_at": "2026-12-13T00:00:00+00:00",
             "finished_at": "2026-12-13T00:00:05+00:00",
             "last_run_id": "prevrunid1234",
             "snapshot_taken": True,
             "latest_snapshot": "code-20261213-000000",
-            "dataset": "vault/desktop-code",
+            "dataset": "vault/sources/desktop",
             "dataset_used": 123456,
-            "dataset_quota": 180 * 1024 * 1024 * 1024,
+            "dataset_quota": 120 * 1024 * 1024 * 1024,
             "pool": "vault",
             "pool_percent": 18,
             "thinpool": "pve/data",
@@ -624,6 +927,7 @@ def test_sync_merges_host_status_into_vault_json_with_unreachable_and_host(tmp_p
 
     assert run_sync(paths, now_ts=t0).returncode == 0
     rep = read_json(paths["report_path"])
+    assert rep["source"] == "desktop"
     assert rep["ok"] is True
     assert rep["unreachable"] is None
     assert rep["host"] == {
@@ -632,7 +936,7 @@ def test_sync_merges_host_status_into_vault_json_with_unreachable_and_host(tmp_p
         "ok": True,
         "errors": [],
     }
-    assert rep["dataset"] == "vault/desktop-code"
+    assert rep["dataset"] == "vault/sources/desktop"
     assert rep["pool_percent"] == 18
     assert len(rep["snapshots"]) == 1
     assert rep["effective_config"]["keep_all_days"] == 14
@@ -652,7 +956,6 @@ def test_sync_common_p1_4_combined_1mb_cap_pgid_error_and_units(
     assert "OnCalendar=*:0/5" in timer
     assert "Persistent=true" in timer
 
-    # Combined stdout + stderr > 1MB MUST fail!
     rc_c, out_c, err_c, bound_c = cvc.run_bounded(
         [
             "/usr/bin/python3",
@@ -669,7 +972,6 @@ def test_sync_common_p1_4_combined_1mb_cap_pgid_error_and_units(
     assert rc_c == -1 and bound_c is not None and "exceeded" in bound_c
     assert len(out_c) + len(err_c) <= 1024 * 1024
 
-    # Orphan grandchild reaped when leader exits early!
     orphan_pid_file = tmp_path / "orphan.pid"
     rc_o, _, _, err_o = cvc.run_bounded(
         [
@@ -688,16 +990,14 @@ def test_sync_common_p1_4_combined_1mb_cap_pgid_error_and_units(
     with pytest.raises(ProcessLookupError):
         os.kill(int(orphan_pid_file.read_text().strip()), 0)
 
-    # PGID still alive after kill -> returns error!
     cvc2 = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_pgalive_test")
     monkeypatch.setattr(cvc2, "_ensure_process_group_gone", lambda _pgid, _proc: False)
     rc_pg, _, _, err_pg = cvc2.run_bounded(["/usr/bin/python3", "-c", "print('hi')"], timeout=5)
     assert rc_pg == -1 and err_pg is not None and "still alive" in err_pg
 
-    # Report 3MB flood bounded cleanly & flock prevents concurrent sync runs.
     paths = setup_sync_env(tmp_path / "flood", vault_dirs=["/data/projects"])
     (paths["remote_data"] / "projects" / "a.py").write_text("ok\n", encoding="utf-8")
-    r_f = run_sync(paths, now_ts=1797150000, extra_env={"TEST_REPORT_FLOOD": "1"})
+    r_f = run_sync(paths, now_ts=1797150000, host_overrides={"desktop": {"report_flood": True}})
     assert r_f.returncode == 0 and "exceeded" in r_f.stderr.lower()
 
     with open(paths["sync_lock"], "a+", encoding="utf-8") as fh:

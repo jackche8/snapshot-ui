@@ -35,11 +35,8 @@ def _call_admin_as_root(
     config_path: Path,
     log_path: Path,
     pkexec_uid: str = "1000",
-    vault_root_prefix: str | None = None,
 ) -> tuple[int, dict]:
     mod = load_script_module(Path(ADMIN_BIN), "zfs_autosnap_admin_mod")
-    if vault_root_prefix is not None:
-        monkeypatch.setattr(mod, "VAULT_ROOT_PREFIX", vault_root_prefix)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setenv("ZFS_BIN", FAKEZFS_BIN)
     monkeypatch.setenv("FAKEZFS_STATE", str(state_path))
@@ -92,6 +89,7 @@ def test_show_defaults_and_existing(
         "daily": 90,
         "weekly": 52,
     }
+    assert payload["config"]["vault"]["root"] == "/data"
     assert payload["config"]["vault"]["dirs"] == ["/data/projects", "/data/desktop", "/data/backup"]
     assert payload["config"]["vault"]["dir_excludes"] == {}
     assert payload["config"]["vault"]["every_minutes"] == 20
@@ -449,12 +447,12 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
     link_to_star = fake_data / "link_star"
     link_to_star.symlink_to(p_star)
 
-    vprefix = f"{fake_data}/"
     base_cfg = {
         "dirs": ["/data"],
         "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
         "retired": {},
         "vault": {
+            "root": str(fake_data),
             "dirs": [str(p_proj)],
             "exclude": ["node_modules/"],
             "dir_excludes": {},
@@ -483,7 +481,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
             state_path,
             config_path,
             log_path,
-            vault_root_prefix=vprefix,
         )
         assert rc != 0 and p["ok"] is False, f"should reject {bad_local}"
     assert read_json(config_path) == base_cfg
@@ -496,7 +493,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc != 0 and p["ok"] is False
     assert read_json(config_path) == base_cfg
@@ -509,7 +505,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc == 0 and p["ok"] is True
     assert str(p_repo) in p["config"]["vault"]["dirs"]
@@ -523,7 +518,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc != 0 and p["ok"] is False
     assert "overlap" in p["error"].lower()
@@ -536,7 +530,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc == 0 and p["ok"] is True
     assert p["config"]["vault"]["dir_excludes"][str(p_repo)] == ["/cache/", "build/"]
@@ -549,7 +542,7 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         ["vault-set-dir-excludes", str(p_repo), "dup/", "dup/"],
     ):
         rc, p = _call_admin_as_root(
-            monkeypatch, capsys, bad_sde, state_path, config_path, log_path, vault_root_prefix=vprefix
+            monkeypatch, capsys, bad_sde, state_path, config_path, log_path
         )
         assert rc != 0 and p["ok"] is False
 
@@ -561,7 +554,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc == 0 and p["ok"] is True
     assert str(p_repo) not in p["config"]["vault"]["dir_excludes"]
@@ -574,7 +566,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc == 0
     rc, p = _call_admin_as_root(
@@ -584,7 +575,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc == 0 and p["ok"] is True
     assert str(p_repo) not in p["config"]["vault"]["dirs"]
@@ -603,7 +593,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc != 0 and p["ok"] is False
     assert "50" in p["error"]
@@ -1048,12 +1037,12 @@ def test_vault_replace_dir_atomic_success_dir_excludes_migration_and_rejection(
     link_to_star = fake_data / "link_star"
     link_to_star.symlink_to(p_star)
 
-    vprefix = f"{fake_data}/"
     initial = {
         "dirs": ["/data"],
         "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
         "retired": {},
         "vault": {
+            "root": str(fake_data),
             "dirs": [str(p_proj), str(p_bak)],
             "exclude": ["node_modules/"],
             "dir_excludes": {str(p_proj): ["/.pp/tmp/", "/data/"]},
@@ -1091,7 +1080,6 @@ def test_vault_replace_dir_atomic_success_dir_excludes_migration_and_rejection(
             state_path,
             config_path,
             log_path,
-            vault_root_prefix=vprefix,
         )
         assert rc != 0 and p["ok"] is False, f"vault-replace-dir {old_p} -> {new_p} should fail"
         assert read_json(config_path) == initial
@@ -1105,7 +1093,6 @@ def test_vault_replace_dir_atomic_success_dir_excludes_migration_and_rejection(
         config_path,
         log_path,
         pkexec_uid="1088",
-        vault_root_prefix=vprefix,
     )
     assert rc == 0 and p["ok"] is True
     assert p["action"] == "vault-replace-dir"
@@ -1130,7 +1117,6 @@ def test_vault_replace_dir_atomic_success_dir_excludes_migration_and_rejection(
         state_path,
         config_path,
         log_path,
-        vault_root_prefix=vprefix,
     )
     assert rc2 == 0 and p2["ok"] is True
     assert p2["config"]["vault"]["dirs"] == [str(p_proj_sub)]
@@ -1154,22 +1140,28 @@ def test_shared_vault_validator_parity_across_admin_agent_and_common() -> None:
         "keep_daily_days": 30,
     }
     cases = [
-        (base, True),
-        ({**base, "keep_all_days": 14, "keep_daily_days": 14}, True),
-        ({**base, "keep_all_days": 6}, False),
-        ({**base, "keep_all_days": 30, "keep_daily_days": 14}, False),
-        ({**base, "keep_last": 2}, False),
-        ({**base, "dirs": ["/data/projects/"]}, False),
-        ({**base, "dirs": ["/data/a/../b"]}, False),
-        ({**base, "dirs": ["/data/a", "/data/a/sub"]}, False),
-        ({**base, "dirs": ["/home/spp"]}, False),
-        ({**base, "dir_excludes": {"/data/other": ["foo/"]}}, False),
-        ({**base, "dir_excludes": {"/data/projects": ["+ .env"]}}, False),
+        (base, True, None),
+        ({**base, "root": "/data"}, True, "/data"),
+        ({**base, "root": "/home/alice", "dirs": ["/home/alice/code"], "dir_excludes": {}}, True, "/home/alice"),
+        ({**base, "root": "/home/alice", "dirs": ["/home/alice/code"], "dir_excludes": {}}, False, "/data"),
+        ({**base, "root": "/", "dirs": ["/data/projects"]}, False, None),
+        ({**base, "root": "/home/alice/", "dirs": ["/home/alice/code"], "dir_excludes": {}}, False, None),
+        ({**base, "root": "/home/alice", "dirs": ["/home/alice"], "dir_excludes": {}}, False, "/home/alice"),
+        ({**base, "keep_all_days": 14, "keep_daily_days": 14}, True, None),
+        ({**base, "keep_all_days": 6}, False, None),
+        ({**base, "keep_all_days": 30, "keep_daily_days": 14}, False, None),
+        ({**base, "keep_last": 2}, False, None),
+        ({**base, "dirs": ["/data/projects/"]}, False, None),
+        ({**base, "dirs": ["/data/a/../b"]}, False, None),
+        ({**base, "dirs": ["/data/a", "/data/a/sub"]}, False, None),
+        ({**base, "dirs": ["/home/spp"]}, False, None),
+        ({**base, "dir_excludes": {"/data/other": ["foo/"]}}, False, None),
+        ({**base, "dir_excludes": {"/data/projects": ["+ .env"]}}, False, None),
     ]
-    for candidate, expect_ok in cases:
-        res_admin, err_admin = admin_mod.validate_vault_config(candidate)
-        res_agent, err_agent = agent_mod.validate_vault_config(candidate)
-        res_common, err_common = common_mod.validate_vault_config(candidate)
+    for candidate, expect_ok, exp_root in cases:
+        res_admin, err_admin = admin_mod.validate_vault_config(candidate, expected_root=exp_root)
+        res_agent, err_agent = agent_mod.validate_vault_config(candidate, expected_root=exp_root)
+        res_common, err_common = common_mod.validate_vault_config(candidate, expected_root=exp_root)
         assert (err_admin is None) is expect_ok, (candidate, err_admin)
         assert (err_agent is None) is expect_ok, (candidate, err_agent)
         assert (err_common is None) is expect_ok, (candidate, err_common)
@@ -1232,6 +1224,7 @@ def test_vault_check_dir_unprivileged_and_overlaps(
             "dirs": ["/data"],
             "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
             "vault": {
+                "root": str(fake_data),
                 "dirs": [str(p_proj), str(p_repo)],
                 "exclude": [],
                 "dir_excludes": {},
@@ -1246,7 +1239,6 @@ def test_vault_check_dir_unprivileged_and_overlaps(
 
     def run_check(target: str) -> tuple[int, dict]:
         mod = load_script_module(Path(ADMIN_BIN), "admin_check_dir_mod")
-        monkeypatch.setattr(mod, "VAULT_ROOT_PREFIX", f"{fake_data}/")
         monkeypatch.setattr(os, "geteuid", lambda: 1000)  # explicitly non-root!
         monkeypatch.setenv("ZFS_AUTOSNAP_CONFIG", str(cfg_path))
         rc = mod.main(["vault-check-dir", target])
@@ -1319,6 +1311,7 @@ def test_vault_preview_unprivileged_real_rsync_rules_parent_and_timeout(
             "dirs": ["/data"],
             "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
             "vault": {
+                "root": str(fake_data),
                 "dirs": [str(proj_root)],
                 "exclude": [".pp/tmp/", "node_modules/"],
                 "dir_excludes": {str(proj_root): ["/data/"]},
@@ -1333,7 +1326,6 @@ def test_vault_preview_unprivileged_real_rsync_rules_parent_and_timeout(
 
     def run_preview(argv: list[str], *, force_total_timeout: bool = False) -> tuple[int, dict]:
         mod = load_script_module(Path(ADMIN_BIN), "admin_preview_mod")
-        monkeypatch.setattr(mod, "VAULT_ROOT_PREFIX", f"{fake_data}/")
         monkeypatch.setattr(os, "geteuid", lambda: 1000)  # explicitly non-root!
         monkeypatch.setenv("ZFS_AUTOSNAP_CONFIG", str(cfg_path))
         if force_total_timeout:
@@ -1402,6 +1394,94 @@ def test_vault_preview_unprivileged_real_rsync_rules_parent_and_timeout(
     c4 = {ch["name"]: ch for ch in p4["children"]}
     assert c4["node_modules"]["excluded_by"] == "全局 node_modules/"
     assert c4["node_modules"]["total_bytes"] is None
+
+
+def test_vault_custom_root_non_data_for_other_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Other Linux hosts configure vault.root (e.g. /home/alice); admin honors it across add/replace/check/preview."""
+    home_alice = tmp_path / "home" / "alice"
+    alice_code = home_alice / "code"
+    alice_docs = home_alice / "docs"
+    bob_code = tmp_path / "home" / "bob" / "code"
+    for d in (alice_code, alice_docs, bob_code):
+        d.mkdir(parents=True)
+    (alice_code / "main.py").write_bytes(b"X" * 123)
+
+    state_path = tmp_path / "zfs.json"
+    fakezfs.init_state(str(state_path))
+    config_path = tmp_path / "config.json"
+    log_path = tmp_path / "logger.jsonl"
+
+    write_json(
+        config_path,
+        {
+            "dirs": [str(home_alice)],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "retired": {},
+            "vault": {
+                "root": str(home_alice),
+                "dirs": [str(alice_code)],
+                "exclude": ["node_modules/"],
+                "dir_excludes": {},
+                "keep_env": True,
+                "respect_gitignore": True,
+                "every_minutes": 20,
+                "keep_all_days": 7,
+                "keep_daily_days": 30,
+            },
+        },
+    )
+
+    # Unprivileged check & preview work directly as real subprocess with custom vault.root!
+    if os.geteuid() != 0:
+        p_ok = subprocess.run(
+            [ADMIN_BIN, "vault-check-dir", str(alice_docs)],
+            env=base_env({"ZFS_AUTOSNAP_CONFIG": str(config_path)}),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        assert p_ok.returncode == 0 and json.loads(p_ok.stdout)["ok"] is True
+
+        # Outside vault.root (bob_code or home_alice itself) rejected!
+        for outside in (str(bob_code), str(home_alice)):
+            p_bad = subprocess.run(
+                [ADMIN_BIN, "vault-check-dir", outside],
+                env=base_env({"ZFS_AUTOSNAP_CONFIG": str(config_path)}),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            assert p_bad.returncode == 1 and json.loads(p_bad.stdout)["ok"] is False
+
+        p_prev = subprocess.run(
+            [ADMIN_BIN, "vault-preview", str(alice_code), "--depth", "1"],
+            env=base_env({"ZFS_AUTOSNAP_CONFIG": str(config_path)}),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        assert p_prev.returncode == 0
+        out_prev = json.loads(p_prev.stdout)
+        assert out_prev["ok"] is True and out_prev["parent"] == str(alice_code) and out_prev["included_bytes"] == 123
+
+    # Privileged vault-add-dir honors vault.root (allows alice_docs, rejects bob_code).
+    rc_add, res_add = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-dir", str(alice_docs)], state_path, config_path, log_path
+    )
+    assert rc_add == 0 and res_add["ok"] is True
+    assert res_add["config"]["vault"]["root"] == str(home_alice)
+    assert str(alice_docs) in res_add["config"]["vault"]["dirs"]
+
+    rc_out, res_out = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-dir", str(bob_code)], state_path, config_path, log_path
+    )
+    assert rc_out != 0 and res_out["ok"] is False
+
 
 
 

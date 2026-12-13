@@ -23,6 +23,7 @@ from typing import Any
 VAULT_HOLD_TAG = "vault"
 SNAP_PREFIX = "code-"
 
+DEFAULT_VAULT_ROOT = "/data"
 VAULT_ROOT_PREFIX = "/data/"
 MAX_REMOTE_CONFIG_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 256 * 1024
@@ -33,6 +34,7 @@ MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024
 MAX_REPORT_SNAPSHOTS = 200
 MAX_DELETE_FLOOR = 50
 MAX_JSON_DEPTH = 20
+MAX_SOURCES = 100
 
 MIN_KEEP_ALL_DAYS = 7
 MAX_KEEP_DAYS = 3650
@@ -47,6 +49,7 @@ VAULT_INT_BOUNDS = {
 VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
 ALLOWED_VAULT_KEYS = frozenset(
     {
+        "root",
         "dirs",
         "exclude",
         "dir_excludes",
@@ -60,6 +63,7 @@ ALLOWED_VAULT_KEYS = frozenset(
 ALLOWED_SYNC_RESULT_KEYS = frozenset(
     {
         "schema_version",
+        "source",
         "run_id",
         "started_at",
         "finished_at",
@@ -89,6 +93,7 @@ ALLOWED_DIR_RESULT_KEYS = frozenset(
 )
 
 GLOB_CHARS = set("*?[]{}")
+SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 REQUEST_NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
@@ -181,21 +186,39 @@ def safe_read_bounded_json(
     *,
     max_bytes: int = MAX_SYNC_RESULT_BYTES,
 ) -> tuple[dict[str, Any] | None, bool, str | None]:
-    """Read a JSON object safely: refuse symlinks, require regular file, enforce max_bytes and depth.
+    """Read a JSON object safely: refuse symlinks on parent & file (using dir_fd + O_NOFOLLOW), enforce max_bytes and depth.
 
     Returns (parsed_dict_or_none, file_missing_bool, error_or_none).
     """
-    parent = os.path.dirname(os.path.abspath(path))
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    base = os.path.basename(abs_path)
+    if not base or base in (".", ".."):
+        return None, False, f"invalid file path: {path}"
     if os.path.islink(parent):
         return None, False, f"parent directory is a symlink: {parent}"
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        dir_fd = os.open(parent, dir_flags)
     except FileNotFoundError:
         return None, True, None
     except OSError as exc:
-        return None, False, f"refused or failed to open {path}: {exc}"
+        return None, False, f"refused or failed to open parent directory {parent}: {exc}"
+
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        try:
+            fd = os.open(base, file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None, True, None
+        except OSError as exc:
+            return None, False, f"refused or failed to open {path}: {exc}"
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
     try:
         st = os.fstat(fd)
@@ -399,6 +422,31 @@ def run_bounded(
     return rc, bytes(out_buf), bytes(err_buf), None
 
 
+def load_json_no_dup_keys(raw_text: str) -> Any:
+    """Parse JSON rejecting duplicate object keys and non-finite constants."""
+
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw_text, object_pairs_hook=_no_dups, parse_constant=_reject_non_finite)
+
+
+def validate_source_name(raw_name: Any) -> tuple[str | None, str | None]:
+    if not isinstance(raw_name, str) or not raw_name:
+        return None, "source name must be a non-empty string"
+    if not SOURCE_NAME_RE.fullmatch(raw_name):
+        return (
+            None,
+            f"invalid source name {raw_name!r}: must match ^[a-z0-9][a-z0-9-]{{0,31}}$",
+        )
+    return raw_name, None
+
+
 def is_valid_dataset_name(ds: str) -> bool:
     if not ds or not DATASET_RE.fullmatch(ds):
         return False
@@ -429,7 +477,28 @@ def validate_exclude_pattern(pattern: Any) -> str | None:
     return None
 
 
-def validate_vault_dir(raw_path: Any) -> tuple[str | None, str | None]:
+def validate_vault_root(raw_root: Any) -> tuple[str | None, str | None]:
+    if not isinstance(raw_root, str) or not raw_root:
+        return None, "vault root must be a non-empty string"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root):
+        return None, "vault root must not contain control or NUL characters"
+    if any(ch in GLOB_CHARS for ch in raw_root):
+        return None, f"vault root must not contain glob characters: {raw_root}"
+    if not raw_root.startswith("/"):
+        return None, f"vault root must be absolute: {raw_root}"
+    if ".." in raw_root.split("/"):
+        return None, f"vault root must not contain '..': {raw_root}"
+    norm = posixpath.normpath(raw_root)
+    if norm != raw_root:
+        return None, f"vault root must be normalized (got {raw_root!r}, expected {norm!r})"
+    if norm == "/":
+        return None, "vault root cannot be '/'"
+    return norm, None
+
+
+def validate_vault_dir(
+    raw_path: Any, vault_root: str | None = DEFAULT_VAULT_ROOT
+) -> tuple[str | None, str | None]:
     if not isinstance(raw_path, str) or not raw_path:
         return None, "vault directory must be a non-empty string"
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
@@ -443,12 +512,21 @@ def validate_vault_dir(raw_path: Any) -> tuple[str | None, str | None]:
     norm = posixpath.normpath(raw_path)
     if norm != raw_path:
         return None, f"vault directory must be normalized (got {raw_path!r}, expected {norm!r})"
-    if not raw_path.startswith(VAULT_ROOT_PREFIX):
-        return None, f"vault directory must be under {VAULT_ROOT_PREFIX}: {raw_path}"
+    if norm == "/":
+        return None, "vault directory cannot be '/'"
+    if vault_root is not None:
+        clean_root, r_err = validate_vault_root(vault_root)
+        if r_err or clean_root is None:
+            return None, r_err or "invalid vault root"
+        prefix = f"{clean_root}/"
+        if not raw_path.startswith(prefix):
+            return None, f"vault directory must be under {prefix}: {raw_path}"
     return raw_path, None
 
 
-def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | None]:
+def validate_vault_config(
+    raw_vault: Any, *, expected_root: str | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     """Canonical vault config validator (identical across admin, agent, sync, and snap)."""
     if not isinstance(raw_vault, dict):
         return None, "vault section must be a JSON object"
@@ -457,12 +535,30 @@ def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | 
     if unknown_keys:
         return None, f"unknown vault config keys: {unknown_keys}"
 
+    raw_root = raw_vault.get("root", DEFAULT_VAULT_ROOT)
+    cfg_root, root_err = validate_vault_root(raw_root)
+    if root_err or cfg_root is None:
+        return None, root_err or "invalid vault.root"
+
+    if expected_root is not None:
+        clean_expected, exp_err = validate_vault_root(expected_root)
+        if exp_err or clean_expected is None:
+            return None, exp_err or "invalid expected_root"
+        if "root" in raw_vault and cfg_root != clean_expected:
+            return (
+                None,
+                f"vault.root ({cfg_root}) does not match expected rrsync_root ({clean_expected})",
+            )
+        effective_root = clean_expected
+    else:
+        effective_root = cfg_root
+
     raw_dirs = raw_vault.get("dirs")
     if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > VAULT_MAX_DIRS:
         return None, f"vault.dirs must be a list of 1..{VAULT_MAX_DIRS} paths"
     dirs: list[str] = []
     for d in raw_dirs:
-        norm_d, err = validate_vault_dir(d)
+        norm_d, err = validate_vault_dir(d, vault_root=effective_root)
         if err or norm_d is None:
             return None, err or "invalid vault directory"
         for existing in dirs:
@@ -511,6 +607,7 @@ def validate_vault_config(raw_vault: Any) -> tuple[dict[str, Any] | None, str | 
             dir_excludes[d_key] = clean_dp
 
     result: dict[str, Any] = {
+        "root": effective_root,
         "dirs": dirs,
         "exclude": excludes,
         "dir_excludes": dir_excludes,
@@ -567,8 +664,13 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
-def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Strict contract validator for /state/sync-result.json shared by code-vault-sync and code-vault-snap."""
+def validate_sync_result(
+    raw: Any,
+    *,
+    expected_source: str | None = None,
+    expected_root: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Strict contract validator for /state/<name>/sync-result.json shared by code-vault-sync and code-vault-snap."""
     if not isinstance(raw, dict):
         return None, "sync-result must be a JSON object"
     if not check_json_depth(raw):
@@ -580,6 +682,15 @@ def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
 
     if raw.get("schema_version") != 1 or isinstance(raw.get("schema_version"), bool):
         return None, f"sync-result unsupported schema_version: {raw.get('schema_version')!r}"
+
+    source_name, src_err = validate_source_name(raw.get("source"))
+    if src_err or source_name is None:
+        return None, f"sync-result invalid source: {src_err}"
+    if expected_source is not None and source_name != expected_source:
+        return (
+            None,
+            f"sync-result source mismatch: expected {expected_source!r}, got {source_name!r}",
+        )
 
     run_id = raw.get("run_id")
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
@@ -625,7 +736,7 @@ def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
         return None, f"sync-result dirs must be an object with at most {VAULT_MAX_DIRS} entries"
     dirs: dict[str, dict[str, int]] = {}
     for d_key, d_val in raw_dirs.items():
-        norm_d, d_err = validate_vault_dir(d_key)
+        norm_d, d_err = validate_vault_dir(d_key, vault_root=expected_root)
         if d_err or norm_d is None:
             return None, f"sync-result invalid dir key {d_key!r}: {d_err}"
         if not isinstance(d_val, dict):
@@ -652,7 +763,7 @@ def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
     for item in raw_anoms:
         if not isinstance(item, dict) or set(item.keys()) != {"dir", "reason"}:
             return None, "sync-result anomaly entry must have exact keys {'dir', 'reason'}"
-        norm_ad, ad_err = validate_vault_dir(item["dir"])
+        norm_ad, ad_err = validate_vault_dir(item["dir"], vault_root=expected_root)
         if ad_err or norm_ad is None:
             return None, f"sync-result invalid anomaly dir: {ad_err}"
         reason = item["reason"]
@@ -665,7 +776,7 @@ def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
         return None, "sync-result stale_subtrees must be a list of at most 200 items"
     stale_subtrees: list[str] = []
     for s in raw_stale:
-        norm_s, s_err = validate_vault_dir(s)
+        norm_s, s_err = validate_vault_dir(s, vault_root=expected_root)
         if s_err or norm_s is None:
             return None, f"sync-result invalid stale_subtree: {s_err}"
         stale_subtrees.append(norm_s)
@@ -709,7 +820,7 @@ def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
         if not isinstance(using_fb, bool):
             return None, "sync-result effective_config.using_fallback_config must be boolean"
         vault_part = {k: v for k, v in raw_eff.items() if k != "using_fallback_config"}
-        val_eff, eff_err = validate_vault_config(vault_part)
+        val_eff, eff_err = validate_vault_config(vault_part, expected_root=expected_root)
         if eff_err or val_eff is None:
             return None, f"sync-result invalid effective_config: {eff_err}"
         effective_config = dict(val_eff)
@@ -731,6 +842,7 @@ def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
 
     return {
         "schema_version": 1,
+        "source": source_name,
         "run_id": run_id,
         "started_at": started_at,
         "finished_at": finished_at,
@@ -749,12 +861,22 @@ def validate_sync_result(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
     }, None
 
 
-def validate_host_status(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate /hoststatus/host-status.json written by code-vault-snap and read by code-vault-sync."""
+def validate_host_status(
+    raw: Any, *, expected_source: str | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate /hoststatus/<name>/host-status.json written by code-vault-snap and read by code-vault-sync."""
     if not isinstance(raw, dict):
         return None, "host-status must be a JSON object"
     if raw.get("schema_version") != 1 or isinstance(raw.get("schema_version"), bool):
         return None, f"host-status unsupported schema_version: {raw.get('schema_version')!r}"
+    src_name, src_err = validate_source_name(raw.get("source"))
+    if src_err or src_name is None:
+        return None, f"host-status invalid source: {src_err}"
+    if expected_source is not None and src_name != expected_source:
+        return (
+            None,
+            f"host-status source mismatch: expected {expected_source!r}, got {src_name!r}",
+        )
     if not isinstance(raw.get("ok"), bool):
         return None, "host-status ok must be boolean"
     if not isinstance(raw.get("finished_at"), str) or not raw["finished_at"]:
