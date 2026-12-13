@@ -8,10 +8,13 @@ import stat
 import subprocess
 from pathlib import Path
 
+import pytest
+
 import fakezfs
 from conftest import (
     AUTOSNAP_BIN,
     base_env,
+    load_script_module,
     read_json,
     read_logger_lines,
     write_json,
@@ -1368,6 +1371,60 @@ def test_r12_oversized_config_and_status_fail_closed(tmp_path: Path) -> None:
     assert not any(c[0] == "destroy" for c in st_after["history"])
 
 
+def test_r13_status_write_size_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 13: zfs-autosnap MUST check MAX_STATUS_BYTES before overwriting status.json."""
+    mod = load_script_module(Path(AUTOSNAP_BIN), "autosnap_r13_status_mod")
+    status_path = tmp_path / "status.json"
+    orig_bytes = b'{"datasets_known": ["rpool/OLD"]}\n'
+    status_path.write_bytes(orig_bytes)
 
+    probe_status = {
+        "datasets_known": ["rpool/D1"],
+        "migrated_datasets": ["rpool/D1"],
+        "hourly": {
+            "last_run": "2026-12-10T00:00:00+00:00",
+            "ok": True,
+            "errors": [],
+            "snapshots": {"rpool/D1": "auto-hourly-20261210-0000"},
+        },
+    }
+    exact_len = len((json.dumps(probe_status, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
+    # 1) Limit = exact_len - 1 (exceeds by 1 byte) -> MUST fail & leave existing status.json untouched!
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, "MAX_STATUS_BYTES", exact_len - 1)
+        errs: list[str] = []
+        w_err = mod._finalize_status(
+            str(status_path),
+            {},
+            "hourly",
+            "2026-12-10T00:00:00+00:00",
+            errs,
+            {"rpool/D1": "auto-hourly-20261210-0000"},
+            {"rpool/D1"},
+            {"rpool/D1"},
+        )
+    capsys.readouterr()
+    assert w_err is not None and "exceeds" in w_err.lower()
+    assert status_path.read_bytes() == orig_bytes
 
+    # 2) Limit = exact_len (exact boundary) -> MUST succeed and be readable by load_status!
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, "MAX_STATUS_BYTES", exact_len)
+        errs_ok: list[str] = []
+        w_err_ok = mod._finalize_status(
+            str(status_path),
+            {},
+            "hourly",
+            "2026-12-10T00:00:00+00:00",
+            errs_ok,
+            {"rpool/D1": "auto-hourly-20261210-0000"},
+            {"rpool/D1"},
+            {"rpool/D1"},
+        )
+        assert w_err_ok is None and errs_ok == []
+        assert len(status_path.read_bytes()) == exact_len
+        loaded, untrusted, _bak, l_err = mod.load_status(str(status_path), 1797100000.0)
+    assert not untrusted and l_err is None and loaded["datasets_known"] == ["rpool/D1"]

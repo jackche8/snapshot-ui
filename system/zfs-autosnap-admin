@@ -34,6 +34,8 @@ VAULT_MAX_DIRS = 50
 VAULT_MAX_EXCLUDES = 200
 VAULT_MAX_PATTERN_LEN = 200
 MAX_CONFIG_BYTES = 256 * 1024
+MAX_VAULT_CONFIG_OUT_BYTES = 64 * 1024
+MAX_REQUEST_NONCE_BYTES = 64
 GLOB_CHARS = set("*?[]{}")
 VAULT_INT_BOUNDS = {
     "every_minutes": (10, 1440),
@@ -487,12 +489,23 @@ def load_config(config_path: str) -> tuple[dict[str, Any] | None, bool, str | No
 
 
 def save_config_with_backup(config_path: str, config: dict[str, Any]) -> None:
+    new_bytes = (
+        json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8", errors="strict")
+    if len(new_bytes) > MAX_CONFIG_BYTES:
+        raise ValueError(
+            f"config size {len(new_bytes)} bytes exceeds {MAX_CONFIG_BYTES} bytes limit"
+        )
+
     if os.path.exists(config_path):
         with open(config_path, "rb") as fh:
-            old_bytes = fh.read()
+            old_bytes = fh.read(MAX_CONFIG_BYTES + 1)
+        if len(old_bytes) > MAX_CONFIG_BYTES:
+            raise ValueError(
+                f"existing config {config_path} exceeds {MAX_CONFIG_BYTES} bytes limit"
+            )
         atomic_write_bytes(f"{config_path}.bak", old_bytes, mode=0o644)
 
-    new_bytes = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     atomic_write_bytes(config_path, new_bytes, mode=0o644)
 
 
@@ -700,7 +713,7 @@ def cmd_seed_map(
 
     try:
         save_config_with_backup(config_path, cand)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         emit_json({"ok": False, "error": f"failed to write config: {exc}"})
         return 1
 
@@ -749,7 +762,7 @@ def cmd_add_dir(
 
     try:
         save_config_with_backup(config_path, cand)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         emit_json({"ok": False, "error": f"failed to write config: {exc}"})
         return 1
 
@@ -839,7 +852,7 @@ def cmd_remove_dir(config_path: str, logger_bin: str, raw_path: str) -> int:
 
     try:
         save_config_with_backup(config_path, cand)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         emit_json({"ok": False, "error": f"failed to write config: {exc}"})
         return 1
 
@@ -948,7 +961,7 @@ def cmd_replace_dir(
 
     try:
         save_config_with_backup(config_path, cand)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         emit_json({"ok": False, "error": f"failed to write config: {exc}"})
         return 1
 
@@ -1000,7 +1013,7 @@ def cmd_set_keep(config_path: str, logger_bin: str, label: str, raw_n: str) -> i
     config["keep"][label] = n
     try:
         save_config_with_backup(config_path, config)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         emit_json({"ok": False, "error": f"failed to write config: {exc}"})
         return 1
 
@@ -1024,10 +1037,23 @@ def _validate_and_save_vault_candidate(
     validated, v_err = validate_vault_config(cand.get("vault"))
     if v_err or validated is None:
         return None, v_err or "invalid vault configuration"
+    vault_probe = dict(validated)
+    vault_probe["request_nonce"] = "a" * MAX_REQUEST_NONCE_BYTES
+    try:
+        vault_out_bytes = (
+            json.dumps(vault_probe, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        ).encode("utf-8", errors="strict")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        return None, f"failed to serialize vault config: {exc}"
+    if len(vault_out_bytes) > MAX_VAULT_CONFIG_OUT_BYTES:
+        return (
+            None,
+            f"vault config size {len(vault_out_bytes)} bytes exceeds {MAX_VAULT_CONFIG_OUT_BYTES} bytes agent limit",
+        )
     cand["vault"] = validated
     try:
         save_config_with_backup(config_path, cand)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return None, f"failed to write config: {exc}"
     return cand, None
 

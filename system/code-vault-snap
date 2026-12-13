@@ -374,6 +374,10 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         return {}, True, f"corrupt host state {state_path}: {exc}"
 
 
+def save_host_state(state_path: str, state: dict[str, Any]) -> None:
+    cvc.atomic_write_json(state_path, state, mode=0o600, max_bytes=MAX_HOST_STATE_BYTES)
+
+
 def parse_lxc_config(
     pct_config_path: str,
 ) -> tuple[bool, dict[str, tuple[str, str]], list[tuple[int, int, int]], str | None]:
@@ -773,17 +777,20 @@ def verify_run_marker(mountpoint: str, expected_run_id: str) -> str | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} is not a regular file"
-        if st.st_size > 256:
-            return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} exceeds 256 bytes ({st.st_size})"
+        if st.st_size > cvc.MAX_RUN_MARKER_BYTES:
+            return (
+                f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} exceeds "
+                f"{cvc.MAX_RUN_MARKER_BYTES} bytes ({st.st_size})"
+            )
         chunks: list[bytes] = []
         total = 0
         while True:
-            chunk = os.read(fd, 257 - total)
+            chunk = os.read(fd, (cvc.MAX_RUN_MARKER_BYTES + 1) - total)
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
-            if total > 256:
+            if total > cvc.MAX_RUN_MARKER_BYTES:
                 break
         raw = b"".join(chunks)
     except OSError as exc:
@@ -794,8 +801,11 @@ def verify_run_marker(mountpoint: str, expected_run_id: str) -> str | None:
         except OSError:
             pass
 
-    if len(raw) > 256:
-        return f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} exceeds 256 bytes"
+    if len(raw) > cvc.MAX_RUN_MARKER_BYTES:
+        return (
+            f"run marker {mountpoint}/{cvc.RUN_MARKER_FILENAME} exceeds "
+            f"{cvc.MAX_RUN_MARKER_BYTES} bytes"
+        )
     try:
         actual_id = raw.decode("utf-8", errors="strict").strip()
     except UnicodeDecodeError as exc:
@@ -1150,7 +1160,7 @@ def complete_pending_holds(
                 rec["held"] = True
                 changed = True
     if changed:
-        cvc.atomic_write_json(state_path, state, mode=0o600)
+        save_host_state(state_path, state)
     return errs
 
 
@@ -1337,7 +1347,7 @@ def cleanup_code_snapshots(
             return [f"zfs destroy {full_snap} failed: {err_txt}"]
 
         state["snapshots"].pop(short_name, None)
-        cvc.atomic_write_json(state_path, state, mode=0o600)
+        save_host_state(state_path, state)
 
     return []
 
@@ -1472,6 +1482,11 @@ def send_report_via_container(
     payload_bytes: bytes,
 ) -> str | None:
     name = src_cfg["name"]
+    if len(payload_bytes) > cvc.MAX_REPORT_BYTES:
+        return (
+            f"refusing to deliver oversized report for {name}: "
+            f"{len(payload_bytes)} bytes exceeds {cvc.MAX_REPORT_BYTES} bytes limit"
+        )
     cmd = [
         pct_bin,
         "exec",
@@ -1572,7 +1587,7 @@ def _flush_pending_report(
     rep_run_id = pending.get("run_id")
     if not isinstance(rep_run_id, str) or not cvc.RUN_ID_RE.fullmatch(rep_run_id):
         state["pending_report"] = None
-        cvc.atomic_write_json(state_path, state, mode=0o600)
+        save_host_state(state_path, state)
         return
     try:
         payload = (
@@ -1580,7 +1595,15 @@ def _flush_pending_report(
         ).encode("utf-8", errors="strict")
     except (TypeError, ValueError):
         state["pending_report"] = None
-        cvc.atomic_write_json(state_path, state, mode=0o600)
+        save_host_state(state_path, state)
+        return
+    if len(payload) > cvc.MAX_REPORT_BYTES:
+        host_warnings.append(
+            f"discarding oversized pending_report for {src_cfg['name']}: "
+            f"{len(payload)} bytes exceeds {cvc.MAX_REPORT_BYTES} bytes limit"
+        )
+        state["pending_report"] = None
+        save_host_state(state_path, state)
         return
     deliv_err = send_report_via_container(
         pct_bin=pct_bin,
@@ -1592,7 +1615,7 @@ def _flush_pending_report(
     if deliv_err is None:
         state["pending_report"] = None
         state["unreachable_since_last_report"] = _empty_unreachable_counter()
-        cvc.atomic_write_json(state_path, state, mode=0o600)
+        save_host_state(state_path, state)
     else:
         host_warnings.append(deliv_err)
 
@@ -1781,7 +1804,7 @@ def _process_one_source(
                     throttled = True
                     if not state_corrupt:
                         state["last_throttled_at"] = started_at
-                        cvc.atomic_write_json(state_path, state, mode=0o600)
+                        save_host_state(state_path, state)
                     host_warnings.append(
                         f"throttled by min_interval_minutes (elapsed={elapsed}s < {cfg['min_interval_minutes']}m); skipping sync"
                     )
@@ -1800,7 +1823,7 @@ def _process_one_source(
         if not pre_check_errors and pre_writers_ok and not throttled and not clock_rollback:
             if not state_corrupt:
                 state["last_attempt_ts"] = math.floor(run_start_ts)
-                cvc.atomic_write_json(state_path, state, mode=0o600)
+                save_host_state(state_path, state)
             sync_res, detail_err, safe_err = run_container_sync(
                 pct_bin=pct_bin,
                 cfg=cfg,
@@ -1870,7 +1893,7 @@ def _process_one_source(
                         uc["first"] = started_at
                     uc["last"] = started_at
                     state["unreachable_since_last_report"] = uc
-                    cvc.atomic_write_json(state_path, state, mode=0o600)
+                    save_host_state(state_path, state)
                 sync_attempted = False
             elif outcome == "skipped_not_due":
                 # Flush any undelivered pending_report (same run_id), otherwise emit nothing!
@@ -1973,7 +1996,7 @@ def _process_one_source(
                         state.setdefault("snapshots", {})[snap_rec["name"]] = snap_rec
                         state["last_run_id"] = run_id
                         state["last_snapshot_creation"] = snap_rec["creation"]
-                        cvc.atomic_write_json(state_path, state, mode=0o600)
+                        save_host_state(state_path, state)
 
                         h_err = add_hold_and_verify(
                             zfs_bin, f"{dataset}@{snap_rec['name']}", cvc.VAULT_HOLD_TAG
@@ -1985,7 +2008,7 @@ def _process_one_source(
                         else:
                             snapshot_held = True
                             state["snapshots"][snap_rec["name"]]["held"] = True
-                            cvc.atomic_write_json(state_path, state, mode=0o600)
+                            save_host_state(state_path, state)
 
                             # Ruling #5: Cleanup runs after ANY new confirmed snapshot (complete OR partial),
                             # as long as hold & state checks have no host-level errors!
@@ -2103,12 +2126,12 @@ def _process_one_source(
                 host_warnings.append(deliv_err)
                 if not state_corrupt:
                     state["pending_report"] = final_rep
-                    cvc.atomic_write_json(state_path, state, mode=0o600)
+                    save_host_state(state_path, state)
             else:
                 if not state_corrupt:
                     state["pending_report"] = None
                     state["unreachable_since_last_report"] = _empty_unreachable_counter()
-                    cvc.atomic_write_json(state_path, state, mode=0o600)
+                    save_host_state(state_path, state)
 
     except Exception as exc:
         # B7: Per-source exception boundary — never abort remaining sources!

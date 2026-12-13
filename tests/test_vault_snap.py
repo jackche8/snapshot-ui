@@ -1972,3 +1972,155 @@ def test_r12_oversized_pct_conf_snap_json_and_admin_param_fail_closed(
         mp.setattr(snap_mod, "MAX_HOST_STATE_BYTES", 1024)
         _st, corrupt, err = snap_mod.load_host_state(str(big_st))
     assert corrupt is True and err is not None and "exceeds" in err.lower()
+
+
+def test_r13_host_state_pending_report_limits_and_readme_desktop_user_precheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 13:
+    1) Host state write enforces MAX_HOST_STATE_BYTES: exact limit succeeds & reloads cleanly; +1B fails & preserves file.
+    2) send_report_via_container & _flush_pending_report reject payloads > MAX_REPORT_BYTES BEFORE calling pct.
+    3) README.md Step 1C checks DESKTOP_USER and resolves actual primary group via `id -gn "$DESKTOP_USER"`
+       STRICTLY BEFORE useradd / safe_mkdir_tracked, and uses "$DESKTOP_GROUP" for vault-request.
+    """
+    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r13_mod")
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_r13_snap_mod")
+
+    # 1) Host state exact boundary vs +1B
+    st_path = tmp_path / "desktop.json"
+    orig_st = b'{"snapshots": {}}\n'
+    st_path.write_bytes(orig_st)
+    cand_st = {
+        "snapshots": {"code-20261213-000000": {"name": "code-20261213-000000", "guid": "1", "held": True}},
+        "last_run_id": "run_r13_host",
+        "last_snapshot_creation": 1797150000,
+        "last_attempt_ts": 1797150000,
+        "unreachable_since_last_report": {"count": 0, "first": None, "last": None},
+        "pending_report": None,
+    }
+    exact_len = len((json.dumps(cand_st, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(snap_mod, "MAX_HOST_STATE_BYTES", exact_len - 1)
+        with pytest.raises(ValueError, match="exceeds"):
+            snap_mod.save_host_state(str(st_path), cand_st)
+    assert st_path.read_bytes() == orig_st
+
+    with monkeypatch.context() as mp:
+        mp.setattr(snap_mod, "MAX_HOST_STATE_BYTES", exact_len)
+        snap_mod.save_host_state(str(st_path), cand_st)
+        loaded, corrupt, err = snap_mod.load_host_state(str(st_path))
+    assert not corrupt and err is None and loaded["last_run_id"] == "run_r13_host"
+
+    # 2) send_report_via_container & _flush_pending_report reject > MAX_REPORT_BYTES without calling pct
+    pct_spy_log = tmp_path / "pct_spy.log"
+    pct_spy = tmp_path / "pct_spy.sh"
+    pct_spy.write_text(f"#!/bin/sh\necho CALLED >> '{pct_spy_log}'\nexit 0\n", encoding="utf-8")
+    pct_spy.chmod(0o755)
+    fake_cfg = {
+        "ctid": 120,
+        "container_sync_bin": "/usr/local/bin/code-vault-sync",
+        "report_timeout_seconds": 30,
+    }
+    fake_src = {"name": "desktop", "container_user": "vs-desktop"}
+
+    err_send = snap_mod.send_report_via_container(
+        pct_bin=str(pct_spy),
+        cfg=fake_cfg,
+        src_cfg=fake_src,
+        run_id="run_r13_bigrep",
+        payload_bytes=b"x" * (cvc.MAX_REPORT_BYTES + 1),
+    )
+    assert err_send is not None and "exceeds" in err_send.lower()
+    assert not pct_spy_log.exists(), "pct MUST NOT be invoked for oversized report payload"
+
+    err_exact_send = snap_mod.send_report_via_container(
+        pct_bin=str(pct_spy),
+        cfg=fake_cfg,
+        src_cfg=fake_src,
+        run_id="run_r13_okrep",
+        payload_bytes=b"x" * cvc.MAX_REPORT_BYTES,
+    )
+    assert err_exact_send is None
+    assert pct_spy_log.read_text(encoding="utf-8").splitlines() == ["CALLED"]
+    pct_spy_log.unlink()
+
+    st_pending = dict(cand_st)
+    st_pending["pending_report"] = {
+        "run_id": "run_r13_bigpend",
+        "blob": "a" * (cvc.MAX_REPORT_BYTES + 100),
+    }
+    st_pending_path = tmp_path / "pending_state.json"
+    snap_mod.save_host_state(str(st_pending_path), st_pending)
+    warns: list[str] = []
+    snap_mod._flush_pending_report(
+        pct_bin=str(pct_spy),
+        cfg=fake_cfg,
+        src_cfg=fake_src,
+        state=st_pending,
+        state_path=str(st_pending_path),
+        state_corrupt=False,
+        host_warnings=warns,
+    )
+    assert not pct_spy_log.exists()
+    assert st_pending["pending_report"] is None
+    assert any("exceeds" in w.lower() for w in warns)
+
+    # 3) README.md Step 1C: DESKTOP_USER + primary group check MUST precede useradd & safe_mkdir_tracked!
+    readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
+    step_1c = readme.split("### 步骤 1C：", 1)[1].split("### 步骤 2：", 1)[0]
+    idx_desk_req = step_1c.find("DESKTOP_USER=")
+    idx_desk_id = step_1c.find('id "$DESKTOP_USER"')
+    idx_desk_grp = step_1c.find('id -gn "$DESKTOP_USER"')
+    idx_useradd = step_1c.find("useradd ")
+    idx_mkdir = step_1c.find("safe_mkdir_tracked ")
+    assert idx_desk_req > 0 and idx_desk_id > idx_desk_req and idx_desk_grp > idx_desk_id
+    assert idx_desk_grp < idx_useradd and idx_desk_grp < idx_mkdir
+    assert 'safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 "$DESKTOP_USER" "$DESKTOP_GROUP"' in step_1c
+    assert 'safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 "$DESKTOP_USER" "$DESKTOP_USER"' not in step_1c
+
+    # Real bash check of the Step 1C DESKTOP_USER precheck snippet: unset fails, nonexistent fails, real user resolves group!
+    bash_block = step_1c.split("```bash\n", 1)[1].split("\n```", 1)[0]
+    precheck_lines = []
+    for ln in bash_block.splitlines():
+        if ln.startswith("if [[ -e /var/lib/zfs-autosnap/install-manifest.json"):
+            break
+        precheck_lines.append(ln)
+    precheck_snippet = "\n".join(precheck_lines) + '\nprintf "%s:%s\\n" "$DESKTOP_USER" "$DESKTOP_GROUP"\n'
+
+    r_unset = subprocess.run(
+        ["/usr/bin/bash", "-c", precheck_snippet],
+        env={"PATH": "/usr/bin:/bin"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert r_unset.returncode != 0 and "DESKTOP_USER" in r_unset.stderr
+
+    r_baduser = subprocess.run(
+        ["/usr/bin/bash", "-c", precheck_snippet],
+        env={"PATH": "/usr/bin:/bin", "DESKTOP_USER": "nonexistent_snapui_user_99999"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert r_baduser.returncode != 0
+
+    # Real user with primary group differing from username (e.g. `nobody` -> `nogroup` on Debian/Ubuntu) or current user
+    import grp
+    import pwd
+
+    pw_cur = pwd.getpwuid(os.getuid())
+    expected_grp = grp.getgrgid(pw_cur.pw_gid).gr_name
+    r_ok = subprocess.run(
+        ["/usr/bin/bash", "-c", precheck_snippet],
+        env={"PATH": "/usr/bin:/bin", "DESKTOP_USER": pw_cur.pw_name},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert r_ok.stdout.strip() == f"{pw_cur.pw_name}:{expected_grp}"

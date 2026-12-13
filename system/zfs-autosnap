@@ -106,8 +106,20 @@ def atomic_write_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
         raise
 
 
-def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
-    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+def atomic_write_json(
+    path: str,
+    data: dict[str, Any],
+    mode: int = 0o644,
+    *,
+    max_bytes: int | None = None,
+) -> None:
+    payload = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
+        "utf-8", errors="strict"
+    )
+    if max_bytes is not None and len(payload) > max_bytes:
+        raise ValueError(
+            f"serialized JSON for {path} ({len(payload)} bytes) exceeds {max_bytes} bytes limit"
+        )
     atomic_write_bytes(path, payload, mode=mode)
 
 
@@ -774,8 +786,8 @@ def _finalize_status(
 
     write_err: str | None = None
     try:
-        atomic_write_json(status_path, status, mode=0o644)
-    except OSError as exc:
+        atomic_write_json(status_path, status, mode=0o644, max_bytes=MAX_STATUS_BYTES)
+    except (OSError, ValueError) as exc:
         write_err = f"failed to write status file {status_path}: {exc}"
         errors.append(write_err)
 

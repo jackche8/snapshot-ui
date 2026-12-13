@@ -34,6 +34,7 @@ MAX_REMOTE_CONFIG_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 256 * 1024
 MAX_SYNC_RESULT_BYTES = 256 * 1024
 MAX_REQUEST_NONCE_BYTES = 64
+MAX_RUN_MARKER_BYTES = 256
 MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024
 MAX_REPORT_SNAPSHOTS = 200
 MAX_DELETE_FLOOR = 50
@@ -317,13 +318,23 @@ def load_json_no_dup_keys(raw_text: str) -> Any:
     return parsed
 
 
-def atomic_write_json(path: str, data: dict[str, Any], mode: int = 0o644) -> None:
+def atomic_write_json(
+    path: str,
+    data: dict[str, Any],
+    mode: int = 0o644,
+    *,
+    max_bytes: int | None = None,
+) -> None:
     surr_err = has_surrogate_or_unencodable(data)
     if surr_err:
         raise ValueError(f"refusing to write unencodable JSON to {path}: {surr_err}")
     raw_bytes = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
         "utf-8", errors="strict"
     )
+    if max_bytes is not None and len(raw_bytes) > max_bytes:
+        raise ValueError(
+            f"serialized JSON for {path} ({len(raw_bytes)} bytes) exceeds {max_bytes} bytes limit"
+        )
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     if os.path.islink(parent):

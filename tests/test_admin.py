@@ -1678,8 +1678,217 @@ def test_r12_admin_oversized_config_fails_closed(
     assert "exceeds" in payload["error"].lower()
 
 
+def test_r13_config_write_size_boundary_and_constant_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round 13 blocker (review-snap10 #2):
+    - Constant parity: zfs-autosnap, zfs-autosnap-admin, zfs-vault-agent share MAX_CONFIG_BYTES (256KiB),
+      and admin/agent/common share 64KiB vault export limit and 256KiB report limit.
+    - Exact boundary (262,144 bytes): set-keep succeeds and all readers (admin/autosnap/agent) read it.
+    - +1 byte overflow (262,145 bytes, exact reviewer repro 96 -> 100): MUST fail, leaving config.json AND .bak untouched!
+    - Multi-byte UTF-8 boundary (char count < 262,144, UTF-8 bytes == 262,145): MUST fail!
+    - Vault export 64KiB boundary: exact 65,536 bytes (with worst-case 64B nonce) succeeds & agent serves it;
+      65,537 bytes fails without modifying config.json or .bak!
+    """
+    autosnap_mod = load_script_module(SYSTEM_DIR / "zfs-autosnap", "autosnap_r13_const_mod")
+    admin_mod = load_script_module(Path(ADMIN_BIN), "admin_r13_const_mod")
+    agent_mod = load_script_module(Path(AGENT_BIN), "agent_r13_const_mod")
+    cvc_mod = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_r13_const_mod")
 
+    assert autosnap_mod.MAX_CONFIG_BYTES == 256 * 1024
+    assert admin_mod.MAX_CONFIG_BYTES == autosnap_mod.MAX_CONFIG_BYTES
+    assert agent_mod.MAX_CONFIG_BYTES == autosnap_mod.MAX_CONFIG_BYTES
+    assert admin_mod.MAX_VAULT_CONFIG_OUT_BYTES == agent_mod.MAX_CONFIG_OUT_BYTES
+    assert admin_mod.MAX_VAULT_CONFIG_OUT_BYTES == cvc_mod.MAX_REMOTE_CONFIG_BYTES
+    assert agent_mod.MAX_REPORT_BYTES == cvc_mod.MAX_REPORT_BYTES
 
+    fake_data = tmp_path / "data"
+    proj1 = fake_data / "p1"
+    proj2 = fake_data / "p2"
+    proj1.mkdir(parents=True)
+    proj2.mkdir(parents=True)
 
+    state_path = tmp_path / "zfs.json"
+    st = fakezfs.init_state(str(state_path))
+    fakezfs.add_dataset(st, "rpool/DATA", mountpoint=str(fake_data), mounted="yes")
+    fakezfs.save_state(str(state_path), st)
 
+    def dump_utf8(obj: dict) -> bytes:
+        return (json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
 
+    # 1) Build exact 262,144-byte valid config with keep.frequent = 96.
+    cfg: dict = {
+        "dirs": [str(fake_data)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "dir_datasets": {str(fake_data): "rpool/DATA"},
+        "vault": {
+            "source_name": "desktop",
+            "root": str(fake_data),
+            "dirs": [str(proj1)],
+            "exclude": [".pp/tmp/"],
+            "dir_excludes": {},
+            "keep_env": True,
+            "respect_gitignore": True,
+            "every_minutes": 20,
+            "keep_all_days": 7,
+            "keep_daily_days": 30,
+        },
+    }
+    idx = 0
+    while 262144 - len(dump_utf8(cfg)) > 160:
+        cfg["retired"][f"rpool/ret_{idx:05d}"] = "2026-01-01T00:00:00+00:00"
+        idx += 1
+    probe_key_prefix = "rpool/pad_"
+    cfg["retired"][probe_key_prefix] = "2026-01-01T00:00:00+00:00"
+    rem = 262144 - len(dump_utf8(cfg))
+    assert rem >= 0
+    del cfg["retired"][probe_key_prefix]
+    cfg["retired"][probe_key_prefix + ("a" * rem)] = "2026-01-01T00:00:00+00:00"
+    exact_bytes = dump_utf8(cfg)
+    assert len(exact_bytes) == 262144
+
+    cfg_path = tmp_path / "config.json"
+    bak_path = tmp_path / "config.json.bak"
+    sentinel_bak = b"PREEXISTING_BAK_SENTINEL\n"
+    cfg_path.write_bytes(exact_bytes)
+    bak_path.write_bytes(sentinel_bak)
+    log_path = tmp_path / "audit.jsonl"
+
+    # 1a) Reviewer exact repro: set-keep frequent 100 -> 262,145 bytes -> MUST fail, NO write to config or .bak!
+    rc_over, payload_over = _call_admin_as_root(
+        monkeypatch, capsys, ["set-keep", "frequent", "100"], state_path, cfg_path, log_path
+    )
+    assert rc_over != 0
+    assert payload_over["ok"] is False
+    assert "262144" in payload_over["error"] or "exceeds" in payload_over["error"].lower()
+    assert cfg_path.read_bytes() == exact_bytes, "config.json MUST remain untouched on size overflow"
+    assert bak_path.read_bytes() == sentinel_bak, "config.json.bak MUST remain untouched on size overflow"
+    assert read_logger_lines(log_path) == []
+
+    # 1b) Exact boundary (262,144 bytes): set-keep frequent 95 -> MUST succeed & all readers still accept it!
+    rc_ok, payload_ok = _call_admin_as_root(
+        monkeypatch, capsys, ["set-keep", "frequent", "95"], state_path, cfg_path, log_path
+    )
+    assert rc_ok == 0 and payload_ok["ok"] is True
+    saved_bytes = cfg_path.read_bytes()
+    assert len(saved_bytes) == 262144
+    assert read_json(cfg_path)["keep"]["frequent"] == 95
+    assert bak_path.read_bytes() == exact_bytes
+
+    rc_show, show_payload = _call_admin_as_root(
+        monkeypatch, capsys, ["show"], state_path, cfg_path, log_path
+    )
+    assert rc_show == 0 and show_payload["ok"] is True
+    parsed_as, err_as = autosnap_mod.load_config(str(cfg_path), "frequent")
+    assert err_as is None and parsed_as is not None and parsed_as["keep"]["frequent"] == 95
+    vault_ag, err_ag = agent_mod._read_local_config_vault(str(cfg_path))
+    assert err_ag is None and vault_ag is not None
+
+    # 2) Multi-byte UTF-8 check: char count < 262,144, UTF-8 byte length == 262,145 -> MUST fail!
+    utf8_cfg = read_json(cfg_path)
+    last_pad_key = next(k for k in utf8_cfg["retired"] if k.startswith(probe_key_prefix))
+    del utf8_cfg["retired"][last_pad_key]
+    utf8_cfg["retired"]["rpool/中文_"] = "2026-01-01T00:00:00+00:00"
+    rem_u = 262144 - len(dump_utf8(utf8_cfg))
+    assert rem_u >= 12
+    del utf8_cfg["retired"]["rpool/中文_"]
+    # Replace ASCII padding with Chinese chars (3 bytes each) to land cleanly on 262,144 bytes, then 95 -> 100 hits 262,145!
+    cn_count = rem_u // 3
+    ascii_tail = rem_u - cn_count * 3
+    utf8_cfg["retired"]["rpool/中文_" + ("汉" * cn_count) + ("x" * ascii_tail)] = "2026-01-01T00:00:00+00:00"
+    utf8_text = json.dumps(utf8_cfg, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    assert len(utf8_text) < 262144 and len(utf8_text.encode("utf-8")) == 262144
+    utf8_cfg_path = tmp_path / "utf8_config.json"
+    utf8_bak_path = tmp_path / "utf8_config.json.bak"
+    utf8_cfg_path.write_text(utf8_text, encoding="utf-8")
+    utf8_bak_path.write_bytes(sentinel_bak)
+
+    rc_u, pay_u = _call_admin_as_root(
+        monkeypatch, capsys, ["set-keep", "frequent", "100"], state_path, utf8_cfg_path, log_path
+    )
+    assert rc_u != 0 and pay_u["ok"] is False
+    assert utf8_cfg_path.read_text(encoding="utf-8") == utf8_text
+    assert utf8_bak_path.read_bytes() == sentinel_bak
+
+    # 3) Vault 64KiB export boundary: vault-add-exclude hitting exact 65,536B (with 64B nonce) succeeds & agent serves it;
+    #    65,537B MUST fail without modifying config.json or .bak!
+    v_cfg: dict = {
+        "dirs": [str(fake_data)],
+        "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+        "retired": {},
+        "dir_datasets": {str(fake_data): "rpool/DATA"},
+        "vault": {
+            "source_name": "desktop",
+            "root": str(fake_data),
+            "dirs": [str(proj1), str(proj2)],
+            "exclude": [],
+            "dir_excludes": {
+                str(proj1): [f"p1_{i:03d}_" + ("a" * 170) for i in range(180)],
+                str(proj2): [f"p2_{i:03d}_" + ("b" * 170) for i in range(160)],
+            },
+            "keep_env": True,
+            "respect_gitignore": True,
+            "every_minutes": 20,
+            "keep_all_days": 7,
+            "keep_daily_days": 30,
+        },
+    }
+
+    def vault_out_len(v_obj: dict) -> int:
+        probe = dict(v_obj)
+        probe["request_nonce"] = "a" * 64
+        return len(dump_utf8(probe))
+
+    i_ex = 0
+    while 65536 - vault_out_len(v_cfg["vault"]) > 240:
+        v_cfg["vault"]["exclude"].append(f"g_{i_ex:03d}_" + ("c" * 170))
+        i_ex += 1
+
+    v_cfg_path = tmp_path / "vault_64k_config.json"
+    v_bak_path = tmp_path / "vault_64k_config.json.bak"
+    v_cfg_bytes = dump_utf8(v_cfg)
+    v_cfg_path.write_bytes(v_cfg_bytes)
+    v_bak_path.write_bytes(sentinel_bak)
+
+    # Probe exact byte delta for adding one pattern to `exclude`!
+    probe_v = json.loads(json.dumps(v_cfg["vault"]))
+    probe_v["exclude"].append("ex_")
+    delta_rem = 65536 - vault_out_len(probe_v)
+    assert 0 <= delta_rem <= 190
+    exact_pat = "ex_" + ("z" * delta_rem)
+    over_pat = "ex_" + ("z" * (delta_rem + 1))
+
+    # 3a) +1 byte over 64KiB -> MUST fail, config and .bak untouched!
+    rc_vo, pay_vo = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-exclude", over_pat], state_path, v_cfg_path, log_path
+    )
+    assert rc_vo != 0 and pay_vo["ok"] is False
+    assert "65536" in pay_vo["error"] or "exceeds" in pay_vo["error"].lower()
+    assert v_cfg_path.read_bytes() == v_cfg_bytes
+    assert v_bak_path.read_bytes() == sentinel_bak
+
+    # 3b) Exact 65,536 bytes -> MUST succeed AND zfs-vault-agent config with 64-byte nonce MUST succeed!
+    rc_ve, pay_ve = _call_admin_as_root(
+        monkeypatch, capsys, ["vault-add-exclude", exact_pat], state_path, v_cfg_path, log_path
+    )
+    assert rc_ve == 0 and pay_ve["ok"] is True
+    req_file = tmp_path / "request"
+    req_file.write_text("n" * 64, encoding="utf-8")
+    ag_proc = subprocess.run(
+        [AGENT_BIN],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "SSH_ORIGINAL_COMMAND": "config",
+            "ZFS_AUTOSNAP_CONFIG": str(v_cfg_path),
+            "ZFS_VAULT_REQUEST_FILE": str(req_file),
+            "ZFS_VAULT_REPORT": str(tmp_path / "vault.json"),
+            "LOGGER_BIN": FAKELOGGER_BIN,
+            "FAKELOGGER_LOG": str(log_path),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    assert ag_proc.returncode == 0, ag_proc.stderr.decode("utf-8", errors="replace")
+    assert len(ag_proc.stdout) == 65536

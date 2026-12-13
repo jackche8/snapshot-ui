@@ -1649,3 +1649,202 @@ def test_r12_mountinfo_beyond_4mb_detects_nested_mount_and_overlimit_fails_close
     big_sync_cfg.write_text(orig_sync_text + (" " * (256 * 1024 + 32)), encoding="utf-8")
     parsed_big, err_big = sync_mod.load_sync_config(str(big_sync_cfg))
     assert parsed_big is None and err_big is not None and "exceeds" in err_big.lower()
+
+
+def test_r13_writer_reader_limits_run_marker_sync_state_and_agent_report_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 13 writer-vs-reader boundary tests:
+    - `.code-vault-run`: exact MAX_RUN_MARKER_BYTES (256B) writes & passes host verify_run_marker;
+      257B fails BEFORE overwriting existing marker.
+    - `sync-state.json`: exact MAX_SYNC_STATE_BYTES writes & loads cleanly; +1B raises ValueError & preserves existing file.
+    - `zfs-vault-agent report`: exact 256KiB compact report succeeds; 256KiB+1 fails (rc=2) & preserves existing vault.json.
+    """
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_r13_sync_mod")
+    sync_mod = load_script_module(Path(CODE_VAULT_SYNC_BIN), "sync_r13_bound_mod")
+    snap_mod = load_script_module(SYSTEM_DIR / "code-vault-snap", "snap_r13_bound_mod")
+
+    # 1) .code-vault-run exact 256B vs 257B boundary
+    assert cvc.MAX_RUN_MARKER_BYTES == 256
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    marker_file = mirror / cvc.RUN_MARKER_FILENAME
+    marker_file.write_bytes(b"old_marker_id\n")
+
+    too_long_id = "r" * 256  # + "\n" = 257 bytes > 256
+    err_over = sync_mod.write_run_marker(str(mirror), too_long_id)
+    assert err_over is not None and "exceeds" in err_over.lower()
+    assert marker_file.read_bytes() == b"old_marker_id\n"
+
+    exact_id = "r" * 255  # + "\n" = 256 bytes == 256
+    assert sync_mod.write_run_marker(str(mirror), exact_id) is None
+    assert len(marker_file.read_bytes()) == 256
+    assert snap_mod.verify_run_marker(str(mirror), exact_id) is None
+
+    # 2) sync-state.json exact limit vs +1 byte boundary
+    st_path = tmp_path / "sync_state.json"
+    orig_st = b'{"last_success": 1}\n'
+    st_path.write_bytes(orig_st)
+    cand_st = {
+        "last_request_nonce": None,
+        "last_success": 1797150000,
+        "last_success_start": 1797150000,
+        "known_dirs": ["/data/projects"],
+        "dir_file_counts": {"/data/projects": 5},
+        "last_valid_vault_config": None,
+        "unreachable": None,
+    }
+    exact_st_len = len((json.dumps(cand_st, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sync_mod, "MAX_SYNC_STATE_BYTES", exact_st_len - 1)
+        with pytest.raises(ValueError, match="exceeds"):
+            sync_mod.save_sync_state(str(st_path), cand_st)
+    assert st_path.read_bytes() == orig_st
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sync_mod, "MAX_SYNC_STATE_BYTES", exact_st_len)
+        sync_mod.save_sync_state(str(st_path), cand_st)
+        loaded_st, corrupt_st, err_st = sync_mod.load_sync_state(str(st_path))
+    assert not corrupt_st and err_st is None and loaded_st["last_success"] == 1797150000
+
+    # 3) zfs-vault-agent report exact 262,144B vs 262,145B boundary
+    cfg_path = tmp_path / "config.json"
+    write_json(
+        cfg_path,
+        {
+            "dirs": ["/data"],
+            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+            "vault": {**DEFAULT_VAULT_CFG, "source_name": "desktop"},
+        },
+    )
+    report_path = tmp_path / "vault.json"
+    log_path = tmp_path / "agent.jsonl"
+
+    def build_report_of_exact_bytes(target_bytes: int, run_id: str, host_time: str) -> bytes:
+        rep: dict[str, Any] = {
+            "schema_version": 2,
+            "source": "desktop",
+            "run_id": run_id,
+            "host_time": host_time,
+            "status": "failed",
+            "ok": False,
+            "triggered_by_nonce": None,
+            "last_success": None,
+            "last_snapshot": None,
+            "unreachable_since_last_report": {"count": 0, "first": None, "last": None},
+            "snapshots": [],
+            "anomalies": [],
+            "errors": [],
+            "effective_config": {
+                "keep_all_days": 7,
+                "keep_daily_days": 30,
+                "keep_all_days_floor": 7,
+                "keep_daily_days_floor": 30,
+                "every_minutes": 20,
+                "dirs": ["/data/projects"],
+                "using_fallback_config": False,
+            },
+            "truncated": False,
+            "truncated_fields": [],
+        }
+
+        def ser(obj: dict[str, Any]) -> bytes:
+            return (json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+        rep["effective_config"]["dirs"] = [f"/data/d{i:02d}_" + ("x" * 5200) for i in range(49)]
+        rep["effective_config"]["dirs"].append("/data/pad_")
+        rem = target_bytes - len(ser(rep))
+        assert rem >= 0
+        rep["effective_config"]["dirs"][-1] = "/data/pad_" + ("p" * rem)
+        out = ser(rep)
+        assert len(out) == target_bytes
+        return out
+
+    def send_agent_report(raw: bytes) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [AGENT_BIN],
+            input=raw,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "SSH_ORIGINAL_COMMAND": "report",
+                "ZFS_AUTOSNAP_CONFIG": str(cfg_path),
+                "ZFS_VAULT_REPORT": str(report_path),
+                "ZFS_VAULT_REQUEST_FILE": str(tmp_path / "req"),
+                "LOGGER_BIN": FAKELOGGER_BIN,
+                "FAKELOGGER_LOG": str(log_path),
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+    exact_rep = build_report_of_exact_bytes(262144, "run_r13_exact", "2026-12-13T01:00:00+00:00")
+    r_exact = send_agent_report(exact_rep)
+    assert r_exact.returncode == 0, r_exact.stderr.decode("utf-8", errors="replace")
+    assert report_path.read_bytes() == exact_rep
+
+    over_rep = build_report_of_exact_bytes(262145, "run_r13_over1", "2026-12-13T02:00:00+00:00")
+    r_over = send_agent_report(over_rep)
+    assert r_over.returncode == 2
+    assert report_path.read_bytes() == exact_rep
+
+    # 4) code-vault-sync stdout sync-result exact MAX_SYNC_RESULT_BYTES vs +1 fallback boundary
+    class _BufOut:
+        def __init__(self) -> None:
+            self.buffer = io.BytesIO()
+
+    base_sr: dict[str, Any] = {
+        "schema_version": 1,
+        "source": "desktop",
+        "run_id": "run_r13_sr",
+        "outcome": "failed",
+        "started_at": "2026-12-13T01:00:00+00:00",
+        "finished_at": "2026-12-13T01:00:01+00:00",
+        "synced": False,
+        "ok": False,
+        "unreachable": None,
+        "dirs": {},
+        "anomalies": [],
+        "stale_subtrees": [],
+        "triggered_by_nonce": None,
+        "keep_all_days": 7,
+        "keep_daily_days": 30,
+        "effective_config": None,
+        "warnings": [],
+        "errors": ["err"],
+        "truncated": False,
+        "truncated_fields": [],
+    }
+    compact_len = len(
+        (json.dumps(base_sr, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    )
+    with monkeypatch.context() as mp:
+        fake_stdout = _BufOut()
+        mp.setattr(sync_mod.sys, "stdout", fake_stdout)
+        mp.setattr(sync_mod.cvc, "MAX_SYNC_RESULT_BYTES", compact_len)
+        emitted_ok, used_fb_ok = sync_mod._emit_bounded_sync_result(
+            base_sr,
+            source_name="desktop",
+            run_id="run_r13_sr",
+            started_at="2026-12-13T01:00:00+00:00",
+            expected_root="/data",
+        )
+        raw_ok = fake_stdout.buffer.getvalue()
+    assert not used_fb_ok and len(raw_ok) == compact_len and emitted_ok["errors"] == ["err"]
+
+    with monkeypatch.context() as mp:
+        fake_stdout2 = _BufOut()
+        mp.setattr(sync_mod.sys, "stdout", fake_stdout2)
+        mp.setattr(sync_mod.cvc, "MAX_SYNC_RESULT_BYTES", 2048)
+        big_sr = dict(base_sr)
+        big_sr["errors"] = ["e" * 500 for _ in range(10)]
+        emitted_fb, used_fb_over = sync_mod._emit_bounded_sync_result(
+            big_sr,
+            source_name="desktop",
+            run_id="run_r13_sr",
+            started_at="2026-12-13T01:00:00+00:00",
+            expected_root="/data",
+        )
+        raw_fb = fake_stdout2.buffer.getvalue()
+    assert used_fb_over is True and len(raw_fb) <= 2048 and emitted_fb["outcome"] == "failed"

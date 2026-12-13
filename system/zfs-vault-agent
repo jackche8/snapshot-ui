@@ -28,6 +28,7 @@ DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
 DEFAULT_REPORT_PATH = "/var/lib/zfs-autosnap/vault/vault.json"
 DEFAULT_REQUEST_PATH = "/var/lib/zfs-autosnap/vault-request/request"
 
+MAX_CONFIG_BYTES = 256 * 1024
 MAX_CONFIG_OUT_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 256 * 1024
 MAX_REPORT_SNAPSHOTS = 200
@@ -682,11 +683,11 @@ def _read_local_config_vault(config_path: str) -> tuple[dict[str, Any] | None, s
         return None, f"config file not found: {config_path}"
     try:
         with open(config_path, "rb") as fh:
-            raw_bytes = fh.read(MAX_REPORT_BYTES + 1)
+            raw_bytes = fh.read(MAX_CONFIG_BYTES + 1)
     except OSError as exc:
         return None, f"failed to read config {config_path}: {exc}"
-    if len(raw_bytes) > MAX_REPORT_BYTES:
-        return None, "config file exceeds size limit"
+    if len(raw_bytes) > MAX_CONFIG_BYTES:
+        return None, f"config file exceeds {MAX_CONFIG_BYTES} bytes limit"
 
     try:
         parsed = load_json_strict(raw_bytes.decode("utf-8", errors="strict"))

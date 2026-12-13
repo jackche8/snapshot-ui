@@ -47,7 +47,7 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | `/var/lib/zfs-autosnap/status.json` | `root:root` | `0644` | `zfs-autosnap` 运行状态 |
 | `/var/lib/zfs-autosnap/vault` | `zfsbackup:zfsbackup` | `0755` | 保险库回传报告目录 |
 | `/var/lib/zfs-autosnap/vault/vault.json` | `zfsbackup:zfsbackup` | `0644` | `zfs-vault-agent report` 原子写入的本电脑专属保险库报告 |
-| `/var/lib/zfs-autosnap/vault-request` | `<desktop-user>:<desktop-user>` | `0755` | 免密码立即备份请求目录（桌面用户原子写入 `request` nonce，≤64 字节） |
+| `/var/lib/zfs-autosnap/vault-request` | `<desktop-user>:<主组>` | `0755` | 免密码立即备份请求目录（桌面用户原子写入 `request` nonce，≤64 字节） |
 
 ### 2. PVE 宿主机（驱动与快照端，无任何客户端 SSH 私钥）
 
@@ -591,7 +591,17 @@ cat /var/lib/code-vault-sync/desktop/.ssh/report_key.pub
 set -euo pipefail
 # 先加载上方「通用安全安装辅助函数」后再执行本节
 
-# 1) 预检清单文件与 zfsbackup 账号/遗留家目录/遗留 authorized_keys（任一存在即停止！）
+# 1) 预检桌面用户与实际主组、清单文件、zfsbackup 账号/遗留家目录/遗留 authorized_keys（任一不满足即停止，不做任何改动！）
+DESKTOP_USER="${DESKTOP_USER:?先设置 DESKTOP_USER=<本机桌面用户名>}"
+if ! id "$DESKTOP_USER" >/dev/null 2>&1; then
+  echo "ERROR: desktop user does not exist: ${DESKTOP_USER}" >&2
+  exit 1
+fi
+DESKTOP_GROUP="$(id -gn "$DESKTOP_USER")"
+if [[ -z "$DESKTOP_GROUP" ]]; then
+  echo "ERROR: failed to determine primary group for desktop user: ${DESKTOP_USER}" >&2
+  exit 1
+fi
 if [[ -e /var/lib/zfs-autosnap/install-manifest.json || -L /var/lib/zfs-autosnap/install-manifest.json ]]; then
   echo "ERROR: /var/lib/zfs-autosnap/install-manifest.json already exists; roll back or inspect previous install" >&2
   exit 1
@@ -679,8 +689,7 @@ printf 'zfsbackup\ttrue\n' >> "$CLIENT_USERS_LOG"
 safe_mkdir_tracked /etc/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfs-autosnap/vault 0755 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
-DESKTOP_USER="${DESKTOP_USER:?先设置 DESKTOP_USER=<本机桌面用户名>}"
-safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 "$DESKTOP_USER" "$DESKTOP_USER" "$CLIENT_DIRS_LOG"
+safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 "$DESKTOP_USER" "$DESKTOP_GROUP" "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup 0750 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup/.ssh 0700 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 
