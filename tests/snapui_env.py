@@ -226,7 +226,7 @@ class Env:
                 path.unlink()
 
     def write_vault(self, kind: str | None = "backed_up", nonce: str | None = None, offline: int = 0) -> None:
-        """写一份符合第九轮报告契约（schema_version 2）的 vault.json。
+        """写一份符合报告契约（schema_version 3，含 host_seq）的 vault.json。
 
         kind：backed_up 正常 / partial 本轮快照已拍但有目录没同步成功 / failed 本轮失败（不拍快照）/
         stale 结果是 backed_up 但 last_success 已过 5 小时 / only_partial 只有部分快照、从没完整过（last_success 为 null）/
@@ -238,8 +238,8 @@ class Env:
             return
         if kind == "garbage":
             rep: dict = {
-                "schema_version": 2, "source": "desktop", "status": "partial", "ok": False,
-                "run_id": 5, "host_time": "bad", "last_success": None, "last_snapshot": "x", "triggered_by_nonce": "含空格 的值",
+                "schema_version": 3, "source": "desktop", "status": "partial", "ok": False,
+                "run_id": 5, "host_seq": "x", "host_time": "bad", "last_success": None, "last_snapshot": "x", "triggered_by_nonce": "含空格 的值",
                 "unreachable_since_last_report": [], "snapshots": [1, "code-x", {"creation": "bad"}, {"name": "code-y", "complete": "yes"}],
                 "anomalies": "x", "errors": "注意", "effective_config": [], "truncated": "yes", "truncated_fields": "snapshots",
             }
@@ -262,9 +262,10 @@ class Env:
                 "failed": ["rsync 连接中断 (rc=12)：connection unexpectedly closed"],
             }.get(kind, [])
             rep = {
-                "schema_version": 2,
+                "schema_version": 3,
                 "source": "desktop",
                 "run_id": f"run-{kind}",
+                "host_seq": 1000,
                 "host_time": iso(host),
                 "status": status,
                 "ok": status == "backed_up",
