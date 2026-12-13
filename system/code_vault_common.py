@@ -31,6 +31,7 @@ ZFS_PROP_COMPLETE = "codevault:complete"
 ZFS_PROP_RUN_ID = "codevault:run_id"
 ZFS_PROP_AGE_LO = "codevault:age_lo"
 ZFS_PROP_AGE_CLOCK = "codevault:age_clock"
+ZFS_PROP_DAY_UNCERTAIN = "codevault:day_uncertain"
 ZFS_PROP_AGE_HW = "codevault:age_hw"
 ZFS_PROP_REPORT_HW = "codevault:report_hw"
 REPORT_SCHEMA_VERSION = 3

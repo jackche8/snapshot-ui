@@ -530,8 +530,13 @@ def advance_age_clock(
     boot_id_path: str,
     logger_bin: str,
     source_name: str,
+    trace: dict[str, bool] | None = None,
 ) -> tuple[int, bool, str | None, str | None, str | None]:
     """Advance per-source monotonic `age_clock` ONCE at round start, before sync/snapshot/cleanup.
+
+    If `trace` is given, `trace["continuous"]` is set to True only when this reading continued the
+    previous one under the same boot_id with CLOCK_BOOTTIME not going backwards (the only case in
+    which no elapsed time was lost between the two readings).
 
     Returns `(current_age_sec, clock_readable, prune_skip_host_reason, prune_skip_client_reason, age_hw_write_err)`.
     - Always non-decreasing: seeded with max(state_seconds, dataset `codevault:age_hw`), starting from 0
@@ -604,6 +609,8 @@ def advance_age_clock(
                             f"{drift:.1f}s > {WALL_CLOCK_DRIFT_WARN_SECONDS}s (advisory only)",
                         )
                 new_sec = max(prev_sec + delta_bt, ds_hw)
+                if trace is not None:
+                    trace["continuous"] = True
                 new_rec: dict[str, Any] = {
                     "seconds": new_sec,
                     "boot_id": cur_boot_id,
@@ -1275,10 +1282,14 @@ def get_dataset_space(zfs_bin: str, dataset: str) -> tuple[int | None, int | Non
 def list_code_snapshots(
     zfs_bin: str, dataset: str
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """B1 + Ruling #5 + R17-1: Return [{name, creation, createtxg, guid, complete, run_id, age_clock, age_clock_raw, age_lo, age_lo_raw}, ...] ordered by (createtxg, name)."""
+    """B1 + Ruling #5 + R17-1: Return [{name, creation, createtxg, guid, complete, run_id, age_clock,
+    age_clock_raw, age_lo, age_lo_raw, day_uncertain, day_uncertain_raw}, ...] ordered by (createtxg, name).
+
+    `day_uncertain` is True for `codevault:day_uncertain=1`, False when unset, None for any other value.
+    """
     props = (
         f"name,creation,createtxg,guid,{cvc.ZFS_PROP_COMPLETE},"
-        f"{cvc.ZFS_PROP_RUN_ID},{cvc.ZFS_PROP_AGE_CLOCK},{cvc.ZFS_PROP_AGE_LO}"
+        f"{cvc.ZFS_PROP_RUN_ID},{cvc.ZFS_PROP_AGE_CLOCK},{cvc.ZFS_PROP_AGE_LO},{cvc.ZFS_PROP_DAY_UNCERTAIN}"
     )
     rc, out_b, err_b, bound_err = cvc.run_bounded(
         [
@@ -1327,6 +1338,7 @@ def list_code_snapshots(
         raw_rid = parts[5].strip() if len(parts) >= 6 else "-"
         raw_age = parts[6].strip() if len(parts) >= 7 else "-"
         raw_age_lo = parts[7].strip() if len(parts) >= 8 else "-"
+        raw_uncertain = parts[8].strip() if len(parts) >= 9 else "-"
         comp_val: bool | None = True if raw_comp == "1" else (False if raw_comp == "0" else None)
         rid_val: str | None = None if raw_rid in ("", "-") else raw_rid
         age_val: int | None = _parse_age_clock_prop(raw_age)
@@ -1343,6 +1355,8 @@ def list_code_snapshots(
                 "age_clock_raw": raw_age,
                 "age_lo": age_lo_val,
                 "age_lo_raw": raw_age_lo,
+                "day_uncertain": True if raw_uncertain == "1" else (False if raw_uncertain in ("", "-") else None),
+                "day_uncertain_raw": raw_uncertain,
             }
         )
     snaps.sort(key=lambda item: (item["createtxg"], item["name"]))
@@ -1429,6 +1443,25 @@ def set_snapshot_age_clock_and_verify(
     return None
 
 
+def set_snapshot_day_uncertain_and_verify(zfs_bin: str, full_snap: str) -> str | None:
+    """Write `codevault:day_uncertain=1` on a snapshot and verify local read-back. Idempotent; never cleared."""
+    prop = cvc.ZFS_PROP_DAY_UNCERTAIN
+    rc, _out_b, err_b, bound_err = cvc.run_bounded([zfs_bin, "set", f"{prop}=1", full_snap], timeout=30)
+    if bound_err or rc != 0:
+        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
+        return f"zfs set {prop}=1 {full_snap} failed: {err_txt or rc}"
+    rc_g, out_g, err_g, bound_g = cvc.run_bounded(
+        [zfs_bin, "get", "-H", "-p", "-o", "value,source", prop, full_snap], timeout=30
+    )
+    if bound_g or rc_g != 0:
+        err_txt = bound_g or err_g.decode("utf-8", errors="replace").strip()
+        return f"zfs get {prop} verification failed for {full_snap}: {err_txt or rc_g}"
+    got = [l.split("\t") for l in out_g.decode("utf-8", errors="replace").splitlines() if l.strip()]
+    if len(got) != 1 or len(got[0]) < 2 or got[0][0].strip() != "1" or got[0][1].strip() != "local":
+        return f"snapshot {full_snap} {prop} mismatch: expected '1' (local), got {got!r}"
+    return None
+
+
 def create_snapshot_only(
     zfs_bin: str,
     dataset: str,
@@ -1437,6 +1470,7 @@ def create_snapshot_only(
     *,
     complete: bool,
     age_lo: int,
+    day_uncertain: bool = False,
     recorded_snapshots: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Ruling #5 + #7 + R17 B5 + R17-1: Create unique UTC ZFS snapshot `code-YYYYmmddTHHMMSSZ-<run_id[:8]>`
@@ -1444,6 +1478,8 @@ def create_snapshot_only(
     `codevault:age_clock` (upper bound P) is intentionally NOT written until after snapshot creation is
     confirmed, so even if the process crashes mid-way the snapshot has no `age_clock` (counts as age 0
     and is missing from host state, refusing cleanup).
+    `day_uncertain=True` (the pre-creation reading is already known to be unreliable) also writes
+    `codevault:day_uncertain=1` atomically.
     Refuses to create or overwrite if the target snapshot name already exists in host state or ZFS.
     """
     try:
@@ -1465,6 +1501,7 @@ def create_snapshot_only(
     if any(s["name"] == snap_name for s in existing_snaps):
         return None, f"snapshot {full_snap} already exists in ZFS; refusing to overwrite"
 
+    uncertain_opt = ["-o", f"{cvc.ZFS_PROP_DAY_UNCERTAIN}=1"] if day_uncertain else []
     rc, _out_b, err_b, bound_err = cvc.run_bounded(
         [
             zfs_bin,
@@ -1475,6 +1512,7 @@ def create_snapshot_only(
             f"{cvc.ZFS_PROP_RUN_ID}={run_id}",
             "-o",
             f"{cvc.ZFS_PROP_AGE_LO}={age_lo_int}",
+            *uncertain_opt,
             full_snap,
         ],
         timeout=ZFS_SNAPSHOT_TIMEOUT_SECONDS,
@@ -1490,11 +1528,17 @@ def create_snapshot_only(
     if not match:
         return None, f"created snapshot {full_snap} not found in zfs list"
     item = match[0]
-    if item["complete"] is not complete or item["run_id"] != run_id or item["age_lo"] != age_lo_int:
+    if (
+        item["complete"] is not complete
+        or item["run_id"] != run_id
+        or item["age_lo"] != age_lo_int
+        or item["day_uncertain"] is not day_uncertain
+    ):
         return (
             None,
             f"snapshot {full_snap} property mismatch (complete={item['complete']!r}, "
-            f"run_id={item['run_id']!r}, age_lo={item['age_lo']!r})",
+            f"run_id={item['run_id']!r}, age_lo={item['age_lo']!r}, "
+            f"day_uncertain={item['day_uncertain_raw']!r})",
         )
 
     return {
@@ -1507,6 +1551,7 @@ def create_snapshot_only(
         "age_lo": age_lo_int,
         "age_clock": None,
         "stamp_pending": True,
+        "day_uncertain": day_uncertain,
         "held": False,
     }, None
 
@@ -1527,6 +1572,12 @@ def complete_pending_age_stamps(
     Uses this round's `current_age_sec` (>= original post-creation P, strictly more conservative so
     computed age only underestimates). Leaves `stamp_pending=True` on failure so the snapshot stays
     protected (age counts as 0) until stamped and verified.
+
+    A snapshot that is still pending at round start did not get its post-creation reading in the round
+    that created it, so real time may have been lost (power loss, unreadable boot_id, failed write) and
+    the day this retry stamps cannot be proven. Every such snapshot is first marked
+    `codevault:day_uncertain=1` (ZFS, then state). That needs no clock, so it also runs when the clock
+    is unreadable, and re-running it after a crash between the two writes repairs the state.
     """
     errs: list[str] = []
     recorded = state.get("snapshots", {})
@@ -1542,6 +1593,13 @@ def complete_pending_age_stamps(
             if short_name not in live_names:
                 errs.append(f"recorded pending-stamp snapshot {short_name} missing from ZFS")
                 continue
+            if rec.get("day_uncertain") is not True:
+                u_err = set_snapshot_day_uncertain_and_verify(zfs_bin, f"{dataset}@{short_name}")
+                if u_err:
+                    errs.append(f"cannot mark pending snapshot {short_name} as day-uncertain: {u_err}")
+                    continue
+                rec["day_uncertain"] = True
+                save_host_state(state_path, state)
             if not age_clock_readable or age_hw_write_err is not None:
                 errs.append(
                     f"cannot stamp pending {cvc.ZFS_PROP_AGE_CLOCK} for {short_name}: "
@@ -1620,6 +1678,8 @@ def select_snapshots_to_keep(
         monotonic day, else latest any.
     - Day-boundary safety: if `age_lo` is missing/invalid/`> age_clock`, OR if
       `floor(age_lo / 86400) != floor(age_clock / 86400)` (creation straddled a day boundary),
+      OR if the snapshot carries `day_uncertain` (its bracket was not taken continuously under one
+      boot_id and stamped at once, so the stamped day may be earlier than the real one),
       attribution is uncertain: within the daily window (and unconditionally for missing/invalid
       `age_lo`) the snapshot is ALWAYS kept and excluded from per-day selection so it can never
       displace an unambiguous snapshot from an actual running day.
@@ -1689,9 +1749,9 @@ def select_snapshots_to_keep(
             keep_set.add(item["name"])
         if age_sec <= daily_span:
             assert isinstance(snap_lo, int)
-            if (snap_lo // 86400) != (snap_age // 86400):
-                # Creation straddled a monotonic day boundary: attribution is uncertain, so ALWAYS keep
-                # within the daily window and exclude from per-day selection!
+            if item.get("day_uncertain") is True or (snap_lo // 86400) != (snap_age // 86400):
+                # Flagged day-uncertain, or creation straddled a monotonic day boundary: attribution is
+                # uncertain, so ALWAYS keep within the daily window and exclude from per-day selection!
                 keep_set.add(item["name"])
             else:
                 day_key = snap_age // 86400
@@ -1885,6 +1945,24 @@ def verify_host_state_matches_zfs(
                     "automatic snapshot deletion disabled"
                 ]
 
+        rec_uncertain = rec.get("day_uncertain", False)  # records older than this field: not flagged
+        if not isinstance(rec_uncertain, bool):
+            return [], [
+                f"corrupt recorded day_uncertain for {short_name} ({rec_uncertain!r}); "
+                "automatic snapshot deletion disabled"
+            ]
+        if s["day_uncertain"] is None:
+            return [], [
+                f"invalid {cvc.ZFS_PROP_DAY_UNCERTAIN} on {short_name} ({s['day_uncertain_raw']!r}); "
+                "automatic snapshot deletion disabled"
+            ]
+        if s["day_uncertain"] is not rec_uncertain:
+            return [], [
+                f"recorded day_uncertain mismatch for {short_name} "
+                f"(state={rec_uncertain}, zfs={s['day_uncertain_raw']!r}); "
+                "automatic snapshot deletion disabled"
+            ]
+
         ordered.append(
             {
                 "name": short_name,
@@ -1897,6 +1975,7 @@ def verify_host_state_matches_zfs(
                 "age_lo": s["age_lo"],
                 "age_lo_raw": s["age_lo_raw"],
                 "stamp_pending": is_stamp_pending,
+                "day_uncertain": rec_uncertain,
             }
         )
 
@@ -2913,6 +2992,8 @@ def _process_one_source(
                         prune_skip_host_reason = pre_snap_age_hw_err
                         prune_skip_client_reason = AGE_HW_WRITE_FAIL_CLIENT_ERROR
 
+                    # A1: an unreadable pre-creation reading lost the time since the last anchor, so the
+                    # day of this snapshot is already unprovable: flag it atomically at creation.
                     snap_rec, snap_err = create_snapshot_only(
                         zfs_bin,
                         dataset,
@@ -2920,6 +3001,7 @@ def _process_one_source(
                         run_id,
                         complete=snap_complete,
                         age_lo=age_lo_val,
+                        day_uncertain=not pre_snap_clock_readable,
                         recorded_snapshots=state.get("snapshots", {}),
                     )
                     if snap_err or snap_rec is None:
@@ -2956,6 +3038,7 @@ def _process_one_source(
                             dataset_age_hw if dataset_age_hw is not None else 0,
                             current_age_sec,
                         )
+                        post_trace: dict[str, bool] = {}
                         (
                             post_age_sec,
                             post_clock_readable,
@@ -2972,6 +3055,7 @@ def _process_one_source(
                             boot_id_path=boot_id_path,
                             logger_bin=logger_bin,
                             source_name=source_name,
+                            trace=post_trace,
                         )
                         current_age_sec = post_age_sec
                         if not post_clock_readable:
@@ -3009,10 +3093,20 @@ def _process_one_source(
                                 client_errors.append(AGE_STAMP_FAIL_CLIENT_ERROR)
                             report_status = "failed"
                         else:
+                            # A1: the day is proven only if this reading continued the pre-creation one
+                            # under the same boot_id AND the stamp below succeeds right now. Otherwise
+                            # flag first (ZFS, then state); if stamping fails after that, the snapshot
+                            # stays pending and the next round's retry flags it.
                             stamp_val = max(post_age_sec, age_lo_val)
-                            stamp_err = set_snapshot_age_clock_and_verify(
-                                zfs_bin, f"{dataset}@{snap_rec['name']}", stamp_val
-                            )
+                            full_new_snap = f"{dataset}@{snap_rec['name']}"
+                            stamp_err = None
+                            if not snap_rec["day_uncertain"] and post_trace.get("continuous") is not True:
+                                stamp_err = set_snapshot_day_uncertain_and_verify(zfs_bin, full_new_snap)
+                                if stamp_err is None:
+                                    snap_rec["day_uncertain"] = True
+                                    save_host_state(state_path, state)
+                            if stamp_err is None:
+                                stamp_err = set_snapshot_age_clock_and_verify(zfs_bin, full_new_snap, stamp_val)
                             if stamp_err:
                                 stamp_failed_this_round = True
                                 host_errors.append(stamp_err)

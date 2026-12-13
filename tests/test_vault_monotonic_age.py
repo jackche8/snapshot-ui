@@ -800,14 +800,23 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
       - NTP status (yes/no/error),
       - zfs hold failures,
       - partial vs complete syncs,
-      - occasional unreadable boottime/boot_id.
+      - occasional unreadable boottime/boot_id (whole round, or one single boot_id read right before
+        or right after `zfs snapshot`),
+      - power loss right after `stamp_pending=True` reached the disk, followed by a reboot.
     Invariants checked on EVERY round:
       1) Every deleted snapshot had true cumulative uptime > 7 * 86400;
       2) For every monotonic day D with any snapshot whose true uptime age <= 30 * 86400,
          at least one snapshot from day D survives;
       3) At least 1 snapshot always survives after creation; at most 6 deleted per round;
       4) `age_clock.seconds` is non-decreasing and never exceeds true cumulative uptime.
+      5) A stamped snapshot whose real day (counter that never loses time within a boot) differs from
+         its stamped day is flagged `codevault:day_uncertain=1` or visibly straddles a day boundary;
+         the flag is never cleared and always matches host state.
     """
+
+    class _PowerLoss(BaseException):
+        """Simulated power cut (not an `Exception`, so the per-source handler cannot swallow it)."""
+
     rng = random.Random(20261213)
     day = 86400
 
@@ -870,6 +879,17 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
         "reports_validated": 0,
         "snap_truth_counter": {},
         "snap_truth_uptime": {},
+        "snap_truth_ideal": {},
+        # "Ideal" counter: follows every anchor the host persists, but keeps counting real uptime
+        # when the host loses its anchor (unreadable clock) instead of freezing like the host does.
+        "ideal_sec": 0.0,
+        "ideal_bt": 10_000.0,
+        "boot_id_fail_calls": (),
+        "boot_id_calls": 0,
+        "power_loss": False,
+        "names_before": set(),
+        "power_losses": 0,
+        "single_read_failures": 0,
         "total_sync_time": 0,
         "total_io_latency": 0,
         "probe_fast_round": False,
@@ -879,6 +899,9 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
         if sim["anchor_known"] and not sim["boottime_err"] and not sim["boot_id_err"]:
             return sim["anchor_sec"] + max(0.0, sim["boottime"] - sim["anchor_bt"])
         return sim["anchor_sec"]
+
+    def _ideal_counter() -> float:
+        return sim["ideal_sec"] + max(0.0, sim["boottime"] - sim["ideal_bt"])
 
     def _advance_intra(dt: int) -> None:
         if dt <= 0:
@@ -927,6 +950,7 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
                 sname_t = target_full.split("@", 1)[1]
                 sim["snap_truth_counter"][sname_t] = _current_sim_counter()
                 sim["snap_truth_uptime"][sname_t] = sim["true_uptime"]
+                sim["snap_truth_ideal"][sname_t] = _ideal_counter()
             return rc_z, out_s.getvalue().encode("utf-8"), err_s.getvalue().encode("utf-8"), None
         if exe == "INPROC_ZPOOL":
             return 0, b"20\n", b"", None
@@ -1025,19 +1049,45 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
     orig_advance = snap_mod.advance_age_clock
 
     def _tracked_advance(**kw: Any) -> Any:
+        if sim["power_loss"] and set(kw["state"].get("snapshots", {})) - sim["names_before"]:
+            # The new snapshot's record (stamp_pending=True) is on disk; cut power before the
+            # post-creation reading is taken.
+            raise _PowerLoss()
         res = orig_advance(**kw)
         st_ac = kw["state"].get("age_clock")
         if isinstance(st_ac, dict) and st_ac.get("boot_id") is not None and st_ac.get("boottime") is not None:
             sim["anchor_sec"] = float(st_ac["seconds"])
             sim["anchor_bt"] = float(st_ac["boottime"])
             sim["anchor_known"] = True
+            sim["ideal_sec"] = sim["anchor_sec"]
+            sim["ideal_bt"] = sim["anchor_bt"]
         else:
             if isinstance(st_ac, dict) and isinstance(st_ac.get("seconds"), (int, float)):
                 sim["anchor_sec"] = float(st_ac["seconds"])
             sim["anchor_known"] = False
         return res
 
+    orig_read_boot_id = snap_mod.read_host_boot_id
+
+    def _flaky_read_boot_id(path: str) -> tuple[str | None, str | None]:
+        sim["boot_id_calls"] += 1
+        if sim["boot_id_calls"] in sim["boot_id_fail_calls"]:
+            return None, "injected single boot_id read failure"
+        return orig_read_boot_id(path)
+
+    def _reboot(new_boottime: float) -> None:
+        nonlocal boot_idx
+        boot_idx += 1
+        boot_id_file.write_text(f"boot-{boot_idx:04d}\n", encoding="utf-8")
+        sim["ideal_sec"] = _ideal_counter()
+        sim["ideal_bt"] = new_boottime
+        sim["boottime"] = new_boottime
+        sim["anchor_known"] = False
+
+    flagged_seen: set[str] = set()
+
     with monkeypatch.context() as mp:
+        mp.setattr(snap_mod, "read_host_boot_id", _flaky_read_boot_id)
         mp.setattr(snap_mod.cvc, "run_bounded", _inproc_run_bounded)
         mp.setattr(snap_mod.cvc, "log_msg", lambda *_a, **_k: None)
         mp.setattr(snap_mod.cvc, "get_now", lambda: sim["wall"])
@@ -1057,6 +1107,7 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
             dt_up = rng.choice([300, 600, 900, 1800, 3600, 14400, 28800, 50400])
             live_cur = zfs_state["datasets"]["vault/sources/desktop"]["snapshots"]
             sim["probe_fast_round"] = False
+            aimed_at_day_edge = False
             if live_cur and rng.random() < 0.25:
                 probe_candidates: list[int] = []
                 for s_item in live_cur:
@@ -1078,6 +1129,7 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
                 delta_edge = int(next_day_edge - cur_c) - rng.randint(1, 40)
                 if 600 <= delta_edge <= 50400:
                     dt_up = delta_edge
+                    aimed_at_day_edge = True
 
             sim["true_uptime"] += dt_up
             # 2) Optional reboot (10% chance): downtime & pre-shutdown tail do NOT add to sim_counter!
@@ -1092,12 +1144,10 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
             )
 
             if rebooted:
-                boot_idx += 1
-                boot_id_file.write_text(f"boot-{boot_idx:04d}\n", encoding="utf-8")
-                sim["boottime"] = float(rng.randint(10, 5000))
+                sim["boottime"] += dt_up  # uptime before the shutdown: real, but never counted by the host
+                _reboot(float(rng.randint(10, 5000)))
                 downtime_wall = rng.randint(60, 20 * day)
                 sim["wall"] += dt_up + downtime_wall
-                sim["anchor_known"] = False
             else:
                 sim["boottime"] += dt_up
                 sim["wall"] += dt_up
@@ -1139,26 +1189,53 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
             else:
                 zfs_state["fail_rules"] = []
 
-            before_snaps = {s["name"]: dict(s) for s in zfs_state["datasets"]["vault/sources/desktop"]["snapshots"]}
+            # 5) A1 faults (more likely when the round sits right before a day boundary): power loss
+            #    right after the pending record is saved, or ONE failing boot_id read (2 = right
+            #    before `zfs snapshot`, 3 = right after it).
+            r_a1 = rng.random() / (5.0 if aimed_at_day_edge else 1.0)
+            sim["power_loss"] = False
+            sim["boot_id_fail_calls"] = ()
+            sim["boot_id_calls"] = 0
+            if sim["probe_fast_round"] or sim["boot_id_err"] or sim["boottime_err"]:
+                pass
+            elif r_a1 < 0.05:
+                sim["power_loss"] = True
+            elif r_a1 < 0.08:
+                sim["boot_id_fail_calls"] = (2,)
+            elif r_a1 < 0.11:
+                sim["boot_id_fail_calls"] = (3,)
 
+            before_snaps = {s["name"]: dict(s) for s in zfs_state["datasets"]["vault/sources/desktop"]["snapshots"]}
+            sim["names_before"] = set(before_snaps)
+
+            power_lost = False
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                snap_mod._process_one_source(
-                    cfg=cfg,
-                    src_cfg=cfg["sources"]["desktop"],
-                    all_source_cfgs=cfg["sources"],
-                    lxc_mounts=lxc_mounts,
-                    allowed_uid_ranges=allowed_uid_ranges,
-                    host_passwd_uids=host_passwd_uids,
-                    global_errors=[],
-                    pct_bin="INPROC_PCT",
-                    zfs_bin="INPROC_ZFS",
-                    zpool_bin="INPROC_ZPOOL",
-                    findmnt_bin="INPROC_FINDMNT",
-                    logger_bin="INPROC_LOGGER",
-                    proc_root=str(proc_root),
-                    boot_id_path=str(tmp_path / "missing_bid") if sim["boot_id_err"] else str(boot_id_file),
-                    no_prune=False,
-                )
+                try:
+                    snap_mod._process_one_source(
+                        cfg=cfg,
+                        src_cfg=cfg["sources"]["desktop"],
+                        all_source_cfgs=cfg["sources"],
+                        lxc_mounts=lxc_mounts,
+                        allowed_uid_ranges=allowed_uid_ranges,
+                        host_passwd_uids=host_passwd_uids,
+                        global_errors=[],
+                        pct_bin="INPROC_PCT",
+                        zfs_bin="INPROC_ZFS",
+                        zpool_bin="INPROC_ZPOOL",
+                        findmnt_bin="INPROC_FINDMNT",
+                        logger_bin="INPROC_LOGGER",
+                        proc_root=str(proc_root),
+                        boot_id_path=str(tmp_path / "missing_bid") if sim["boot_id_err"] else str(boot_id_file),
+                        no_prune=False,
+                    )
+                except _PowerLoss:
+                    power_lost = True
+            if power_lost:
+                sim["power_losses"] += 1
+                _reboot(float(rng.randint(10, 5000)))
+                sim["wall"] += rng.randint(60, 3 * day)
+            elif sim["boot_id_fail_calls"] and sim["boot_id_calls"] >= sim["boot_id_fail_calls"][0]:
+                sim["single_read_failures"] += 1
 
             after_list = zfs_state["datasets"]["vault/sources/desktop"]["snapshots"]
             after_snaps = {s["name"]: dict(s) for s in after_list}
@@ -1173,7 +1250,7 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
                 truth[cname] = {
                     "true_counter": tc,
                     "true_uptime": tu,
-                    "true_day": int(tc // day),
+                    "true_day": int(sim["snap_truth_ideal"].get(cname, tc) // day),
                     "complete": c_obj["properties"]["codevault:complete"] == "1",
                 }
                 if "codevault:age_lo" in c_obj["properties"] and "codevault:age_clock" in c_obj["properties"]:
@@ -1224,6 +1301,33 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
             )
             prev_age_seconds = cur_sec
 
+            # INVARIANT 5: a stamped day that differs from the real day is always flagged (or visibly
+            # straddling); the flag is never cleared and state agrees with ZFS.
+            for sname, s_obj in after_snaps.items():
+                props_s = s_obj["properties"]
+                flagged = props_s.get("codevault:day_uncertain") == "1"
+                assert flagged or "codevault:day_uncertain" not in props_s
+                assert flagged or sname not in flagged_seen, f"step {step}: day_uncertain cleared on {sname}"
+                if flagged:
+                    flagged_seen.add(sname)
+                rec_s = st_now["snapshots"].get(sname)
+                if rec_s is not None and rec_s.get("stamp_pending") is not True:
+                    assert rec_s.get("day_uncertain", False) is flagged, (
+                        f"step {step}: state/ZFS day_uncertain disagree on {sname}"
+                    )
+                if "codevault:age_clock" in props_s and "codevault:age_lo" in props_s:
+                    stamped_day = int(props_s["codevault:age_clock"]) // day
+                    straddles = int(props_s["codevault:age_lo"]) // day != stamped_day
+                    assert truth[sname]["true_day"] == stamped_day or flagged or straddles, (
+                        f"step {step}: VIOLATION — {sname} really created on day {truth[sname]['true_day']} "
+                        f"is stamped as day {stamped_day} without day_uncertain"
+                    )
+
+    assert sim["power_losses"] >= 5, f"property test must exercise power loss after stamp_pending: {sim['power_losses']}"
+    assert sim["single_read_failures"] >= 5, (
+        f"property test must exercise single boot_id read failures: {sim['single_read_failures']}"
+    )
+    assert flagged_seen, "property test never produced a day_uncertain snapshot"
     assert total_created >= 150, f"property test too sparse: created only {total_created}"
     assert total_deleted >= 30, f"property test did not exercise deletions: deleted only {total_deleted}"
     assert sim["total_sync_time"] > 10_000, "property test must exercise intra-round sync durations"
