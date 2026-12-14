@@ -8,12 +8,16 @@ Invoked per source inside the container as isolated user `vs-<name>`:
   - `code-vault-sync report --source <name> --run-id <run_id>`
       Reads host-authoritative report JSON (<=256KB) from stdin and delivers it to `<name>`'s
       `zfs-vault-agent report` using `<name>`'s dedicated SSH report key.
+  - `code-vault-sync browse --source <name> --verb ls|preview --root-index 0 --rel <rel> [--cursor N]`
+      As `vb-<name>`, for host `code-vault-live`: lists one folder or reads one small file on the
+      computer through its existing `rrsync -ro` line (design §2); prints one JSON line.
 
 Has ZERO ZFS tools or privileges and NO container systemd timer.
 """
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import hashlib
 import json
@@ -21,10 +25,12 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -1693,6 +1699,366 @@ def cmd_report(
     return 0
 
 
+# ---------------------------------------------------------------- live browsing (design §2)
+# `code-vault-sync browse` runs as `vb-<name>` (a different uid from `vs-<name>`, no write access to the
+# mirror) with a copy of the pull key, against the computer's existing `rrsync -ro <root>` line: nothing
+# changes on the computer.  It only lists one folder or reads one small file; it changes no state.
+BROWSE_KEY_DIR = "/var/lib/code-vault-browse"   # <dir>/<name>/id_pull and known_hosts (install.sh copies them)
+BROWSE_TMP_DIR = "/dev/shm"                     # a preview is fetched into a private tmpfs dir and removed
+BROWSE_SECONDS = 15
+BROWSE_CONNECT_TIMEOUT = 8
+BROWSE_RSYNC_OUTPUT_BYTES = 16 * 1024 * 1024     # one folder of 20,000 names plus the -vv lines
+BROWSE_STDOUT_LIMITS = {"ls": 4 * 1024 * 1024, "preview": 3 * 1024 * 1024}
+BROWSE_EXIT_REFUSED = 3                          # a business error: stdout carries {"ok": false, "error": code}
+BROWSE_ERRORS = frozenset(cvc.LIVE_ERRORS) | {"invalid"}
+LIST_LINE_RE = re.compile(rb"^([dlcbps-])[rwxsStT-]{9}\S* +([0-9,]+) ([0-9]{4})/([0-9]{2})/([0-9]{2}) "
+                          rb"([0-9]{2}):([0-9]{2}):([0-9]{2}) (.+)$")
+FILTER_LINE_RE = re.compile(rb"^(?:\[sender\] )?hiding (?:directory|file) (.+)$")
+OPENDIR_DENIED_RE = re.compile(rb'opendir "(.+)" failed: Permission denied')
+NAME_ESCAPE_RE = re.compile(rb"\\#([0-7]{3})")
+GITIGNORE_SUFFIX = " [per-dir .gitignore]"
+ENTRY_TYPE = {b"d": "dir", b"l": "link", b"-": "file"}
+
+
+class BrowseRefused(Exception):
+    def __init__(self, code: str, message: str | None = None) -> None:
+        super().__init__(code)
+        self.code, self.message = code, message
+
+
+def _list_name(raw: bytes) -> str:
+    """A name as rsync prints it (`\\#ooo` for control bytes and for a `\\` before `#`), shown as text."""
+    return NAME_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 8)]), raw).decode("utf-8", "replace")
+
+
+def _glob_literal(rel: str) -> str:
+    """A path as a remote argument that matches only itself: the computer's rrsync (and an older rsync
+    server) expands wildcards in it, so `a[1]` would list a sibling `a1`.  `[[]` means `[` both to
+    glob(3) and to Python's glob."""
+    return "".join(f"[{ch}]" if ch in "[*?" else ch for ch in rel)
+
+
+def _remote(src: dict[str, Any], rel: str, *, contents: bool) -> str:
+    path = _glob_literal(rel)
+    return f"{src['pull_target']}:/{path}" + ("/" if contents and path else "")
+
+
+def parse_list_only(out: bytes) -> list[dict[str, Any]]:
+    """`rsync --list-only -l` lines -> {path, type, size, mtime, link_target?} (times are UTC: TZ=UTC)."""
+    entries = []
+    for line in out.split(b"\n"):
+        m = LIST_LINE_RE.match(line)
+        if not m:
+            continue
+        kind, rest = ENTRY_TYPE.get(m.group(1), "special"), m.group(9)
+        target = None
+        if kind == "link" and b" -> " in rest:
+            rest, target = rest.split(b" -> ", 1)
+        y, mo, d, h, mi, s = (m.group(i).decode() for i in range(3, 9))
+        entry = {"path": _list_name(rest), "type": kind, "size": int(m.group(2).replace(b",", b"")),
+                 "mtime": f"{y}-{mo}-{d}T{h}:{mi}:{s}Z"}
+        if target is not None:
+            entry["link_target"] = _list_name(target)
+        entries.append(entry)
+    return entries
+
+
+def _browse_failure(rc: int, out: bytes, err: bytes, bound_err: str | None) -> BrowseRefused:
+    """Why an rsync call of a live request failed, as one of the live error codes.  The computer's
+    rrsync speaks first (its own refusals), then ssh."""
+    low = (out + b"\n" + err).decode("utf-8", "replace").lower()
+    if bound_err and "timed out" in bound_err:
+        return BrowseRefused("timeout")
+    if bound_err:
+        return BrowseRefused("invalid", "the listing is too large to read")
+    if "unsafe arg" in low:
+        return BrowseRefused("outside_root")
+    if any(p in low for p in ("permission denied (publickey", "host key verification failed",
+                              "remote host identification has changed", "too many authentication failures")):
+        return BrowseRefused("offline", "电脑拒绝了浏览用的密钥（请检查电脑上的授权，或在页面上重新添加这台电脑）")
+    if any(p in low for p in UNREACHABLE_PATTERNS) or rc == 255:
+        return BrowseRefused("offline")
+    if "no such file or directory" in low:
+        return BrowseRefused("not_found")
+    if "permission denied" in low:
+        return BrowseRefused("unreadable")
+    return BrowseRefused("invalid", f"rsync rc={rc}")
+
+
+def _pattern(parts: list[str], suffix: str = "") -> str:
+    """An anchored rsync pattern for a path below the transfer root, plus `suffix` (`/`, `/*`).  rsync
+    reads a backslash as an escape only in a pattern that has a wildcard somewhere, so the whole pattern
+    decides whether every name in it is escaped."""
+    raw = "/".join(parts)
+    wild = any(ch in cvc.RSYNC_WILDCARDS for ch in raw + suffix)
+    body = "".join("\\" + ch if ch in "\\*?[]" else ch for ch in raw) if wild else raw
+    return f"/{body}{suffix}" if body else "/" + suffix.lstrip("/")
+
+
+class Browser:
+    """One live request against one computer: rsync over ssh with the browse key, bounded in time."""
+
+    def __init__(self, cfg: dict[str, Any], source_name: str, rsync_bin: str, ssh_bin: str) -> None:
+        src = cfg["sources"].get(source_name)
+        if src is None:
+            raise BrowseRefused("invalid", "unknown source")
+        self.src, self.rsync_bin = src, rsync_bin
+        key_dir = os.path.join(BROWSE_KEY_DIR, source_name)
+        self.ssh_e = build_pull_ssh_e(ssh_bin, os.path.join(key_dir, "id_pull"), src["port"],
+                                      min(BROWSE_CONNECT_TIMEOUT, src["ssh_connect_timeout"]),
+                                      os.path.join(key_dir, "known_hosts"))
+        self.deadline = time.monotonic() + BROWSE_SECONDS
+        self.root = src["rrsync_root"]
+
+    def rsync(self, args: list[str]) -> tuple[int, bytes, bytes, str | None]:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            return -1, b"", b"", "subprocess timed out after 0s"
+        return cvc.run_bounded([self.rsync_bin, "-l", "-8", "--no-protect-args", *args, "-e", self.ssh_e],
+                               env={**os.environ, "TZ": "UTC", "LC_ALL": "C.UTF-8"},
+                               max_bytes=BROWSE_RSYNC_OUTPUT_BYTES, timeout=left)
+
+    def remote(self, rel: str, *, contents: bool) -> str:
+        return _remote(self.src, rel, contents=contents)
+
+    def checked(self, args: list[str]) -> tuple[int, bytes, bytes, bool]:
+        """rsync that may end with 23 (some folder could not be opened) or with too much output
+        (truncated: what was read is used); anything else is a refusal."""
+        rc, out, err, bound_err = self.rsync(args)
+        truncated = bool(bound_err and "exceeded" in bound_err)
+        if (rc not in (0, 23) or bound_err) and not truncated:
+            raise _browse_failure(rc, out, err, bound_err)
+        return rc, out, err, truncated
+
+
+def _below(path: str, prefix: str) -> str | None:
+    """`path` without `prefix` when it is a direct child of it (prefix "" or ending in `/`)."""
+    if not path.startswith(prefix) or path == prefix:
+        return None
+    rest = path[len(prefix):]
+    return rest if rest not in (".", "") and "/" not in rest else None
+
+
+def _children(br: Browser, rel: str) -> tuple[list[dict[str, Any]], set[str], bool]:
+    """List `rel` itself and its children, from its parent folder, so the listing says what `rel` is
+    (expanding a link answers `is_link`, also a link inside the root).  Folders among the children are
+    opened (their contents filtered away), so rsync reports one that cannot be read.
+    Returns (children with `name`, names of unreadable children, listing truncated)."""
+    parent, _sep, name = rel.rpartition("/")
+    if rel:
+        filters = [f"--filter=+ {_pattern([name])}", f"--filter=+ {_pattern([name], '/*')}", "--filter=- *"]
+    else:
+        filters = ["--filter=- /*/*"]
+    rc, out, err, truncated = br.checked(["--list-only", "-r", *filters, br.remote(parent, contents=True)])
+    listed = parse_list_only(out)
+    prefix = name + "/" if rel else ""
+    if rel:
+        me = next((e for e in listed if e["path"] == name), None)
+        if me is None:
+            raise BrowseRefused("invalid", "the listing is too large to read") if truncated else \
+                (_browse_failure(rc, out, err, None) if rc else BrowseRefused("not_found"))
+        if me["type"] == "link":
+            raise BrowseRefused("is_link")
+        if me["type"] != "dir":
+            raise BrowseRefused("invalid", "not a folder")
+    kids = []
+    for e in listed:
+        child = _below(e["path"], prefix)
+        if child is not None:
+            kids.append({**e, "name": child})
+    denied = [_list_name(m.group(1)) for m in OPENDIR_DENIED_RE.finditer(err + b"\n" + out)]
+
+    def is_denied(path: str) -> bool:
+        return any(d == path or d.endswith("/" + path) for d in denied)
+
+    if rel and not kids and is_denied(name):
+        raise BrowseRefused("unreadable")
+    return kids, {k["name"] for k in kids if is_denied(k["path"])}, truncated
+
+
+def _hidden(br: Browser, selection: dict[str, Any], rel: str) -> tuple[dict[str, dict[str, str]], set[str], bool]:
+    """Why children of `rel` are hidden, from one rsync -vv call with the original rules only (§2.2).
+
+    The call runs from the unit root (the nearest unit, or `rel` itself as if it were checked) with
+    build_rsync_filter_args: the rules of the backup, in its order, the unit's include list left out
+    (classify_filter_rules).  Rules that keep the call on the way to `rel` come last; the
+    `hiding` lines of their `- *` are dropped.  A folder on the way that is a link answers `is_link`; one that is
+    hidden lends its rule to every child (key "*").
+    Returns ({child name or "*": hit}, children rsync listed, the call's output is complete).
+    """
+    full = posixpath.join(br.root, rel) if rel else br.root
+    unit = cvc.unit_containing(selection["units"], full)
+    unit_path = unit["path"] if unit is not None else full
+    under = full[len(unit_path) + 1:] if full != unit_path else ""
+    glob = selection["globals"]
+    rules = cvc.build_rsync_filter_args({"exclude": glob["exclude"], "keep_env": glob["keep_env"],
+                                         "respect_gitignore": glob["respect_gitignore"]},
+                                        unit_path, cvc.classify_filter_rules(unit))
+    parts = under.split("/") if under else []
+    # `+ /a` and not `+ /a/`: a link on the way must be listed (as a link) to be refused
+    ours = [f"+ {_pattern(parts[:i])}" for i in range(1, len(parts) + 1)]
+    ours += [f"+ {_pattern(parts, '/*')}", "- *"]
+    _rc, out, err, truncated = br.checked(["--list-only", "-r", "-vv", *rules, *(f"--filter={r}" for r in ours),
+                                           br.remote(unit_path[len(br.root) + 1:], contents=True)])
+    own = "*"      # of our rules only `- *` hides anything (`+ /old/` prints like the user's `- /old/`)
+    unit_names = cvc.unit_exclude_patterns(unit)
+    global_patterns = set(glob["exclude"])
+    hits: dict[str, dict[str, str]] = {}
+    for line in (out + b"\n" + err).split(b"\n"):
+        m = FILTER_LINE_RE.match(line)
+        path_raw, sep, pattern_raw = m.group(1).rpartition(b" because of pattern ") if m else (b"", b"", b"")
+        pattern = pattern_raw.decode("utf-8", "replace")
+        if not sep or pattern == own:
+            continue
+        if pattern.endswith(GITIGNORE_SUFFIX):
+            rule = pattern[: -len(GITIGNORE_SUFFIX)]
+            hit = {"by": "gitignore", **({"rule": rule} if rule and not rule.startswith("<") else {})}
+        elif pattern in unit_names:
+            hit = {"by": "dir_rule", "rule": unit_names[pattern]}
+        elif pattern in global_patterns:
+            hit = {"by": "builtin", "rule": pattern}
+        else:
+            hit = {"by": "builtin"}
+        hits[_list_name(path_raw)] = hit
+    listed = parse_list_only(out)
+    for i in range(1, len(parts) + 1):
+        on_way = "/".join(parts[:i])
+        if any(e["path"] == on_way and e["type"] == "link" for e in listed):
+            raise BrowseRefused("is_link")
+        if on_way in hits:
+            return {"*": hits[on_way]}, set(), True
+    prefix = under + "/" if under else ""
+    child_hits = {c: h for p, h in hits.items() if (c := _below(p, prefix)) is not None}
+    seen = {c for e in listed if (c := _below(e["path"], prefix)) is not None}
+    return child_hits, seen, not truncated
+
+
+def browse_ls(br: Browser, selection: dict[str, Any], rel: str, cursor: int) -> dict[str, Any]:
+    with ThreadPoolExecutor(max_workers=2) as pool:     # two ssh calls at once: one round trip of waiting
+        f_kids, f_hidden = pool.submit(_children, br, rel), pool.submit(_hidden, br, selection, rel)
+        kids, unreadable, too_long = f_kids.result()
+        hidden, seen, complete = f_hidden.result()
+    inherited = hidden.get("*")
+    full = posixpath.join(br.root, rel) if rel else br.root
+    kids.sort(key=lambda e: e["name"])
+    too_many = too_long or len(kids) > cvc.LIVE_LIST_CAP
+    kids = kids[: cvc.LIVE_LIST_CAP]
+    total = cvc.LIVE_LIST_CAP if too_many else len(kids)
+    page = []
+    for k in kids[cursor: cursor + cvc.LIVE_PAGE_SIZE]:
+        is_dir = k["type"] == "dir"
+        hit = inherited if inherited is not None else hidden.get(k["name"])
+        if hit is None and inherited is None and complete and k["name"] not in seen:
+            hit = {"by": "builtin"}            # hidden, but rsync did not say by what: not checkable (§2.2)
+        check, reason, excluded = cvc.live_entry_check(selection["units"], br.root, posixpath.join(full, k["name"]),
+                                                       is_dir=is_dir, hit=hit)
+        entry = {"name": k["name"], "type": k["type"], "size": None if is_dir else k["size"], "mtime": k["mtime"],
+                 "unreadable": k["name"] in unreadable, "sensitive": cvc.history_entry_sensitive(k["name"], k["type"]),
+                 "excluded": excluded, "check": check}
+        if "link_target" in k:
+            entry["link_target"] = k["link_target"]
+        if reason is not None:
+            entry["block_reason"] = reason
+        page.append(entry)
+    nxt = cursor + cvc.LIVE_PAGE_SIZE
+    return {"ok": True, "path": rel, "entries": page, "next_cursor": str(nxt) if nxt < total else None,
+            "total": total, "too_many": too_many}
+
+
+def browse_preview(br: Browser, rel: str) -> dict[str, Any]:
+    """Design §2.3: decide from the listed size, then fetch the whole file into a private tmpfs dir and
+    remove it.  Sensitive files are refused before any fetch: only size and time leave the computer."""
+    parent, _sep, name = rel.rpartition("/")
+    # Listed from its folder, so the file itself is not opened (the computer's rrsync opens a path it is
+    # given): a sensitive file is never read at all.
+    rc, out, err, bound_err = br.rsync(["--list-only", "--dirs", f"--filter=+ {_pattern([name])}", "--filter=- *",
+                                        br.remote(parent, contents=True)])
+    if rc != 0 or bound_err:
+        raise _browse_failure(rc, out, err, bound_err)
+    me = next((e for e in parse_list_only(out) if e["path"] == name), None)
+    if me is None:
+        raise BrowseRefused("not_found")
+    base = {"ok": True, "size": me["size"], "mtime": me["mtime"]}
+    if me["type"] == "dir":
+        raise BrowseRefused("invalid", "a folder has no preview")
+    if me["type"] in ("link", "special"):
+        return {**base, "kind": me["type"]}
+    if cvc.is_sensitive_name(name):
+        return {**base, "kind": "sensitive"}
+    mime = cvc.LIVE_IMAGE_TYPES.get(posixpath.splitext(name)[1].lower())
+    limit = cvc.LIVE_PREVIEW_IMAGE_BYTES if mime else cvc.LIVE_PREVIEW_TEXT_BYTES
+    if me["size"] > limit:
+        return {**base, "kind": "too_large"}
+    tmp = tempfile.mkdtemp(prefix="cv-browse-", dir=BROWSE_TMP_DIR)
+    try:
+        rc, out, err, bound_err = br.rsync([f"--max-size={limit}", br.remote(rel, contents=False), tmp + "/"])
+        if rc != 0 or bound_err:
+            raise _browse_failure(rc, out, err, bound_err)
+        try:
+            fd = os.open(os.path.join(tmp, name), os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return {**base, "kind": "too_large"}        # it grew past the limit after it was listed
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(limit + 1)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if len(data) > limit:
+        return {**base, "kind": "too_large"}
+    base["size"] = len(data)
+    if mime:
+        return {**base, "kind": "image", "mime": mime, "data_b64": base64.b64encode(data).decode("ascii")}
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return {**base, "kind": "binary"}
+    return {**base, "kind": "binary"} if "\x00" in text else {**base, "kind": "text", "text": text}
+
+
+def cmd_browse(cfg: dict[str, Any], argv: list[str], *, rsync_bin: str, ssh_bin: str, stdin: Any) -> int:
+    """`browse --source <n> --verb ls|preview --root-index 0 --rel <rel> [--cursor N]`, the selection
+    to judge against as `{"selection": ...}` on stdin (design §7.4).  One JSON line on stdout; exit 0,
+    or 3 with {"ok": false, "error": code} for a refused request."""
+    opts: dict[str, str] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--source", "--verb", "--root-index", "--rel", "--cursor") and i + 1 < len(argv):
+            opts[argv[i][2:]] = argv[i + 1]
+            i += 2
+        else:
+            print(f"ERROR: unexpected argument: {argv[i]}", file=sys.stderr)
+            return 2
+    verb = opts.get("verb")
+    try:
+        name, name_err = cvc.validate_source_name(opts.get("source"))
+        rel, rel_err = cvc.validate_rel_path(opts.get("rel"), allow_root=verb == "ls")
+        cursor = opts.get("cursor", "0")
+        if name_err or name is None or rel_err or rel is None or verb not in ("ls", "preview") \
+                or opts.get("root-index") != "0" or not cursor.isdigit() or int(cursor) > cvc.LIVE_LIST_CAP:
+            raise BrowseRefused("invalid")
+        br = Browser(cfg, name, rsync_bin, ssh_bin)
+        raw = stdin.read(cvc.MAX_HOST_INPUT_BYTES + 1)
+        payload = cvc.load_json_no_dup_keys(raw.decode("utf-8")) if len(raw) <= cvc.MAX_HOST_INPUT_BYTES else None
+        selection = payload.get("selection") if isinstance(payload, dict) and set(payload) == {"selection"} else None
+        clean = cvc.canonical_selection(selection, root=br.root)[0] if isinstance(selection, dict) else None
+        if clean is None:
+            raise BrowseRefused("invalid", "the selection to judge against is missing or invalid")
+        answer = browse_ls(br, clean, rel, int(cursor)) if verb == "ls" else browse_preview(br, rel)
+    except BrowseRefused as exc:
+        code = exc.code if exc.code in BROWSE_ERRORS else "invalid"
+        sys.stdout.write(json.dumps({"ok": False, "error": code, **({"message": exc.message} if exc.message else {})},
+                                    ensure_ascii=False) + "\n")
+        return BROWSE_EXIT_REFUSED
+    except (ValueError, UnicodeDecodeError, OSError) as exc:
+        print(f"ERROR: browse failed: {exc!r}", file=sys.stderr)
+        return 1
+    line = json.dumps(answer, ensure_ascii=False) + "\n"
+    if len(line.encode("utf-8")) > BROWSE_STDOUT_LIMITS[verb]:
+        sys.stdout.write(json.dumps({"ok": False, "error": "invalid", "message": "answer too large"}) + "\n")
+        return BROWSE_EXIT_REFUSED
+    sys.stdout.write(line)
+    return 0
+
+
 def parse_cli_args(argv: list[str]) -> tuple[str | None, str | None, str | None, str | None]:
     if not argv or argv[0] not in ("sync", "report"):
         return None, None, None, "usage: code-vault-sync <sync|report> --source <name> --run-id <id>"
@@ -1761,6 +2127,13 @@ def read_host_input(stream: Any) -> tuple[dict[str, Any] | None, str | None]:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["browse"]:
+        cfg, cfg_err = load_sync_config(os.environ.get("CODE_VAULT_SYNC_CONFIG", DEFAULT_CONFIG_PATH))
+        if cfg_err or cfg is None:
+            print(f"ERROR: {cfg_err or 'invalid sync config'}", file=sys.stderr)
+            return 1
+        return cmd_browse(cfg, args[1:], rsync_bin=cvc.find_bin("RSYNC_BIN", "rsync", ("/usr/bin/rsync", "/bin/rsync")),
+                          ssh_bin=cvc.find_bin("SSH_BIN", "ssh", ("/usr/bin/ssh", "/bin/ssh")), stdin=sys.stdin.buffer)
     host_input: dict[str, Any] | None = None
     if HOST_INPUT_FLAG in args:
         args.remove(HOST_INPUT_FLAG)

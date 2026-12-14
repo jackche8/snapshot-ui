@@ -1193,6 +1193,118 @@ def sync_state(path: str, units: list[dict[str, Any]], *, is_dir: bool) -> str:
     return "stopped"
 
 
+# ---- v2 live browsing (design §2): limits, paths, the selection a listing is judged against ----
+LIVE_PAGE_SIZE = 200                       # entries per page
+LIVE_LIST_CAP = 20_000                     # entries of one folder at most; more is `too_many`
+LIVE_PREVIEW_TEXT_BYTES = 256 * 1024       # whole text up to this size, otherwise `too_large`
+LIVE_PREVIEW_IMAGE_BYTES = 2 * 1024 * 1024
+LIVE_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+                    ".webp": "image/webp"}
+LIVE_REL_MAX_BYTES = 4096
+# What a new computer's own config excludes (deploy/pc/join.py DEFAULT_EXCLUDES, kept equal by a test):
+# the globals of a computer that has no selection saved on the PVE page yet and no report either.
+DEFAULT_SELECTION_GLOBALS = {
+    "exclude": sorted([".pp/tmp/", "node_modules/", ".venv*/", "venv/", "__pycache__/", ".pytest_cache/",
+                       ".mypy_cache/", ".ruff_cache/", ".gradle/", ".next/", ".turbo/", ".cache/"]),
+    "keep_env": True,
+    "respect_gitignore": True,
+}
+
+
+def validate_rel_path(raw: Any, *, allow_root: bool) -> tuple[str | None, str | None]:
+    """A path below the computer's root as the page sends it: `projects/app`, `""` for the root.
+
+    Every layer (vault_web, gate, code-vault-live, the container) checks with this one function; the
+    computer's rrsync is the last guard.  No leading or trailing slash, no empty, `.` or `..` part, no
+    control character (it would have to cross ssh as an argument), at most 255 bytes a part.
+    """
+    if not isinstance(raw, str) or has_surrogate_or_unencodable(raw):
+        return None, "path must be a string"
+    if raw == "":
+        return ("", None) if allow_root else (None, "path is required")
+    if len(raw.encode("utf-8")) > LIVE_REL_MAX_BYTES or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None, "invalid path"
+    parts = raw.split("/")
+    if any(p in ("", ".", "..") or len(p.encode("utf-8")) > 255 for p in parts):
+        return None, "invalid path"
+    return raw, None
+
+
+def page_selection(doc: Any, effective_config: Any, *, root: str) -> tuple[int, dict[str, Any]]:
+    """The selection the PVE page shows and live listings are judged against: (revision, canonical form).
+
+    A saved selection (intake's config document) as it is.  Nothing saved yet (revision 0): no units,
+    and the globals the computer reports using (its effective config), else DEFAULT_SELECTION_GLOBALS.
+    """
+    if isinstance(doc, dict) and doc.get("schema") == SELECTION_SCHEMA and _is_strict_int(doc.get("revision")):
+        clean = canonical_selection({"globals": doc.get("globals"), "units": doc.get("units")}, root=root)[0]
+        if clean is not None:
+            return doc["revision"], clean
+    glob = dict(DEFAULT_SELECTION_GLOBALS)
+    if isinstance(effective_config, dict):
+        glob.update({k: effective_config[k] for k in ("exclude", "keep_env", "respect_gitignore") if k in effective_config})
+    clean = canonical_selection({"globals": glob, "units": []}, root=root)[0]
+    return 0, clean if clean is not None else canonical_selection(
+        {"globals": DEFAULT_SELECTION_GLOBALS, "units": []}, root=root)[0]
+
+
+def classify_filter_rules(unit: dict[str, Any] | None) -> list[str]:
+    """The unit rules of the one rsync call that finds out why items are hidden (design §2.2, B3b):
+    only the unit's own excludes.  An include-mode unit's `+ /name` and `- /*` are left out, so that
+    .gitignore and the global excludes show as themselves and not as `pattern /*`; whether an item
+    is included is decided from the include list (live_entry_check)."""
+    return [f"- {_anchored(name)}" for name in (unit or {}).get("exclude", [])]
+
+
+def unit_exclude_patterns(unit: dict[str, Any] | None) -> dict[str, str]:
+    """rsync pattern (as -vv prints it) -> the raw name in the unit's exclude list."""
+    return {_anchored(name): name for name in (unit or {}).get("exclude", [])}
+
+
+def unit_containing(units: list[dict[str, Any]], path: str) -> dict[str, Any] | None:
+    """The unit that is `path` or contains it."""
+    return _unit_of(units, path)
+
+
+def live_entry_check(units: list[dict[str, Any]], root: str, path: str, *, is_dir: bool,
+                     hit: dict[str, str] | None) -> tuple[str, str | None, dict[str, str] | None]:
+    """One live listing entry against the saved selection (design §2.2): (check, block_reason, excluded).
+
+    `hit` is the rule that hides the entry in the classifying rsync call (by `builtin` for a global
+    exclude, `gitignore`, `dir_rule` for the unit's own exclude), or None.
+      a unit itself                          all, or partial when it has rules of its own;
+      a top-level item an include-mode unit
+        includes                             all whatever the rules say (the include wins, E1/D4),
+                                             the rule it overrides is still shown;
+      hidden by the unit's own exclude       none (the user's own uncheck; checking it again drops it);
+      hidden by any other rule               blocked;
+      not included (include mode)            none;
+      inside a unit otherwise                all, or partial for a folder with excludes below it;
+      outside every unit                     partial above a unit, blocked for a file at the root
+                                             (phase 1) or a hidden item, else none.
+    """
+    unit = _unit_of(units, path)
+    if unit is not None and unit["path"] == path:
+        return ("all" if unit["include"] is None and not unit["exclude"] else "partial"), None, None
+    if unit is not None:
+        rel = path[len(unit["path"]) + 1:]
+        explicit = unit["include"] is not None and "/" not in rel and \
+            any(_include_matches(n, rel, is_dir) for n in unit["include"])
+        if not explicit and hit is not None:
+            return ("none", None, hit) if hit["by"] == "dir_rule" else ("blocked", hit["by"], hit)
+        if not explicit and not covered(path, [unit], is_dir=is_dir):
+            return "none", None, None
+        below = is_dir and any(n.startswith(rel + "/") for n in unit["exclude"])
+        return ("partial" if below else "all"), None, hit
+    if is_dir and any(_rel_under(u["path"], path) is not None for u in units):
+        return "partial", None, None
+    if not is_dir and posixpath.dirname(path) == root.rstrip("/"):
+        return "blocked", "root_level_file", hit
+    if hit is not None and hit["by"] != "dir_rule":
+        return "blocked", hit["by"], hit
+    return "none", None, None
+
+
 def toggle_selection(selection: dict[str, Any], path: str, *, is_dir: bool, on: bool,
                      root: str) -> tuple[dict[str, Any] | None, str | None]:
     """One page operation on a canonical selection (design §4.3): check (`on`) or uncheck `path`.

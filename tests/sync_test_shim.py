@@ -40,6 +40,10 @@ def main() -> int:
     if test_mirror_base:
         mod.MIRROR_BASE_DIR = test_mirror_base
 
+    for const, env_name in (("BROWSE_KEY_DIR", "TEST_BROWSE_KEY_DIR"), ("BROWSE_TMP_DIR", "TEST_BROWSE_TMP_DIR")):
+        if os.environ.get(env_name):
+            setattr(mod, const, os.environ[env_name])
+
     test_mountinfo = os.environ.get("TEST_MOUNTINFO_PATH")
     if test_mountinfo:
         mod.MOUNTINFO_PATH = test_mountinfo
