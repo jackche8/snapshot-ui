@@ -106,7 +106,7 @@ def judged_against(name: str) -> dict[str, Any]:
     When it cannot be told (common.page_selection_blocked), nothing is listed: `host_unavailable`."""
     root = cvc.web_source_root(name)
     if root is None:
-        raise Refused("host_unavailable", f"no root is known for {name} (no enrolment record, no report)")
+        raise Refused("host_unavailable", f"no root is known for {name} (no valid one in its enrolment record or last report)")
     doc, doc_err = cvc.read_web_object("config", name)
     status, status_err = cvc.read_web_object("status", name)
     blocked = cvc.page_selection_blocked(doc, config_unreadable=doc_err is not None,

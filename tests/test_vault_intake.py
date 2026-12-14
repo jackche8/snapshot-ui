@@ -881,6 +881,26 @@ def test_a_computer_whose_config_a_selection_cannot_say_or_was_never_read_is_lis
         "the A page's folders would come into effect with the new programs: kept aside, the computer's own ones stay"
 
 
+@pytest.mark.parametrize("bad", ["", "data", "/", "/data/", "/data/../etc", 5, None])
+def test_an_enrolment_record_whose_root_is_not_valid_is_no_root_and_joining_again_mends_it(
+        host: Host, capsys: pytest.CaptureFixture[str], bad: Any) -> None:
+    """Review st3rr U5 (common.source_root): nothing is saved for it, though the last round ran with /data; the
+    migration stops for it with why; joining it again, which the page says to do, makes the record again from the
+    root the container syncs from, and the selection can be saved then."""
+    record = host.web / "sources" / "desktop.json"
+    write_json(record, {"root": bad, "host": "192.168.1.10", "port": 22})
+    for dry_run in (True, False):
+        res = _save(host, 0, dry_run=dry_run)
+        assert (res["ok"], res.get("code"), res.get("error")) == (False, "host_refused", cvc.NO_ROOT_TEXT), res
+    assert not (host.web / "config" / "desktop.json").exists()
+    _fake_set(host, sync_states={"desktop": {"last_valid_vault_config": PC_VAULT}})
+    rc, out, _err = _migrate(host, capsys, "--programs", "f3d0b72", "--check")
+    assert rc == 3 and "其中的根目录不合法" in out, out
+    again = host.join(name="desktop", host="192.168.1.10", host_keys=[HOST_KEY], join_id="join-0009")
+    assert (again["state"], again["adopted"], again["root"]) == ("ready", True, "/data"), again
+    assert read_json(record)["root"] == "/data" and _save(host, 0)["ok"] is True
+
+
 def test_migrate_stops_when_things_changed_since_the_check_and_a_rerun_takes_the_right_branch(
         host: Host, capsys: pytest.CaptureFixture[str]) -> None:
     cfg, plan = host.web / "config" / "desktop.json", host.tmp / "plan.json"

@@ -518,6 +518,24 @@ def test_the_units_put_the_socket_where_the_gate_asks_for_the_gates_group_only()
     assert not settings & {"User", "PrivateNetwork", "RestrictAddressFamilies"}, "root, and pct needs LXC's command socket"
 
 
+@pytest.mark.parametrize("bad", ["", "data", "/", "/data/", 5, None])
+def test_an_enrolment_record_whose_root_is_not_valid_is_no_root_for_the_page_or_the_host(host: Host, page: Any,
+                                                                                          bad: Any) -> None:
+    """Review st3rr U5: the same rule (common.source_root) on both sides.  The page refuses before it asks the host;
+    code-vault-live, asked directly, refuses too and starts nothing in the container.  The last round's root does not
+    stand in for the record's."""
+    host.write("status", {"effective_config": {"root": "/data"}})
+    host.write("sources", {"root": bad, "host": "192.0.2.10", "port": 22})
+    b = page.browser().login()
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["roots"], c["state"], c["reason"]) == ([], "failed", cvc.NO_ROOT_TEXT)
+    assert _live(b, "ls", path="") == (422, {"ok": False, "error": {"code": "host_refused", "message": cvc.NO_ROOT_TEXT}})
+    assert host.ls("")["error"] == host.ls("projects")["error"] == "host_unavailable"
+    assert host.calls() == []
+    host.write("sources", {"root": "/data", "host": "192.0.2.10", "port": 22})
+    assert _live(b, "ls", path="")[0] == 200
+
+
 def test_systemd_passes_the_socket_and_a_hand_started_one_is_root_only(tmp_path: Path) -> None:
     """code-vault-live.socket creates the socket (root:cvgate 0660) and passes it as fd 3; started by hand it
     binds its own, 0600."""

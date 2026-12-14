@@ -458,6 +458,50 @@ def test_until_the_root_is_known_nothing_is_browsed_saved_or_backed_up(chain: Ch
         assert b.post("/api/restore-command", {"source": "desktop", "snap": snap, "path": path}) == refused, path
 
 
+def test_an_enrolment_record_whose_root_is_not_valid_is_no_root_for_any_request(chain: Chain,
+                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review st3rr U5: an empty root in the enrolment record left the overview without a root while the history
+    answered.  A root that validate_vault_root refuses is no root (common.source_root), for every request alike, before
+    anything is queued; the last round's root does not stand in for it.  A record with no root in it still has the
+    last round's (before the page added the computer)."""
+    from vault_web import contract
+
+    queued: list[str] = []
+    to_queue = chain.web.gate.ROUTES[("POST", "/v1/requests")]
+    monkeypatch.setitem(chain.web.gate.ROUTES, ("POST", "/v1/requests"),
+                        lambda body: queued.append(body.get("kind")) or to_queue(body))
+    b = chain.web.browser().login()
+    (chain.projects / "app.py").write_text("v0\n")
+    chain.round(0)
+    snap = b.get("/api/snapshots?source=desktop")[1]["snapshots"][0]["name"]
+    q = f"source=desktop&snap={snap}"
+    no_root = contract.common().NO_ROOT_TEXT
+    refused = (422, {"ok": False, "error": {"code": "host_refused", "message": no_root}})
+    record = chain.web_dir / "sources" / "desktop.json"
+    for bad in ("", "data", "/", "/data/", "/data/../etc", 5, None):
+        write_json(record, {"root": bad, "host": "192.0.2.10", "port": 22})
+        c = b.get("/api/overview")[1]["computers"][0]
+        assert (c["roots"], c["state"], c["reason"]) == ([], "failed", no_root), bad
+        assert b.get("/api/snapshots?source=desktop") == refused, bad
+        for path in ("/", "/data", "/data/projects/app.py"):
+            assert b.get(f"/api/ls?{q}&path={path}") == refused, (bad, path)
+            assert b.get(f"/api/preview?{q}&path={path}") == refused, (bad, path)
+            assert b.get(f"/api/versions?source=desktop&path={path}") == refused, (bad, path)
+            status, payload, _ = b.call("GET", f"/api/file?{q}&path={path}", raw=True)
+            assert (status, json.loads(payload)) == refused, (bad, path)
+            assert b.post("/api/restore-command", {"source": "desktop", "snap": snap, "path": path}) == refused
+        assert b.get("/api/live/ls?source=desktop&root=0&path=") == refused, bad
+        assert b.get("/api/selection?source=desktop") == refused, bad
+        assert _select(b, [("/data/projects", [])], 0, dry_run=True) == refused, bad
+        assert _select(b, [("/data/projects", [])], 0) == refused, bad
+        assert b.post("/api/backup-now", {"source": "desktop"}) == refused, bad
+    assert queued == [] and not (chain.web_dir / "config" / "desktop.json").exists()
+    write_json(record, {"host": "192.0.2.10", "port": 22})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert c["roots"] == ["/data"] and b.get("/api/snapshots?source=desktop")[0] == 200
+    assert b.get(f"/api/ls?{q}&path=/data")[0] == 200
+
+
 def test_selection_backup_now_and_states(chain: Chain) -> None:
     (chain.projects / "app.py").write_text("v0\n")
     (chain.p["remote_data"] / "notes").mkdir(exist_ok=True)

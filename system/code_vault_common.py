@@ -1668,11 +1668,13 @@ NO_ROOT_TEXT = "还没有这台电脑的根目录，请在页面上重新加入�
 def source_root(info: Any, status: Any) -> str | None:
     """rrsync root of a computer from its records: the enrolment record (sources/<n>.json), else the config the
     last sync ran with (status/<n>.json effective_config); None: not known.  The one rule for the host
-    (web_source_root) and for vault_web (Service._root, from the gate's copies of the same files; review st3 N4)."""
-    if isinstance(info, dict) and isinstance(info.get("root"), str):
-        return info["root"]
+    (web_source_root) and for vault_web (Service._root, from the gate's copies of the same files; review st3 N4).
+    A root that validate_vault_root refuses is not known either (review st3rr U5: an empty one browsed the history);
+    nor does the last round's stand in for an enrolment record's that is there but not valid."""
+    if isinstance(info, dict) and "root" in info:
+        return validate_vault_root(info["root"])[0]
     eff = status.get("effective_config") if isinstance(status, dict) else None
-    return eff["root"] if isinstance(eff, dict) and isinstance(eff.get("root"), str) else None
+    return validate_vault_root(eff.get("root"))[0] if isinstance(eff, dict) else None
 
 
 def web_source_root(name: str) -> str | None:

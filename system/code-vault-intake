@@ -382,8 +382,9 @@ def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, A
             raise IntakeError("这个名字已经登记给另一台电脑（主机指纹不一致）")
         pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "pubkeys", name))
         browse_account(bins, ctid, name)
-        info = cvc.read_web_object("sources", name)[0]
-        root = info["root"] if info and isinstance(info.get("root"), str) else _adopt_record(bins, ctid, j)
+        # A record with no valid root (common.source_root, review st3rr U5) is made again from sync.json: joining
+        # again is what the page says to do about an unknown root.
+        root = cvc.source_root(cvc.read_web_object("sources", name)[0], None) or _adopt_record(bins, ctid, j)
         return {"state": "ready", "adopted": True, "name": name, "pull_pub": pull_pub, "report_pub": report_pub,
                 "ct_ip": _ct_ip(bins, ctid), "root": root}
 
@@ -690,8 +691,8 @@ def migration_plan(snap: dict[str, Any], bins: Bins, programs: str) -> list[dict
             item["reason"] = f"读不到同步容器的 sync.json，或者它的 state_dir 不是 {SYNC_STATE_DIR}"
         elif root is None:
             item["reason"] = "同步容器的 sync.json 里没有这台电脑可用的根目录（rrsync_root）"
-        elif info_err or (info and isinstance(info.get("root"), str) and info["root"] != root):
-            item["reason"] = f"PVE 上这台电脑的加入记录读不了，或者其中的根目录和同步容器里的 {root} 不一致"
+        elif info_err or (isinstance(info, dict) and "root" in info and cvc.source_root(info, None) != root):
+            item["reason"] = f"PVE 上这台电脑的加入记录读不了，或者其中的根目录不合法、和同步容器里的 {root} 不一致"
         else:
             item.update(root=root, host=entry.get("host"), port=entry.get("port", 22))
             _plan_one(item, programs, bins, ctid)
@@ -741,7 +742,7 @@ def apply_migration(plan: list[dict[str, Any]], snap: dict[str, Any], bins: Bins
         name, path = item["name"], _web("config", f"{item['name']}.json")
         if item["root"] is None:
             continue                                   # nothing is known to set up for it (listed as unmigrated)
-        if not (cvc.read_web_object("sources", name)[0] or {}).get("root"):
+        if cvc.source_root(cvc.read_web_object("sources", name)[0], None) is None:
             _write("sources", name, {"root": item["root"], "host": item["host"], "port": item["port"], "migrated_at": now})
         if item["branch"] == "replace":
             _back_up(path, backup_dir, name)

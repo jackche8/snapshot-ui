@@ -485,3 +485,25 @@ def test_a_round_reached_the_computer_only_when_it_ran_with_the_config_the_compu
     res, err = cvc.validate_sync_result(raw, expected_source="desktop", expected_run_id="run_reach_0001")
     assert err is None and res is not None, err
     assert cvc.round_reached(res) is (outcome != "unreachable" and config == "own")
+
+
+BAD_ROOTS = ["", "data", "/", "/data/", "/data/../etc", "/da*ta", "/da\nta", 5, None, ["/data"]]
+SOURCE_ROOT_CASES = [
+    ({"root": "/data"}, {}, "/data"),
+    ({"root": "/data"}, {"effective_config": {"root": "/home/alice"}}, "/data"),      # the record decides
+    ({"host": "192.0.2.10"}, {"effective_config": {"root": "/home/alice"}}, "/home/alice"),  # no root in it: the last round's
+    (None, {"effective_config": {"root": "/data"}}, "/data"),
+    (None, {}, None),
+    (None, None, None),
+    *[({"root": bad}, {"effective_config": {"root": "/data"}}, None) for bad in BAD_ROOTS],
+    *[(None, {"effective_config": {"root": bad}}, None) for bad in BAD_ROOTS],
+]
+
+
+@pytest.mark.parametrize("info, status, root", SOURCE_ROOT_CASES)
+def test_a_root_is_known_only_when_it_is_a_valid_one(info: object, status: object, root: str | None) -> None:
+    """Review st3rr U5: common.source_root (the overview, the history, live browsing and the selection on the page,
+    code-vault-intake and code-vault-live on the host) takes a root only if validate_vault_root does.  An enrolment
+    record whose root is not valid is not covered by the last round's either: the page says to join it again."""
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_source_root")
+    assert cvc.source_root(info, status) == root
