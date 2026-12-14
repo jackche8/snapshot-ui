@@ -78,10 +78,10 @@ INTAKE_FAKE_PCT = r'''#!/usr/bin/python3
 import json, os, sys
 a = sys.argv[1:]
 with open(os.environ["INTAKE_PCT_LOG"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(a[:2] + a[7:]) + "\n")
-if a[0] != "exec" or a[2:5] != ["--", "/bin/bash", "-c"] or a[6] != "code-vault-enroll":
+    fh.write(json.dumps(a[:2] + a[8:]) + "\n")
+if a[0] != "exec" or a[2:5] != ["--", "/bin/bash", "-c"] or a[6:8] != ["code-vault-enroll", ""]:
     sys.exit(90)
-verb, rest = a[7], a[8:]
+verb, rest = a[8], a[9:]
 if verb == "read-known-hosts":
     sys.stdout.write(open(os.environ["INTAKE_KNOWN_HOSTS"]).read())
 elif verb == "pubkeys":
@@ -90,6 +90,8 @@ elif verb == "ip":
     sys.stdout.write(os.environ["INTAKE_CT_IP"] + " fd00::50\n")
 elif verb == "read-sync":
     sys.stdout.write(open(os.environ["INTAKE_SYNC_JSON"]).read())
+elif verb == "browse-user":
+    sys.stdout.write("ok\n")
 else:
     sys.exit(2)
 '''

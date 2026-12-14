@@ -29,7 +29,7 @@ import json, os, sys
 state_path = os.environ["FAKEPCT_STATE"]
 st = json.load(open(state_path))
 a = sys.argv[1:]
-st["calls"].append(a[:1] + (a[7:] if a[0] == "exec" else a[2:]))
+st["calls"].append(a[:1] + (a[8:] if a[0] == "exec" else a[2:]))
 out = ""
 if a[0] == "config":
     out = st["conf"]
@@ -38,8 +38,8 @@ elif a[0] == "set":
 elif a[0] == "reboot":
     pass
 elif a[0] == "exec":
-    assert a[2:5] == ["--", "/bin/bash", "-c"] and a[6] == "code-vault-enroll", a
-    verb, rest = a[7], a[8:]
+    assert a[2:5] == ["--", "/bin/bash", "-c"] and a[6:8] == ["code-vault-enroll", ""], a   # no path prefix
+    verb, rest = a[8], a[9:]
     if verb == "user":
         st["users"].setdefault(rest[0], {"uid": rest[1], "pull": "ssh-ed25519 " + "P" * 68 + " code-vault-pull:%s@ct" % rest[0],
                                          "report": "ssh-ed25519 " + "R" * 68 + " code-vault-report:%s@ct" % rest[0]})
@@ -54,6 +54,15 @@ elif a[0] == "exec":
         out = json.dumps(st["sync"])
     elif verb == "write-sync":
         st["sync"] = json.loads(sys.stdin.read())
+    elif verb == "browse-user":
+        st.setdefault("browse", {})[rest[0]] = st.get("browse_answer", "ok")
+        out = st["browse"][rest[0]] + "\n"
+    elif verb == "browse-check":
+        out = st.get("browse", {}).get(rest[0], "no-account") + "\n"
+    elif verb == "read-state":
+        if rest[0] not in st.get("sync_states", {}):
+            sys.exit(1)
+        out = json.dumps(st["sync_states"][rest[0]])
     elif verb == "ip":
         out = "192.168.1.50 fd00::50 \n"
     else:
@@ -610,6 +619,25 @@ def test_join_adds_a_computer_step_by_step_and_is_repeatable(host: Host) -> None
     assert [c for c in fake2["zfs_calls"] if c[0] == "create"] == [c for c in fake["zfs_calls"] if c[0] == "create"]
     assert [c for c in fake2["calls"] if c[0] in ("reboot", "set")] == [c for c in fake["calls"] if c[0] in ("reboot", "set")]
     assert read_json(host.web / "config" / "laptop.json")["units"] == code["units"], "a second join keeps the saved selection"
+
+
+def test_join_makes_the_browse_account_from_the_keys_before_anything_is_registered(host: Host) -> None:
+    """Design §7.5, decision Q4: the live-browsing account vb-<name> and its copies of the pull key and known_hosts
+    are made by intake when a computer joins: after both exist (they are copied), before the registration.  A
+    computer that joins again gets it as well.  One that is not usable afterwards fails the join: nothing is
+    registered, the reason is in the log, the page gets the usual sentence."""
+    res = host.join()
+    verbs = [c[1] for c in host.fake()["calls"] if c[0] == "exec"]
+    assert res["state"] == "ready" and host.fake()["browse"] == {"laptop": "ok"}
+    assert verbs.index("write-known-hosts") < verbs.index("browse-user") < verbs.index("write-sync")
+    again = host.join(name="desktop", host="192.168.1.10", host_keys=[HOST_KEY], join_id="join-0005")
+    assert (again["state"], again["adopted"], host.fake()["browse"]["desktop"]) == ("ready", True, "ok")
+    fake = host.fake()
+    write_json(host.state, {**fake, "browse_answer": "same-uid"})
+    failed = host.join(name="phone", host="192.168.1.24", join_id="join-0006")
+    assert failed["state"] == "failed" and "PVE" in failed["error"] and "same-uid" not in failed["error"]
+    assert "phone" not in read_json(host.snap_json)["sources"]
+    assert "the browse account vb-phone is not usable after setting it up: same-uid" in Path(f"{host.state}.log").read_text()
 
 
 def test_join_resumes_after_a_half_finished_attempt(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:

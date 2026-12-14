@@ -57,12 +57,27 @@ JOIN_ID_RE = cvc.REQUEST_NONCE_RE
 
 # Runs inside the sync container.  Only the fixed verbs below; the only values
 # interpolated are a validated computer name and a numeric uid, passed as arguments.
+# The first argument is a path prefix for every file the helper touches: always "" here
+# (CT_ROOT); only the tests of the helper itself pass a directory (coordinator's ruling:
+# an argument, never an environment variable that production could pick up by accident).
+CT_ROOT = ""
 CT_HELPER = r"""
 set -euo pipefail
-verb="$1"; name="${2:-}"; home="/var/lib/code-vault-sync/${name}"
+root="$1"; verb="$2"; name="${3:-}"
+case "$root" in ""|/*) ;; *) echo "bad root prefix" >&2; exit 2 ;; esac
+home="$root/var/lib/code-vault-sync/${name}"; browse="$root/var/lib/code-vault-browse/${name}"
+sync_json="$root/etc/code-vault/sync.json"
+browse_state() {  # one word: ok, no-account, same-uid, no-copy or differs
+  getent passwd "vb-${name}" >/dev/null || { echo no-account; return; }
+  [ "$(id -u "vb-${name}")" != "$(id -u "vs-${name}")" ] || { echo same-uid; return; }
+  [ -s "$browse/id_pull" ] && [ -s "$browse/known_hosts" ] || { echo no-copy; return; }
+  cmp -s "$home/.ssh/pull_key" "$browse/id_pull" && cmp -s "$home/.ssh/known_hosts" "$browse/known_hosts" \
+    && [ "$(stat -c '%U %a' "$browse/id_pull")" = "vb-${name} 600" ] || { echo differs; return; }
+  echo ok
+}
 case "$verb" in
   user)
-    uid="$3"
+    uid="$4"
     getent group "vs-${name}" >/dev/null || groupadd -g "$uid" "vs-${name}"
     getent passwd "vs-${name}" >/dev/null || useradd -u "$uid" -g "$uid" --create-home --home-dir "$home" \
       --shell /usr/sbin/nologin --comment "Isolated vault sync user for ${name}" "vs-${name}"
@@ -79,10 +94,22 @@ case "$verb" in
     chown "vs-${name}:vs-${name}" "$home/.ssh/known_hosts.new"; chmod 0644 "$home/.ssh/known_hosts.new"
     mv "$home/.ssh/known_hosts.new" "$home/.ssh/known_hosts" ;;
   read-known-hosts) cat "$home/.ssh/known_hosts" ;;
-  read-sync) cat /etc/code-vault/sync.json ;;
+  browse-user)
+    getent passwd "vb-${name}" >/dev/null || useradd --system -U --no-create-home --home-dir /nonexistent \
+      --shell /usr/sbin/nologin --comment "Live browsing for ${name}" "vb-${name}"
+    install -d -o root -g root -m 0755 "$root/var/lib/code-vault-browse"
+    install -d -o root -g "vb-${name}" -m 0750 "$browse"
+    install -o "vb-${name}" -g "vb-${name}" -m 0600 "$home/.ssh/pull_key" "$browse/id_pull.new"
+    mv -f "$browse/id_pull.new" "$browse/id_pull"
+    install -o root -g root -m 0644 "$home/.ssh/known_hosts" "$browse/known_hosts.new"
+    mv -f "$browse/known_hosts.new" "$browse/known_hosts"
+    browse_state ;;
+  browse-check) browse_state ;;
+  read-state) cat "$home/sync-state.json" ;;
+  read-sync) cat "$sync_json" ;;
   write-sync)
-    cat > /etc/code-vault/sync.json.new; chmod 0644 /etc/code-vault/sync.json.new
-    mv /etc/code-vault/sync.json.new /etc/code-vault/sync.json ;;
+    cat > "$sync_json.new"; chmod 0644 "$sync_json.new"
+    mv "$sync_json.new" "$sync_json" ;;
   ip) hostname -I ;;
   *) echo "unknown verb" >&2; exit 2 ;;
 esac
@@ -118,8 +145,18 @@ def _run(cmd: list[str], *, stdin: bytes | None = None, timeout: int = 120) -> s
 
 
 def _ct(bins: Bins, ctid: int, verb: str, *args: str, stdin: bytes | None = None) -> str:
-    return _run([bins.pct, "exec", str(ctid), "--", "/bin/bash", "-c", CT_HELPER, "code-vault-enroll", verb, *args],
-                stdin=stdin)
+    return _run([bins.pct, "exec", str(ctid), "--", "/bin/bash", "-c", CT_HELPER, "code-vault-enroll", CT_ROOT, verb,
+                 *args], stdin=stdin)
+
+
+def browse_account(bins: Bins, ctid: int, name: str) -> None:
+    """Design §7.5, decision Q4: the live-browsing account vb-<name> (a uid of its own) with copies of the
+    computer's pull key (0600, vb-<name>) and known_hosts (0644) in /var/lib/code-vault-browse/<name>/
+    (root:vb-<name> 0750).  Made when a computer joins and when install.sh migrates one; this is the only
+    place that makes it.  Running it again refreshes the copies.  Anything but `ok` afterwards is an error."""
+    state = _ct(bins, ctid, "browse-user", name).strip()
+    if state != "ok":
+        raise RuntimeError(f"the browse account vb-{name} is not usable after setting it up: {state or 'no answer'}")
 
 
 def _snap_config_path() -> str:
@@ -335,6 +372,7 @@ def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, A
         if not _trusted_keys_match(_ct(bins, ctid, "read-known-hosts", name), j["host_keys"]):
             raise IntakeError("这个名字已经登记给另一台电脑（主机指纹不一致）")
         pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "pubkeys", name))
+        browse_account(bins, ctid, name)
         info = cvc.read_web_object("sources", name)[0]
         root = info["root"] if info and isinstance(info.get("root"), str) else _adopt_record(bins, ctid, j)
         return {"state": "ready", "adopted": True, "name": name, "pull_pub": pull_pub, "report_pub": report_pub,
@@ -369,9 +407,10 @@ def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, A
         _run([bins.pct, "set", str(ctid), f"-{slot}", f"{mountpoint},mp=/mirror/{name}"])
         _run([bins.pct, "reboot", str(ctid)], timeout=300)
 
-    # 3) container user and its own two keys; 4) the computer's host key
+    # 3) container user and its own two keys; 4) the computer's host key; then the browse account with copies of both
     pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "user", name, str(ct_uid)))
     _ct(bins, ctid, "write-known-hosts", name, stdin=wanted_hosts.encode("utf-8"))
+    browse_account(bins, ctid, name)
 
     # 5) registration inside the container
     sync_cfg = json.loads(_ct(bins, ctid, "read-sync"))
