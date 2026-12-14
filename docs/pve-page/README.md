@@ -7,12 +7,12 @@
 
 | 截图 | 内容 |
 | --- | --- |
-| `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量。第一期不预测时间：底栏只说上次成功备份的时间和这份勾选是否已经生效（按 `pending_revision`、`applied_revision`；这里修订 8 已保存、7 已生效），不在文件上方另加提示；悬停提示里是电脑上次报告的备份频率（电脑上的设置可能已经改了） |
+| `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量。第一期不预测时间：底栏只说上次成功备份的时间和这份勾选是否已经生效（按 `pending_revision`、`applied_revision`；这里修订 8 已保存、7 已生效），不在文件上方另加提示；悬停提示里是电脑上次报告的备份频率（电脑上的设置可能已经改了）。列表里的三态是 PVE 按某个根目录、某一版勾选算的：勾选换了一版（别处保存、自己保存、待确认的提交被处理），看得见的列表马上重读，重读完之前显示「正在读取」，不显示旧的三态；同一个文件夹、预览和版本只采用最新一次请求的回答 |
 | `desktop-unsaved.png` | 重新勾选之前取消的文件夹后，底栏显示「未保存」 |
 | `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示；保存后在下一次成功备份时生效，不写时间 |
 | `desktop-save-widened.png` | 草稿里已经有一条新增（勾选 restore），notes 又从 include 变成整个文件夹：按试算的 `widened` 逐处列出「备份范围有扩大」、按 `narrowed` 逐处列出「不再同步」，页面已经列出的同类行不重复；只要有扩大，保存前一定确认 |
 | `desktop-save-operations.png` | 改动的条数只按 PVE 给出的变化位置（`widened`、`narrowed`）计；页面自己算出的操作（这里是勾选 README.md）另外列在「页面上的操作」里，不另计数。背景里 api、site 在草稿里已经合并进 work，不再是单元，大小显示「—」（不显示上一轮的统计）；work 成了单元，还没统计，显示「下一轮统计」 |
-| `desktop-save-submitted.png` | 正式保存已经交给 PVE、但没等到结果（202 `accepted_pending`）：提示 PVE 的原话，不说「未保存」；草稿留着，底栏标成「已提交，正在等待 PVE 确认」，「刷新」看 PVE 是否已经保存。刷新（以及任何一次读勾选）期间复选框、撤销和保存都不能用，读完再放开；换到别的电脑再回来，只要 PVE 还是提交时的修订号，就继续等 |
+| `desktop-save-submitted.png` | 正式保存已经交给 PVE、但没等到结果（202 `accepted_pending`）：提示 PVE 的原话，不说「未保存」；草稿留着，底栏标成「已提交，正在等待 PVE 确认」，「刷新」看 PVE 是否已经保存。刷新（以及任何一次读勾选）期间复选框、撤销和保存都不能用，读完再放开；换到别的电脑再回来，只要还是同一个根目录、PVE 还是提交时的修订号，就继续等；根目录变了，之前的提交不再等待，提示一句，按 PVE 上现在的勾选显示 |
 | `desktop-selection-moved.png`、`phone-selection-moved.png` | 总览说 PVE 上已经有新的一版勾选（别处保存的）。页面上没有改动时自动读一次、换上新的；这里还有没保存的改动时（桌面图）草稿留着，提示条说明改动是在旧的勾选上做的、保存时 PVE 会提示冲突，给「重新载入勾选」；自动读取没读到时（手机图）提示条同样给「重新载入勾选」，底栏不说旧的那份是否生效 |
 | `desktop-save-tidied.png` | PVE 整理后的勾选和页面上的草稿不同：先说明，列出整理后的改动，保存的是整理后的勾选 |
 | `desktop-switch-guard.png` | 有没保存的改动时切换电脑，先问一句 |
@@ -20,7 +20,7 @@
 | `desktop-live-marks-incomplete.png`、`phone-live-marks-incomplete.png` | PVE 没能拿最新的时间点核对 /data/projects/old2（实时列表的 `history_complete` 为 false，样例 `live_ls__history_incomplete`）：列表照常，上方提示「已停止同步」的标注不完整；回到 projects（核对过）就没有这条提示。加载下一页后，只要有一页没核对完，提示就一直在 |
 | `desktop-preview-text.png`、`desktop-preview-sensitive.png` | 文本预览；`.env` 一类只显示信息，不显示内容 |
 | `desktop-history-sensitive.png` | 在时间点里重新打开 `.env`：同样只显示信息，没有下载，只有找回命令 |
-| `desktop-error-timeout.png` | 读取超时，可以重试 |
+| `desktop-error-timeout.png` | 读取超时，可以重试。页面自己的每个请求最多等 50 秒（页面服务等电脑最多 43 秒），超时同样按失败处理：读勾选的锁放开、草稿留着、可以重试 |
 | `desktop-quota-stopped.png` | 保险库空间达到停止阈值、已停止备份（已有时间点不会被删除） |
 | `desktop-root-unknown.png` | PVE 不知道这台电脑的根目录（总览 `roots` 为空、失败）：只显示 PVE 给的原因，不浏览、不勾选、不看时间点，没有「立即重试」「立即备份」（PVE 会拒绝），文件区提示用「添加电脑」重新加入（样例 `overview__root_unknown`）。页面开着时 PVE 知道了根目录（或者又不知道了），总览更新后页面自己重新打开这台电脑，不用刷新：手机停在原来那一屏，进行中的保存作废（确认框关掉，提示「未保存」），重新打开之前发出的读取回来后都不再采用 |
 | `desktop-root-unknown-offline.png` | 同样不知道根目录，电脑又连不上：离线优先，只说离线的原因和最后在线时间，不提时间点和勾选；照样不浏览（真实服务，`test_vault_live_host` 那条链） |

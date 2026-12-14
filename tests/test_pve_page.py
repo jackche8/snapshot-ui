@@ -238,14 +238,17 @@ class FakeApi:
             disposition = "inline" if data.get("inline") == "1" else f"attachment; filename=\"{body['filename']}\""
         else:
             out, ctype, disposition = json.dumps(body, ensure_ascii=False).encode(), "application/json; charset=utf-8", None
-        h.send_response(status)
-        h.send_header("Content-Type", ctype)
-        if disposition:
-            h.send_header("Content-Disposition", disposition)
-        h.send_header("Content-Length", str(len(out)))
-        h.send_header("Cache-Control", "no-store")
-        h.end_headers()
-        h.wfile.write(out)
+        try:
+            h.send_response(status)
+            h.send_header("Content-Type", ctype)
+            if disposition:
+                h.send_header("Content-Disposition", disposition)
+            h.send_header("Content-Length", str(len(out)))
+            h.send_header("Cache-Control", "no-store")
+            h.end_headers()
+            h.wfile.write(out)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the page gave up on the request (its 50 s limit): the answer was still checked above
 
     def _forward(self, h: BaseHTTPRequestHandler, method: str, raw: bytes, data: Any = None) -> None:
         """Pass the request to the real page service and its answer back.  For an endpoint of the contract (`data`:
@@ -948,6 +951,95 @@ def test_going_offline_without_time_points_asks_for_no_history_preview(fake: Any
     pg.wait_for_selector(".list .blank >> text=还没有时间点")
     assert api.asked("GET", "/api/preview") == [] and api.asked("GET", "/api/versions") == []
     assert "notes.txt" not in t.text(".pv") and "电脑离线" in t.text(".notes")
+
+
+# ---------------------------------------------------------------------------
+# One target, several requests (review st3rrr V2 paging, N13, N15): a listing, the preview and the version list each
+# take only the answer to their newest request.  「立即备份」 is the user's own action: its answer is always told, with
+# the computer it was for.  Listings stamped with the root and the revision are in tests/test_pve_page_save.py.
+# ---------------------------------------------------------------------------
+
+def test_a_late_page_is_not_added_to_a_newer_listing(fake: Any, ui: Any) -> None:
+    """Review st3rrr V2 (a page added): docs/photos shows its first 200 entries; 「再加载 200 项」 asks for the next
+    page (held back) and the folder is opened again (its first page answered).  The held page then comes back: it
+    belongs to an older request for that listing and is not added."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    page2 = fixture("live_ls__huge_page2")["request"]["query"]
+    t.row("docs").locator(".nmb").click()
+    t.row("photos").locator(".nmb").click()
+    pg.wait_for_selector(".more >> text=已显示 200 / 12,480 项")
+    gate = api.hold("GET", "/api/live/ls", page2, once=True)
+    pg.locator(".more .btn", has_text="再加载 200 项").click()
+    until(lambda: page2 in api.asked("GET", "/api/live/ls"), "the next page is on its way")
+    with pg.expect_response(lambda r: "/api/live/ls" in r.url and "photos" in r.url and "cursor" not in r.url):
+        pg.locator(".crumbs button", has_text="photos").click()  # the folder opened again: its first page
+    with pg.expect_request_finished(lambda r: "/api/live/ls" in r.url and "cursor=200" in r.url):
+        gate.set()
+    _handled(t, api)
+    assert t.text(".more").startswith("已显示 200 / 12,480 项") and pg.locator(".rows .trow").count() == 200
+
+
+def test_the_newest_preview_and_versions_of_a_file_opened_again_are_kept(fake: Any, ui: Any) -> None:
+    """Review st3rrr N13: todo.md is opened (its preview held back), then other.txt, then todo.md again (answered).
+    The held preview then comes back: it is not the newest preview request, so it is dropped.  The same for the
+    version list of package.json at a time point (package.json, dist.zip, package.json again)."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    todo = {"source": "desktop", "root": "0", "path": "notes/todo.md"}
+    todo_fx = fixture("preview__auto_desktop_notes_todo_md")["response"]["body"]
+    t.row("notes").locator(".nmb").click()
+    gate = api.hold("GET", "/api/live/preview", todo, once=True)
+    t.row("todo.md").locator(".nmb").click()
+    until(lambda: todo in api.asked("GET", "/api/live/preview"), "the first preview of todo.md is on its way")
+    t.row("other.txt").locator(".nmb").click()
+    pg.wait_for_selector(".pv >> text=（other.txt 的示例内容）")
+    t.row("todo.md").locator(".nmb").click()
+    pg.wait_for_selector(".pv >> text=（todo.md 的示例内容）")
+    api.inject("GET", "/api/live/preview", todo, 200, {**todo_fx, "text": "旧的回答\n"})
+    with pg.expect_request_finished(lambda r: "/api/live/preview" in r.url and "todo.md" in r.url):
+        gate.set()
+    _handled(t, api)
+    assert "（todo.md 的示例内容）" in t.text(".pv") and "旧的回答" not in t.text(".pv")
+    # The version list: at the newest time point, package.json (held), dist.zip, package.json again.  notes is folded
+    # first (no fixture lists it at that time point).
+    pkg = {"source": "desktop", "path": "/data/projects/package.json"}
+    pg.locator(".crumbs button", has_text="/data").click()
+    pg.locator(".tree button[aria-label='收起 notes']").click()
+    pg.locator(".when select").select_option(LATEST)
+    t.row("projects").locator(".nmb").click()
+    gate = api.hold("GET", "/api/versions", pkg, once=True)
+    t.row("package.json").locator(".nmb").click()
+    until(lambda: pkg in api.asked("GET", "/api/versions"), "the first version list of package.json is on its way")
+    t.row("dist.zip").locator(".nmb").click()
+    pg.wait_for_selector(".pv >> text=dist.zip")
+    t.row("package.json").locator(".nmb").click()
+    pg.wait_for_selector(".pv >> text=3 个时间点里有，2 个不同的版本")
+    old = fixture("versions__package_json")["response"]["body"]
+    api.inject("GET", "/api/versions", pkg, 200, {**old, "versions": old["versions"][:1]})
+    with pg.expect_request_finished(lambda r: "/api/versions" in r.url and "package.json" in r.url):
+        gate.set()
+    _handled(t, api)
+    assert "3 个时间点里有，2 个不同的版本" in t.text(".pv") and api.asked("GET", "/api/versions").count(pkg) == 2
+
+
+def test_backup_now_says_which_computer(fake: Any, ui: Any) -> None:
+    """Review st3rrr N15: 「立即备份」 on desktop is answered after the page has gone to studio; the word names
+    desktop, so it is not taken for studio's."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    asked = {"source": "desktop"}
+    t.row("docs").wait_for()
+    gate = api.hold("POST", "/api/backup-now", asked, once=True)
+    pg.locator(".foot .btn", has_text="立即备份").click()
+    until(lambda: asked in api.asked("POST", "/api/backup-now"), "the backup request is on its way")
+    pg.locator(".pcrow", has_text="studio").click()
+    pg.wait_for_selector(".rows .trow >> text=music")
+    gate.set()
+    pg.wait_for_selector("#toast >> text=desktop：已请求。PVE 在下一轮开始备份")
 
 
 def test_rejoin_same_computer(fake: Any, ui: Any) -> None:
