@@ -399,12 +399,23 @@ def _select(b: Browser, units: list[tuple[str, list[str]]], base: int, exclude: 
     return b.post("/api/selection", {**body, "dry_run": dry_run} if dry_run is not None else body)
 
 
-def test_until_the_root_is_known_nothing_is_browsed_saved_or_backed_up(chain: Chain) -> None:
+def test_until_the_root_is_known_nothing_is_browsed_saved_or_backed_up(chain: Chain, monkeypatch: pytest.MonkeyPatch) -> None:
     """Coordinator's ruling: no "/" stands in for a root nobody knows. Before its first round a computer the page did
     not add has none (no enrolment record, no effective settings): the overview shows no root and why, and every
-    request that would need it is refused with one code and text; the intake (which saves) refuses alike. Offline
-    comes first (state offline, also with no root) until a round reaches the computer."""
+    request that would need it is refused with one code and text, before anything is queued for the host (review
+    st3r T2: a root that turns up before the intake gets to a queued save would make it a real one); the intake
+    (which saves) refuses alike. Offline comes first (state offline, also with no root) until a round reaches the
+    computer."""
     from vault_web import contract
+
+    queued: list[str] = []
+    to_queue = chain.web.gate.ROUTES[("POST", "/v1/requests")]
+
+    def root_arrives_once_queued(body: dict[str, Any]) -> dict[str, Any]:
+        queued.append(body.get("kind"))
+        write_json(chain.web_dir / "sources" / "desktop.json", {"root": "/data"})
+        return to_queue(body)
+    monkeypatch.setitem(chain.web.gate.ROUTES, ("POST", "/v1/requests"), root_arrives_once_queued)
 
     b = chain.web.browser().login()
     no_root = contract.common().NO_ROOT_TEXT
@@ -417,8 +428,10 @@ def test_until_the_root_is_known_nothing_is_browsed_saved_or_backed_up(chain: Ch
     assert _select(b, [("/data/projects", [])], 0, dry_run=True) == refused
     assert _select(b, [("/data/projects", [])], 0) == refused
     assert b.post("/api/backup-now", {"source": "desktop"}) == refused
+    assert queued == [], "refused before the queue"
     assert not (chain.web_dir / "config" / "desktop.json").exists()
     assert not (chain.web_dir / "request" / "desktop.json").exists()
+    monkeypatch.setitem(chain.web.gate.ROUTES, ("POST", "/v1/requests"), to_queue)
     # Offline comes first: a round that cannot reach the computer tells no root either.
     chain.round(0, env={"TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": {"unreachable": "Connection timed out"}})})
     c = b.get("/api/overview")[1]["computers"][0]
@@ -429,10 +442,12 @@ def test_until_the_root_is_known_nothing_is_browsed_saved_or_backed_up(chain: Ch
     c = b.get("/api/overview")[1]["computers"][0]
     assert (c["online"], c["roots"], c["state"]) == (True, ["/data"], "ok"), "the first round that reaches it tells the root"
     # Review st3: the history has one entry check too.  With the root unknown again (no record, no settings), no
-    # time point's top level is shown, and no file of it is read, listed by version, handed out or restored.
+    # time point is listed (coordinator's ruling st3r N9: like every other history request), its top level is not
+    # shown, and no file of it is read, listed by version, handed out or restored.
     snap = b.get("/api/snapshots?source=desktop")[1]["snapshots"][0]["name"]
     assert b.get(f"/api/ls?source=desktop&snap={snap}&path=/data")[0] == 200
     write_json(chain.web_dir / "status" / "desktop.json", {})
+    assert b.get("/api/snapshots?source=desktop") == refused
     q = f"source=desktop&snap={snap}"
     for path in ("/", "/data", "/data/projects/app.py"):
         assert b.get(f"/api/ls?{q}&path={path}") == refused, path
@@ -680,6 +695,67 @@ def test_back_online_with_a_selection_that_no_longer_fits_is_online_and_failed_a
     c = b.get("/api/overview")[1]["computers"][0]
     assert (c["online"], c["state"], c["selection"]["pending_revision"]) == (True, "ok", None)
     assert (chain.mount / "data" / "notes" / "todo.md").read_text() == "n0\n"
+
+
+def test_each_round_that_ran_says_how_it_ended_and_last_seen_follows_only_the_computers_own_config(chain: Chain) -> None:
+    """Review st3r T3, T4 (st3 B3), with real rounds.  A round that ran the container publishes how it ended, so the
+    page's online/offline and failed are this round's: a valid failed report is never hidden behind "nothing ticked
+    yet" (a computer that just joined and refuses the container is failed), and a round with no valid result is
+    failed now, not still offline; a round that did not run (throttled) says nothing.  last_seen moves only with a
+    round that ran with the config the computer sent (common.round_reached): one on the cached config does not,
+    whether it then synced, was not due or failed; whether it was a backup is decided as before."""
+    from vault_web import contract
+
+    status_path = chain.web_dir / "status" / "desktop.json"
+    cfg_path = chain.web_dir / "config" / "desktop.json"
+    write_json(chain.web_dir / "sources" / "desktop.json", {"root": "/data", "host": "192.0.2.10", "port": 22})
+    write_json(cfg_path, {"schema": 1, "dirs": [], "exclude": [], "dir_excludes": {}, "updated_at": _iso(T0)})  # as joined
+    (chain.projects / "app.py").write_text("v0\n")
+    b = chain.web.browser().login()
+    bad_config = {"raw_config_json": json.dumps({      # its own config, but not valid (keep_all_days): the cache is used
+        "source_name": "desktop", "dirs": ["/data/projects"], "exclude": [], "dir_excludes": {}, "keep_env": True,
+        "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 3, "keep_daily_days": 30})}
+
+    def round_(at: int, expect_rc: int = 0, host: dict[str, Any] | None = None,
+               pct: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        env = {"TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": host})} if host else {}
+        env.update({"TEST_PCT_FAULTS_JSON": json.dumps({"desktop": pct})} if pct else {})
+        chain.round(at, env=env, expect_rc=expect_rc)
+        status = read_json(status_path)
+        return status["last_round"], status["report"], b.get("/api/overview")[1]["computers"][0]
+
+    last, rep, c = round_(0, 1, host={"auth_fail": "Permission denied (publickey)."})
+    assert (last, rep["status"], c["online"], c["state"], c["last_seen"]) == (
+        {"at": _iso(T0), "outcome": "failed"}, "failed", True, "failed", None), "joined, refused: failed, not empty"
+    assert "最近一次备份失败" in c["reason"]
+    last, rep, c = round_(1320)
+    assert (last["outcome"], c["state"], c["reason"], c["last_seen"]) == (
+        "empty", "empty", contract.ERRORS["nothing_selected"][1], _iso(T0 + 1320)), "nothing ticked, with its own config"
+    assert _select(b, [("/data/projects", [])], 0)[0] == 200
+    last, rep, c = round_(2640)
+    assert (last["outcome"], rep["status"], c["state"], c["last_seen"]) == ("synced", "backed_up", "ok", _iso(T0 + 2640))
+    last, _rep, _c = round_(2940)                                    # 5 minutes after a snapshot: throttled, not run
+    assert last == {"at": _iso(T0 + 2640), "outcome": "synced"}, "a round that did not run says nothing"
+
+    last, rep, c = round_(3540, host=bad_config)                     # on the cached config, not due
+    assert last == {"at": _iso(T0 + 3540), "outcome": "skipped_not_due"}
+    assert c["last_seen"] == _iso(T0 + 2640), "not due on the cached config: not seen"
+    last, rep, c = round_(3960, host=bad_config)                     # on the cached config, due: backed up as before
+    assert (last["outcome"], rep["status"], rep["effective_config"]["using_fallback_config"]) == ("synced", "backed_up", True)
+    assert c["last_seen"] == _iso(T0 + 2640), "synced on the cached config: not seen"
+
+    last, rep, c = round_(5280, host={"unreachable": "Connection timed out"})
+    assert (last["outcome"], c["online"], c["state"]) == ("unreachable", False, "offline")
+    last, rep, c = round_(6600, 1, pct={"raw_stdout": "", "sync_rc": 1})    # ran, no valid result
+    assert (last, rep["status"], c["online"], c["state"], c["last_seen"]) == (
+        {"at": _iso(T0 + 6600), "outcome": "failed"}, "failed", True, "failed", _iso(T0 + 2640)), "failed now, not offline"
+
+    write_json(cfg_path, {**read_json(cfg_path), "revision": 2, "units": []})   # saved, and no round can use it
+    last, rep, c = round_(7920, 1, host=bad_config)                  # on the cached config, failed
+    assert (last["outcome"], rep["status"], rep["effective_config"]["using_fallback_config"]) == ("failed", "failed", True)
+    assert (c["state"], c["last_seen"]) == ("failed", _iso(T0 + 2640)), "failed on the cached config: not seen"
+    last, rep, c = round_(9240, 1)                                   # its own config, then failed on the selection
+    assert (last["outcome"], c["state"], c["last_seen"]) == ("failed", "failed", _iso(T0 + 9240))
 
 
 def test_a_failed_report_without_the_computers_settings_shows_no_keep_and_keeps_the_contract(chain: Chain) -> None:

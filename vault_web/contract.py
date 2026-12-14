@@ -264,7 +264,8 @@ COMPUTER = {
     # 不预测下一轮的时间（主管裁决「页面是否承诺生效时间」：第一期不预测）：勾选是否已经生效看 selection 的
     # pending_revision 和 applied_revision
     # 第一期每台电脑正好一个根目录（设计 §3）；不知道根目录时为空，只和 state failed 一起（_check_overview；
-    # 离线优先，离线时也可以为空），这时实时浏览、勾选和立即备份都是 host_refused，不拿 "/" 顶替
+    # 离线优先，离线时也可以为空），这时实时浏览、勾选（读取、试算、保存：不入队）、立即备份、时间点列表和历史接口
+    # 都是 host_refused，不拿 "/" 顶替（审查 st3r T2、N9）
     "roots": list_of("abs_path", 1),
     "selection": {
         "revision": "int",

@@ -452,3 +452,36 @@ def test_e2e_r9_host_driven_two_hosts_v2_contract_partial_throttle_offline_and_p
     assert rep_l5["unreachable_since_last_report"]["last"] is not None
     # After successful delivery, host resets unreachable counter to 0!
     assert read_json(lap["host_state"])["unreachable_since_last_report"]["count"] == 0
+
+
+ROUND_SHAPES = {   # what make_v2_sync_result needs for each outcome to be a valid result
+    "synced": {}, "skipped_not_due": {},
+    "partial": {"rsync_rc": 24, "errors": ["some files vanished"]},
+    "empty": {"ok": True, "dirs_override": {}},
+    "failed": {"errors": ["selection_invalid: no unit"]},
+    "unreachable": {"unreachable": {"since": "2026-12-13T10:00:00Z", "count": 1, "last_attempt": "2026-12-13T10:00:00Z"}},
+}
+
+
+# Every outcome with the computer's own config, the cached one, or none; the contract wants the config a synced,
+# partial, empty or not-due round ran with, so those come with one.
+ROUND_CASES = [(o, c) for o in ROUND_SHAPES for c in ("own", "cached", "none")
+               if c != "none" or o in ("failed", "unreachable")]
+
+
+@pytest.mark.parametrize("outcome, config", ROUND_CASES)
+def test_a_round_reached_the_computer_only_when_it_ran_with_the_config_the_computer_sent(outcome: str, config: str) -> None:
+    """Review st3r T4: common.round_reached (the page's last_seen) judges every outcome alike, by where the round's
+    config came from: the computer's own this round (using_fallback_config false), the container's cache, or none.
+    Each result is first checked with the container contract, as the host does."""
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_round_reached")
+    kept = config != "none" and outcome != "unreachable"
+    raw = make_v2_sync_result("run_reach_0001", outcome=outcome, keep_all_days=7 if kept else None,
+                              keep_daily_days=30 if kept else None, omit_eff=not kept, **ROUND_SHAPES[outcome])
+    if kept:
+        raw["effective_config"]["using_fallback_config"] = config == "cached"
+        if outcome == "empty":
+            raw["effective_config"]["dirs"] = []
+    res, err = cvc.validate_sync_result(raw, expected_source="desktop", expected_run_id="run_reach_0001")
+    assert err is None and res is not None, err
+    assert cvc.round_reached(res) is (outcome != "unreachable" and config == "own")

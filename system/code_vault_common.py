@@ -1234,19 +1234,20 @@ LIVE_GATE_SECONDS = LIVE_HOST_TOTAL_SECONDS + 3   # the gate's deadline for its 
 LIVE_WEB_SECONDS = LIVE_GATE_SECONDS + 3   # vault_web waits for the gate (its socket timeout for every gate call)
 LIVE_STDOUT_LIMITS = {"ls": 4 * 1024 * 1024, "preview": 3 * 1024 * 1024}   # one answer line at most
 LIVE_SOCKET = "/run/code-vault-live/live.sock"
-ROUND_REACHED = ("synced", "partial", "empty", "skipped_not_due")   # sync outcomes after the computer answered
+ROUND_REACHED = ("synced", "partial", "empty", "skipped_not_due", "failed")   # outcomes that may follow an answer
 
 
 def round_reached(result: dict[str, Any]) -> bool:
     """Whether a round's validated container result shows that the computer answered it with its own config: the
-    page's last_seen (review st3 B3).  Every outcome in ROUND_REACHED did.  A failed one did when it ran with the
-    config the computer sent this round (effective_config with using_fallback_config false) and failed after
-    that, for example on a PVE selection that does not fit; one that ran with the cached config or with none did
-    not.  Whether the round was a backup is the report's business, not this."""
-    if result.get("outcome") in ROUND_REACHED:
-        return True
+    page's last_seen (review st3 B3, st3r T4).  One rule for every outcome, by where the config came from: the
+    round ran with the config the computer sent this round (effective_config with using_fallback_config false).
+    One that ran with the cached config (whether it then synced, found nothing to do, was not due or failed) or
+    with none (unreachable, or failed before any config) did not.  Whether the round was a backup is the
+    report's business, not this."""
     eff = result.get("effective_config")
-    return result.get("outcome") == "failed" and isinstance(eff, dict) and eff.get("using_fallback_config") is False
+    return result.get("outcome") in ROUND_REACHED and isinstance(eff, dict) and eff.get("using_fallback_config") is False
+
+
 # What a new computer's own config excludes (deploy/pc/join.py DEFAULT_EXCLUDES, which runs on the computer before
 # this module is there; kept equal by test_vault_selection.py):
 # the globals of a computer that has no selection saved on the PVE page yet and no report either.

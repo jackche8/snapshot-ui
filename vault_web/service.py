@@ -143,12 +143,19 @@ class Service:
         """这台电脑的根目录：加入记录里的，没有时取上一轮实际用的（common.source_root，宿主机用同一个判断）。"""
         return _cvc().source_root(src.get("info"), src.get("status"))
 
-    def _page_selection(self, src: dict[str, Any]) -> tuple[int, dict[str, Any], str | None]:
-        """页面显示、实时浏览据以判断的勾选（common.page_selection）：(修订号, 勾选, 用不了的原因或 None)。
-        读不了时报错，不当成「还没保存」。"""
+    def _known_root(self, src: dict[str, Any]) -> str:
+        """这台电脑的根目录；不知道时拒绝（host_refused），不拿 "/" 或快照的顶层顶替。勾选的读取、试算和保存、
+        立即备份、实时浏览、时间点列表和历史接口都经过这里，先于对 gate 的任何请求（审查 st3、st3r T2、N9）；
+        宿主机的 intake 和 live 照样再判断一次。"""
         root = self._root(src)
         if root is None:
             raise ServiceError("host_refused", _cvc().NO_ROOT_TEXT)
+        return root
+
+    def _page_selection(self, src: dict[str, Any]) -> tuple[int, dict[str, Any], str | None]:
+        """页面显示、实时浏览据以判断的勾选（common.page_selection）：(修订号, 勾选, 用不了的原因或 None)。
+        读不了时报错，不当成「还没保存」。"""
+        root = self._known_root(src)
         unreadable = set(src.get("unreadable") or [])
         doc = src.get("config")
         if _cvc().page_selection_blocked(doc, config_unreadable="config" in unreadable,
@@ -234,7 +241,8 @@ class Service:
             state, reason = "failed", unusable
         elif isinstance(status.get("settings_error"), str) and status["settings_error"]:
             state, reason = "failed", status["settings_error"]
-        elif nothing:
+        elif nothing and rep_err is None and not (rep and rep["status"] == "failed"):
+            # 还没有勾选：只有报告没说出错时才这样说；新加入的电脑认证失败照样是 failed（审查 st3r T3）
             state, reason = "empty", contract.ERRORS["nothing_selected"][1]
         else:
             every = _int_or_none(self._effective(src).get("every_minutes"))
@@ -274,6 +282,7 @@ class Service:
         正式保存时返回新的修订号，试算不落盘，revision 是 null。不预测什么时候生效（主管裁决「页面是否承诺生效时间」：
         第一期不预测）：页面看 selection 的 pending_revision 和 applied_revision。"""
         src = self._source(body.get("source"))
+        self._known_root(src)    # 不知道根目录：不入队（审查 st3r T2），intake 处理时照样再查
         dry = body.get("dry_run") is True
         try:
             request_id = self.gate.post_request({
@@ -299,9 +308,7 @@ class Service:
         if err or rel is None:
             raise ServiceError("invalid", "路径不正确")
         src = self._source(q.get("source"))
-        root = self._root(src)
-        if root is None:
-            raise ServiceError("host_refused", _cvc().NO_ROOT_TEXT)
+        root = self._known_root(src)
         answer = self.gate.get(route, source=src["name"], root_index="0", rel=rel, **extra)
         if answer.get("ok") is True:
             return src, root, {k: v for k, v in answer.items() if k != "ok"}
@@ -344,26 +351,39 @@ class Service:
 
     def _latest_names(self, src: dict[str, Any], folder: str, asked: set[str]) -> tuple[set[str], bool]:
         """这一页要问的名字里，最新的时间点（报告按新到旧排列）的这个文件夹里有哪些，以及回答是否完整（审查 st3
-        B1、N1）。历史只决定 stopped 的标注，读不了时实时列表照常返回，页面按 history_complete 提示标注不完整：
-        - 还没有时间点；那里没有这个路径（gate 404：某一层不在，或者某一层不是文件夹）；宿主机上找不到这台电脑的
-          镜像（同样 404，轮次和总览会报这个问题）：没有历史子项，完整。
+        B1、N1，st3r N8）。历史只决定 stopped 的标注，读不了时实时列表照常返回，页面按 history_complete 提示标注
+        不完整。只有确认过的「没有」才算完整：
+        - 取到了时间点集合，它是空的：还没有时间点，完整。取不到（宿主机上找不到镜像、时间点目录读不了，gate 的
+          404 和其他错误一样）：不完整，不当成没有。
+        - 最新的时间点里没有这个路径（gate 404：某一层不在，或者某一层不是文件夹）：再取一次时间点集合，那个时间点
+          还在，才确认是路径不在，完整；它已经不在了或者取不到，不完整。
         - 那里的这个对象不是文件夹（原来是文件或链接、现在是文件夹：gate 拒绝列出，400 或 403）：到上一层确认它的
           类型，确实不是文件夹就同样没有历史子项，完整；确认不了（上一层也读不了、或者没列到它）就是不完整。
-        - 其余读不了的（真正的 403、gate 出错）：不完整，不当成没有。
+        - 其余读不了的（真正的 403、gate 出错）：不完整。
         gate 的历史列表最多 contract.HISTORY_LIST_CAP 项，截断时这一页有名字没找到也是不完整。"""
-        name, path, snaps = src["name"], folder.strip("/"), []
+        name, path = src["name"], folder.strip("/")
         try:
             snaps = self.snapshots(name)["snapshots"]
-            if not snaps:
-                return set(), True
-            data = self.gate.get("/v1/ls", source=name, snap=snaps[0]["name"], path=path)
+        except GateError:
+            return set(), False
+        if not snaps:
+            return set(), True
+        latest = snaps[0]["name"]
+        try:
+            data = self.gate.get("/v1/ls", source=name, snap=latest, path=path)
         except GateError as exc:
             if exc.status == 404:
-                return set(), True
-            return set(), exc.status in (400, 403) and bool(snaps) and \
-                self._history_type(name, snaps[0]["name"], path) not in (None, "dir")
+                return set(), self._snapshot_still_there(name, latest)
+            return set(), exc.status in (400, 403) and self._history_type(name, latest, path) not in (None, "dir")
         found = {e["name"] for e in data["entries"]} & asked
         return found, not data["truncated"] or found == asked
+
+    def _snapshot_still_there(self, name: str, snap: str) -> bool:
+        """这个时间点是否还在（取不到时间点集合时为否）：在的话，刚才的 404 说的是路径，不是时间点或镜像。"""
+        try:
+            return snap in self.gate.get("/v1/snapshots", source=name)["snapshots"]
+        except GateError:
+            return False
 
     def _history_type(self, name: str, snap: str, path: str) -> str | None:
         """这个时间点里 path 本身的类型（列出上一层找它），确认不了时为 None。"""
@@ -381,8 +401,10 @@ class Service:
 
     # ---------- 浏览 ----------
     def snapshots(self, raw_name: Any) -> dict[str, Any]:
-        """时间点列表。顺序用报告里的（宿主机按创建先后排好，不按墙钟重排）；报告里没有的排在后面。"""
+        """时间点列表。顺序用报告里的（宿主机按创建先后排好，不按墙钟重排）；报告里没有的排在后面。
+        不知道根目录时和其他历史接口一样拒绝（主管裁决 st3r N9）。"""
         src = self._source(raw_name)
+        self._known_root(src)
         on_disk = self.gate.get("/v1/snapshots", source=src["name"])["snapshots"]
         raw_rep = (src.get("status") or {}).get("report")
         listed: list[dict[str, Any]] = []
@@ -403,10 +425,7 @@ class Service:
     def _check_in_root(self, src: dict[str, Any], path: str) -> None:
         """历史接口（列表、版本、预览、下载、找回命令）共用的根目录检查。不知道根目录时拒绝，和实时浏览、勾选、
         立即备份同一个错误，不拿快照的顶层顶替（审查 st3）；路径不在根目录下是 outside_root。"""
-        root = self._root(src)
-        if root is None:
-            raise ServiceError("host_refused", _cvc().NO_ROOT_TEXT)
-        if not _under(path, root):
+        if not _under(path, self._known_root(src)):
             raise ServiceError("outside_root", "这个位置不在这台电脑的备份范围内")
 
     def _applied_units(self, src: dict[str, Any]) -> list[dict[str, Any]] | None:

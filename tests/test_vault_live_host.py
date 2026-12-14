@@ -409,9 +409,15 @@ def test_the_live_listing_is_answered_whatever_the_newest_time_point_holds_at_th
     (hist / "restore" / "s.txt").write_text("then")
     host.pc.put("restore/s.txt", "now")
     assert marks("restore") == (True, {"r.txt": "stopped", "s.txt": "stopped"})
+    cap = page.gate.MAX_LIST_ENTRIES
     monkeypatch.setattr(page.gate, "MAX_LIST_ENTRIES", 1)
     complete, cut = marks("restore")
     assert not complete and sorted(cut.values()) == ["none", "stopped"], "cut at the cap, one of the two not listed"
+    monkeypatch.setattr(page.gate, "MAX_LIST_ENTRIES", cap)
+    assert marks("projects/app")[0] is True, "not in the newest time point, which is still there: complete"
+    snap["sources"]["desktop"]["mountpoint"] = str(host.root / "no-mirror")
+    host.snap.write_text(json.dumps(snap))
+    assert marks("restore") == (False, {"r.txt": "none", "s.txt": "none"}), "no mirror: not taken for empty (st3r N8)"
 
 
 def test_a_cut_history_listing_counts_as_complete_when_every_name_on_the_page_is_in_it() -> None:
@@ -420,7 +426,7 @@ def test_a_cut_history_listing_counts_as_complete_when_every_name_on_the_page_is
 
     class CutGate:
         def get(self, route: str, **_q: str) -> dict[str, Any]:
-            return {"/v1/sources": {"sources": [{"name": "desktop", "status": {}}]},
+            return {"/v1/sources": {"sources": [{"name": "desktop", "info": {"root": "/data"}, "status": {}}]},
                     "/v1/snapshots": {"snapshots": ["code-20261213-100000"]}}.get(
                 route, {"entries": [{"name": "a", "type": "file"}], "truncated": True})
 
@@ -428,6 +434,40 @@ def test_a_cut_history_listing_counts_as_complete_when_every_name_on_the_page_is
     src = {"name": "desktop", "status": {}}
     assert svc._latest_names(src, "/data/x", {"a"}) == ({"a"}, True)
     assert svc._latest_names(src, "/data/x", {"a", "b"}) == ({"a"}, False)
+
+
+def test_the_history_marks_are_complete_only_when_the_time_points_were_read_and_a_missing_place_confirmed() -> None:
+    """Review st3r N8 (coordinator's ruling): no time point set (no mirror on the host, its snapshot folder unreadable)
+    is not "nothing in the history": incomplete.  No time point yet is complete.  A 404 for the place in the newest
+    time point is a missing place only when that time point is still there afterwards; gone, or the set unreadable
+    then: incomplete."""
+    from vault_web import service
+    from vault_web.gate import GateError
+
+    snap = "code-20261213-100000"
+
+    class HistoryGate:
+        def __init__(self, answers: list[Any]) -> None:
+            self.answers = answers     # /v1/snapshots, one per call: names, or the GateError the gate sends
+
+        def get(self, route: str, **_q: str) -> dict[str, Any]:
+            if route == "/v1/sources":
+                return {"sources": [{"name": "desktop", "info": {"root": "/data"}, "status": {}}]}
+            if route == "/v1/snapshots":
+                answer = self.answers.pop(0)
+                if isinstance(answer, GateError):
+                    raise answer
+                return {"snapshots": answer}
+            raise GateError(404, "not found")          # /v1/ls: the place is not in the newest time point
+
+    for answers, complete in (([GateError(404, "not found")], False),        # no mirror
+                              ([GateError(403, "cannot open")], False),       # its snapshot folder unreadable
+                              ([[]], True),                                   # no time point yet
+                              ([[snap], [snap]], True),                       # the place is not in it
+                              ([[snap], []], False),                          # the time point went in between
+                              ([[snap], GateError(404, "not found")], False)):
+        svc = service.Service(HistoryGate(list(answers)), None)  # type: ignore[arg-type]
+        assert svc._latest_names({"name": "desktop", "status": {}}, "/data/x", {"a"}) == (set(), complete), answers
 
 
 def test_when_live_browsing_fails_on_the_host_the_page_gets_the_contracts_code(

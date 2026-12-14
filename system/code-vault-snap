@@ -3003,23 +3003,26 @@ def _process_one_source(
                 # exactly what it was before part B.
                 **({"host_input": host_input} if host_input is not None else {}),
             )
-            if sync_res is not None:
-                # A page request counts as served once a round has actually dealt with it (a failed or
-                # unreachable round leaves it pending; the container retries it next round).
-                # What the round ran with (effective_config) and the sizes it measured are published only
-                # with its held snapshot, below (review S5): until then the page keeps the last applied ones.
-                served = json.loads(host_input).get("request_nonce") if host_input else None
-                # last_seen: the last round the computer answered with its own config (every round asks
-                # for it first; common.round_reached), shown while it is offline; an unreachable round, or
-                # one that failed before the computer answered, leaves it as it was.
-                pub_err = publish_web_status(
-                    source_name,
-                    last_round={"at": cvc.iso_utc(run_start_ts), "outcome": sync_res["outcome"]},
-                    **({"last_seen": cvc.iso_utc(run_start_ts)} if cvc.round_reached(sync_res) else {}),
-                    **({"served_request": served} if served and sync_res["outcome"] in ("synced", "partial", "empty") else {}),
-                )
-                if pub_err:
-                    host_warnings.append(pub_err)
+            # Every round that ran the container says how it ended (last_round), so the page's online/offline
+            # is this round's, never an older one's (review st3r T3): one with no valid result failed (whether
+            # the computer was reachable is not known, so it is not called unreachable).  A throttled round or
+            # one stopped by the checks before it ran nothing and says nothing.
+            # A page request counts as served once a round has actually dealt with it (a failed or
+            # unreachable round leaves it pending; the container retries it next round).
+            # What the round ran with (effective_config) and the sizes it measured are published only
+            # with its held snapshot, below (review S5): until then the page keeps the last applied ones.
+            # last_seen: the last round the computer answered with its own config (common.round_reached),
+            # shown while it is offline; any other round leaves it as it was.
+            outcome = sync_res["outcome"] if sync_res is not None else "failed"
+            served = json.loads(host_input).get("request_nonce") if host_input else None
+            pub_err = publish_web_status(
+                source_name,
+                last_round={"at": cvc.iso_utc(run_start_ts), "outcome": outcome},
+                **({"last_seen": cvc.iso_utc(run_start_ts)} if sync_res is not None and cvc.round_reached(sync_res) else {}),
+                **({"served_request": served} if served and outcome in ("synced", "partial", "empty") else {}),
+            )
+            if pub_err:
+                host_warnings.append(pub_err)
 
             # Ruling #1 (Round 10): ALWAYS fail-closed scan & terminate residual writers right after sync returns!
             post_writers_ok, stuck_post, post_scan_err = ensure_no_writer_processes(
