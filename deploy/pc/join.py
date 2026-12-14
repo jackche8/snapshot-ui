@@ -7,7 +7,8 @@
 它做的事（每一步先看是否已经做过，做过就跳过，所以可以重复运行）：
   1. 检测这台电脑有没有 ZFS；
   2. 有 ZFS：安装本机快照 zfs-autosnap 和它的定时器；没有 ZFS：只加入保险库；
-  3. 安装 zfs-vault-agent（回传配置和报告）和找回命令 code-vault-restore；
+  3. 先以 zfsbackup 身份试运行新的 zfs-vault-agent（回传配置和报告），能用才安装它和找回命令
+     code-vault-restore；试运行失败就停下，原来的程序一个都不替换；
   4. 把本机 SSH 主机公钥报给页面，等你在页面上核对指纹；
   5. 写入两行只读授权：同步容器只能用 rrsync -ro 读备份根目录、只能调用 zfs-vault-agent，
      并且只接受来自同步容器 IP 的连接。
@@ -31,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -46,6 +48,8 @@ LIB = "/usr/local/lib/snapshot-ui"
 CONFIG = "/etc/zfs-autosnap/config.json"
 MANAGED = "/etc/zfs-autosnap/vault-managed.json"
 MANIFEST = "/var/lib/zfs-autosnap/join-manifest.json"
+REQUEST = "/var/lib/zfs-autosnap/vault-request/request"
+RRSYNC = "/usr/bin/rrsync"
 POLKIT = "/usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy"
 UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
 TIMERS = {"frequent": "*:0/15", "hourly": "hourly", "daily": "daily", "weekly": "weekly"}
@@ -117,7 +121,8 @@ class Manifest:
                 self.data = json.load(fh)
         except (OSError, ValueError):
             self.data = {}
-        for key, default in (("files", []), ("replaced", {}), ("units", []), ("auth_files", []), ("users", [])):
+        for key, default in (("files", []), ("replaced", {}), ("units", []), ("auth_files", []), ("users", []),
+                             ("auth_lines", {})):
             self.data.setdefault(key, default)
 
     def add(self, key: str, value: str) -> None:
@@ -213,7 +218,11 @@ def fingerprint(line: str) -> str:
 
 
 def set_marked_line(man: Manifest, path: str, line: str, owner: str) -> None:
-    """授权文件里只动带本项目标记的那一行；其他行原样保留。"""
+    """授权文件里只动带本项目标记的那一行；其他行原样保留。
+
+    清单里记下写入的那一行原文，以及被它换掉的带标记的行（例如以前按说明手写的），
+    卸载时只删这一行、把换掉的行放回去。
+    """
     real = P(path)
     if os.path.islink(real):
         raise Stop(f"{path} 是一个链接，已停止")
@@ -229,14 +238,19 @@ def set_marked_line(man: Manifest, path: str, line: str, owner: str) -> None:
         say("跳过", f"{path} 里的授权行已经是最新的")
         return
     kept = [ln for ln in lines if not ln.rstrip().endswith(MARK)]
+    record = man.data["auth_lines"].get(path) or {"added": None, "replaced": []}
+    replaced = [*record["replaced"], *[ln for ln in mine if ln != record["added"] and ln not in record["replaced"]]]
     data = "".join(ln + "\n" for ln in [*kept, line]).encode("utf-8", errors="surrogateescape")
     ensure_dir(os.path.dirname(path), 0o700, owner)
+    man.data["auth_lines"][path] = {"added": line, "replaced": replaced}
+    man.save()  # 先记下再写：写到一半停下，卸载也知道该还原什么
     write_file(path, data, 0o600, owner)
     man.add("auth_files", path)
     say("写入", f"{path}（只读授权，一行）")
 
 
-def write_config(zfs: bool) -> None:
+def write_config(zfs: bool) -> bool:
+    """写入保险库设置；返回是否新建了整份配置（新建的、有 ZFS 的电脑之后要 seed-map）。"""
     name, root = PARAMS["name"], PARAMS["root"]
     vault = {"source_name": name, "root": root, "dirs": [], "exclude": DEFAULT_EXCLUDES, "dir_excludes": {},
              "keep_env": True, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
@@ -253,20 +267,63 @@ def write_config(zfs: bool) -> None:
                 raise Stop(f"{CONFIG} 里登记的是电脑名 {cur.get('source_name')!r}、根目录 {cur.get('root', '/data')!r}，"
                            f"和页面上填的 {name!r}、{root!r} 不一样。请在页面上按现有的值重新添加")
             say("跳过", f"{CONFIG} 已有保险库设置（电脑名 {name}，根目录 {root}）")
-            return
+            return False
         if not isinstance(cfg, dict):
             raise Stop(f"{CONFIG} 读不懂，已停止")
         cfg["vault"] = vault
         shutil.copy2(real, real + ".before-vault-join")
         write_file(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n", 0o644)
         say("更新", f"{CONFIG}：加入保险库设置")
-        return
+        return False
     cfg = {"dirs": [root] if zfs else [], "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
            "retired": {}, "vault": vault}
     write_file(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n", 0o644)
     say("写入", CONFIG)
-    if zfs:
-        sysrun([f"{SBIN}/zfs-autosnap-admin", "seed-map"], check=False)
+    return True
+
+
+def preflight(files: dict[str, bytes], name: str) -> None:
+    """替换任何文件之前，按 sshd 以后运行它的方式（zfsbackup 身份）试运行新的 agent：
+    它必须读得到旁边的 code_vault_common.py 和本机配置，并认出这台电脑的名字。
+    还要确认 rrsync 会拒绝指向备份根目录之外的链接（含 `unsafe arg` 检查的版本）。"""
+    if not PREFIX:
+        try:
+            with open(RRSYNC, "rb") as fh:
+                checks_links = b"unsafe arg" in fh.read()
+        except OSError:
+            raise Stop(f"读不到 {RRSYNC}。请先安装 rsync（例如：sudo apt install rsync），再运行这条命令") from None
+        if not checks_links:
+            raise Stop(f"{RRSYNC} 版本太旧（不检查指向根目录之外的链接）。请先升级 rsync，再运行这条命令")
+    os.makedirs(P("/tmp"), exist_ok=True)
+    stage = tempfile.mkdtemp(prefix="vault-join-check-", dir=P("/tmp"))
+    try:
+        os.chmod(stage, 0o755)
+        for fname, mode in (("zfs-vault-agent", 0o755), ("code_vault_common.py", 0o644)):
+            with open(os.path.join(stage, fname), "wb") as fh:
+                fh.write(files[fname])
+            os.chmod(os.path.join(stage, fname), mode)
+        agent = os.path.join(stage, "zfs-vault-agent")
+        if PREFIX:  # 仅测试：没有 zfsbackup 账号可切换，直接运行，路径换到临时目录下
+            cmd = [sys.executable, "-I", agent]
+            env: dict[str, str] | None = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                          "SSH_ORIGINAL_COMMAND": "config", "ZFS_AUTOSNAP_CONFIG": P(CONFIG),
+                                          "ZFS_VAULT_REQUEST_FILE": P(REQUEST)}
+        else:
+            cmd = ["runuser", "-u", "zfsbackup", "--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8",
+                   "SSH_ORIGINAL_COMMAND=config", "/usr/bin/python3", "-I", agent]
+            env = None
+        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)  # 只是上面刚建的临时目录
+    try:
+        out = json.loads(proc.stdout.decode("utf-8")) if proc.returncode == 0 else None
+    except (UnicodeDecodeError, ValueError):
+        out = None
+    if not isinstance(out, dict) or out.get("source_name") != name:
+        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        why = tail[-1][:200] if tail else f"退出码 {proc.returncode}"
+        raise Stop(f"新的回传程序不能以 zfsbackup 身份运行（{why}），已停止：没有替换任何文件，原来的程序继续工作")
+    say("检查", "新的回传程序能以 zfsbackup 身份运行，并认出了这台电脑")
 
 
 def install_timers(man: Manifest) -> None:
@@ -351,6 +408,34 @@ def main() -> int:
         raise Stop("安装包内容不完整，已停止")
 
     man = Manifest()
+    # 账号、目录和配置先就位：新的 agent 要以 zfsbackup 身份、读着这份配置试运行过，才替换文件
+    if PREFIX:  # 仅测试：临时目录里有它的家目录就算账号已存在
+        exists = os.path.isdir(P("/var/lib/zfsbackup"))
+    else:
+        try:
+            pwd.getpwnam("zfsbackup")
+            exists = True
+        except KeyError:
+            exists = False
+    if exists:
+        say("跳过", "账号 zfsbackup 已存在")
+    else:
+        sysrun(["useradd", "--system", "--no-create-home", "--home-dir", "/var/lib/zfsbackup", "--shell", "/bin/sh",
+                "--comment", "Restricted ZFS vault config/report agent", "zfsbackup"])
+        sysrun(["passwd", "-l", "zfsbackup"])
+        man.add("users", "zfsbackup")
+        man.save()
+        say("新建", "受限账号 zfsbackup（只能回传配置和报告，不能登录）")
+    desktop_user = os.environ.get("SUDO_USER") or "root"
+    ensure_dir("/etc/zfs-autosnap", 0o755)
+    ensure_dir("/var/lib/zfs-autosnap", 0o755)
+    ensure_dir("/var/lib/zfs-autosnap/vault", 0o755, "zfsbackup")
+    ensure_dir("/var/lib/zfs-autosnap/vault-request", 0o755, desktop_user)
+    ensure_dir("/var/lib/zfsbackup", 0o750, "zfsbackup")
+    ensure_dir("/var/lib/zfsbackup/.ssh", 0o700, "zfsbackup")
+    fresh_config = write_config(zfs)
+    preflight(files, name)
+
     ensure_dir(LIB, 0o755)
     install_file(man, "vault-uninstall.py", files["vault-uninstall.py"], f"{LIB}/vault-uninstall.py", 0o755)
     install_file(man, "code_vault_common.py", files["code_vault_common.py"], f"{SBIN}/code_vault_common.py", 0o644)
@@ -362,29 +447,8 @@ def main() -> int:
         if os.path.isdir(P(os.path.dirname(POLKIT))):
             install_file(man, "policy", files["org.ppbox.zfs-autosnap.policy"], POLKIT, 0o644)
     man.save()
-
-    try:
-        pwd.getpwnam("zfsbackup")
-        exists = True
-    except KeyError:
-        exists = False
-    if exists and not PREFIX:
-        say("跳过", "账号 zfsbackup 已存在")
-    else:
-        sysrun(["useradd", "--system", "--no-create-home", "--home-dir", "/var/lib/zfsbackup", "--shell", "/bin/sh",
-                "--comment", "Restricted ZFS vault config/report agent", "zfsbackup"])
-        sysrun(["passwd", "-l", "zfsbackup"])
-        man.add("users", "zfsbackup")
-        say("新建", "受限账号 zfsbackup（只能回传配置和报告，不能登录）")
-    desktop_user = os.environ.get("SUDO_USER") or "root"
-    ensure_dir("/etc/zfs-autosnap", 0o755)
-    ensure_dir("/var/lib/zfs-autosnap", 0o755)
-    ensure_dir("/var/lib/zfs-autosnap/vault", 0o755, "zfsbackup")
-    ensure_dir("/var/lib/zfs-autosnap/vault-request", 0o755, desktop_user)
-    ensure_dir("/var/lib/zfsbackup", 0o750, "zfsbackup")
-    ensure_dir("/var/lib/zfsbackup/.ssh", 0o700, "zfsbackup")
-    write_config(zfs)
-    man.save()
+    if zfs and fresh_config:
+        sysrun([f"{SBIN}/zfs-autosnap-admin", "seed-map"], check=False)
 
     print()
     say("核对", "请回到页面，核对下面的主机指纹和页面上显示的是否一致，一致就点「一致，继续」：")

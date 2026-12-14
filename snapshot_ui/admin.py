@@ -25,7 +25,8 @@ PATH_ACTIONS = {"add-dir", "remove-dir", "vault-remove-dir"}
 PATTERN_ACTIONS = {"vault-add-exclude", "vault-remove-exclude"}
 REPLACE_ACTIONS = {"replace-dir", "vault-replace-dir"}  # OLD NEW，一次 pkexec，admin 保证原子
 DIR_PATTERNS_ACTIONS = {"vault-add-dir", "vault-set-dir-excludes"}  # DIR [P ...]，一次 pkexec
-# 改保险库目录或排除规则的操作；这台电脑改由 PVE 页面管理后，本机界面不再执行这些
+# 保险库备份哪些内容（目录、排除规则、.env 和 .gitignore 两个开关）只在 PVE 页面上勾选（v2）：
+# 本机页面一律不执行这些，不看是否有 vault-managed 标记。频率和保留天数（vault-set 的数字项）仍可在本机改。
 VAULT_DIR_ACTIONS = {"vault-add-dir", "vault-remove-dir", "vault-replace-dir", "vault-set-dir-excludes",
                      "vault-add-exclude", "vault-remove-exclude"}
 PREVIEW_DEPTH = (1, 5)
@@ -128,6 +129,13 @@ def _payload(proc) -> dict | None:
 def _no_result(proc) -> str:
     detail = (proc.stderr or proc.stdout).strip().splitlines()
     return "管理命令没有返回结果" + (f"：{detail[-1]}" if detail else "")
+
+
+def pve_owned(action: str, args: object) -> bool:
+    """本机页面不能改、只能到 PVE 页面上改的操作：VAULT_DIR_ACTIONS 和两个全局开关（VAULT_BOOL_KEYS）。"""
+    if action in VAULT_DIR_ACTIONS:
+        return True
+    return action == "vault-set" and isinstance(args, list) and bool(args) and args[0] in VAULT_BOOL_KEYS
 
 
 def call(s: Settings, action: str, args: list) -> dict:

@@ -2181,7 +2181,14 @@ def load_host_web_input(source_name: str) -> tuple[bytes | None, str | None]:
         data, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=cvc.MAX_HOST_INPUT_BYTES)
         if err or data is None:
             return None, f"cannot read PVE-managed {kind} for {source_name}: {err or 'not found'}"
-        if kind == "config":
+        if kind == "config" and data.get("schema") == cvc.SELECTION_SCHEMA:
+            # v2 selection saved by intake; the container checks it with canonical_selection
+            revision = data.get("revision")
+            if set(data) != {"schema", "revision", "updated_at", "globals", "units"} or isinstance(revision, bool) \
+                    or not isinstance(revision, int) or revision < 1:
+                return None, f"PVE-managed selection for {source_name} has unexpected content"
+            payload.update(selection={"globals": data["globals"], "units": data["units"]}, revision=revision)
+        elif kind == "config":
             vault = {k: data[k] for k in cvc.HOST_VAULT_KEYS if k in data}
             if set(data.keys()) - set(cvc.HOST_VAULT_KEYS) - {"schema", "updated_at"} or "dirs" not in vault:
                 return None, f"PVE-managed config for {source_name} has unexpected content"
@@ -2269,11 +2276,19 @@ def run_container_sync(
         return None, f"container sync process error for {name}: {bound_err}", "container sync process error"
 
     # Ruling #4: Non-zero pct exit code is ALWAYS treated as failed, regardless of stdout content!
+    # The stdout is only read for the reason code of the first error (a fixed word, never free text).
     if rc != 0:
+        code = None
+        try:
+            failed_obj = cvc.load_json_no_dup_keys(out_b.decode("utf-8", errors="strict")) if out_b else None
+            failed_res, _err = cvc.validate_sync_result(failed_obj, expected_source=name, expected_run_id=run_id)
+            code = cvc.first_sync_error_code(failed_res["errors"]) if failed_res else None
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+            code = None
         return (
             None,
             f"container sync exited with non-zero rc={rc} for {name}: {err_txt or '<no stderr>'}",
-            f"container sync failed (exit code {rc})",
+            f"container sync failed (exit code {rc})" + (f": {code}" if code else ""),
         )
 
     if not out_b:
@@ -2932,6 +2947,7 @@ def _process_one_source(
                     source_name,
                     effective_config=sync_res.get("effective_config"),
                     last_round={"at": cvc.iso_utc(run_start_ts), "outcome": sync_res["outcome"]},
+                    **({"applied_revision": sync_res["applied_revision"]} if sync_res.get("applied_revision") else {}),
                     **({"served_request": served} if served and sync_res["outcome"] in ("synced", "partial", "empty") else {}),
                 )
                 if pub_err:

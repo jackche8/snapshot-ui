@@ -351,11 +351,11 @@ def judge(rep: dict | None, err: str | None, now: float, *, dirs_empty: bool, ev
 
 def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     """防删保护里的「异地备份」一行：读本机收到的报告和立即备份请求，结论由 judge() 给出。
-    保险库目录改由 PVE 页面管理后（本机有 vault-managed 标记），是否为空以报告里的目录为准，不再看本机配置。"""
+    知道 PVE 页面地址时（vault-managed 标记或 SNAPSHOT_UI_PVE_URL），是否为空以报告里的目录为准，不再看本机配置。"""
     base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
     rep, err = read_report(s, cfg_vault.get("source_name"))
     req = request_state(s, now, rep)
-    if managed(s):
+    if pve_link(s):
         dirs_empty = rep is not None and rep["settings"]["dirs"] == [] and rep["status"] == "empty"
     else:
         dirs_empty = cfg_vault.get("dirs") == []
@@ -367,9 +367,24 @@ MANAGED_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]{1,255}(/[A-Za-z0-9._
 
 
 def managed(s: Settings) -> dict[str, str] | None:
-    """这台电脑的保险库目录是否改由 PVE 页面管理：加入命令会写下标记文件（root 所有），内容是页面地址。
-    有标记时本机界面不再修改保险库目录，只给出页面地址。标记读不懂时按「未托管」处理并不给链接。"""
-    path = s.vault_managed_path
+    """加入命令写下的标记文件（root 所有），内容是 PVE 页面地址。标记读不懂时返回 None 并不给链接。
+    本机页面是否只读不看这里（一律只读，见 admin.pve_owned）。"""
+    url = _marker_url(s.vault_managed_path)
+    return {"url": url} if url else None
+
+
+def pve_url(s: Settings) -> str | None:
+    """部署时写进用户服务的 SNAPSHOT_UI_PVE_URL（电脑端零操作时没有标记文件）；不是可用的 http(s) 地址时为 None。"""
+    return s.pve_url if MANAGED_URL_RE.fullmatch(s.pve_url) else None
+
+
+def pve_link(s: Settings) -> str | None:
+    """给页面的 PVE 保险库页面地址：标记里有可用地址时以标记为准，其次用 SNAPSHOT_UI_PVE_URL。"""
+    marked = managed(s)
+    return marked["url"] if marked else pve_url(s)
+
+
+def _marker_url(path: str) -> str | None:
     try:
         st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 and st.st_uid != os.geteuid() or st.st_size > 4096:
@@ -379,6 +394,4 @@ def managed(s: Settings) -> dict[str, str] | None:
     except (OSError, ValueError):
         return None
     url = data.get("url") if isinstance(data, dict) else None
-    if not isinstance(url, str) or not MANAGED_URL_RE.fullmatch(url):
-        return None
-    return {"url": url}
+    return url if isinstance(url, str) and MANAGED_URL_RE.fullmatch(url) else None

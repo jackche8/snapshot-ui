@@ -739,6 +739,7 @@ def sync_directory(
     prev_files: int | None,
     rsync_bin: str,
     ssh_bin: str,
+    unit_rules: list[str] | None = None,
 ) -> tuple[dict[str, int], list[str], list[dict[str, Any]], str | None, bool]:
     """Sync one directory into /mirror/<name>/<rel>/.
 
@@ -759,7 +760,7 @@ def sync_directory(
                 f"mirror root {src_mirror_dir} (st_dev={base_st.st_dev})"
             )
     except OSError as exc:
-        err_msg = f"mirror mount boundary check failed for {src_dir}: {exc}"
+        err_msg = cvc.tag_sync_error("mirror_boundary", f"mirror mount boundary check failed for {src_dir}: {exc}")
         empty_res = {
             "files": 0,
             "deleted_files": 0,
@@ -772,7 +773,7 @@ def sync_directory(
         return empty_res, [], [], err_msg, False
 
     max_delete = max(cvc.MAX_DELETE_FLOOR, int(existing_count * cfg["max_delete_ratio"]))
-    filter_args = cvc.build_rsync_filter_args(vault_cfg, src_dir)
+    filter_args = cvc.build_rsync_filter_args(vault_cfg, src_dir, unit_rules)
     ssh_e = build_pull_ssh_e(
         ssh_bin,
         src["pull_key"],
@@ -820,7 +821,7 @@ def sync_directory(
 
     if bound_err:
         timed_out = "timed out" in bound_err.lower()
-        err_msg = f"rsync {src_dir} failed: {bound_err}"
+        err_msg = cvc.tag_sync_error("rsync_failed", f"rsync {src_dir} failed: {bound_err}")
         result["error"] = err_msg[:500]
         if classify_ssh_failure(rc, stderr_text, timed_out=timed_out) == "unreachable":
             return result, [], [], f"host unreachable during rsync {src_dir}: {bound_err}", True
@@ -892,7 +893,8 @@ def sync_directory(
     if rc == 25:
         result["error"] = f"rsync {src_dir} hit --max-delete={max_delete} (rc=25)"
     elif rc not in (0, 24):
-        hard_err = f"rsync {src_dir} failed (rc={rc}): {stderr_text or 'transfer error'}"
+        code = "rsync_auth" if classify_ssh_failure(rc, stderr_text) == "auth_or_protocol" else "rsync_failed"
+        hard_err = cvc.tag_sync_error(code, f"rsync {src_dir} failed (rc={rc}): {stderr_text or 'transfer error'}")
         result["error"] = hard_err[:500]
 
     return result, dir_warnings, anomalies, hard_err, False
@@ -1056,6 +1058,8 @@ def cmd_sync(
         active_vault: dict[str, Any] | None = None
         using_fallback = False
         triggered_by_nonce: str | None = None
+        unit_rules: dict[str, list[str]] | None = None
+        applied_revision: int | None = None
         unreachable_info: dict[str, Any] | None = None
         outcome = "failed"
         synced = False
@@ -1064,7 +1068,7 @@ def cmd_sync(
         try:
             state, state_corrupt, state_err = load_sync_state(sync_state_path)
             if state_err:
-                errors.append(state_err)
+                errors.append(cvc.tag_sync_error("state_unreadable", state_err))
 
             had_unreachable = not state_corrupt and state.get("unreachable") is not None
             known_from_state = {d for d in state.get("known_dirs", []) if isinstance(d, str)}
@@ -1130,9 +1134,9 @@ def cmd_sync(
 
             if fetch_kind == "identity_mismatch":
                 # Ruling #6: Remote source_name mismatch aborts immediately WITHOUT falling back to cached config!
-                errors.append(remote_err or "remote source_name mismatch")
+                errors.append(cvc.tag_sync_error("config_identity", remote_err or "remote source_name mismatch"))
             elif fetch_kind == "auth_or_protocol":
-                errors.append(remote_err or "SSH authentication or protocol failure")
+                errors.append(cvc.tag_sync_error("config_auth", remote_err or "SSH authentication or protocol failure"))
             elif fetch_kind == "ok" and remote_vault is not None:
                 active_vault = remote_vault
                 if not state_corrupt:
@@ -1145,9 +1149,10 @@ def cmd_sync(
                     f"failed to load valid remote config ({remote_err}); using last valid cached config"
                 )
             else:
-                errors.append(
-                    f"both remote config ({remote_err}) and cached config ({cached_err}) are invalid; stopping sync"
-                )
+                errors.append(cvc.tag_sync_error(
+                    "config_invalid_no_cache",
+                    f"both remote config ({remote_err}) and cached config ({cached_err}) are invalid; stopping sync",
+                ))
 
             # Part B: directories and excludes managed on the PVE page replace the PC's own lists.
             # Identity, root, schedule and retention still come from the PC's validated config.
@@ -1157,9 +1162,23 @@ def cmd_sync(
                         active_vault, host_input["vault"], expected_root=src["rrsync_root"]
                     )
                     if merge_err or merged is None:
-                        errors.append(f"host vault settings invalid: {merge_err}")
+                        errors.append(cvc.tag_sync_error("host_settings_invalid", f"host vault settings invalid: {merge_err}"))
                     else:
                         active_vault = merged
+                # v2: a PVE selection decides everything about what is synced.  It is checked with the
+                # same function and the same input as when the page saved it (selection + this root);
+                # an invalid one fails the round instead of falling back to the computer's own list.
+                if host_input.get("selection") is not None and active_vault is not None and not errors:
+                    selection, _code, sel_err = cvc.canonical_selection(host_input["selection"], root=src["rrsync_root"])
+                    merged = None
+                    if selection is not None:
+                        merged, sel_err = cvc.selection_vault(active_vault, selection, root=src["rrsync_root"])
+                    if merged is None or selection is None:
+                        errors.append(cvc.tag_sync_error("host_settings_invalid", f"PVE selection invalid: {sel_err}"))
+                    else:
+                        active_vault = merged
+                        unit_rules = {u["path"]: cvc.unit_filter_rules(u) for u in selection["units"]}
+                        applied_revision = host_input["revision"]
 
             # Step 2: Schedule gate + immediate backup request_nonce override.
             # A request can come from the PC (its request file) or from the PVE page (handed over by
@@ -1271,6 +1290,7 @@ def cmd_sync(
                     src_mirror_dir, active_vault["dirs"], stale_candidates
                 )
                 if prep_err:
+                    prep_err = cvc.tag_sync_error("mirror_prep", prep_err)
                     hard_errors.append(prep_err)
                     errors.append(prep_err)
                 else:
@@ -1293,6 +1313,7 @@ def cmd_sync(
                             prev_files=prev_cnt,
                             rsync_bin=rsync_bin,
                             ssh_bin=ssh_bin,
+                            unit_rules=unit_rules.get(src_dir) if unit_rules is not None else None,
                         )
                         dirs_report[src_dir] = dir_res
                         warnings.extend(dir_warns)
@@ -1350,7 +1371,8 @@ def cmd_sync(
                                 outcome = "failed"
                                 synced = False
                                 sync_ok = False
-                                errors.append(marker_err)
+                                errors.append(cvc.tag_sync_error(
+                                    "mirror_boundary" if post_mount_err is not None else "run_marker", marker_err))
                                 if not state_corrupt:
                                     save_sync_state(sync_state_path, state)
                             else:
@@ -1384,7 +1406,8 @@ def cmd_sync(
                                 outcome = "failed"
                                 synced = False
                                 sync_ok = False
-                                errors.append(marker_err)
+                                errors.append(cvc.tag_sync_error(
+                                    "mirror_boundary" if post_mount_err is not None else "run_marker", marker_err))
                                 if not state_corrupt:
                                     save_sync_state(sync_state_path, state)
                             else:
@@ -1392,7 +1415,7 @@ def cmd_sync(
                                 synced = True
                                 sync_ok = False
                                 if not errors and not anomalies:
-                                    errors.append("incomplete directory sync")
+                                    errors.append(cvc.tag_sync_error("rsync_failed", "incomplete directory sync"))
                                 if not state_corrupt:
                                     merged_known = sorted(known_from_state | set(active_vault["dirs"]))
                                     if len(merged_known) > cvc.MAX_KNOWN_DIRS:
@@ -1405,7 +1428,8 @@ def cmd_sync(
                             synced = False
                             sync_ok = False
                             if not errors and not anomalies:
-                                errors.append("sync failed: no configured directory succeeded cleanly")
+                                errors.append(cvc.tag_sync_error(
+                                    "rsync_failed", "sync failed: no configured directory succeeded cleanly"))
                             if not state_corrupt:
                                 save_sync_state(sync_state_path, state)
 
@@ -1413,7 +1437,7 @@ def cmd_sync(
             outcome = "failed"
             synced = False
             sync_ok = False
-            errors.append(f"unexpected exception: {type(exc).__name__}: {exc}")
+            errors.append(cvc.tag_sync_error("unexpected_exception", f"unexpected exception: {type(exc).__name__}: {exc}"))
 
         finished_at = cvc.iso_utc(cvc.get_now())
         eff_cfg_out: dict[str, Any] | None = None
@@ -1435,6 +1459,7 @@ def cmd_sync(
             "anomalies": [] if outcome == "unreachable" else anomalies,
             "stale_subtrees": [] if outcome == "unreachable" else stale_subtrees,
             "triggered_by_nonce": None if outcome == "unreachable" else triggered_by_nonce,
+            "applied_revision": applied_revision if outcome in ("synced", "partial") else None,
             "keep_all_days": active_vault["keep_all_days"] if active_vault else None,
             "keep_daily_days": active_vault["keep_daily_days"] if active_vault else None,
             "effective_config": eff_cfg_out,
@@ -1560,7 +1585,12 @@ HOST_INPUT_FLAG = "--host-config-stdin"
 
 
 def read_host_input(stream: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Read `{"vault": {...} | null, "request_nonce": "..." | null}` handed over by code-vault-snap."""
+    """Read what code-vault-snap hands over from the PVE page:
+    `{"vault": {...} | null, "selection": {...} | null, "revision": N | null, "request_nonce": "..." | null}`.
+
+    Only the shape is checked here; the selection itself is checked by `canonical_selection` when it is
+    applied, so that an invalid one fails the round with its own reason code.
+    """
     raw = stream.read(cvc.MAX_HOST_INPUT_BYTES + 1)
     if len(raw) > cvc.MAX_HOST_INPUT_BYTES:
         return None, f"host input exceeds {cvc.MAX_HOST_INPUT_BYTES} bytes"
@@ -1568,15 +1598,21 @@ def read_host_input(stream: Any) -> tuple[dict[str, Any] | None, str | None]:
         data = cvc.load_json_no_dup_keys(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except (ValueError, UnicodeDecodeError) as exc:
         return None, f"host input is not valid JSON: {exc}"
-    if not isinstance(data, dict) or set(data.keys()) - {"vault", "request_nonce"}:
-        return None, "host input must be an object with only vault and request_nonce"
+    if not isinstance(data, dict) or set(data.keys()) - {"vault", "selection", "revision", "request_nonce"}:
+        return None, "host input must be an object with only vault, selection, revision and request_nonce"
     vault = data.get("vault")
     if vault is not None and (not isinstance(vault, dict) or set(vault.keys()) - set(cvc.HOST_VAULT_KEYS)):
         return None, f"host input vault may only contain {list(cvc.HOST_VAULT_KEYS)}"
+    selection, revision = data.get("selection"), data.get("revision")
+    if (selection is None) != (revision is None) or (selection is not None and vault is not None):
+        return None, "host input carries either vault or selection with its revision"
+    if selection is not None and (not isinstance(selection, dict) or isinstance(revision, bool)
+                                  or not isinstance(revision, int) or revision < 1):
+        return None, "host input selection must be an object with a positive revision"
     nonce = data.get("request_nonce")
     if nonce is not None and cvc.validate_request_nonce(nonce) is None:
         return None, "host input request_nonce is invalid"
-    return {"vault": vault, "request_nonce": nonce}, None
+    return {"vault": vault, "selection": selection, "revision": revision, "request_nonce": nonce}, None
 
 
 def main(argv: list[str] | None = None) -> int:

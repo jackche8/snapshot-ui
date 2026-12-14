@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """把这台电脑从保险库里撤出来：sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py
 
-只撤销「加入命令」做过的事：删掉两行只读授权、它新装的文件和定时器、它新建的账号；
-被它更新过的文件换回原来那一份。可以重复运行。
+只撤销「加入命令」做过的事：删掉它写入的两行只读授权（清单里记着原文，原来就有的行一行不动，
+被它换掉的行放回去）、它新装的文件和定时器、它新建的账号；被它更新过的文件换回原来那一份。可以重复运行。
 
 不会动的东西：本机的 ZFS 快照、/etc/zfs-autosnap/config.json、你自己的文件；
 PVE 上已有的备份历史也不受影响，仍按保留规则保留（PVE 之后会显示这台电脑「联系不上」）。
@@ -37,17 +37,29 @@ def sysrun(cmd: list[str]) -> None:
     subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False)
 
 
-def drop_marked_lines(path: str) -> None:
+def undo_auth_lines(path: str, record: object) -> None:
+    """只删加入命令写入的那一行（清单里记着原文），并放回它当时换掉的带标记的行。
+
+    清单里没有记录（旧版加入命令装的）就一行都不动：带同一个标记的行也可能是以前手写的，
+    分不清的时候宁可留着，由用户自己删。
+    """
     real = P(path)
     if os.path.islink(real) or not os.path.isfile(real):
         return
+    added = record.get("added") if isinstance(record, dict) else None
+    restore = [ln for ln in (record.get("replaced") or []) if isinstance(ln, str)] if isinstance(record, dict) else []
     with open(real, encoding="utf-8", errors="surrogateescape") as fh:
         lines = fh.read().split("\n")
+    if not isinstance(added, str):
+        if any(ln.rstrip().endswith(MARK) for ln in lines):
+            say("提示", f"{path} 里有带 {MARK} 标记的行，但没有记录是这次加入写的，没有删。不再需要时请手动删除")
+        return
     if lines and lines[-1] == "":
         lines.pop()
-    kept = [ln for ln in lines if not ln.rstrip().endswith(MARK)]
-    if len(kept) == len(lines):
-        say("跳过", f"{path} 里没有保险库的授权行")
+    kept = [ln for ln in lines if ln != added]
+    kept += [ln for ln in restore if ln not in kept]
+    if kept == lines:
+        say("跳过", f"{path} 里没有这次加入写入的授权行")
         return
     st = os.stat(real)
     tmp = f"{real}.tmp-{os.getpid()}"
@@ -58,7 +70,7 @@ def drop_marked_lines(path: str) -> None:
     if not PREFIX:
         os.chown(tmp, st.st_uid, st.st_gid)
     os.rename(tmp, real)
-    say("删除", f"{path} 里的保险库授权行（其他行没有动）")
+    say("删除", f"{path} 里加入命令写入的那一行" + ("，并放回了它换掉的行" if restore else "") + "（其他行没有动）")
 
 
 def main() -> int:
@@ -70,8 +82,9 @@ def main() -> int:
             man = json.load(fh)
     except (OSError, ValueError):
         man = {}
+    records = man.get("auth_lines") if isinstance(man.get("auth_lines"), dict) else {}
     for path in AUTH_FILES:
-        drop_marked_lines(path)
+        undo_auth_lines(path, records.get(path))
     units = [u for u in man.get("units", []) if isinstance(u, str) and u.startswith("/etc/systemd/system/zfs-autosnap-")]
     timers = [os.path.basename(u) for u in units if u.endswith(".timer")]
     if timers:

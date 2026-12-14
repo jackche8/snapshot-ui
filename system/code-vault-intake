@@ -5,9 +5,10 @@ The web container cannot change anything on the host.  It can only have the
 read-only gate drop a request file into `<web dir>/queue/`.  This program (run
 as root by a systemd path unit) validates each request and applies it.
 
-Three kinds of request exist, and that is the whole list:
+Four kinds of request exist, and that is the whole list:
 
-  config      which directories of one computer are synced, and the excludes;
+  selection   what of one computer is backed up (v2: units and the three global settings);
+  config      which directories of one computer are synced, and the excludes (part B page);
   backup_now  ask for a sync of one computer in the next round;
   join        add a computer (dataset, container user, keys, registration).
 
@@ -163,6 +164,31 @@ def apply_config(req: dict[str, Any], snap: dict[str, Any]) -> None:
     _write("config", name, {"schema": 1, **vault, "updated_at": cvc.iso_utc(cvc.get_now())})
 
 
+def apply_selection(req: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
+    """Save a v2 selection.  It is checked with canonical_selection against the computer's root, the
+    same check the container repeats when a round applies it.  `base_revision` must be the revision
+    the page started from, so two pages cannot silently overwrite each other."""
+    name = req.get("source")
+    if name not in snap["sources"]:
+        raise IntakeError("没有这台电脑")
+    root = source_root(name)
+    if root is None:
+        raise IntakeError("还没有这台电脑的根目录，请在页面上重新加入这台电脑")
+    current = _read("config", name) or {}
+    revision = current.get("revision", 0) if current.get("schema") == cvc.SELECTION_SCHEMA else 0
+    base = req.get("base_revision")
+    if isinstance(base, bool) or not isinstance(base, int) or base != revision:
+        raise IntakeError("勾选已经在别处改过，请刷新后再保存")
+    selection, _code, err = cvc.canonical_selection(req.get("selection"), root=root)
+    if selection is None:
+        raise IntakeError(cvc.reason_zh(err or "invalid selection"))
+    if req.get("dry_run") is True:
+        return {"revision": None}
+    _write("config", name, {"schema": cvc.SELECTION_SCHEMA, "revision": revision + 1,
+                            "updated_at": cvc.iso_utc(cvc.get_now()), **selection})
+    return {"revision": revision + 1}
+
+
 def apply_backup_now(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> None:
     name = req.get("source")
     if name not in snap["sources"]:
@@ -250,6 +276,20 @@ def _ct_ip(bins: Bins, ctid: int) -> str:
     raise RuntimeError("cannot determine the sync container's IP address")
 
 
+def _adopt_record(bins: Bins, ctid: int, j: dict[str, Any]) -> str:
+    """A computer registered before the page existed has no record here yet.  Its root is the one
+    the container really syncs from (sync.json), not what was typed on the page."""
+    sync_cfg = json.loads(_ct(bins, ctid, "read-sync"))
+    entries = sync_cfg.get("sources") if isinstance(sync_cfg, dict) else None
+    entry = next((e for e in entries or [] if isinstance(e, dict) and e.get("name") == j["name"]), None)
+    root, err = cvc.validate_vault_root(entry.get("rrsync_root") if entry else None)
+    if err or root is None:
+        raise RuntimeError(f"the container's sync.json has no usable rrsync_root for {j['name']}")
+    _write("sources", j["name"], {"root": root, "host": j["host"], "port": j["port"],
+                                  "adopted_at": cvc.iso_utc(cvc.get_now())})
+    return root
+
+
 def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, Any]:
     """Add a computer, or hand an already registered one its public keys again.
 
@@ -267,8 +307,10 @@ def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, A
         if not _trusted_keys_match(_ct(bins, ctid, "read-known-hosts", name), j["host_keys"]):
             raise IntakeError("这个名字已经登记给另一台电脑（主机指纹不一致）")
         pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "pubkeys", name))
+        info = _read("sources", name)
+        root = info["root"] if info and isinstance(info.get("root"), str) else _adopt_record(bins, ctid, j)
         return {"state": "ready", "adopted": True, "name": name, "pull_pub": pull_pub, "report_pub": report_pub,
-                "ct_ip": _ct_ip(bins, ctid), "root": source_root(name) or j["root"]}
+                "ct_ip": _ct_ip(bins, ctid), "root": root}
 
     if len(snap["sources"]) >= MAX_ENROLLED_SOURCES:
         raise IntakeError(f"最多登记 {MAX_ENROLLED_SOURCES} 台电脑")
@@ -378,7 +420,9 @@ def process_queue(bins: Bins | None = None) -> int:
                 raise IntakeError("请求内容无法读取")
             snap = load_snap_json()
             kind = req.get("kind")
-            if kind == "config":
+            if kind == "selection":
+                outcome.update(apply_selection(req, snap))
+            elif kind == "config":
                 apply_config(req, snap)
             elif kind == "backup_now":
                 apply_backup_now(req, snap, bins)

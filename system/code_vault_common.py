@@ -174,6 +174,7 @@ ALLOWED_SYNC_RESULT_KEYS = frozenset(
         "anomalies",
         "stale_subtrees",
         "triggered_by_nonce",
+        "applied_revision",
         "keep_all_days",
         "keep_daily_days",
         "effective_config",
@@ -884,6 +885,163 @@ LIVE_ERRORS: dict[str, str] = {
 }
 
 
+# ---- v2: why a sync round failed (one fixed code per cause) ----------------------
+# The container puts `[<code>] ` in front of every error it reports.  The host takes the
+# first code into the report as `container sync failed (exit code N): <code>`, so the
+# computer and the page learn the cause without any free text crossing over.
+SYNC_ERROR_CODES: dict[str, str] = {
+    "host_settings_invalid": "PVE 上保存的勾选在这一轮无效（没有改用电脑自己的目录）",
+    "config_auth": "取配置时电脑拒绝了连接或回传程序运行失败（检查电脑上的 zfs-vault-agent）",
+    "config_identity": "电脑报告的名字和登记的不一致",
+    "config_invalid_no_cache": "电脑的保险库配置无效，也没有可用的上一份配置",
+    "state_unreadable": "同步容器读不懂自己的状态文件",
+    "mirror_prep": "准备镜像目录失败",
+    "mirror_boundary": "镜像目录的挂载边界检查失败",
+    "rsync_auth": "拉取时电脑拒绝了连接",
+    "rsync_failed": "拉取文件失败",
+    "run_marker": "写入本轮运行标记失败",
+    "unexpected_exception": "同步容器内部出错",
+}
+SYNC_ERROR_TAG_RE = re.compile(r"^\[([a-z_]{1,40})\] ")
+
+
+def tag_sync_error(code: str, text: str) -> str:
+    if code not in SYNC_ERROR_CODES:
+        raise ValueError(f"unknown sync error code: {code}")
+    return f"[{code}] {text}"
+
+
+def first_sync_error_code(errors: Any) -> str | None:
+    """The cause of a failed round: the first error that carries a known code."""
+    for text in errors if isinstance(errors, list) else []:
+        m = SYNC_ERROR_TAG_RE.match(text) if isinstance(text, str) else None
+        if m and m.group(1) in SYNC_ERROR_CODES:
+            return m.group(1)
+    return None
+
+
+# ---- v2 selection: what of a computer is backed up (the PVE page is the authority) ----
+# Canonical form (design §4.1): non-overlapping units below the computer's root, plus three
+# global settings.  Names are stored raw (no leading "/", no escaping); they are turned into
+# rsync rules only when a round compiles them (`unit_filter_rules`, one `rsync_literal` each).
+# Identity, schedule and retention never come from here: they stay in the computer's config.
+SELECTION_SCHEMA = 2
+SELECTION_GLOBAL_KEYS = ("exclude", "keep_env", "respect_gitignore")
+SELECTION_UNIT_KEYS = ("path", "include", "exclude")
+MAX_UNIT_RULES = 200
+RSYNC_WILDCARDS = frozenset("*?[")
+
+
+def rsync_literal(name: str) -> str:
+    """A raw name as an rsync pattern that matches only that name.
+
+    rsync reads `\\` as an escape only in patterns that contain a wildcard, so a name without
+    `* ? [` stays as it is; a name with one of them gets each of `\\ * ? [ ]` escaped.
+    """
+    if not any(ch in RSYNC_WILDCARDS for ch in name):
+        return name
+    return "".join("\\" + ch if ch in "\\*?[]" else ch for ch in name)
+
+
+def _rel_name_error(raw: Any) -> str | None:
+    """A unit-relative raw path: `a/b.txt` for a file, `a/b/` for a directory."""
+    if not isinstance(raw, str) or not raw:
+        return "selection names must be non-empty strings"
+    if len(raw) > VAULT_MAX_PATTERN_LEN or has_surrogate_or_unencodable(raw):
+        return f"selection name is too long or not valid text: {raw[:40]!r}"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "selection names must not contain control characters"
+    if raw.startswith("/"):
+        return f"selection names are relative to their unit: {raw!r}"
+    body = raw[:-1] if raw.endswith("/") else raw
+    if any(part in ("", ".", "..") for part in body.split("/")):
+        return f"selection name is not a clean relative path: {raw!r}"
+    return None
+
+
+def canonical_selection(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """The one validator of a PVE selection, used by intake when saving and by the container
+    when a round applies it (same function, same input: the selection and the computer's root).
+
+    Returns (clean, None, None) or (None, code, message); code is `invalid` or `last_unit`.
+    """
+    def bad(message: str) -> tuple[None, str, str]:
+        return None, "invalid", message
+
+    if not isinstance(raw, dict) or set(raw) != {"globals", "units"}:
+        return bad("selection must be an object with exactly globals and units")
+    glob, units = raw["globals"], raw["units"]
+    if not isinstance(glob, dict) or set(glob) != set(SELECTION_GLOBAL_KEYS):
+        return bad(f"selection globals must have exactly {list(SELECTION_GLOBAL_KEYS)}")
+    excl = glob["exclude"]
+    if not isinstance(excl, list) or len(excl) > VAULT_MAX_EXCLUDES:
+        return bad(f"selection globals.exclude must be a list of at most {VAULT_MAX_EXCLUDES} patterns")
+    for pat in excl:
+        err = validate_exclude_pattern(pat)
+        if err:
+            return bad(err)
+        if pat.startswith("/"):
+            return bad(f"a global exclude applies to every unit and cannot be anchored with '/': {pat}")
+    if len(set(excl)) != len(excl):
+        return bad("duplicate global exclude pattern")
+    for key in ("keep_env", "respect_gitignore"):
+        if not isinstance(glob[key], bool):
+            return bad(f"selection globals.{key} must be a boolean")
+    if not isinstance(units, list) or len(units) > VAULT_MAX_DIRS:
+        return bad(f"selection units must be a list of at most {VAULT_MAX_DIRS}")
+    if not units:
+        return None, "last_unit", "at least one unit must stay selected"
+    clean_units: list[dict[str, Any]] = []
+    for unit in units:
+        if not isinstance(unit, dict) or set(unit) != set(SELECTION_UNIT_KEYS):
+            return bad(f"selection units must have exactly {list(SELECTION_UNIT_KEYS)}")
+        path, err = validate_vault_dir(unit["path"], vault_root=root)
+        if err or path is None:
+            return bad(err or "invalid unit path")
+        for other in clean_units:
+            if paths_overlap(path, other["path"]):
+                return bad(f"selection units overlap: {path} and {other['path']}")
+        if unit["include"] is not None:
+            # Units that keep only some of their top-level entries come with the selection model (part 2).
+            return bad("selecting only part of a folder is not supported yet")
+        rules = unit["exclude"]
+        if not isinstance(rules, list) or len(rules) > MAX_UNIT_RULES:
+            return bad(f"unit exclude must be a list of at most {MAX_UNIT_RULES} names")
+        for name in rules:
+            err = _rel_name_error(name)
+            if err:
+                return bad(err)
+        if len(set(rules)) != len(rules):
+            return bad(f"duplicate exclude in unit {path}")
+        clean_units.append({"path": path, "include": None, "exclude": list(rules)})
+    return {"globals": {"exclude": list(excl), "keep_env": glob["keep_env"],
+                        "respect_gitignore": glob["respect_gitignore"]}, "units": clean_units}, None, None
+
+
+def unit_filter_rules(unit: dict[str, Any]) -> list[str]:
+    """A unit's own excludes as rsync patterns anchored at the unit (the transfer root)."""
+    out = []
+    for name in unit["exclude"]:
+        body, slash = (name[:-1], "/") if name.endswith("/") else (name, "")
+        out.append(f"/{rsync_literal(body)}{slash}")
+    return out
+
+
+def selection_vault(pc_vault: dict[str, Any], selection: dict[str, Any], *, root: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The vault config a round runs with when the PVE page has a selection.
+
+    What is synced comes only from the selection plus the container's own root; the computer's
+    validated config supplies only identity, schedule and retention.  The units' own excludes are
+    not in here: they are compiled per unit with `unit_filter_rules`.
+    """
+    merged = {key: pc_vault[key] for key in ("source_name", "every_minutes", "keep_all_days", "keep_daily_days")
+              if key in pc_vault}
+    merged.update(root=root, dirs=[u["path"] for u in selection["units"]], exclude=list(selection["globals"]["exclude"]),
+                  dir_excludes={}, keep_env=selection["globals"]["keep_env"],
+                  respect_gitignore=selection["globals"]["respect_gitignore"])
+    return validate_vault_config(merged, expected_root=root)
+
+
 # ---- PVE-managed vault settings (part B) ----------------------------------
 # The web page on PVE may change only which directories are synced and what is
 # excluded.  Retention, schedule and identity never come from the web.
@@ -938,13 +1096,16 @@ def validate_request_nonce(raw: Any) -> str | None:
     return cleaned
 
 
-def build_rsync_filter_args(vault_cfg: dict[str, Any], src_dir: str) -> list[str]:
-    """Filter order: keep_env '+' -> per-dir '-' -> global '-' -> ':- .gitignore'."""
+def build_rsync_filter_args(vault_cfg: dict[str, Any], src_dir: str, unit_rules: list[str] | None = None) -> list[str]:
+    """Filter order: keep_env '+' -> per-dir '-' -> global '-' -> ':- .gitignore'.
+
+    `unit_rules` (compiled from a PVE selection unit) take the place of the computer's dir_excludes.
+    """
     args: list[str] = []
     if vault_cfg["keep_env"]:
         args.append("--filter=+ .env")
         args.append("--filter=+ .env.*")
-    for pat in vault_cfg.get("dir_excludes", {}).get(src_dir, []):
+    for pat in unit_rules if unit_rules is not None else vault_cfg.get("dir_excludes", {}).get(src_dir, []):
         args.append(f"--filter=- {pat}")
     for pat in vault_cfg["exclude"]:
         args.append(f"--filter=- {pat}")
@@ -1140,6 +1301,11 @@ def validate_sync_result(
         if triggered_by_nonce is None:
             return None, f"sync-result invalid triggered_by_nonce: {raw_nonce!r}"
 
+    # v2: the PVE selection revision this round ran with (absent or null: the computer's own config)
+    applied_revision = raw.get("applied_revision")
+    if applied_revision is not None and (not _is_strict_int(applied_revision) or applied_revision < 1):
+        return None, f"sync-result invalid applied_revision: {applied_revision!r}"
+
     keep_all_days = raw.get("keep_all_days")
     keep_daily_days = raw.get("keep_daily_days")
     if keep_all_days is None and keep_daily_days is None:
@@ -1330,6 +1496,7 @@ def validate_sync_result(
         "anomalies": anomalies,
         "stale_subtrees": stale_subtrees,
         "triggered_by_nonce": triggered_by_nonce,
+        "applied_revision": applied_revision,
         "keep_all_days": keep_all_days,
         "keep_daily_days": keep_daily_days,
         "effective_config": effective_config,
@@ -1706,6 +1873,7 @@ _ZH_EXACT: dict[str, str] = {
     "failed to load config": "读取配置失败",
     "failed to save config": "保存配置失败",
     "invalid vault configuration": "保险库配置无效",
+    **SYNC_ERROR_CODES,
 }
 
 _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -1713,6 +1881,7 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     for p, t in (
         # 宿主机
         (r"^container sync failed \(exit code (-?\d+)\)$", r"同步容器执行失败（退出码 \1）"),
+        (r"^container sync failed \(exit code (-?\d+)\): ([a-z_]+)$", r"同步容器执行失败（退出码 \1）：\2"),
         (r"^vault report exceeded (\d+) bytes hard limit \((\d+) bytes\)$", r"报告超过 \1 字节上限（实际 \2 字节），只发回了最简结果"),
         # 报告校验
         (r"^report missing required keys: (.+)$", r"报告缺少字段：\1"),

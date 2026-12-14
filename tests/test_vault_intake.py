@@ -99,7 +99,8 @@ class Host:
             "desktop": {"uid": "1001", "pull": "ssh-ed25519 " + "p" * 68, "report": "ssh-ed25519 " + "r" * 68}},
             "known_hosts": {"desktop": f"192.168.1.10 {HOST_KEY}\n"},
             "conf": f"arch: amd64\nmp0: /{self.parent}/desktop,mp=/mirror/desktop\n",
-            "sync": {"state_dir": "/var/lib/code-vault-sync", "sources": [{"name": "desktop", "host": "192.168.1.10"}]}})
+            "sync": {"state_dir": "/var/lib/code-vault-sync",
+                     "sources": [{"name": "desktop", "host": "192.168.1.10", "rrsync_root": "/data"}]}})
         self.snap_json = tmp_path / "snap.json"
         write_json(self.snap_json, {"ctid": 120, "parent_dataset": self.parent, "keep_all_days": 7,
                                     "keep_daily_days_floor": 30, "host_state_dir": str(tmp_path / "host-state"),
@@ -272,9 +273,12 @@ def test_join_never_takes_over_a_registered_name(host: Host) -> None:
     assert read_json(host.snap_json) == before_snap
     assert after["known_hosts"] == before_fake["known_hosts"] and after["users"] == before_fake["users"]
     assert after["sync"] == before_fake["sync"] and after["zfs_calls"] == [] and after["conf"] == before_fake["conf"]
+    assert not (host.web / "sources" / "desktop.json").exists()
     same = host.join(name="desktop", host="192.168.1.10", host_keys=[HOST_KEY], join_id="join-0004")
     assert same["state"] == "ready" and same["adopted"] is True and same["root"] == "/data"
-    assert host.fake()["zfs_calls"] == []
+    assert host.fake()["zfs_calls"] == [] and host.fake()["sync"] == before_fake["sync"]
+    # A computer from before the page existed gets its record, with the root the container really syncs from.
+    assert read_json(host.web / "sources" / "desktop.json")["root"] == "/data"
 
 
 def test_join_recognises_a_computer_set_up_by_hand_before_the_page_existed(host: Host) -> None:

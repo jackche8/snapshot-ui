@@ -38,6 +38,8 @@ class Settings:
     vault_managed_path: str = field(
         default_factory=lambda: os.environ.get("ZFS_VAULT_MANAGED", "/etc/zfs-autosnap/vault-managed.json")
     )
+    # PVE 保险库页面的地址，部署时写进用户服务；标记文件里有可用的地址时以标记为准
+    pve_url: str = field(default_factory=lambda: os.environ.get("SNAPSHOT_UI_PVE_URL", ""))
     # 拖入文件夹时在这里找候选位置；为空时用配置里 vault.root（admin 的默认值 /data）
     vault_root: str = field(default_factory=lambda: os.environ.get("SNAPSHOT_UI_VAULT_ROOT", ""))
     restore_root: str = field(default_factory=lambda: os.environ.get("SNAPSHOT_UI_RESTORE_ROOT", "/data/restore"))

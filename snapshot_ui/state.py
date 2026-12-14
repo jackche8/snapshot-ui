@@ -350,6 +350,7 @@ def build_status(s: Settings) -> dict[str, Any]:
         "roots": roots,
         "protection": protection,
         "vault_managed": vault.managed(s),
+        "pve_url": vault.pve_url(s),
         "restore_root": s.restore_root,
         "limits": {**LIMITS, "restore_max_items": restore.MAX_ITEMS},
         "errors": errors,
