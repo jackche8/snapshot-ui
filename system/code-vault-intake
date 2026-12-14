@@ -535,7 +535,7 @@ def process_queue(bins: Bins | None = None) -> int:
         except (RuntimeError, OSError, ValueError) as exc:
             cvc.log_msg(bins.logger, "code-vault-intake", f"ERROR: request {request_id} failed: {exc}")
             outcome = {"ok": False, "error": "PVE 上处理请求失败，详情见 PVE 日志", "code": "internal"}
-        if re.fullmatch(r"[0-9]{1,12}-[0-9a-f]{16}", request_id):
+        if cvc.REQUEST_ID_RE.fullmatch(request_id):
             _write("result", request_id, result_document(outcome))
         os.unlink(path)  # the request file in our own queue; nothing else is ever removed here
         handled += 1

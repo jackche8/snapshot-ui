@@ -337,6 +337,7 @@ def save_pair(name, states, note, source, base, selection, notices, *, saved):
        {"revision": None, **answer})
     fx(f"selection_post__saved{name}", ["saved", *states], f"正式保存：{note}", "POST", SEL, body, 200,
        {"revision": base + 1, **answer})
+    return body, {"revision": base + 1, **answer}
 
 
 fx("selection_get__normal", ["normal", "pending"], "当前勾选（规范形只存原名，不转义，列表排好序）；revision 8 尚未生效（applied 7）",
@@ -347,8 +348,23 @@ save_pair("", ["restore_deletes"], "在 projects 里重新勾选 old/：恢复�
 save_pair("_adds_whole", ["adds_whole", "include_mode"], "在 include 模式的 notes 里勾选 archive/2018.md：加入整个 archive/",
           "desktop", 8, sel(PROJECTS, DOCS, unit("/data/notes", ["todo.md", "plan/", "build/", "archive/"])),
           [notice("adds_whole", "/data/notes/archive")], saved=SELECTION)
-save_pair("_plain", ["remove_unit"], "取消勾选整个 docs：没有要提示的事项，直接保存", "desktop", 8, sel(PROJECTS, NOTES), [],
-          saved=SELECTION)
+PLAIN_BODY, PLAIN_SAVED = save_pair("_plain", ["remove_unit"], "取消勾选整个 docs：没有要提示的事项，直接保存", "desktop", 8,
+                                    sel(PROJECTS, NOTES), [], saved=SELECTION)
+# 正式保存已经交给 PVE、20 秒内没等到结果：回答 202 并带这次提交的编号（request_id），页面凭它问结果。
+# 结果接口回答 200 就是这次提交确定的状态（四种，同一个编号，用 scene 选）；被拒绝也在 200 里，其它状态码只表示这次没问到
+RID = f"{epoch(NOW)}-0123456789abcdef"
+SR = "/api/selection/result"
+s, b = err("accepted_pending", 202, "已提交，PVE 还没有处理完，稍后刷新页面查看")
+fx("selection_post__saved_plain_pending", ["saved", "accepted_pending", "save_result"],
+   "正式保存（取消勾选 docs）已经交给 PVE，没等到结果：HTTP 202，带这次提交的编号", "POST", SEL, PLAIN_BODY, s, {**b, "request_id": RID})
+for state, saved_, refused, note in (
+    ("pending", None, None, "还在 PVE 的队列里，继续等"),
+    ("saved", PLAIN_SAVED, None, "PVE 保存了：saved 就是保存当时该给的回答（修订 9）"),
+    ("refused", None, {"code": "internal", "message": "PVE 上处理请求失败，详情见 PVE 日志"}, "PVE 拒绝了：错误码和说明同保存当时该给的"),
+    ("unknown", None, None, "PVE 上没有这次提交的记录（结果只留一天）"),
+):
+    fx(f"selection_result__{state}", ["save_result", f"save_result_{state}"], f"问一次正式保存的结果：{note}", "GET", SR, {"id": RID},
+       200, {"state": state, "saved": saved_, "refused": refused})
 RESTORE_ADDED = sel(PROJECTS, DOCS, NOTES, unit("/data/restore"))
 save_pair("_restore", ["add_unit"], "勾选 restore（未勾选的空文件夹）：没有要提示的事项", "desktop", 8, RESTORE_ADDED, [],
           saved=SELECTION)

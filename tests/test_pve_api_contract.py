@@ -29,6 +29,8 @@ REQUIRED_STATES = {
     "restore_deletes", "adds_whole", "absorbs_excludes", "merge_gitignore", "remove_unit",
     "history", "no_snapshots", "incomplete", "versions", "download", "restore_command", "backup_now", "accepted_pending",
     "too_many_requests", "join", "fingerprint", "already_registered", "expired", "done",
+    # 正式保存没等到结果（202 带编号）和凭编号问到的四种结果
+    "save_result", "save_result_pending", "save_result_saved", "save_result_refused", "save_result_unknown",
 }
 # 页面上看得到、但样例里故意不给内容的文件夹（点开时假服务回「没有样例数据」）；其余文件夹和文件都能点开
 NOT_OPENED = {
@@ -102,7 +104,8 @@ def test_every_endpoint_has_a_normal_answer_and_every_request_is_unique() -> Non
         assert any(fx["response"]["status"] == 200 for fx in FIXTURES.values()
                    if (fx["request"]["method"], fx["request"]["path"]) == (method, path)), (method, path)
     keys = [json.dumps(fx["request"], sort_keys=True, ensure_ascii=False) for fx in FIXTURES.values()
-            if fx["response"]["status"] == 200 and fx["request"]["path"] not in ("/api/session", "/api/join", "/api/overview")]
+            if fx["response"]["status"] == 200
+            and fx["request"]["path"] not in ("/api/session", "/api/join", "/api/overview", "/api/selection/result")]
     assert len(keys) == len(set(keys)), "two normal answers to the same request: the fake service could not choose"
 
 
@@ -322,6 +325,20 @@ BROKEN = {
     "bad snapshot name": ("ls__desktop_root", lambda fx: fx["request"]["query"].update(snap="latest")),
     "success body saying ok false": ("backup_now__ok", lambda fx: fx["response"]["body"].update(ok=False)),
     "202 answered as a success": ("backup_now__pending", lambda fx: fx["response"].update(status=200)),
+    "pending save without its id": ("selection_post__saved_plain_pending", lambda fx: fx["response"]["body"].pop("request_id")),
+    "pending save with a bad id": ("selection_post__saved_plain_pending", lambda fx: fx["response"]["body"].update(request_id="9")),
+    "dry run left pending": ("selection_post__saved_plain_pending", lambda fx: fx["request"]["body"].update(dry_run=True)),
+    "id on a pending answer that is not a save": ("backup_now__pending",
+                                                  lambda fx: fx["response"]["body"].update(request_id="1765650000-0123456789abcdef")),
+    "id on a refusal": ("selection_post__saved_restore_error_conflict",
+                        lambda fx: fx["response"]["body"].update(request_id="1765650000-0123456789abcdef")),
+    "save result asked without an id": ("selection_result__pending", lambda fx: fx["request"]["query"].update(id="latest")),
+    "saved result without the answer": ("selection_result__saved", lambda fx: fx["response"]["body"].update(saved=None)),
+    "saved result without a revision": ("selection_result__saved", lambda fx: fx["response"]["body"]["saved"].update(revision=None)),
+    "pending result with an answer": ("selection_result__saved", lambda fx: fx["response"]["body"].update(state="pending")),
+    "refused result without the reason": ("selection_result__refused", lambda fx: fx["response"]["body"].update(refused=None)),
+    "refused result that is only pending": ("selection_result__refused", lambda fx: fx["response"]["body"]["refused"].update(
+        code="accepted_pending")),
     "unknown join state": ("join_status__new", lambda fx: fx["response"]["body"].update(state="waiting")),
     "join steps with a number": ("join_status__done", lambda fx: fx["response"]["body"]["steps"].update(account=1)),
     "bad join code": ("join_confirm__queued", lambda fx: fx["request"]["body"].update(code="short")),

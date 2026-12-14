@@ -1,0 +1,24 @@
+{
+ "name": "selection_result__pending",
+ "states": [
+  "save_result",
+  "save_result_pending"
+ ],
+ "note": "问一次正式保存的结果：还在 PVE 的队列里，继续等",
+ "request": {
+  "method": "GET",
+  "path": "/api/selection/result",
+  "query": {
+   "id": "1797162300-0123456789abcdef"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "state": "pending",
+   "saved": null,
+   "refused": null
+  }
+ }
+}

@@ -1,0 +1,63 @@
+{
+ "name": "selection_post__saved_plain_pending",
+ "states": [
+  "saved",
+  "accepted_pending",
+  "save_result"
+ ],
+ "note": "正式保存（取消勾选 docs）已经交给 PVE，没等到结果：HTTP 202，带这次提交的编号",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/notes",
+      "include": [
+       "build/",
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "response": {
+  "status": 202,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "accepted_pending",
+    "message": "已提交，PVE 还没有处理完，稍后刷新页面查看"
+   },
+   "request_id": "1797162300-0123456789abcdef"
+  }
+ }
+}

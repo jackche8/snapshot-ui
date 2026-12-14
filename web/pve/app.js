@@ -440,7 +440,9 @@ if (typeof document !== 'undefined') (() => {
   const S = {
     started: false, computers: [], pc: null, live: true, snaps: [], snapsError: null, snap: null, cwd: null, file: null, preview: null,
     versions: null, lists: new Map(), sel: null, selError: null, draft: null, freeze: null, exp: new Set(), mview: 'list', join: null,
-    serverNow: null, seenAt: 0, sensitive: new Set(), submitted: null,
+    serverNow: null, seenAt: 0, sensitive: new Set(),
+    // submitted：已经交给 PVE、还没等到结果的正式保存，每台电脑一份：电脑名 → {root, base, sel, id}（见 doSave、settle）
+    submitted: new Map(),
     // root：打开这台电脑时它的根目录（总览更新后根目录变了就重新打开）；gen：每次打开加一（请求令牌，见 ticket）
     root: null, gen: 0,
     // reading：正在读勾选，期间不能改勾选、撤销或保存；moved：总览里 PVE 保存的修订号比页面的基线新 {rev, tried}
@@ -449,11 +451,13 @@ if (typeof document !== 'undefined') (() => {
   // 请求令牌：发出时记下电脑、打开版本号（gen，每次 openPc 加一）、根目录和页面基线修订号（S.sel.revision）；目录列表、
   // 预览和版本还按目标（target：某个文件夹的列表、'preview'、'versions'）带一个递增序号。回答（包括出错）时电脑和 gen
   // 对得上、并且是这个目标最新的一次请求才采用：电脑重新打开后、或者同一目标又发了新请求后，旧的回答一律不用。
-  // 目录列表按发出时的根目录和基线修订号盖戳，戳和现在不一样的列表当作没有（fresh、listOf）
+  // 目录列表按发出时的根目录、基线修订号和已生效的修订号盖戳，戳和现在不一样的列表当作没有（fresh、listOf）
   const latest = new Map()  // target → 最新一次请求的序号
   const baseRev = () => (S.sel ? S.sel.revision : null)
+  // 已经生效的那一版勾选（总览给的 applied_revision，一轮备份按新勾选跑完后才变）
+  const appliedRev = () => { const c = S.computers.find((x) => x.name === S.pc); return c ? c.selection.applied_revision : null }
   function ticket(target) {
-    const t = { pc: S.pc, gen: S.gen, root: S.root, rev: baseRev(), target, n: 0 }
+    const t = { pc: S.pc, gen: S.gen, root: S.root, rev: baseRev(), applied: appliedRev(), target, n: 0 }
     if (target) { t.n = (latest.get(target) || 0) + 1; latest.set(target, t.n) }
     return t
   }
@@ -502,7 +506,7 @@ if (typeof document !== 'undefined') (() => {
 
   // ---------- 请求 ----------
   class ApiError extends Error {
-    constructor(status, code, message) { super(message); this.status = status; this.code = code }
+    constructor(status, code, message, requestId) { super(message); this.status = status; this.code = code; this.requestId = requestId || null }
   }
   // 每个请求最多等 50 秒（页面服务等宿主机最多 43 秒，common 的 LIVE_WEB_SECONDS）：超时按失败处理，调用的地方照常
   // 放开读取锁、留着草稿、给重试（N14）。下载和图片走浏览器自己的链接，不经过这里
@@ -525,7 +529,7 @@ if (typeof document !== 'undefined') (() => {
     const code = err && typeof err === 'object' ? err.code : null
     const message = err && typeof err === 'object' ? err.message : typeof err === 'string' ? err : `请求失败（${resp.status}）`
     if (resp.status === 401 && path !== '/api/login') { showLogin(); throw new ApiError(401, 'unauthorized', message) }
-    if (!resp.ok || resp.status === 202) throw new ApiError(resp.status, code, message)
+    if (!resp.ok || resp.status === 202) throw new ApiError(resp.status, code, message, data && data.request_id)
     return data || {}
   }
   const get = (path, params) => api('GET', apiUrl(path, params))
@@ -535,9 +539,9 @@ if (typeof document !== 'undefined') (() => {
   const comp = () => S.computers.find((c) => c.name === S.pc) || null
   const rootOf = pcRoot
   const keyOf = (path) => `${S.pc}\n${S.live ? 'live' : S.snap}\n${path}`
-  // 列表里每一项的三态（check）和停止同步的标注是 PVE 按某个根目录、某一版勾选算出来的：只用戳和现在的根目录、
-  // 基线修订号一致的列表，其余的当作没有（不显示、不拿它的三态），看得见时重读（refresh）
-  const fresh = (L) => !!L && L.stamp.root === S.root && L.stamp.rev === baseRev()
+  // 列表里每一项的三态（check）是 PVE 按某个根目录、某一版勾选算出来的，「已停止同步」的标注按已经生效的那一版：
+  // 只用戳和现在的根目录、基线修订号、已生效的修订号都一致的列表，其余的当作没有（不显示、不拿它的三态），看得见时重读（refresh）
+  const fresh = (L) => !!L && L.stamp.root === S.root && L.stamp.rev === baseRev() && L.stamp.applied === appliedRev()
   const listOf = (path) => { const L = S.lists.get(keyOf(path)); return fresh(L) ? L : null }
   const savedSel = () => (S.sel ? S.sel.selection : { units: [] })
   const draftSel = () => S.draft || savedSel()
@@ -552,6 +556,7 @@ if (typeof document !== 'undefined') (() => {
   const entryAt = (path) => { const L = listOf(parentPath(path)); return L && L.entries ? L.entries.find((e) => e.name === baseName(path)) || null : null }
 
   function applyOverview(data) {
+    const applied = appliedRev()
     S.computers = data.computers || []
     S.serverNow = toSec(data.now); S.seenAt = Date.now() / 1000
     const c = comp()
@@ -560,7 +565,11 @@ if (typeof document !== 'undefined') (() => {
     if (S.pc && !c) { openPc(null, 'list', `未保存：PVE 上已经没有 ${S.pc} 这台电脑`); return }
     if (c && rootOf(c) !== S.root) { openPc(c.name, S.mview === 'list' ? 'list' : 'files', '未保存：PVE 上这台电脑的根目录变了，页面已经重新读取'); return }
     if (c && !c.online && S.live) goHistory('电脑离线，已切到最近的时间点')
-    if (c) noteBase(c)
+    if (c) {
+      noteBase(c)
+      if (appliedRev() !== applied) refresh()  // 生效的那一版变了：列表的戳旧了，看得见的重读
+      settle()                                 // 等着结果的保存再问一次
+    }
     render()
   }
   // 总览：每次请求带一个自增序号，比已经采用的旧的回答（成功或失败）直接丢掉，不会再触发重新打开电脑（U3②）。
@@ -579,8 +588,9 @@ if (typeof document !== 'undefined') (() => {
       if (e.status !== 401) toast(e.message, true)
     }
   }
-  // 读勾选：打开电脑、冲突后「重新载入勾选」、待确认时「刷新」、PVE 上的修订号变了（followBase）都走这里，同一时间只有一个。
-  // 读的时候不能改勾选、撤销或保存（busy）；读不到时草稿和按钮保持读之前的样子。why：open / reload / recheck / follow，只影响提示
+  // 读勾选：打开电脑、冲突后「重新载入勾选」、待确认时「刷新」、PVE 上的修订号变了（followBase）、问到一次提交已经保存
+  // （settle）、正式保存没等到回答（doSave）都走这里，同一时间只有一个。读的时候不能改勾选、撤销或保存（busy）；读不到时
+  // 草稿和按钮保持读之前的样子。why：open / reload / recheck / follow / settled / unanswered，只影响提示
   async function readSelection(why) {
     if (S.reading) return
     const t = ticket()
@@ -598,19 +608,18 @@ if (typeof document !== 'undefined') (() => {
     if (!current(t)) return
     S.reading = false
     const before = S.sel
-    let sub = S.submitted && S.submitted.pc === t.pc ? S.submitted : null
+    let sub = S.submitted.get(t.pc) || null
     if (sub && sub.root !== t.root) {  // 待确认的提交属于原来的根目录：不再等它，也不拿它当现在这个根目录的草稿（V3）
-      S.submitted = sub = null
+      S.submitted.delete(t.pc); sub = null
       toast('这台电脑的根目录变了，之前提交的勾选不再等待确认，页面按 PVE 上现在的勾选显示')
     }
     S.sel = data; S.selError = null
     if (sub && data.revision === sub.base) {
-      // PVE 还没处理完这次提交（重新打开电脑后也一样）：草稿是提交的那份，继续等
+      // PVE 上还是提交时的那一版（重新打开电脑后也一样）：草稿是提交的那份，这次提交的结果下面问 PVE（settle）
       S.draft = cloneSel(sub.sel)
-      if (why === 'recheck') toast('PVE 还没有处理完，请稍后再刷新')
     } else {
       S.draft = cloneSel(data.selection)
-      if (sub) { S.submitted = null; toast(sameSel(data.selection, sub.sel) ? '已保存' : 'PVE 上的勾选和提交的不一样，页面按 PVE 上的显示') }
+      if (sub) { S.submitted.delete(t.pc); toast(sameSel(data.selection, sub.sel) ? '已保存' : 'PVE 上的勾选和提交的不一样，页面按 PVE 上的显示') }
       else if (why === 'follow') toast('PVE 上的勾选已更新，页面已经重新读取')
     }
     if (before && before.revision !== data.revision) {  // 换了一版勾选：所有列表的戳都旧了，看得见的马上重读
@@ -619,6 +628,32 @@ if (typeof document !== 'undefined') (() => {
     }
     noteBase(comp())  // 和已经采用的总览再核对一次：总览先到、勾选后到时，总览里更新的修订号不会漏掉（N16）
     render()
+    if (why !== 'settled') settle(why === 'recheck')
+  }
+  // 已经交给 PVE、还没等到结果的保存：凭提交时 PVE 给的编号问这次提交的结果（GET /api/selection/result），同一次提交
+  // 同一时间只问一次。只在页面还等着它的时候问（submitted：打开着这台电脑、勾选还是提交时的那一版、草稿还是提交的那份）：
+  // 每次读到的勾选还是原来那一版（readSelection）、每次采用总览（applyOverview）之后。回答 200 就是这次提交确定的状态：
+  // 还在排队就继续等；保存了就读 PVE 上的勾选（readSelection 照常核对、提示）；被拒绝、或者 PVE 上没有它的记录，
+  // 就不再等：草稿留着，当作没保存的改动，并说明原因。问不到（别的状态码、没有回答）不算结果，继续等。
+  // 读勾选的时候不问、问到的也不用：读完会再问一次，草稿只由读到的勾选和那时还在的提交记录决定。
+  // manual：用户点的「刷新」，还在排队、问不到时也说一声
+  let settling = null
+  async function settle(manual) {
+    const sub = submitted()
+    if (!sub || settling === sub || S.reading) return
+    const t = ticket()
+    settling = sub
+    let res = null, err = null
+    try { res = await get('/api/selection/result', { id: sub.id }) } catch (e) { err = e }
+    if (settling === sub) settling = null
+    if (!current(t) || submitted() !== sub || S.reading) return  // 换了电脑、重新打开过、勾选又改了、这次提交已经有了结论，或者正在读勾选
+    if (err) { if (manual && err.status !== 401) toast(`问不到这次提交的结果：${err.message}`, true); return }
+    if (res.state === 'pending') { if (manual) toast('PVE 还没有处理完，请稍后再刷新'); return }
+    if (res.state === 'saved') { readSelection('settled'); return }
+    S.submitted.delete(t.pc)
+    render()
+    if (res.state === 'refused') saveRefused(res.refused)
+    else toast('未保存：PVE 上没有这次提交的记录，请核对勾选后重新保存', true)
   }
   // PVE 上保存的勾选比页面的基线新（总览里的修订号更大，U2）。没有本地改动（草稿就是基线，或者是在等确认的那份提交）
   // 时重新读勾选，每个新修订号自动读一次；读不到、或者有本地改动时，提示条里说明并给「重新载入勾选」，草稿留着
@@ -676,7 +711,7 @@ if (typeof document !== 'undefined') (() => {
     const c = comp(), t = ticket()
     S.root = S.cwd = rootOf(c); S.file = null; S.preview = null; S.versions = null; S.mview = view
     S.exp = new Set(S.cwd ? [S.cwd] : []); S.lists.clear(); S.sel = null; S.selError = null; S.draft = null
-    S.reading = false; S.moved = null  // 待确认的提交（S.submitted）留着：同一个根目录、还是提交时的修订号就继续等（U2），根目录变了 readSelection 作废它（V3）
+    S.reading = false; S.moved = null  // 待确认的提交（S.submitted 里这台电脑的那份）留着：同一个根目录、还是提交时的修订号就继续等（U2），根目录变了 readSelection 作废它（V3）
     S.snaps = []; S.snapsError = null; S.snap = null
     if (!S.cwd) { render(); return }
     S.live = !!c.online
@@ -721,7 +756,7 @@ if (typeof document !== 'undefined') (() => {
   async function load(path, more) {
     const c = comp()
     if (!c || (!S.live && !S.snap)) { render(); return }
-    const key = keyOf(path), live = S.live, old = listOf(path), t = ticket(key), stamp = { root: t.root, rev: t.rev }
+    const key = keyOf(path), live = S.live, old = listOf(path), t = ticket(key), stamp = { root: t.root, rev: t.rev, applied: t.applied }
     if (!old) more = false
     S.lists.set(key, { ...(old && !old.error ? old : { entries: null }), stamp, loading: !more, more: !!more, error: null })
     render()
@@ -910,7 +945,7 @@ if (typeof document !== 'undefined') (() => {
       if (alive(flow)) {
         S.sel = { ...S.sel, revision: res.revision, selection: sel }
         S.draft = cloneSel(sel)
-        if (S.submitted && S.submitted.pc === c.name) S.submitted = null
+        S.submitted.delete(c.name)
         refresh()  // 新的一版勾选：列表的戳都旧了
       }
       // 第一期不预测生效时间：只说下一次成功的备份按它来
@@ -918,16 +953,30 @@ if (typeof document !== 'undefined') (() => {
         : '已保存，下一次成功备份时生效。PVE 整理后的勾选和提交的不完全一样，页面按 PVE 保存的显示')
       loadOverview()
     } catch (e) {
+      const sent = canonSel(flow.body.selection)
       if (e.code === 'accepted_pending') {
-        // 正式保存已经交给 PVE，只是没等到结果（N5）：不说「未保存」。记下这次提交（电脑、根目录、基准修订号、实际
-        // 提交的规范形——PVE 整理过时是整理后的那份），草稿换成提交的那份，标成已提交；之后读到 PVE 上的新一版时以它为准
+        // 正式保存已经交给 PVE，只是没等到结果（N5）：不说「未保存」。记下这次提交（根目录、基准修订号、实际提交的
+        // 规范形——PVE 整理过时是整理后的那份——和 PVE 给这次提交的编号），草稿换成提交的那份，标成已提交；
+        // 结果凭编号问 PVE（settle），读到 PVE 上的新一版时以它为准（readSelection）
         if (alive(flow)) {
-          const sent = canonSel(flow.body.selection)
-          S.submitted = { pc: c.name, root: flow.t.root, base: flow.body.base_revision, sel: sent }
+          S.submitted.set(c.name, { root: flow.t.root, base: flow.body.base_revision, sel: sent, id: e.requestId })
           S.draft = cloneSel(sent)
         }
         toast(e.message)
         loadOverview()
+      } else if (e.status === 0) {
+        // 没有等到回答（超时或者连不上）：不知道 PVE 收没收下，不说「未保存」。马上读一次 PVE 上的勾选：已经是新的一版
+        // 就按它核对、提示（这次提交没有编号，只当作一份待核对的提交记下，读完就不留）；还是原来那一版就把草稿留着，
+        // 照实说不确定。PVE 稍后才保存的话，总览里修订号变了页面会提示（baseMoved）
+        if (alive(flow)) {
+          const sub = { root: flow.t.root, base: flow.body.base_revision, sel: sent, id: null }
+          S.submitted.set(c.name, sub)
+          S.draft = cloneSel(sent)
+          await readSelection('unanswered')
+          if (S.submitted.get(c.name) !== sub) return
+          S.submitted.delete(c.name)
+        }
+        toast(`没有等到保存的回答（${e.message}），不确定 PVE 有没有保存。这次的改动还留在页面上；PVE 保存了的话，页面会提示`, true)
       } else if (e.status !== 401) {
         if (alive(flow)) saveRefused(e); else toast(`未保存：${e.message}`, true)
       }
@@ -935,10 +984,11 @@ if (typeof document !== 'undefined') (() => {
       if (S.freeze === flow) { S.freeze = null; render() }
     }
   }
-  // 已提交、还在等 PVE 确认的草稿：只认同一台电脑、同一个根目录、同一个基准修订号（页面上的勾选还是提交时的那一版），
-  // 草稿也还是提交的那份；再改就是新的草稿。「刷新」和总览里修订号变了时都按 readSelection 的规则核对
+  // 已提交、还在等 PVE 确认的草稿：只认这台电脑自己的那份提交（PVE 收下了、给了编号的）、同一个根目录、同一个基准修订号
+  // （页面上的勾选还是提交时的那一版），草稿也还是提交的那份；再改就是新的草稿。结果凭编号问 PVE（settle）；「刷新」和
+  // 总览里修订号变了时按 readSelection 的规则核对
   const submittedNow = (sub) => !!(S.sel && S.sel.revision === sub.base && S.draft && sameSel(S.draft, sub.sel))
-  const submitted = () => (S.submitted && S.submitted.pc === S.pc && S.submitted.root === S.root && submittedNow(S.submitted) ? S.submitted : null)
+  const submitted = () => { const sub = S.submitted.get(S.pc); return sub && sub.id && sub.root === S.root && submittedNow(sub) ? sub : null }
   // 离线时不能扩大备份范围：不提交，说明原因（试算后就看出来的，和正式提交前复核时才发现的，用同一个说明），
   // 并列出这次的全部改动（扩大的和不再同步的都逐条列出，和确认框同一份清单）
   function offlineRefused(title, flow) {
@@ -950,7 +1000,6 @@ if (typeof document !== 'undefined') (() => {
     [btn('', null, '返回', () => close(), { key: 'dlg:back' }), btn('', 'i-undo', '撤销全部改动', () => { close(); undo() }, { key: 'dlg:undo' })], null, 'foot:save')
   }
   function saveRefused(e) {
-    if (e.code === 'accepted_pending') { toast('未保存：PVE 没有及时完成试算，请稍后再保存', true); return }  // 试算不落盘
     if (e.code === 'conflict') {
       const close = dialog('勾选已经在别处改过', 'i-info', h('div', null,
         h('p', null, e.message),

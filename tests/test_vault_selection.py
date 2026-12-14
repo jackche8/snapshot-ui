@@ -286,6 +286,8 @@ def test_the_server_reaches_the_notices_the_fixtures_promise() -> None:
     posts = []
     for f in sorted(fixtures.glob("selection_*.json")):
         fx = json.loads(f.read_text(encoding="utf-8"))
+        if fx["request"]["path"] != "/api/selection":   # selection_result__*: what became of a submitted save
+            continue
         if fx["request"]["method"] == "GET":
             got = fx["response"]["body"]
             saved[fx["request"]["query"]["source"]] = got["selection"] if got["revision"] else None  # 0: nothing saved

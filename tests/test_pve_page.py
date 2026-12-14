@@ -88,7 +88,9 @@ class FakeApi:
     When several successful fixtures answer the same request and neither the scene nor DEFAULTS picks one, the test
     fails (no silent choice by name)."""
 
-    DEFAULTS = ("overview__mixed", "session__logged_in")  # the usual answers where other fixtures answer the same request
+    # the usual answers where other fixtures answer the same request (a save PVE has not finished stays pending until
+    # the test says what became of it: result_is)
+    DEFAULTS = ("overview__mixed", "session__logged_in", "selection_result__pending")
 
     def __init__(self, upstream: Web, scene: tuple[str, ...] = (), delay_scale: float = 0.0,
                  forward: frozenset[tuple[str, str]] = frozenset()) -> None:
@@ -435,6 +437,28 @@ def no_root() -> dict[str, Any]:
 def overview_says(api: FakeApi, body: dict[str, Any] | None) -> None:
     """From now on the overview answers `body` (None: overview__mixed again)."""
     api.inject("GET", "/api/overview", {}, 200, body or fixture("overview__mixed")["response"]["body"])
+
+
+def pending_save(request_id: str | None = None) -> tuple[int, dict[str, Any]]:
+    """What POST /api/selection answers for a real save PVE took but has not finished (202 accepted_pending): PVE's
+    sentence and the id under which the page asks what became of it (GET /api/selection/result).  The id of the
+    selection_result__* fixtures unless another is given.  For injecting: the real service answers this only when
+    the host is slow, for whatever was sent."""
+    from vault_web import contract
+
+    return contract.error_body("accepted_pending", request_id=request_id or fixture("selection_result__pending")["request"]["query"]["id"])
+
+
+def result_is(api: FakeApi, state: str, request_id: str | None = None, refused: dict[str, str] | None = None) -> None:
+    """From now on PVE answers `state` (pending, saved, refused, unknown) when asked what became of the pending save:
+    the fixture selection_result__<state>.  For another id, or another reason for a refusal ({code, message}), that
+    fixture's answer is injected for the request."""
+    fx = fixture(f"selection_result__{state}")
+    if request_id is None and refused is None:
+        api.use(*[n for n in api.scene if not n.startswith("selection_result__")], fx["name"])
+        return
+    body = fx["response"]["body"] if refused is None else {**fx["response"]["body"], "refused": refused}
+    api.inject("GET", "/api/selection/result", {"id": request_id or fx["request"]["query"]["id"]}, 200, body)
 
 
 def poll(t: Ui, api: FakeApi) -> None:
@@ -877,7 +901,7 @@ def test_a_late_preview_of_another_computer_is_dropped(fake: Any, ui: Any) -> No
 
 # ---------------------------------------------------------------------------
 # The page opening a computer again by itself, and what it offers then (review st3rr N10–N12).  Late answers and
-# the selection read while the page stays open (U1–U4) are in tests/test_pve_page_save.py.
+# the selection read while the page stays open (U1–U4) are in tests/test_pve_page_async.py.
 # ---------------------------------------------------------------------------
 
 def _handled(t: Ui, api: FakeApi, changes: dict[str, dict[str, Any]] | None = None) -> None:
@@ -956,7 +980,7 @@ def test_going_offline_without_time_points_asks_for_no_history_preview(fake: Any
 # ---------------------------------------------------------------------------
 # One target, several requests (review st3rrr V2 paging, N13, N15): a listing, the preview and the version list each
 # take only the answer to their newest request.  「立即备份」 is the user's own action: its answer is always told, with
-# the computer it was for.  Listings stamped with the root and the revision are in tests/test_pve_page_save.py.
+# the computer it was for.  Listings stamped with the root and the revision are in tests/test_pve_page_async.py.
 # ---------------------------------------------------------------------------
 
 def test_a_late_page_is_not_added_to_a_newer_listing(fake: Any, ui: Any) -> None:

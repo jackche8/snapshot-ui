@@ -33,7 +33,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import re
 import secrets
 import socket
 import socketserver
@@ -62,7 +61,7 @@ MAX_PATH_BYTES = 4096
 READ_CHUNK = 256 * 1024
 REQUEST_KINDS = ("selection", "backup_now", "join")
 JOIN_ID_RE = cvc.REQUEST_NONCE_RE
-REQUEST_ID_RE = re.compile(r"^[0-9]{1,12}-[0-9a-f]{16}$")
+REQUEST_ID_RE = cvc.REQUEST_ID_RE
 
 
 class GateError(Exception):
@@ -329,10 +328,14 @@ def r_join(q: dict[str, str]) -> dict[str, Any]:
 
 
 def r_result(q: dict[str, str]) -> dict[str, Any]:
+    """Intake's answer to one request, and whether the request still waits in the queue.  The queue is looked at
+    first: intake writes the answer before it takes the request out of the queue, so "not queued and no result"
+    means the host holds nothing for this id (never queued, or answered more than a day ago), not "not yet"."""
     request_id = q.get("id", "")
     if not REQUEST_ID_RE.fullmatch(request_id):
         raise GateError(400, "invalid id")
-    return {"result": _web_file("result", request_id)}
+    queued = os.path.lexists(os.path.join(cvc.web_dir(), "queue", f"{request_id}.json"))
+    return {"result": _web_file("result", request_id), "queued": queued}
 
 
 def r_request(body: dict[str, Any]) -> dict[str, Any]:

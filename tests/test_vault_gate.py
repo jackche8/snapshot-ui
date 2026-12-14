@@ -212,9 +212,14 @@ def test_gate_queues_requests_and_shows_status_files(rig: Rig) -> None:
     queued = json.loads((rig.web / "queue" / f"{request_id}.json").read_text())
     assert queued == {"kind": "backup_now", "source": "desktop", "id": request_id}
     assert rig.call("POST", "/v1/requests", {"kind": "backup_now", "source": "nobody"})[0] == 404
-    assert rig.get(f"/v1/result?id={request_id}") == (200, {"result": None})
+    # The answer says whether the request still waits in the queue: intake writes its result before it takes the
+    # request out, so "not queued and no result" is "the host holds nothing for this id", never "not yet".
+    assert rig.get(f"/v1/result?id={request_id}") == (200, {"result": None, "queued": True})
     write_json(rig.web / "result" / f"{request_id}.json", {"ok": True})
-    assert rig.get(f"/v1/result?id={request_id}")[1] == {"result": {"ok": True}}
+    assert rig.get(f"/v1/result?id={request_id}")[1] == {"result": {"ok": True}, "queued": True}
+    (rig.web / "queue" / f"{request_id}.json").unlink()
+    assert rig.get(f"/v1/result?id={request_id}")[1] == {"result": {"ok": True}, "queued": False}
+    assert rig.get("/v1/result?id=1765650000-0123456789abcdef")[1] == {"result": None, "queued": False}
     assert rig.get("/v1/result?id=../config/desktop")[0] == 400
     assert rig.get("/v1/join?id=../config/desktop")[0] == 400
 

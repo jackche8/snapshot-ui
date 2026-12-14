@@ -150,7 +150,7 @@ def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
     assert set(server.ROUTES) == set(contract.ENDPOINTS) == {
         ("GET", "/api/session"), ("POST", "/api/login"), ("POST", "/api/logout"), ("GET", "/api/overview"),
         ("GET", "/api/live/ls"), ("GET", "/api/live/preview"), ("GET", "/api/selection"), ("POST", "/api/selection"),
-        ("GET", "/api/snapshots"), ("GET", "/api/ls"), ("GET", "/api/preview"), ("GET", "/api/file"),
+        ("GET", "/api/selection/result"), ("GET", "/api/snapshots"), ("GET", "/api/ls"), ("GET", "/api/preview"), ("GET", "/api/file"),
         ("GET", "/api/versions"), ("POST", "/api/backup-now"),
         ("POST", "/api/restore-command"), ("POST", "/api/join"), ("GET", "/api/join"),
         ("POST", "/api/join/confirm"), ("POST", "/api/join/cancel")}
@@ -619,6 +619,86 @@ def test_selection_backup_now_and_states(chain: Chain) -> None:
     assert _select(b, [("/data/projects", [])], 4)[1]["error"]["code"] == "host_refused", "and never overwritten"
     assert cfg_path.read_text() == "[]"
     assert chain.p["snap_cfg"].read_bytes() == snap_json_before, "nothing the page did touched the host's retention settings"
+
+
+def test_a_save_the_host_has_not_finished_is_answered_with_its_id_and_its_result_can_be_asked(
+        chain: Chain, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decision of 2026-12-14 (a refused save must reach the page): a real save the host did not answer in time is in
+    its queue, so it may still be saved or refused.  The page gets 202 with the id of the submission and asks
+    GET /api/selection/result: 200 is what became of it (pending, saved, refused, unknown); any other status only
+    means the question could not be answered.  A dry run saves nothing: one that was not finished is just a failure."""
+    from vault_web import service
+    from vault_web.gate import GateError
+
+    (chain.projects / "app.py").write_text("v0\n")
+    chain.round(0)
+    b = chain.web.browser().login()
+    monkeypatch.setattr(service, "RESULT_WAIT_SECONDS", 0.6)
+    queue, cfg_path = chain.web_dir / "queue", chain.web_dir / "config" / "desktop.json"
+
+    def result(request_id: str) -> tuple[int, Any]:
+        return b.get(f"/api/selection/result?id={request_id}")
+
+    def host_catches_up() -> None:
+        chain.web.pump_on = True
+        deadline = time.monotonic() + 10
+        while any(queue.glob("*.json")) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not any(queue.glob("*.json"))
+        chain.web.pump_on = False
+
+    chain.web.pump_on = False  # the host is busy: nothing in the queue is handled
+    status, dry = _select(b, [("/data/projects", [])], 0, dry_run=True)
+    assert (status, dry) == (502, {"ok": False, "error": {"code": "host_unavailable", "message": "PVE 没有及时完成试算，请稍后再保存"}})
+    dry_id = next(queue.glob("*.json")).stem
+    status, pending = _select(b, [("/data/projects", [])], 0)
+    assert status == 202 and pending["error"]["code"] == "accepted_pending" and not cfg_path.exists()
+    first = pending["request_id"]
+    assert (queue / f"{first}.json").exists()
+    assert result(first) == (200, {"state": "pending", "saved": None, "refused": None})
+    host_catches_up()
+    status, answer = result(first)
+    assert (status, answer["state"], answer["refused"]) == (200, "saved", None)
+    got = b.get("/api/selection?source=desktop")[1]
+    assert (answer["saved"]["revision"], answer["saved"]["selection"]) == (1, got["selection"]) and got["revision"] == 1
+    assert answer["saved"]["widens"] is True, "the answer the save itself would have given"
+
+    # A save from a revision that has moved on, also not answered in time: the host refuses it once it gets to it.
+    status, pending = _select(b, [("/data/projects", ["tmp/"])], 0)
+    second = pending["request_id"]
+    assert status == 202 and second != first and result(second)[1]["state"] == "pending"
+    host_catches_up()
+    assert result(second) == (200, {"state": "refused", "saved": None, "refused": {
+        "code": "conflict", "message": "勾选已经在别处改过，请刷新后再保存"}})
+    assert read_json(cfg_path)["revision"] == 1 and result(first)[1]["state"] == "saved", "asking changes nothing"
+
+    # Ids the host holds nothing for, or that are no real save (a dry run, a backup request), and what is no id at all.
+    chain.web.pump_on = True
+    assert b.post("/api/backup-now", {"source": "desktop"})[0] == 200
+    backup_id = max(p.stem for p in (chain.web_dir / "result").glob("*.json") if p.stem not in (dry_id, first, second))
+    for request_id in (dry_id, backup_id, "1700000000-0123456789abcdef"):
+        assert result(request_id) == (200, {"state": "unknown", "saved": None, "refused": None}), request_id
+    assert b.get("/api/selection/result?id=../config/desktop")[0] == 422 and b.get("/api/selection/result")[0] == 422
+
+    # Once queued, a save is never called failed because its result could not be asked for: still 202 with the id;
+    # and the question itself failing is an error, never an answer about the submission.
+    gate = chain.web.httpd.app.service.gate
+    ask = gate.get
+
+    def no_results(route: str, /, **params: Any) -> dict[str, Any]:
+        if route == "/v1/result":
+            raise GateError(503, "连不上 PVE 宿主机上的只读接口")
+        return ask(route, **params)
+
+    monkeypatch.setattr(gate, "get", no_results)
+    status, pending = _select(b, [("/data/projects", ["tmp/"])], 1)
+    assert status == 202 and pending["error"]["code"] == "accepted_pending"
+    assert result(pending["request_id"])[0:2] == (502, {"ok": False, "error": {
+        "code": "host_unavailable", "message": "连不上 PVE 宿主机上的只读接口"}})
+    assert _select(b, [("/data/projects", [])], 1, dry_run=True)[0] == 502
+    monkeypatch.setattr(gate, "get", ask)
+    host_catches_up()
+    assert result(pending["request_id"])[1]["saved"]["revision"] == 2 and read_json(cfg_path)["revision"] == 2
 
 
 def _big(pad: int) -> dict[str, Any]:

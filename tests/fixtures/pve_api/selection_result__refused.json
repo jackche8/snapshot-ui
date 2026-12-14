@@ -1,0 +1,27 @@
+{
+ "name": "selection_result__refused",
+ "states": [
+  "save_result",
+  "save_result_refused"
+ ],
+ "note": "问一次正式保存的结果：PVE 拒绝了：错误码和说明同保存当时该给的",
+ "request": {
+  "method": "GET",
+  "path": "/api/selection/result",
+  "query": {
+   "id": "1797162300-0123456789abcdef"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "state": "refused",
+   "saved": null,
+   "refused": {
+    "code": "internal",
+    "message": "PVE 上处理请求失败，详情见 PVE 日志"
+   }
+  }
+ }
+}

@@ -29,6 +29,7 @@ PREVIEW_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp", ".bmp": "image/bmp", ".ico": "image/x-icon", ".svg": "image/svg+xml"}
 RESULT_WAIT_SECONDS = 20
+DRY_RUN_LATE_TEXT = "PVE 没有及时完成试算，请稍后再保存"
 OFFLINE_TEXT = "电脑现在连不上（关机、断网或休眠）"
 # 宿主机上读不了的文件（gate 的 unreadable）：页面照实说，不当成「还没有」（审查 N2）
 UNREADABLE_TEXT = {
@@ -49,12 +50,14 @@ STATE_OF_VERDICT = {"ok": "ok", "partial": "partial", "failed": "failed", "clock
 
 class ServiceError(Exception):
     """拒绝一个请求：code 是契约里的错误码（contract.ERRORS），message 显示在页面上（不给时用错误码自己的说明）。
-    HTTP 状态码只由错误码决定；电脑上的命令用的 /j/、/r/ 地址沿用 A 版的错误格式，状态码同样取自错误码。"""
+    HTTP 状态码只由错误码决定；电脑上的命令用的 /j/、/r/ 地址沿用 A 版的错误格式，状态码同样取自错误码。
+    request_id：正式保存勾选没等到结果（accepted_pending）时宿主机给这次提交的编号，页面凭它问结果。"""
 
-    def __init__(self, code: str, message: str | None = None) -> None:
+    def __init__(self, code: str, message: str | None = None, request_id: str | None = None) -> None:
         if code not in contract.ERRORS:
             raise ValueError(f"not an error code of the contract: {code}")
         self.code, self.message, self.status = code, message or contract.ERRORS[code][1], contract.ERROR_STATUS[code]
+        self.request_id = request_id
         super().__init__(self.message)
 
 
@@ -280,7 +283,10 @@ class Service:
     def selection_post(self, body: dict[str, Any]) -> dict[str, Any]:
         """保存或试算一份勾选：交给宿主机的 intake（与容器同一个 canonical_selection 判断），等它的回答。
         正式保存时返回新的修订号，试算不落盘，revision 是 null。不预测什么时候生效（主管裁决「页面是否承诺生效时间」：
-        第一期不预测）：页面看 selection 的 pending_revision 和 applied_revision。"""
+        第一期不预测）：页面看 selection 的 pending_revision 和 applied_revision。
+        没等到回答：试算就是没完成（不落盘，页面稍后重来）；正式保存已经在宿主机的队列里，之后保存与否都有可能，
+        所以回答 accepted_pending 并带上这次提交的编号，页面凭它问结果（selection_result）。入队之后问不到结果
+        （gate 出错）也一样：不知道结果不等于没保存。"""
         src = self._source(body.get("source"))
         self._known_root(src)    # 不知道根目录：不入队（审查 st3r T2），intake 处理时照样再查
         dry = body.get("dry_run") is True
@@ -292,9 +298,38 @@ class Service:
             if exc.status == 413:  # 只有勾选会大：与页面服务自己的上限（server.TOO_LARGE）、intake 的判断同一个错误码
                 raise ServiceError("selection_too_large") from None
             raise
-        res = self._wait_result(request_id)
+        if dry:
+            res = self._wait_result(request_id)
+            if res is None:
+                raise ServiceError("host_unavailable", DRY_RUN_LATE_TEXT)
+        else:
+            try:
+                res = self._wait_result(request_id)
+            except GateError:
+                res = None
+            if res is None:
+                raise ServiceError("accepted_pending", request_id=request_id)
+        return self._selection_answer(res, dry)
+
+    @staticmethod
+    def _selection_answer(res: dict[str, Any], dry: bool) -> dict[str, Any]:
         return {"revision": None if dry else res.get("revision"),
                 **{k: res.get(k) for k in ("notices", "selection", "widened", "widens", "narrowed")}}
+
+    def selection_result(self, q: dict[str, Any]) -> dict[str, Any]:
+        """一次正式保存的结果（selection_post 回答 accepted_pending 时给的编号）。回答的就是这次提交确定的状态
+        （contract.SELECTION_RESULT）；问不到（gate 出错）时照常报错，页面继续等。结果文件里 revision 是整数的才是
+        正式保存：试算、立即备份、添加电脑的编号在这里都是 unknown。"""
+        res, queued = self._result(q["id"])
+        state: dict[str, Any] = {"state": "pending" if queued else "unknown", "saved": None, "refused": None}
+        if res is None:
+            return state
+        if not res.get("ok"):
+            refusal = self._refusal(res)
+            return {**state, "state": "refused", "refused": {"code": refusal.code, "message": refusal.message}}
+        if isinstance(res.get("revision"), bool) or not isinstance(res.get("revision"), int):
+            return {**state, "state": "unknown"}
+        return {**state, "state": "saved", "saved": self._selection_answer(res, False)}
 
     # ---------- 实时浏览 ----------
     def _live(self, route: str, q: dict[str, Any], **extra: str) -> tuple[dict[str, Any], str, dict[str, Any]]:
@@ -512,19 +547,29 @@ class Service:
         return conn, resp, posixpath.basename(path) or "file", IMAGE_TYPES.get(posixpath.splitext(path)[1].lower())
 
     # ---------- 立即备份 ----------
-    def _wait_result(self, request_id: str) -> dict[str, Any]:
-        """宿主机（intake）对一个请求的回答。拒绝时带它的错误码（code-vault-intake IntakeError，都在契约里）。"""
+    def _result(self, request_id: str) -> tuple[dict[str, Any] | None, bool]:
+        """宿主机（intake）对一个请求的回答（还没有时是 None），和这个请求是否还在队列里。"""
+        answer = self.gate.get("/v1/result", id=request_id)
+        return answer["result"], answer["queued"] is True
+
+    @staticmethod
+    def _refusal(res: dict[str, Any]) -> ServiceError:
+        """宿主机拒绝一个请求时的回答：带它的错误码（code-vault-intake IntakeError，都在契约里）。"""
+        code, message = res.get("code"), res.get("error")
+        return ServiceError(code if code in contract.ERRORS else "host_refused",
+                            message if isinstance(message, str) and message else None)
+
+    def _wait_result(self, request_id: str) -> dict[str, Any] | None:
+        """等宿主机处理完一个请求，最多 RESULT_WAIT_SECONDS：返回它的回答，被拒绝时抛出它的错误；到时间还没处理完是 None。"""
         deadline = time.monotonic() + RESULT_WAIT_SECONDS
         while time.monotonic() < deadline:
-            res = self.gate.get("/v1/result", id=request_id)["result"]
+            res, _queued = self._result(request_id)
             if res is not None:
                 if not res.get("ok"):
-                    code, message = res.get("code"), res.get("error")
-                    raise ServiceError(code if code in contract.ERRORS else "host_refused",
-                                       message if isinstance(message, str) and message else None)
+                    raise self._refusal(res)
                 return res
             time.sleep(0.25)
-        raise ServiceError("accepted_pending")
+        return None
 
     def backup_now(self, body: dict[str, Any]) -> dict[str, Any]:
         src = self._source(body.get("source"))
@@ -533,7 +578,8 @@ class Service:
             raise ServiceError("host_refused", unusable)
         if not self._selection_view(src, revision, selection)["items"]:
             raise ServiceError("nothing_selected")
-        self._wait_result(self.gate.post_request({"kind": "backup_now", "source": src["name"]}))
+        if self._wait_result(self.gate.post_request({"kind": "backup_now", "source": src["name"]})) is None:
+            raise ServiceError("accepted_pending")
         return {"ok": True, "note": "已请求。PVE 在下一轮开始备份，两次备份之间最少间隔由 PVE 决定，页面改不了"}
 
     # ---------- 找回 ----------

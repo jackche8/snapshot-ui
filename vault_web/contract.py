@@ -93,10 +93,12 @@ ERRORS: dict[str, tuple[int, str]] = _error_table()
 ERROR_STATUS: dict[str, int] = {code: status for code, (status, _text) in ERRORS.items()}
 
 
-def error_body(code: str, message: str | None = None) -> tuple[int, dict[str, Any]]:
-    """服务端构造错误响应的唯一入口：返回 (HTTP 状态码, 响应体)。"""
+def error_body(code: str, message: str | None = None, request_id: str | None = None) -> tuple[int, dict[str, Any]]:
+    """服务端构造错误响应的唯一入口：返回 (HTTP 状态码, 响应体)。request_id 只有正式保存勾选没等到结果时（202）才带：
+    宿主机给这次提交的编号，页面凭它问结果（GET /api/selection/result）。"""
     status, text = ERRORS[code]
-    return status, {"ok": False, "error": {"code": code, "message": message or text}}
+    body: dict[str, Any] = {"ok": False, "error": {"code": code, "message": message or text}}
+    return status, body if request_id is None else {**body, "request_id": request_id}
 
 
 # ---------------------------------------------------------------- 枚举和上限
@@ -198,6 +200,7 @@ _SCALARS: dict[str, Callable[[Any], bool]] = {
     "iso": lambda v: isinstance(v, str) and bool(ISO_RE.fullmatch(v)),
     "abs_path": lambda v: isinstance(v, str) and v.startswith("/") and "\x00" not in v and ".." not in v.split("/"),
     "source": lambda v: isinstance(v, str) and bool(SOURCE_RE.fullmatch(v)),
+    "request_id": lambda v: isinstance(v, str) and bool(common().REQUEST_ID_RE.fullmatch(v)),
 }
 
 
@@ -341,6 +344,14 @@ NOTICE = {"code": enum(*NOTICES), "path": "abs_path", "affected": list_of("abs_p
 #   全局规则收紧时是两份都有的每个单元；还没保存过时为空
 SELECTION_POST = {"revision": nullable("int"), "notices": list_of(NOTICE), "selection": SELECTION,
                   "widened": list_of("abs_path"), "widens": "bool", "narrowed": list_of("abs_path")}
+# 一次正式保存的结果（POST /api/selection 没等到结果、回答 202 时给了 request_id，页面凭它来问）。这个接口回答 200
+# 就是这次提交确定的状态；其它状态码只表示「这次没问到」（页面继续等），所以提交被拒绝也写在 200 里，不和查询失败混在一起：
+#   pending：还在 PVE 的队列里；saved：保存了，saved 就是保存当时该给的回答（revision 是新的修订号）；
+#   refused：PVE 拒绝了，refused 是保存当时该给的错误码和说明；unknown：PVE 上没有这次提交的记录（结果只留一天，
+#   或者这个编号不是一次正式保存）
+SELECTION_RESULT_STATES = ("pending", "saved", "refused", "unknown")
+SELECTION_RESULT = {"state": enum(*SELECTION_RESULT_STATES), "saved": nullable(SELECTION_POST),
+                    "refused": nullable({"code": enum(*ERRORS), "message": "str"})}
 
 # ---- 历史类接口（A 版原样，ls 每项加 sync_state）
 SOURCE_QUERY = {"source": "source"}
@@ -382,6 +393,7 @@ ENDPOINTS: dict[tuple[str, str], tuple[Any, Any]] = {
     ("GET", "/api/live/preview"): (PREVIEW_QUERY, PREVIEW),
     ("GET", "/api/selection"): (SELECTION_QUERY, SELECTION_GET),
     ("POST", "/api/selection"): (SELECTION_POST_BODY, SELECTION_POST),
+    ("GET", "/api/selection/result"): ({"id": "request_id"}, SELECTION_RESULT),
     ("GET", "/api/snapshots"): (SOURCE_QUERY, SNAPSHOTS),
     ("GET", "/api/ls"): (HISTORY_QUERY, HISTORY_LS),
     ("GET", "/api/preview"): (HISTORY_QUERY, HISTORY_PREVIEW),
@@ -514,6 +526,37 @@ def _check_selection_post(body: dict[str, Any], request: dict[str, Any] | None) 
     return []
 
 
+def _check_selection_result(body: dict[str, Any]) -> list[str]:
+    state, saved, refused = body["state"], body["saved"], body["refused"]
+    if (saved is not None) != (state == "saved") or (refused is not None) != (state == "refused"):
+        return ["saved is given exactly when state is saved, refused exactly when state is refused"]
+    if refused is not None and ERROR_STATUS[refused["code"]] == 202:
+        return ["a submission that is not finished is state pending, not a refusal"]
+    if saved is None:
+        return []
+    if saved["revision"] is None:
+        return ["a saved selection has its new revision"]
+    return _check_selection_post(saved, None)
+
+
+# 没等到结果（202）时带 request_id 的接口：只有正式保存勾选。试算不落盘，没等到就是没完成，不会是 202
+PENDING_WITH_ID = {("POST", "/api/selection")}
+
+
+def _check_error(method: str, path: str, status: int, body: dict[str, Any], request: Any) -> list[str]:
+    with_id = status == 202 and (method, path) in PENDING_WITH_ID
+    spec = {**ERROR, "request_id": "request_id"} if with_id else ERROR
+    errs = _check(spec, body, "response")
+    if errs:
+        return errs
+    code = body["error"]["code"]
+    if ERROR_STATUS.get(code) != status:
+        return [f"error code {code} goes with HTTP {ERROR_STATUS.get(code)}, not {status}"]
+    if with_id and isinstance(request, dict) and request.get("dry_run") is True:
+        return ["a dry run saves nothing and is never left pending (no 202)"]
+    return []
+
+
 # ---------------------------------------------------------------- 对外函数
 
 
@@ -522,6 +565,7 @@ _RESPONSE_CHECKS: dict[tuple[str, str], Callable[[dict[str, Any], Any], list[str
     ("GET", "/api/live/ls"): lambda body, _req: _check_ls(body),
     ("GET", "/api/live/preview"): lambda body, _req: _check_preview(body),
     ("POST", "/api/selection"): _check_selection_post,
+    ("GET", "/api/selection/result"): lambda body, _req: _check_selection_result(body),
     ("GET", "/api/ls"): lambda body, _req: _check_history_ls(body),
     ("GET", "/api/preview"): lambda body, _req: _check_history_preview(body),
 }
@@ -540,13 +584,7 @@ def validate_response(method: str, path: str, status: int, body: Any, request: A
     if status != 200:
         if not isinstance(body, dict) or body.get("ok") is not False:
             return ["error response must be {ok:false, error:{code, message}}"]
-        errs = _check(ERROR, body, "response")
-        if errs:
-            return errs
-        code = body["error"]["code"]
-        if ERROR_STATUS.get(code) != status:
-            errs.append(f"error code {code} goes with HTTP {ERROR_STATUS.get(code)}, not {status}")
-        return errs
+        return _check_error(method, path, status, body, request)
     errs = _check(RESPONSES[(method, path)], body, "response")
     check = _RESPONSE_CHECKS.get((method, path))
     if errs or check is None:

@@ -64,6 +64,7 @@ ROUTES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/live/preview"): ("live_preview", True),
     ("GET", "/api/selection"): ("selection_get", True),
     ("POST", "/api/selection"): ("selection_post", True),
+    ("GET", "/api/selection/result"): ("selection_result", True),
     ("GET", "/api/snapshots"): ("snapshots", True),
     ("GET", "/api/ls"): ("ls", True),
     ("GET", "/api/preview"): ("preview", True),
@@ -160,13 +161,13 @@ class Handler(BaseHTTPRequestHandler):
         """/j/、/r/ 和页面文件的错误（A 版格式，电脑上的命令读它）。"""
         self._json(status, {"ok": False, "error": message})
 
-    def _error(self, code: str, message: str | None = None) -> None:
+    def _error(self, code: str, message: str | None = None, request_id: str | None = None) -> None:
         """/api/ 的错误：只经 contract.error_body，状态码由错误码决定。"""
-        self._json(*contract.error_body(code, message))
+        self._json(*contract.error_body(code, message, request_id))
 
-    def _refuse(self, api: bool, code: str, message: str | None) -> None:
+    def _refuse(self, api: bool, code: str, message: str | None, request_id: str | None = None) -> None:
         if api:
-            self._error(code, message)
+            self._error(code, message, request_id)
         else:
             status, body = contract.error_body(code, message)
             self._fail(status, body["error"]["message"])
@@ -252,7 +253,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._fail(404, "没有这个页面")
         except ServiceError as exc:
-            self._refuse(api, exc.code, exc.message)
+            self._refuse(api, exc.code, exc.message, exc.request_id)
         except GateError as exc:
             self._refuse(api, _gate_code(exc), _gate_zh(exc))
         except (BrokenPipeError, ConnectionResetError):
@@ -305,6 +306,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_selection_post(self, body: dict[str, Any]) -> None:
         self._json(200, self.app.service.selection_post(body))
+
+    def r_selection_result(self, q: dict[str, Any]) -> None:
+        self._json(200, self.app.service.selection_result(q))
 
     def r_snapshots(self, q: dict[str, Any]) -> None:
         self._json(200, self.app.service.snapshots(q.get("source")))

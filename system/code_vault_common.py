@@ -231,6 +231,9 @@ CONTAINER_MP_RE = re.compile(r"^mp[0-9]+$")
 DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 REQUEST_NONCE_MAX = 64
 REQUEST_NONCE_RE = re.compile(rf"^[A-Za-z0-9._:-]{{1,{REQUEST_NONCE_MAX}}}$")
+# The id the gate gives a queued request (<seconds>-<16 hex>); intake names the result file after it, and the
+# page service hands it to the page for a save it could not wait out (GET /api/selection/result).
+REQUEST_ID_RE = re.compile(r"^[0-9]{1,12}-[0-9a-f]{16}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 
 
