@@ -12,7 +12,8 @@
 | `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示；保存后在下一次成功备份时生效，不写时间 |
 | `desktop-save-widened.png` | 草稿里已经有一条新增（勾选 restore），notes 又从 include 变成整个文件夹：按试算的 `widened` 逐处列出「备份范围有扩大」、按 `narrowed` 逐处列出「不再同步」，页面已经列出的同类行不重复；只要有扩大，保存前一定确认 |
 | `desktop-save-operations.png` | 改动的条数只按 PVE 给出的变化位置（`widened`、`narrowed`）计；页面自己算出的操作（这里是勾选 README.md）另外列在「页面上的操作」里，不另计数。背景里 api、site 在草稿里已经合并进 work，不再是单元，大小显示「—」（不显示上一轮的统计）；work 成了单元，还没统计，显示「下一轮统计」 |
-| `desktop-save-submitted.png` | 正式保存已经交给 PVE、但没等到结果（202 `accepted_pending`）：提示 PVE 的原话，不说「未保存」；草稿留着，底栏标成「已提交，正在等待 PVE 确认」，「刷新」看 PVE 是否已经保存 |
+| `desktop-save-submitted.png` | 正式保存已经交给 PVE、但没等到结果（202 `accepted_pending`）：提示 PVE 的原话，不说「未保存」；草稿留着，底栏标成「已提交，正在等待 PVE 确认」，「刷新」看 PVE 是否已经保存。刷新（以及任何一次读勾选）期间复选框、撤销和保存都不能用，读完再放开；换到别的电脑再回来，只要 PVE 还是提交时的修订号，就继续等 |
+| `desktop-selection-moved.png`、`phone-selection-moved.png` | 总览说 PVE 上已经有新的一版勾选（别处保存的）。页面上没有改动时自动读一次、换上新的；这里还有没保存的改动时（桌面图）草稿留着，提示条说明改动是在旧的勾选上做的、保存时 PVE 会提示冲突，给「重新载入勾选」；自动读取没读到时（手机图）提示条同样给「重新载入勾选」，底栏不说旧的那份是否生效 |
 | `desktop-save-tidied.png` | PVE 整理后的勾选和页面上的草稿不同：先说明，列出整理后的改动，保存的是整理后的勾选 |
 | `desktop-switch-guard.png` | 有没保存的改动时切换电脑，先问一句 |
 | `desktop-loading.png` | 打开文件夹时从电脑读取（1 到 3 秒） |
@@ -21,11 +22,11 @@
 | `desktop-history-sensitive.png` | 在时间点里重新打开 `.env`：同样只显示信息，没有下载，只有找回命令 |
 | `desktop-error-timeout.png` | 读取超时，可以重试 |
 | `desktop-quota-stopped.png` | 保险库空间达到停止阈值、已停止备份（已有时间点不会被删除） |
-| `desktop-root-unknown.png` | PVE 不知道这台电脑的根目录（总览 `roots` 为空、失败）：只显示 PVE 给的原因，不浏览、不勾选、不看时间点，没有「立即重试」「立即备份」（PVE 会拒绝），文件区提示用「添加电脑」重新加入（样例 `overview__root_unknown`）。页面开着时 PVE 知道了根目录（或者又不知道了），总览更新后页面自己重新打开这台电脑，不用刷新 |
+| `desktop-root-unknown.png` | PVE 不知道这台电脑的根目录（总览 `roots` 为空、失败）：只显示 PVE 给的原因，不浏览、不勾选、不看时间点，没有「立即重试」「立即备份」（PVE 会拒绝），文件区提示用「添加电脑」重新加入（样例 `overview__root_unknown`）。页面开着时 PVE 知道了根目录（或者又不知道了），总览更新后页面自己重新打开这台电脑，不用刷新：手机停在原来那一屏，进行中的保存作废（确认框关掉，提示「未保存」），重新打开之前发出的读取回来后都不再采用 |
 | `desktop-root-unknown-offline.png` | 同样不知道根目录，电脑又连不上：离线优先，只说离线的原因和最后在线时间，不提时间点和勾选；照样不浏览（真实服务，`test_vault_live_host` 那条链） |
 | `desktop-offline-history.png` | 离线的电脑：查看最近的时间点，只能取消勾选；部分勾选的项点一下取消整项 |
 | `desktop-offline-widens.png` | 离线时保存一份会扩大备份范围的草稿（include 变成整个文件夹、再取消一项）：按试算的 `widens` 拦下，并列出这次的全部改动：扩大的位置按 `widened`、不再同步的位置按 `narrowed` 逐条列出 |
-| `desktop-history-preview.png` | 某个时间点的文件、预览和这个文件在各个时间点的版本；电脑在线时，时间点的底栏也有「立即备份」（离线、不知道根目录时没有） |
+| `desktop-history-preview.png` | 某个时间点的文件、预览和这个文件在各个时间点的版本；电脑在线时，时间点的底栏也有「立即备份」（离线、不知道根目录、还没有勾选任何内容时没有：PVE 会拒绝） |
 | `desktop-restore-command.png` | 「找回命令」弹窗，有效期按回答里的 `expires` 算 |
 | `desktop-wizard-command.png`、`desktop-wizard-fingerprint.png`、`desktop-wizard-done.png` | 「添加电脑」的三个阶段（用同名电脑 desktop 重新加入的样例：完成时说明 PVE 上保留着原来的勾选） |
 | `phone-1-computers.png`、`phone-2-files.png`、`phone-3-unsaved.png`、`phone-4-preview.png` | 手机：电脑列表、文件、未保存的勾选、预览 |

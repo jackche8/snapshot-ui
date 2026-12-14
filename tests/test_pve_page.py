@@ -103,7 +103,7 @@ class FakeApi:
         self.scene: list[str] = []
         self.use(*scene)
         self.injected: dict[tuple[str, str, str], tuple[int, Any]] = {}
-        self.held: dict[tuple[str, str, str], threading.Event] = {}  # answers held back until the test lets them go
+        self.held: dict[tuple[str, str, str], tuple[threading.Event, bool]] = {}  # answers held back until the test lets them go
         self.calls: list[str] = []
         self.requests: list[tuple[str, str, Any]] = []
         self.posts: list[tuple[str, Any]] = []
@@ -129,7 +129,8 @@ class FakeApi:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        # close() waits for the serving loop to notice: poll often (the default half second adds up over the tests)
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
     def use(self, *scene: str) -> None:
         unknown = [n for n in scene if n not in self.fixtures]
@@ -146,9 +147,12 @@ class FakeApi:
         like any other."""
         self.injected[self._key(method, path, data)] = (status, body)
 
-    def hold(self, method: str, path: str, data: Any) -> threading.Event:
-        """Keep the answer to exactly this request back until the returned event is set (the answer is the fixture's)."""
-        gate = self.held[self._key(method, path, data)] = threading.Event()
+    def hold(self, method: str, path: str, data: Any, once: bool = False) -> threading.Event:
+        """Keep the answer to exactly this request back until the returned event is set (the answer is picked when it is
+        let go: a fixture's, or one injected meanwhile).  once: only the next such request; later ones are answered at
+        once (an old request held while a newer one with the same query or body comes back first)."""
+        gate = threading.Event()
+        self.held[self._key(method, path, data)] = (gate, once)
         return gate
 
     def selection_posts(self) -> list[Any]:
@@ -205,8 +209,12 @@ class FakeApi:
             self._forward(h, method, raw, data)
             return
         key = self._key(method, url.path, data)
-        if key in self.held:  # before the answer is picked: a held request gets the scene of the moment it is let go
-            if not self.held[key].wait(30):
+        with self.lock:
+            gate, once = self.held.get(key, (None, False))
+            if once:
+                del self.held[key]
+        if gate is not None:  # before the answer is picked: a held request gets the scene of the moment it is let go
+            if not gate.wait(30):
                 with self.lock:
                     self.bad.append(f"held answer never released: {key}")
         injected = self.injected.get(key)
@@ -401,6 +409,37 @@ def until(cond: Any, what: str, timeout: float = 8.0) -> None:
 
 LATEST = "code-20261213T112000Z-k3v9d2qa"           # desktop's newest time point in the fixtures
 LAPTOP_LATEST = "code-20261213T090000Z-a7c2e9f1"
+
+
+def overview_with(changes: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """What the overview poll says once something has changed on PVE: overview__mixed with some computers' fields
+    changed ({name: {field: value, "selection": {field: value}}}).  Only for injecting (FakeApi.inject): a fixture
+    holds one state of PVE."""
+    body = fixture("overview__mixed")["response"]["body"]
+    for pc in body["computers"]:
+        fields = dict(changes.get(pc["name"], {}))
+        pc["selection"].update(fields.pop("selection", {}))
+        pc.update(fields)
+    return body
+
+
+def no_root() -> dict[str, Any]:
+    """A computer whose root PVE does not know (any more): the fields oldpc has in overview__root_unknown."""
+    oldpc = fixture("overview__root_unknown")["response"]["body"]["computers"][1]
+    return {"roots": [], "state": "failed", "reason": oldpc["reason"]}
+
+
+def overview_says(api: FakeApi, body: dict[str, Any] | None) -> None:
+    """From now on the overview answers `body` (None: overview__mixed again)."""
+    api.inject("GET", "/api/overview", {}, 200, body or fixture("overview__mixed")["response"]["body"])
+
+
+def poll(t: Ui, api: FakeApi) -> None:
+    """Move the browser clock past the 30 s overview poll and wait until the fake API has the request.  Toasts shown
+    before go away (their timers run too)."""
+    n = len(api.asked("GET", "/api/overview"))
+    t.pg.clock.fast_forward(31_000)
+    until(lambda: len(api.asked("GET", "/api/overview")) > n, "the overview poll is asked for")
 
 
 # ---------------------------------------------------------------------------
@@ -831,6 +870,84 @@ def test_a_late_preview_of_another_computer_is_dropped(fake: Any, ui: Any) -> No
     with pytest.raises(Exception, match="Timeout"):
         pg.wait_for_function("() => document.querySelector('.pv').innerText.includes('这台电脑的数据盘')", timeout=1000)
     assert "这是 studio，不是 desktop。" in t.text(".pv") and pg.locator(".pcrow.on .nm").inner_text() == "studio"
+
+
+# ---------------------------------------------------------------------------
+# The page opening a computer again by itself, and what it offers then (review st3rr N10–N12).  Late answers and
+# the selection read while the page stays open (U1–U4) are in tests/test_pve_page_save.py.
+# ---------------------------------------------------------------------------
+
+def _handled(t: Ui, api: FakeApi, changes: dict[str, dict[str, Any]] | None = None) -> None:
+    """Wait until the page has handled every answer that came back before now: one more overview poll (with `changes`,
+    and studio fixed) and its effect on the page.  The answers let go before were complete before this poll was even
+    asked for."""
+    overview_says(api, overview_with({**(changes or {}), "studio": {"state": "ok", "reason": None}}))
+    poll(t, api)
+    t.pg.wait_for_selector(".pcrow:has-text('studio') .chip >> text=正常", state="attached")  # hidden behind the files on a phone
+
+
+def test_phone_stays_on_the_list_when_the_page_opens_a_computer_again(fake: Any, ui: Any) -> None:
+    """Review st3rr N10: on a phone, back on the list of computers while desktop is the current one.  The overview
+    says PVE lost desktop's root, then knows it again: the page opens desktop again by itself (its selection and
+    folder are read again), and the phone stays on the list.  Only a tap opens the files."""
+    api = fake()
+    t = ui(api.base, PHONE)
+    pg = t.pg
+    pg.locator(".pcrow", has_text="desktop").click()
+    t.row("docs").wait_for()
+    pg.locator(".top .btn[aria-label=返回]").click()
+    overview_says(api, overview_with({"desktop": no_root()}))
+    poll(t, api)
+    pg.wait_for_selector(".pcrow.on .chip >> text=失败")
+    reads, lists = len(api.asked("GET", "/api/selection")), len(api.asked("GET", "/api/live/ls"))
+    overview_says(api, None)
+    poll(t, api)
+    until(lambda: len(api.asked("GET", "/api/live/ls")) > lists, "desktop is opened again, its folder read")
+    pg.wait_for_selector(".pcrow.on .chip >> text=正常")
+    assert len(api.asked("GET", "/api/selection")) == reads + 1
+    assert pg.evaluate("document.body.dataset.mview") == "list" and pg.locator(".side").is_visible() and not pg.locator(".list").is_visible()
+    pg.locator(".pcrow", has_text="desktop").click()
+    t.row("docs").wait_for()
+    assert not pg.locator(".side").is_visible()
+
+
+def test_nothing_selected_offers_no_backup(fake: Any, ui: Any) -> None:
+    """Review st3rr N11: studio's last round failed and nothing is selected any more (overview items 0).  PVE refuses
+    a backup then (nothing_selected, backup_now__error_nothing_selected): the page shows the reason and no
+    「立即重试」, and neither footer (now, a time point) offers 「立即备份」."""
+    api = fake()
+    nothing = {"items": 0, "bytes": None, "files": None, "stats_at": None, "pending_items": 0}
+    overview_says(api, overview_with({"studio": {"selection": nothing}}))
+    t = ui(api.base)
+    pg = t.pg
+    reason = fixture("overview__mixed")["response"]["body"]["computers"][2]["reason"]
+    pg.locator(".pcrow", has_text="studio").click()
+    pg.wait_for_selector(".rows .trow >> text=Desktop.txt")
+    assert reason in t.text(".notes") and pg.locator(".notes .btn").count() == 0
+    assert "还没有选择任何内容" in t.text(".foot") and pg.locator(".foot .btn", has_text="立即备份").count() == 0
+    pg.locator(".when select").select_option(fixture("snapshots__studio")["response"]["body"]["snapshots"][0]["name"])
+    pg.wait_for_selector(".foot >> text=的时间点")
+    assert pg.locator(".foot .btn", has_text="立即备份").count() == 0 and pg.locator(".foot .btn", has_text="找回这个文件夹").count() == 1
+    assert api.asked("POST", "/api/backup-now") == []
+
+
+def test_going_offline_without_time_points_asks_for_no_history_preview(fake: Any, ui: Any) -> None:
+    """Review st3rr N12: spare has no time points.  Its notes.txt preview answers 「offline」: the page switches to
+    the time points as usual, but with none it asks for no history preview (it would have no time point to name);
+    the live preview is cleared and the file area says there are no time points yet."""
+    from vault_web import contract
+
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    notes = {"source": "spare", "root": "0", "path": "notes.txt"}
+    api.inject("GET", "/api/live/preview", notes, *contract.error_body("offline"))
+    pg.locator(".pcrow", has_text="spare").click()
+    t.row("notes.txt").locator(".nmb").click()
+    pg.wait_for_selector("#toast >> text=电脑离线，已切到最近的时间点")
+    pg.wait_for_selector(".list .blank >> text=还没有时间点")
+    assert api.asked("GET", "/api/preview") == [] and api.asked("GET", "/api/versions") == []
+    assert "notes.txt" not in t.text(".pv") and "电脑离线" in t.text(".notes")
 
 
 def test_rejoin_same_computer(fake: Any, ui: Any) -> None:

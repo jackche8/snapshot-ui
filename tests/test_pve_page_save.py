@@ -1,5 +1,6 @@
 """Selecting and saving on the v2 vault page in a real headless browser: live browsing with ticks, the change list
-before saving, offline unticks, refused saves and PVE's own version of the selection.
+before saving, offline unticks, refused saves and PVE's own version of the selection; answers that come back late,
+and reading the selection while the page stays open (review st3rr U1–U4).
 
 Split from tests/test_pve_page.py so that the gate can run the two files side by side.  The fake API, the browser,
 the tab helper and the fixtures are that file's: where the data comes from and how every request and answer is
@@ -14,7 +15,8 @@ from typing import Any
 import pytest
 
 from conftest import PROJECT_ROOT
-from test_pve_page import LAPTOP_LATEST, LATEST, FakeApi, Ui, fixture, narrowed_over, until, widened_over
+from test_pve_page import (DESKTOP, LAPTOP_LATEST, LATEST, PHONE, FakeApi, Ui, _handled, fixture, narrowed_over,
+                          no_root, overview_says, overview_with, poll, until, widened_over)
 from test_pve_page import browser, fake, ui  # noqa: F401  (fixtures)
 from test_vault_web import chain  # noqa: F401  (fixture: the real page service behind the fake API)
 
@@ -747,36 +749,409 @@ def _submitted_untick_todo(api: FakeApi, t: Ui) -> dict[str, Any]:
     return {**after, "revision": 9, "selection": fixture("selection_post__saved_notes_uncheck_todo")["response"]["body"]["selection"]}
 
 
+# ---------------------------------------------------------------------------
+# Answers that come back late (review st3rr U3).  Every request carries a ticket (the computer and how many times the
+# page has opened computers, S.gen); an answer or an error is used only while both still hold.  The overview poll
+# has its own order.  The tests hold an answer (FakeApi.hold, once), change what the page shows, then let it go.
+# ---------------------------------------------------------------------------
+
+def _away_and_back(t: Ui) -> None:
+    """desktop → studio → desktop: desktop is opened again (a new ticket), as after its root changed."""
+    pg = t.pg
+    pg.locator(".pcrow", has_text="studio").click()
+    pg.wait_for_selector(".rows .trow >> text=Desktop.txt")
+    pg.locator(".pcrow", has_text="desktop").click()
+    t.row("README.md").wait_for()
+
+
+def test_late_answers_from_before_opening_again_are_dropped(fake: Any, ui: Any) -> None:
+    """Review st3rr U3①: a folder listing, the time points and a preview asked for before desktop was opened again
+    come back after the newer ones.  None of them is used, and the old preview's 「offline」 does not switch the page
+    to the time points.  The old answers are injected when they are let go (empty, offline): only they differ."""
+    from vault_web import contract
+
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    notes, snaps = {"source": "desktop", "root": "0", "path": "notes"}, {"source": "desktop"}
+    todo = {"source": "desktop", "root": "0", "path": "notes/todo.md"}
+    todo_text = fixture("preview__auto_desktop_notes_todo_md")["response"]["body"]["text"].strip()
+    t.row("notes").wait_for()
+    gates = [api.hold("GET", "/api/live/ls", notes, once=True)]
+    t.row("notes").locator(".nmb").click()  # the old listing of notes, held
+    until(lambda: notes in api.asked("GET", "/api/live/ls"), "the first listing of notes is on its way")
+    pg.locator(".pcrow", has_text="studio").click()
+    pg.wait_for_selector(".rows .trow >> text=Desktop.txt")
+    gates.append(api.hold("GET", "/api/snapshots", snaps, once=True))
+    n = api.asked("GET", "/api/snapshots").count(snaps)
+    pg.locator(".pcrow", has_text="desktop").click()  # desktop opening, its time points held
+    until(lambda: api.asked("GET", "/api/snapshots").count(snaps) == n + 1, "desktop's time points are on their way")
+    _away_and_back(t)
+    t.row("notes").locator(".nmb").click()
+    gates.append(api.hold("GET", "/api/live/preview", todo, once=True))
+    t.row("todo.md").locator(".nmb").click()  # the old preview, held
+    until(lambda: todo in api.asked("GET", "/api/live/preview"), "the first preview is on its way")
+    _away_and_back(t)
+    t.row("notes").locator(".nmb").click()
+    t.row("todo.md").locator(".nmb").click()
+    pg.wait_for_selector(f".pv >> text={todo_text}")
+    api.inject("GET", "/api/live/ls", notes, 200, {"path": "notes", "entries": [], "next_cursor": None, "total": 0,
+                                                   "too_many": False, "history_complete": True})
+    api.inject("GET", "/api/snapshots", snaps, 200, {"snapshots": []})
+    api.inject("GET", "/api/live/preview", todo, *contract.error_body("offline"))
+    for gate, url in zip(gates, ("/api/live/ls", "/api/snapshots", "/api/live/preview")):
+        with pg.expect_request_finished(lambda r, url=url: url in r.url and "source=desktop" in r.url):
+            gate.set()
+    _handled(t, api)
+    assert t.row("other.txt").count() == 1 and todo_text in t.text(".pv"), "the newer listing and preview"
+    assert pg.locator(".when select").input_value() == "live" and "离线" not in t.text(".pcrow.on") + t.text(".notes")
+    assert "电脑离线" not in t.text("#toast") and pg.locator(f".when select option[value='{LATEST}']").count() == 1, "the newer time points"
+
+
+def test_late_versions_from_before_opening_again_are_dropped(fake: Any, ui: Any) -> None:
+    """Review st3rr U3①: the version list of package.json at desktop's newest time point is asked for, desktop is
+    opened again and the same file at the same time point shows its versions; then the old list (one version,
+    injected when it is let go) comes back.  The pane keeps the newer list."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    asked = {"source": "desktop", "path": "/data/projects/package.json"}
+
+    def package_json() -> None:
+        pg.locator(".when select").select_option(LATEST)
+        t.row("projects").locator(".nmb").click()
+        t.row("package.json").locator(".nmb").click()
+
+    t.row("projects").wait_for()
+    gate = api.hold("GET", "/api/versions", asked, once=True)
+    package_json()
+    until(lambda: asked in api.asked("GET", "/api/versions"), "the first version list is on its way")
+    _away_and_back(t)
+    package_json()
+    pg.wait_for_selector(".pv >> text=3 个时间点里有，2 个不同的版本")
+    old = fixture("versions__package_json")["response"]["body"]
+    api.inject("GET", "/api/versions", asked, 200, {**old, "versions": old["versions"][:1]})
+    with pg.expect_request_finished(lambda r: "/api/versions" in r.url):
+        gate.set()
+    _handled(t, api)
+    assert "3 个时间点里有，2 个不同的版本" in t.text(".pv") and api.asked("GET", "/api/versions") == [asked] * 2
+    # The restore command of the same file, asked for before desktop is opened again: no dialog for it afterwards.
+    restore = fixture("restore_command__file")["request"]["body"]
+    gate = api.hold("POST", "/api/restore-command", restore, once=True)
+    pg.locator(".pv .btn", has_text="找回命令").click()
+    until(lambda: restore in api.asked("POST", "/api/restore-command"), "the first restore command is on its way")
+    _away_and_back(t)
+    with pg.expect_request_finished(lambda r: "/api/restore-command" in r.url):
+        gate.set()
+    package_json()
+    pg.locator(".pv .btn", has_text="找回命令").click()
+    pg.locator(".dlg", has_text="找回命令").wait_for()
+    assert pg.locator(".dlg").count() == 1 and api.asked("POST", "/api/restore-command") == [restore] * 2
+
+
+def test_an_older_overview_answer_is_dropped(fake: Any, ui: Any) -> None:
+    """Review st3rr U3②: two overview polls are on their way; the newer one comes back first, the user unticks
+    todo.md, then the older one comes back saying PVE does not know desktop's root.  It is older than what the page
+    has: dropped, so desktop is not opened again and the draft stays.  A third poll (studio fixed) shows the page
+    has handled both."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    t.row("notes").locator(".nmb").click()
+    t.row("todo.md").wait_for()
+    gate = api.hold("GET", "/api/overview", {}, once=True)
+    poll(t, api)  # the older one, held
+    with pg.expect_response(lambda r: "/api/overview" in r.url):
+        poll(t, api)  # the newer one, answered
+    t.row("todo.md").locator("input").uncheck()
+    assert "未保存：取消 1 项" in t.text(".foot.dirty")
+    reads = len(api.asked("GET", "/api/selection"))
+    overview_says(api, overview_with({"desktop": no_root()}))
+    with pg.expect_request_finished(lambda r: "/api/overview" in r.url):
+        gate.set()
+    _handled(t, api)
+    assert "未保存：取消 1 项" in t.text(".foot.dirty") and not t.row("todo.md").locator("input").is_checked()
+    assert "没有可浏览的目录" not in t.text(".list") and len(api.asked("GET", "/api/selection")) == reads, "not opened again"
+
+
+# ---------------------------------------------------------------------------
+# Reading the selection while the page stays open (review st3rr U1, U2, U4): one read at a time, the ticks locked
+# while it reads; a newer revision on PVE followed when nothing is changed here; a save bound to the opening.
+# ---------------------------------------------------------------------------
+
+def _pve_saved_untick_todo(revision: int = 9) -> dict[str, Any]:
+    """desktop's selection once PVE has saved notes/todo.md unticked (what selection_post__saved_notes_uncheck_todo
+    saves), as GET /api/selection answers it."""
+    after = fixture("selection_get__normal")["response"]["body"]
+    return {**after, "revision": revision, "selection": fixture("selection_post__saved_notes_uncheck_todo")["response"]["body"]["selection"]}
+
+
+def _notes_without_todo(api: FakeApi) -> None:
+    """From now on the live listing of notes is the one for that selection: todo.md unticked, stopped (its last
+    version stays in the newest backup)."""
+    body = fixture("live_ls__include_mode")["response"]["body"]
+    todo = next(e for e in body["entries"] if e["name"] == "todo.md")
+    todo.update(check="none", sync_state="stopped")
+    todo.pop("stats", None)
+    api.inject("GET", "/api/live/ls", NOTES, 200, body)
+
+
+NOTES, DESKTOP_SEL = {"source": "desktop", "root": "0", "path": "notes"}, {"source": "desktop"}
+REV9 = {"desktop": {"selection": {"revision": 9, "pending_revision": 9}}}  # the overview once PVE has revision 9
+
+
+def _locked(t: Ui, *names: str) -> None:
+    """While the selection is read nothing can be ticked (each box says why), undone or saved."""
+    for name in names:
+        assert t.row(name).locator("input").is_disabled(), name
+        assert t.row(name).locator("label.cbx").get_attribute("title") == "正在读取勾选，请稍等", name
+    for label in ("撤销", "保存勾选", "刷新"):
+        btn = t.pg.locator(".foot .btn", has_text=label)
+        assert btn.count() == 0 or btn.is_disabled(), label
+
+
 @pytest.mark.parametrize("pve_has", ["what was sent", "another selection"])
-def test_a_refresh_answered_after_a_new_edit_keeps_the_edit(fake: Any, ui: Any, pve_has: str) -> None:
-    """Review st3r T5: 「刷新」 is on its way when the user ticks something else.  PVE's answer must not wipe the new
-    edit.  If PVE has saved what was sent (revision 9), that becomes the saved selection and the edit stays as an
-    unsaved change on top of it; if PVE has something else (revision 10, as before the submission), nothing is taken
-    over and the whole draft stays unsaved on revision 8 (saving checks the revision).  The answer is held back until
-    after the edit."""
+def test_a_refresh_locks_the_ticks_until_pve_answers(fake: Any, ui: Any, pve_has: str) -> None:
+    """Review st3r T5, st3rr U1: 「刷新」 reads PVE's selection.  While it reads (the answer is held back) nothing can
+    be ticked, undone or saved, so there is no newer edit for PVE's answer to keep or drop.  Then the page shows
+    PVE's selection: what was sent (revision 9), or another one (revision 10, as before the submission)."""
     api = fake()
     t = ui(api.base)
     pg = t.pg
     after = _submitted_untick_todo(api, t)
     if pve_has == "another selection":
         after = {**fixture("selection_get__normal")["response"]["body"], "revision": 10}
-    api.inject("GET", "/api/selection", {"source": "desktop"}, 200, after)
-    gate = api.hold("GET", "/api/selection", {"source": "desktop"})
+    api.inject("GET", "/api/selection", DESKTOP_SEL, 200, after)
+    gate = api.hold("GET", "/api/selection", DESKTOP_SEL, once=True)
     pg.locator(".foot .btn", has_text="刷新").click()
     until(lambda: len(api.asked("GET", "/api/selection")) == 2, "the refresh is on its way (after the first read on opening)")
-    t.row("other.txt").locator("input").check()  # a new edit while the answer is held
-    assert "未保存：新增 1 项，取消 1 项" in t.text(".foot.dirty")
+    _locked(t, "other.txt", "todo.md")
     gate.set()
-    if pve_has == "what was sent":
-        pg.wait_for_selector("#toast >> text=提交的勾选已保存；之后的改动还没保存")
-        pg.wait_for_selector(".foot.dirty >> text=未保存：新增 1 项")
-        assert "取消" not in t.text(".foot .dirtytxt"), "only the new edit is unsaved, on revision 9"
+    pg.wait_for_selector("#toast >> text=" + ("已保存" if pve_has == "what was sent" else "PVE 上的勾选和提交的不一样，页面按 PVE 上的显示"))
+    pg.wait_for_selector(".foot:not(.dirty) >> text=已选")
+    assert "已提交" not in t.text(".foot") and t.row("other.txt").locator("input").is_enabled()
+
+
+@pytest.mark.parametrize("read", ["answered", "refused"])
+def test_reloading_after_a_conflict_locks_the_ticks(fake: Any, ui: Any, read: str) -> None:
+    """Review st3rr U1: after a conflict, 「重新载入勾选」 reads PVE's selection (revision 10).  While it reads (held
+    back) nothing can be ticked, undone or saved, so an edit made after the click cannot be wiped by the answer.
+    Answered: PVE's selection, nothing unsaved.  Refused: the draft and the buttons are as before the click, with
+    PVE's sentence; nothing is cleared."""
+    from vault_web import contract
+
+    api = fake("selection_post__dry_run_restore_error_conflict")
+    t = ui(api.base)
+    pg = t.pg
+    t.row("restore").locator("input").check()
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector(".dlg >> text=勾选已经在别处改过，请刷新后再保存")
+    newer = {**fixture("selection_get__normal")["response"]["body"], "revision": 10}
+    api.inject("GET", "/api/selection", DESKTOP_SEL, *((200, newer) if read == "answered" else contract.error_body("host_unavailable")))
+    gate = api.hold("GET", "/api/selection", DESKTOP_SEL, once=True)
+    pg.locator(".dlg .btn", has_text="重新载入勾选").click()
+    until(lambda: len(api.asked("GET", "/api/selection")) == 2, "the reload is on its way")
+    _locked(t, "restore", "docs", "notes")
+    gate.set()
+    if read == "answered":
+        pg.wait_for_selector(".foot:not(.dirty)")
+        assert not t.row("restore").locator("input").is_checked() and t.row("docs").locator("input").is_enabled()
     else:
-        pg.wait_for_selector("#toast >> text=PVE 上的勾选和提交的不一样；之后的改动还没保存")
-        assert "未保存：新增 1 项，取消 1 项" in t.text(".foot.dirty"), "the whole draft, still on revision 8"
-    assert "已提交" not in t.text(".foot") and pg.locator(".foot .btn.pri", has_text="保存勾选").is_enabled()
-    # (The fixture listings stay at revision 8, so only the new edit's own box is checked here; the footer says the rest.)
-    assert t.row("other.txt").locator("input").is_checked()
+        pg.wait_for_selector("#toast >> text=读不到勾选：宿主机暂时没有响应")
+        pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
+        assert "未保存：新增 1 项" in t.text(".foot.dirty") and t.row("restore").locator("input").is_checked()
+        assert t.row("docs").locator("input").is_enabled() and pg.locator(".banner.failed").count() == 0
+        # Opening desktop again while PVE still cannot answer: there is no selection to show, the notice says why.
+        pg.locator(".pcrow", has_text="studio").click()
+        pg.locator(".dlg .btn", has_text="丢掉改动").click()
+        pg.wait_for_selector(".rows .trow >> text=Desktop.txt")
+        pg.locator(".pcrow", has_text="desktop").click()
+        pg.wait_for_selector(".banner.failed >> text=读不到勾选：宿主机暂时没有响应")
+        t.row("restore").wait_for()
+        assert pg.locator(".rows input[type=checkbox]").count() == 0 and pg.locator(".foot.dirty").count() == 0
+
+
+@pytest.mark.parametrize("read", ["answered", "refused"])
+def test_a_newer_selection_on_pve_is_followed(fake: Any, ui: Any, read: str) -> None:
+    """Review st3rr U2: the overview poll says PVE has revision 9 of desktop's selection (saved elsewhere) while this
+    page, with nothing changed, shows revision 8.  The page reads the selection by itself, once per new revision;
+    the ticks are locked while it reads and the footer does not say whether the old one is in effect.  Answered (on
+    a desktop): PVE's selection, and the listing read again (todo.md unticked).  Refused (on a phone): the ticks
+    stay as they were, the notice says PVE has a newer selection and offers 「重新载入勾选」; the next poll does not
+    read again."""
+    from vault_web import contract
+
+    api = fake()
+    t = ui(api.base, DESKTOP if read == "answered" else PHONE)
+    pg = t.pg
+    if read == "refused":
+        pg.locator(".pcrow", has_text="desktop").click()
+    t.row("notes").locator(".nmb").click()
+    assert t.row("todo.md").locator("input").is_checked()
+    api.inject("GET", "/api/selection", DESKTOP_SEL, *((200, _pve_saved_untick_todo()) if read == "answered" else contract.error_body("host_unavailable")))
+    _notes_without_todo(api)
+    overview_says(api, overview_with(REV9))
+    gate = api.hold("GET", "/api/selection", DESKTOP_SEL, once=True)
+    poll(t, api)
+    until(lambda: len(api.asked("GET", "/api/selection")) == 2, "the page reads the selection by itself")
+    _locked(t, "todo.md", "other.txt")
+    if read == "answered":
+        status = pg.locator(".foot .mute.sp")
+        assert status.inner_text() == "上次成功备份 今天 11:20", "not 「…生效」 about a selection the page does not show"
+    gate.set()
+    if read == "answered":
+        pg.wait_for_selector("#toast >> text=PVE 上的勾选已更新，页面已经重新读取")
+        t.row("todo.md").locator(".tag").wait_for()  # the listing of notes read again
+        assert not t.row("todo.md").locator("input").is_checked() and t.row("other.txt").locator("input").is_enabled()
+        assert status.inner_text() == "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效"
+        assert pg.locator(".foot.dirty").count() == 0 and "PVE 上的勾选已更新" not in t.text(".notes")
+        return
+    pg.wait_for_selector("#toast >> text=读不到勾选：宿主机暂时没有响应")
+    pg.wait_for_selector(".notes >> text=PVE 上的勾选已更新。")
+    assert "页面上显示的还是旧的勾选。" in t.text(".notes") and pg.locator(".foot.dirty").count() == 0
+    assert t.row("todo.md").locator("input").is_checked() and t.row("todo.md").locator("input").is_enabled()
+    t.no_overflow("phone: a newer selection on PVE")
+    pg.clock.fast_forward(8_000)  # the toast's own timer (it covers the footer), well before the next poll
+    pg.wait_for_selector("#toast div", state="detached")
+    t.shot("phone-selection-moved")
+    _handled(t, api, REV9)  # the same revision again: no second read by itself
+    assert len(api.asked("GET", "/api/selection")) == 2 and "PVE 上的勾选已更新。" in t.text(".notes")
+    api.inject("GET", "/api/selection", DESKTOP_SEL, 200, _pve_saved_untick_todo())
+    pg.locator(".notes .btn", has_text="重新载入勾选").click()
+    t.row("todo.md").locator(".tag").wait_for()
+    assert not t.row("todo.md").locator("input").is_checked() and "PVE 上的勾选已更新" not in t.text(".notes")
+
+
+def test_a_newer_selection_on_pve_keeps_local_changes(fake: Any, ui: Any) -> None:
+    """Review st3rr U2: PVE has revision 9 while this page has an unsaved change on revision 8.  The draft stays
+    (nothing is read by itself); the notice says the change was made on the old selection and offers 「重新载入勾选」.
+    Saving still sends revision 8, and PVE refuses it as a conflict (the scene: PVE's own answer to that body).  The
+    notice's 「重新载入勾选」 locks the ticks while it reads, then shows PVE's revision 9."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    t.row("restore").locator("input").check()
+    overview_says(api, overview_with(REV9))
+    poll(t, api)
+    pg.wait_for_selector(".notes >> text=PVE 上的勾选已更新。")
+    assert "这里的改动是在旧的勾选上做的，保存时 PVE 会提示冲突；重新载入会丢掉这些改动。" in t.text(".notes")
+    assert len(api.asked("GET", "/api/selection")) == 1, "a draft is not replaced by itself"
+    assert "未保存：新增 1 项" in t.text(".foot.dirty") and t.row("restore").locator("input").is_checked()
+    t.no_overflow("a newer selection on PVE, local changes")
+    t.shot("desktop-selection-moved")
+    api.use("selection_post__dry_run_restore_error_conflict")
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector(".dlg >> text=勾选已经在别处改过，请刷新后再保存")
+    assert [b["base_revision"] for b in api.selection_posts()] == [8]
+    pg.locator(".dlg .btn", has_text="返回").click()
+    api.use()
+    api.inject("GET", "/api/selection", DESKTOP_SEL, 200, _pve_saved_untick_todo())
+    gate = api.hold("GET", "/api/selection", DESKTOP_SEL, once=True)
+    pg.locator(".notes .btn", has_text="重新载入勾选").click()
+    until(lambda: len(api.asked("GET", "/api/selection")) == 2, "the reload is on its way")
+    _locked(t, "restore", "docs")
+    gate.set()
+    pg.wait_for_selector(".foot:not(.dirty) >> text=已选")
+    assert not t.row("restore").locator("input").is_checked() and "PVE 上的勾选已更新" not in t.text(".notes")
+
+
+def test_a_submission_is_still_waited_for_after_switching_back(fake: Any, ui: Any) -> None:
+    """Review st3rr U2①: after a 202 the user goes to studio and back while PVE still has revision 8.  The record of
+    the submission belongs to desktop and revision 8, not to the opening of the page: the draft is what was sent and
+    the footer still waits.  Then the overview says revision 9; the page reads it (locked meanwhile) and says
+    PVE has saved it."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    after = _submitted_untick_todo(api, t)
+    pg.locator(".pcrow", has_text="studio").click()
+    pg.wait_for_selector(".rows .trow >> text=music")
+    pg.locator(".pcrow", has_text="desktop").click()
+    pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
+    t.row("notes").locator(".nmb").click()
+    assert not t.row("todo.md").locator("input").is_checked(), "the draft is what was sent"
+    api.inject("GET", "/api/selection", DESKTOP_SEL, 200, after)
+    overview_says(api, overview_with(REV9))
+    gate = api.hold("GET", "/api/selection", DESKTOP_SEL, once=True)
+    poll(t, api)
+    until(lambda: len(api.asked("GET", "/api/selection")) == 4, "the page reads the selection by itself")
+    _locked(t, "todo.md", "other.txt")
+    gate.set()
+    pg.wait_for_selector("#toast >> text=已保存")
+    pg.wait_for_selector(".foot:not(.dirty) >> text=已选")
+    assert "已提交" not in t.text(".foot")
+
+
+def test_a_submission_undone_while_waiting_follows_pve(fake: Any, ui: Any) -> None:
+    """Review st3rr U2②: after a 202 the user ticks todo.md again, back to revision 8 as it was: nothing to save and
+    nothing waited for on the page.  PVE has meanwhile saved what was sent (revision 9): with nothing changed on the
+    page it reads PVE's selection by itself (locked meanwhile), says the submission was saved and shows todo.md
+    unticked, not the old revision as if it were in effect."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    after = _submitted_untick_todo(api, t)
+    t.row("todo.md").locator("input").check()
+    pg.wait_for_selector(".foot:not(.dirty) >> text=已选")
+    assert "已提交" not in t.text(".foot")
+    api.inject("GET", "/api/selection", DESKTOP_SEL, 200, after)
+    _notes_without_todo(api)
+    overview_says(api, overview_with(REV9))
+    gate = api.hold("GET", "/api/selection", DESKTOP_SEL, once=True)
+    poll(t, api)
+    until(lambda: len(api.asked("GET", "/api/selection")) == 2, "the page reads the selection by itself")
+    _locked(t, "todo.md", "other.txt")
+    gate.set()
+    pg.wait_for_selector("#toast >> text=已保存")
+    t.row("todo.md").locator(".tag").wait_for()
+    assert not t.row("todo.md").locator("input").is_checked() and pg.locator(".foot.dirty").count() == 0
+
+
+@pytest.mark.parametrize("when", ["dry run held", "dialog open", "real save sent"])
+def test_a_save_is_dropped_when_the_root_changes(fake: Any, ui: Any, when: str) -> None:
+    """Review st3rr U4: the save of a draft (restore ticked) is under way — its dry run on its way, or its
+    confirmation open — when the overview says PVE lost desktop's root, and then knows it again.  The page opens
+    desktop again: the save is dropped with a word (the dialog closes), and nothing of it comes back afterwards — the
+    held dry run's answer opens nothing, and no real save is ever sent.  A real save already sent cannot be taken
+    back: no 「未保存」, and its answer only says what PVE did (the page opened again keeps what it read).  A new
+    save works as usual."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    dry, saved = (fixture(f"selection_post__{k}_restore")["request"]["body"] for k in ("dry_run", "saved"))
+    held = {"dry run held": dry, "real save sent": saved}.get(when)
+    gate = api.hold("POST", "/api/selection", held, once=True) if held else None
+    t.row("restore").locator("input").check()
+    pg.locator(".foot .btn.pri").click()
+    if when != "dry run held":
+        pg.locator(".dlg", has_text="保存 1 处改动").wait_for()
+    if when == "real save sent":
+        pg.locator(".dlg .btn", has_text="保存").last.click()
+    if held:
+        until(lambda: held in api.selection_posts(), "the held request is on its way")
+    overview_says(api, overview_with({"desktop": no_root()}))
+    poll(t, api)
+    pg.wait_for_selector(".list .blank >> text=没有可浏览的目录")
+    assert pg.locator(".dlg").count() == 0 and pg.locator("input[type=checkbox]").count() == 0
+    if when == "real save sent":
+        assert "未保存" not in t.text("#toast"), "it was sent: not called unsaved"
+    else:
+        pg.wait_for_selector("#toast >> text=未保存：PVE 上这台电脑的根目录变了，页面已经重新读取")
+    overview_says(api, None)
+    poll(t, api)
+    t.row("restore").wait_for()
+    assert pg.locator(".foot.dirty").count() == 0
+    if gate:
+        with pg.expect_request_finished(lambda r: "/api/selection" in r.url and r.method == "POST"):
+            gate.set()
+    if when == "real save sent":
+        pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
+    t.row("restore").locator("input").check()
+    pg.locator(".foot .btn.pri").click()
+    pg.locator(".dlg", has_text="保存 1 处改动").wait_for()
+    assert pg.locator(".dlg").count() == 1, "only the new save's confirmation"
+    pg.locator(".dlg .btn", has_text="返回修改").click()
+    assert api.selection_posts() == ([dry, saved, dry] if when == "real save sent" else [dry, dry])
 
 
 def test_a_submission_is_not_waited_for_after_a_newer_revision(fake: Any, ui: Any) -> None:

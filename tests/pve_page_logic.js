@@ -293,10 +293,12 @@ eq(P.pcRoot({ name: 'x' }), null); eq(P.pcRoot(null), null)
 eq(P.truncatedText(true, FX('live_ls__too_many').total), '这个文件夹超过 20,000 项，只列出按名称排序的前 20,000 项。')
 eq(P.truncatedText(false, 5000), '这个文件夹在这个时间点里超过 5,000 项，只列出按名称排序的前 5,000 项。')
 
-// An answer that comes back late belongs to the computer, path and view it was asked for (N4)
-const v = { pc: 'desktop', path: '/data/README.md', live: true, snap: null }
+// An answer that comes back late belongs to the computer, the opening of it (gen), path and view it was asked for
+// (N4; review st3rr U3: the same computer opened again, e.g. after switching away and back, is another view)
+const v = { pc: 'desktop', gen: 1, path: '/data/README.md', live: true, snap: null }
 assert(P.sameView(v, { ...v }) && P.sameView(v, { ...v, snap: 'x' }), 'live: the time point does not matter')
 assert(!P.sameView(v, { ...v, pc: 'studio' }), 'another computer with the same path')
+assert(!P.sameView(v, { ...v, gen: 2 }), 'the same computer opened again')
 assert(!P.sameView(v, { ...v, live: false, snap: 'a' }) && !P.sameView({ ...v, live: false, snap: 'a' }, { ...v, live: false, snap: 'b' }))
 
 // Every notice the contract can return has a sentence that names the path

@@ -423,8 +423,8 @@ function joinedInfo(c) {
   return items ? { text: `PVE 上已经保存了这台电脑的勾选：${items} 项，按原来的勾选继续备份`, items }
     : { text: '还没有勾选任何内容，什么都不会备份', items: 0 }
 }
-// 异步读回来的预览、版本还属不属于现在看着的那一项：电脑、路径、实时或哪个时间点都要相同
-const sameView = (a, b) => a.pc === b.pc && a.path === b.path && a.live === b.live && (a.live || a.snap === b.snap)
+// 异步读回来的预览、版本还属不属于现在看着的那一项：电脑、打开版本号（gen）、路径、实时或哪个时间点都要相同
+const sameView = (a, b) => a.pc === b.pc && a.gen === b.gen && a.path === b.path && a.live === b.live && (a.live || a.snap === b.snap)
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { stateInfo, fmtSize, fmtCount, toSec, fmtHm, fmtDay, fmtWhen, snapSeconds, snapLabel, joinPath, parentPath,
@@ -441,9 +441,15 @@ if (typeof document !== 'undefined') (() => {
     started: false, computers: [], pc: null, live: true, snaps: [], snapsError: null, snap: null, cwd: null, file: null, preview: null,
     versions: null, lists: new Map(), sel: null, selError: null, draft: null, freeze: null, exp: new Set(), mview: 'list', join: null,
     serverNow: null, seenAt: 0, sensitive: new Set(), submitted: null,
-    // root：打开这台电脑时它的根目录（总览更新后根目录变了就重新打开）；gen：每次打开加一，之前打开时发出的读取回来后不再采用
+    // root：打开这台电脑时它的根目录（总览更新后根目录变了就重新打开）；gen：每次打开加一（请求令牌，见 ticket）
     root: null, gen: 0,
+    // reading：正在读勾选，期间不能改勾选、撤销或保存；moved：总览里 PVE 保存的修订号比页面的基线新 {rev, tried}
+    reading: false, moved: null,
   }
+  // 请求令牌：每个异步请求发出时记下电脑和打开版本号，回答（包括出错）时两者都对得上才采用；电脑重新打开（openPc）后
+  // 之前发出的请求一律作废。预览和版本还要是同一项（sameView）
+  const ticket = () => ({ pc: S.pc, gen: S.gen })
+  const current = (t) => t.pc === S.pc && t.gen === S.gen
   // 服务器时间：总览给的 now，加上从那以后过去的时间
   const nowSec = () => (S.serverNow === null ? null : S.serverNow + (Date.now() / 1000 - S.seenAt))
   const when = (t) => fmtWhen(t, nowSec())
@@ -521,6 +527,8 @@ if (typeof document !== 'undefined') (() => {
   const savedSel = () => (S.sel ? S.sel.selection : { units: [] })
   const draftSel = () => S.draft || savedSel()
   const editable = () => !!(S.sel && S.draft)
+  // 勾选暂时不能改的原因：正在保存（冻结的那份不能再变），或者正在读勾选（读完再放开）
+  const busy = () => (S.freeze ? '正在保存勾选，请稍等' : S.reading ? '正在读取勾选，请稍等' : '')
   const offline = () => { const c = comp(); return !!c && !c.online }
   const showChecks = () => editable() && (S.live || offline())
   const dirty = () => editable() && !sameSel(savedSel(), S.draft)
@@ -531,46 +539,98 @@ if (typeof document !== 'undefined') (() => {
   function applyOverview(data) {
     S.computers = data.computers || []
     S.serverNow = toSec(data.now); S.seenAt = Date.now() / 1000
-    if (S.pc && !comp()) { S.pc = null; S.root = null; S.mview = 'list' }
     const c = comp()
-    // 根目录变了（第一轮之后从不知道变成知道，或者反过来）：按打开电脑的流程重来，旧的目录、勾选、时间点和浏览结果都不再用
-    if (c && rootOf(c) !== S.root) { openPc(c.name, S.mview === 'list' ? 'list' : 'files'); return }
+    // 电脑不见了，或者根目录变了（第一轮之后从不知道变成知道，或者反过来）：按打开电脑的流程重来，旧的目录、勾选、
+    // 时间点、浏览结果和进行中的保存都不再用；手机留在原来那一屏
+    if (S.pc && !c) { openPc(null, 'list', `未保存：PVE 上已经没有 ${S.pc} 这台电脑`); return }
+    if (c && rootOf(c) !== S.root) { openPc(c.name, S.mview === 'list' ? 'list' : 'files', '未保存：PVE 上这台电脑的根目录变了，页面已经重新读取'); return }
     if (c && !c.online && S.live) goHistory('电脑离线，已切到最近的时间点')
+    if (c) noteBase(c)
     render()
   }
-  async function loadOverview() {
+  // 总览：每次请求带一个自增序号，比已经采用的旧的回答（成功或失败）直接丢掉，不会再触发重新打开电脑（U3②）。
+  // quiet：读不到时不提示，把错误交给调用的地方（正式保存前的复核）
+  let ovSent = 0, ovTaken = 0
+  async function loadOverview(quiet) {
+    const n = ++ovSent
     try {
-      applyOverview(await get('/api/overview'))
+      const data = await get('/api/overview')
+      if (n < ovTaken) return
+      ovTaken = n
+      applyOverview(data)
     } catch (e) {
+      if (n < ovTaken) return
+      if (quiet) throw e
       if (e.status !== 401) toast(e.message, true)
     }
   }
-  async function loadSelection() {
-    const name = S.pc, gen = S.gen
+  // 读勾选：打开电脑、冲突后「重新载入勾选」、待确认时「刷新」、PVE 上的修订号变了（followBase）都走这里，同一时间只有一个。
+  // 读的时候不能改勾选、撤销或保存（busy）；读不到时草稿和按钮保持读之前的样子。why：open / reload / recheck / follow，只影响提示
+  async function readSelection(why) {
+    if (S.reading) return
+    const t = ticket()
+    S.reading = true; render()
+    let data
     try {
-      const data = await get('/api/selection', { source: name })
-      if (S.pc !== name || S.gen !== gen) return
-      S.sel = data; S.selError = null; S.draft = cloneSel(data.selection)
-      if (S.submitted && data.revision !== S.submitted.base) S.submitted = null  // 新的基线：之前提交的那份不再等
+      data = await get('/api/selection', { source: t.pc })
     } catch (e) {
-      if (S.pc !== name || S.gen !== gen || e.status === 401) return
-      S.sel = null; S.draft = null; S.selError = e.message
+      if (!current(t)) return
+      S.reading = false
+      if (e.status !== 401) { if (S.sel) toast(`读不到勾选：${e.message}`, true); else S.selError = e.message }
+      render()
+      return
     }
+    if (!current(t)) return
+    S.reading = false
+    const before = S.sel, sub = S.submitted && S.submitted.pc === t.pc ? S.submitted : null
+    S.sel = data; S.selError = null
+    if (sub && data.revision === sub.base) {
+      // PVE 还没处理完这次提交（重新打开电脑后也一样）：草稿是提交的那份，继续等
+      S.draft = cloneSel(sub.sel)
+      if (why === 'recheck') toast('PVE 还没有处理完，请稍后再刷新')
+    } else {
+      S.draft = cloneSel(data.selection)
+      if (sub) { S.submitted = null; toast(sameSel(data.selection, sub.sel) ? '已保存' : 'PVE 上的勾选和提交的不一样，页面按 PVE 上的显示') }
+      else if (why === 'follow') toast('PVE 上的勾选已更新，页面已经重新读取')
+    }
+    if (before && before.revision !== data.revision) {  // 换了一版勾选：实时列表里的三态旧了，看得见的马上重读
+      staleLive(t.pc)
+      if (S.live) refresh(true)
+      if (why !== 'follow') loadOverview()
+    }
+    followBase()
     render()
+  }
+  // PVE 上保存的勾选比页面的基线新（总览里的修订号更大，U2）。没有本地改动（草稿就是基线，或者是在等确认的那份提交）
+  // 时重新读勾选，每个新修订号自动读一次；读不到、或者有本地改动时，提示条里说明并给「重新载入勾选」，草稿留着
+  // （保存时 PVE 按修订号核对，会提示冲突）
+  const baseMoved = () => !!(S.moved && S.sel && S.moved.rev > S.sel.revision)
+  function noteBase(c) {
+    const rev = c.selection.revision
+    if (!S.sel || rev <= S.sel.revision) S.moved = null
+    else if (!S.moved || S.moved.rev !== rev) S.moved = { rev, tried: false }
+    followBase()
+  }
+  function followBase() {
+    if (!baseMoved() || S.moved.tried || S.reading || S.freeze || (dirty() && !submitted())) return
+    S.moved.tried = true
+    readSelection('follow')
   }
   // 读不到时间点时记下错误（页面显示错误和重试），不当成「还没有时间点」
   async function loadSnaps() {
-    const name = S.pc, gen = S.gen
+    const t = ticket()
     try {
-      const data = await get('/api/snapshots', { source: name })
-      if (S.pc === name && S.gen === gen) { S.snaps = data.snapshots || []; S.snapsError = null }
+      const data = await get('/api/snapshots', { source: t.pc })
+      if (current(t)) { S.snaps = data.snapshots || []; S.snapsError = null }
     } catch (e) {
-      if (S.pc === name && S.gen === gen && e.status !== 401) { S.snaps = []; S.snapsError = e }
+      if (current(t) && e.status !== 401) { S.snaps = []; S.snapsError = e }
     }
   }
   async function retrySnaps() {
+    const t = ticket()
     S.snapsError = null; render()
     await loadSnaps()
+    if (!current(t)) return
     if (!S.live && !S.snapsError) { S.snap = S.snap || (S.snaps.length ? S.snaps[0].name : null); refresh(false) }
     render()
   }
@@ -588,28 +648,33 @@ if (typeof document !== 'undefined') (() => {
     }
     openPc(name)
   }
-  // view：打开后显示哪一屏（手机）；总览里根目录变了时重新打开，留在原来那一屏
-  async function openPc(name, view = 'files') {
+  // 打开电脑（name 为 null：电脑从总览里消失了）。打开版本号加一，之前发出的请求都不再采用；进行中的保存流程作废（dropSave）。
+  // view：打开后显示哪一屏（手机）；总览让页面重新打开时留在原来那一屏（N10）。why：作废进行中的保存时告诉用户的话
+  async function openPc(name, view = 'files', why) {
+    dropSave(why)
     S.pc = name
-    const c = comp(), gen = ++S.gen
+    S.gen++
+    const c = comp(), t = ticket()
     S.root = S.cwd = rootOf(c); S.file = null; S.preview = null; S.versions = null; S.mview = view
-    S.exp = new Set(S.cwd ? [S.cwd] : []); S.lists.clear(); S.sel = null; S.selError = null; S.draft = null; S.submitted = null
+    S.exp = new Set(S.cwd ? [S.cwd] : []); S.lists.clear(); S.sel = null; S.selError = null; S.draft = null
+    S.reading = false; S.moved = null  // 待确认的提交（S.submitted）留着：重新读到的还是提交时的修订号就继续等（U2）
     S.snaps = []; S.snapsError = null; S.snap = null
     if (!S.cwd) { render(); return }
     S.live = !!c.online
     render()
-    await Promise.all([loadSelection(), loadSnaps()])
-    if (S.pc !== name || S.gen !== gen) return
+    await Promise.all([readSelection('open'), loadSnaps()])
+    if (!current(t)) return
     if (!S.live) S.snap = S.snaps.length ? S.snaps[0].name : null
-    openDir(S.cwd)
+    showDir(S.cwd)
   }
 
   function goHistory(why) {
     S.live = false
     S.snap = S.snap || (S.snaps.length ? S.snaps[0].name : null)
     if (why) toast(why)
+    if (!S.snap) closeFile()  // 没有时间点：不请求历史预览，清掉实时的预览，文件区显示「还没有时间点」（N12）
     refresh(false)
-    if (S.file) openFile(S.file)
+    if (S.file) openFile(S.file); else render()
   }
 
   // 重新读取页面上看得见的文件夹：当前文件夹，和目录树里展开着的（它的上层都展开着）。
@@ -623,14 +688,17 @@ if (typeof document !== 'undefined') (() => {
     for (const p of want) if (force || !listOf(p)) load(p)
   }
 
-  function openDir(path) {
-    S.cwd = path; S.file = null; S.preview = null; S.versions = null; S.mview = 'files'
+  // 用户打开一个文件夹：手机切到文件页。页面自己重新打开电脑时用 showDir，手机留在原来那一屏（N10）
+  function openDir(path) { S.mview = 'files'; showDir(path) }
+  function showDir(path) {
+    S.cwd = path; S.file = null; S.preview = null; S.versions = null
     for (let p = path; ; p = parentPath(p)) { S.exp.add(p); if (p === rootOf(comp()) || p === '/') break }
     load(path)
   }
+  function closeFile() { S.file = null; S.preview = null; S.versions = null; if (S.mview === 'preview') S.mview = 'files' }
 
   async function load(path, more) {
-    const c = comp(), gen = S.gen
+    const c = comp(), t = ticket()
     if (!c || (!S.live && !S.snap)) { render(); return }
     const key = keyOf(path), live = S.live, old = S.lists.get(key)
     S.lists.set(key, { ...(old && !old.error ? old : { entries: null }), loading: !more, more: !!more, error: null })
@@ -648,8 +716,8 @@ if (typeof document !== 'undefined') (() => {
         next = { entries: data.entries, next: null, total: data.entries.length, tooMany: !!data.truncated }
       }
     } catch (e) {
-      if (e.status === 401 || S.gen !== gen) return
-      if (live && e.code === 'offline' && S.pc === c.name) {
+      if (e.status === 401 || !current(t)) return
+      if (live && e.code === 'offline') {
         c.online = false
         S.lists.delete(key)
         goHistory('电脑离线，已切到最近的时间点')
@@ -657,7 +725,7 @@ if (typeof document !== 'undefined') (() => {
       }
       next = { entries: null, error: e }
     }
-    if (S.gen !== gen) return  // 这台电脑已经重新打开过（根目录变了）：旧的浏览结果不再用
+    if (!current(t)) return  // 换了电脑，或者这台电脑重新打开过（根目录变了）：旧的浏览结果不再用
     S.lists.set(key, { ...next, loading: false, more: false })
     render()
   }
@@ -665,7 +733,7 @@ if (typeof document !== 'undefined') (() => {
   // 敏感文件（.env 一类）：实时列表和历史列表都由服务端标出（sensitive），页面不自己判断名字。
   // 在历史里只显示信息，不请求预览、不取版本、不经浏览器下载；服务端万一答 kind=sensitive 也一样处理
   const isSensitive = (path) => S.sensitive.has(sensKey(S.pc, path))
-  const view = () => ({ pc: S.pc, path: S.file, live: S.live, snap: S.snap })
+  const view = () => ({ pc: S.pc, gen: S.gen, path: S.file, live: S.live, snap: S.snap })  // 预览和版本的令牌
   async function openFile(path) {
     const c = comp()
     S.file = path; S.preview = null; S.versions = null; S.mview = 'preview'
@@ -718,154 +786,140 @@ if (typeof document !== 'undefined') (() => {
   // ---------- 勾选 ----------
   // 草稿和已保存的勾选的差别只按两份规范形算（selDiff），不记点击；离线时只接受缩小备份范围的改动。
   function toggle(path, isDir, on) {
-    if (!editable() || S.freeze) return
+    if (!editable() || busy()) return
     const r = toggleSel(S.draft, rootOf(comp()), path, isDir, on)
     if (r.error) { toast(r.message || LOCAL_ERRORS[r.error] || r.error, true); render(); return }
     // 离线时只接受取消勾选：取消勾选从不扩大备份范围（selection_vectors 的 toggle 向量核对过），保存时再以试算的 widens 为准
     if (!S.live && offline() && on) { toast('电脑离线，暂时只能取消勾选', true); render(); return }
     S.draft = r.sel
+    followBase()  // 改回了基线、而 PVE 上已经有新的一版：没有本地改动了，读 PVE 上的
     render()
   }
-  function undo() { if (S.freeze) return; S.draft = cloneSel(savedSel()); render() }
+  function undo() { if (busy()) return; S.draft = cloneSel(savedSel()); followBase(); render() }
 
-  // 保存：先冻结要提交的勾选和改动清单；试算、确认清单、正式保存都用这一份，期间不能再改。
+  // 保存：先冻结要提交的勾选和改动清单（保存流程 S.freeze）；试算、确认清单、正式保存都用这一份，期间不能再改。
   // 勾选以 PVE 的回答为准（selection 是 canonical_selection 的结果）：试算答回来的和草稿不同时，
   // 按 PVE 整理后的勾选再试算一次、列出整理后的改动，请用户确认后才保存。
   // 是否扩大备份范围只看最后一次试算的 widens / widened（决策 #20、#21，服务端判断）：扩大时在线一律先确认、
   // 列出每一处扩大；电脑离线时一律不保存。PVE 给出的变化和页面自己的清单对不上时（多出位置或多出操作），也先确认。
   // 正式提交前一律复核（submitCheck）：要提交的就是最后一次试算的请求体；电脑现在是否在线重新读总览。
+  // 流程绑定（U4）：第一次冻结时记下电脑和打开版本号（flow.t），试算、再次试算、确认和正式提交每一步都核对（alive）；
+  // 电脑重新打开时 openPc 废弃整个流程、关掉确认框（dropSave）
+  const alive = (flow) => S.freeze === flow && current(flow.t)
   async function save() {
     const c = comp()
-    if (!c || !dirty() || S.freeze || submitted()) return
-    let freeze = { pc: c.name, saved: cloneSel(savedSel()), rows: selDiff(savedSel(), S.draft),
+    if (!c || !dirty() || busy() || submitted()) return
+    const flow = S.freeze = { t: ticket(), saved: cloneSel(savedSel()), rows: selDiff(savedSel(), S.draft),
       body: { source: c.name, base_revision: S.sel.revision, selection: canonSel(S.draft) } }
-    S.freeze = freeze; render()
+    render()
     let dry
     try {
-      dry = await dryRun(freeze)
+      dry = await dryRun(flow)
+      if (!alive(flow)) return
       const got = canonSel(dry.selection)
-      if (!sameSel(got, freeze.body.selection)) {
-        if (sameSel(got, savedSel())) {
-          S.freeze = null; S.draft = cloneSel(savedSel()); render()
+      if (!sameSel(got, flow.body.selection)) {
+        if (sameSel(got, flow.saved)) {
+          S.freeze = null; S.draft = cloneSel(flow.saved); render()
           toast('PVE 整理后的勾选和已保存的一样，没有要保存的改动')
           return
         }
-        freeze = S.freeze = { ...freeze, tidied: true, rows: selDiff(freeze.saved, got), body: { ...freeze.body, selection: got } }
+        Object.assign(flow, { tidied: true, rows: selDiff(flow.saved, got), body: { ...flow.body, selection: got } })
         render()
-        dry = await dryRun(freeze)
+        dry = await dryRun(flow)
+        if (!alive(flow)) return
         if (!sameSel(dry.selection, got)) throw { message: 'PVE 整理勾选的结果前后不一致，请刷新页面后再试' }
       }
     } catch (e) {
+      if (!alive(flow)) return
       S.freeze = null; render()
       if (e.status !== 401) saveRefused(e)
       return
     }
-    if (offline() && widens(freeze)) { S.freeze = null; render(); offlineRefused('电脑离线，这次改动暂时不能保存', freeze); return }
-    const { places, ops } = lists(freeze)
-    if (freeze.tidied || (dry.notices || []).length || widens(freeze) || ops.length || places.some((r) => !freeze.rows.includes(r))) {
-      confirmSave(c, freeze, dry.notices || [])
-    } else doSave(c, freeze)
+    if (offline() && widens(flow)) { S.freeze = null; render(); offlineRefused('电脑离线，这次改动暂时不能保存', flow); return }
+    const { places, ops } = lists(flow)
+    if (flow.tidied || (dry.notices || []).length || widens(flow) || ops.length || places.some((r) => !flow.rows.includes(r))) {
+      confirmSave(c, flow, dry.notices || [])
+    } else doSave(c, flow)
   }
   // 试算一次，并记下这次试算的请求体和回答：正式保存只发这一份（去掉 dry_run），扩大与否也只看这一次的 widens / widened
-  async function dryRun(freeze) {
-    const body = { ...freeze.body, dry_run: true }
+  async function dryRun(flow) {
+    const body = { ...flow.body, dry_run: true }
     const res = await post('/api/selection', body)
-    freeze.dry = { body: JSON.stringify(body), res }
+    flow.dry = { body: JSON.stringify(body), res }
     return res
   }
-  const widens = (freeze) => !!freeze.dry && freeze.dry.res.widens !== false
-  const lists = (freeze) => changeLists(freeze.rows, freeze.dry && freeze.dry.res)
-  // 正式提交前的复核；不通过时返回要告诉用户的话（一个函数），通过时返回 null
-  async function submitCheck(c, freeze) {
-    if (!freeze.dry || freeze.dry.body !== JSON.stringify({ ...freeze.body, dry_run: true })) {
+  const widens = (flow) => !!flow.dry && flow.dry.res.widens !== false
+  const lists = (flow) => changeLists(flow.rows, flow.dry && flow.dry.res)
+  // 电脑重新打开（或者从总览里消失）：进行中的保存流程作废，确认框关掉（U4）。已经发出的正式保存照常等结果、照实提示
+  function dropSave(why) {
+    const flow = S.freeze
+    if (!flow) return
+    S.freeze = null
+    if (flow.close) flow.close()
+    if (!flow.posted && why) toast(why, true)
+  }
+  // 正式提交前的复核；不通过时返回要告诉用户的话（一个函数），通过时返回 null。电脑不见了、根目录变了时，
+  // 读总览本身会让 openPc 废弃这次保存（doSave 接着用 alive 核对）
+  async function submitCheck(flow) {
+    if (!flow.dry || flow.dry.body !== JSON.stringify({ ...flow.body, dry_run: true })) {
       return () => toast('未保存：要提交的勾选和最后一次试算的不一样，请重新保存', true)
     }
-    let pc
-    const gen = S.gen
     try {
-      applyOverview(await get('/api/overview'))
-      pc = S.computers.find((x) => x.name === c.name) || null
+      await loadOverview(true)
     } catch (e) {
       return e.status === 401 ? () => {} : () => toast(`未保存：读不到电脑现在的状态（${e.message}），请稍后再试`, true)
     }
-    if (!pc) return () => toast(`未保存：PVE 上已经没有 ${c.name} 这台电脑`, true)
-    if (S.gen !== gen) return () => toast('未保存：PVE 上这台电脑的根目录变了，页面已经重新读取', true)
-    if (!pc.online && widens(freeze)) return () => offlineRefused('电脑已经离线，这次改动暂时不能保存', freeze)
+    const pc = comp()
+    if (pc && !pc.online && widens(flow)) return () => offlineRefused('电脑已经离线，这次改动暂时不能保存', flow)
     return null
   }
-  async function doSave(c, freeze) {
-    S.freeze = { ...freeze, sending: true }; render()
-    const refused = await submitCheck(c, freeze)
+  async function doSave(c, flow) {
+    if (!alive(flow)) return
+    flow.sending = true; render()
+    const refused = await submitCheck(flow)
+    if (!alive(flow)) return
     if (refused) { S.freeze = null; render(); refused(); return }
-    const gen = S.gen, mine = () => S.pc === c.name && S.gen === gen
+    flow.posted = true
     try {
-      const res = await post('/api/selection', freeze.body)
+      const res = await post('/api/selection', flow.body)
       const sel = canonSel(res.selection)
-      if (mine()) {
+      if (alive(flow)) {
         S.sel = { ...S.sel, revision: res.revision, selection: sel }
         S.draft = cloneSel(sel)
-        S.submitted = null
+        if (S.submitted && S.submitted.pc === c.name) S.submitted = null
         staleLive(c.name)
+        if (S.live) refresh(true)
       }
       // 第一期不预测生效时间：只说下一次成功的备份按它来
-      toast(sameSel(sel, freeze.body.selection) ? '已保存，下一次成功备份时生效'
+      toast(sameSel(sel, flow.body.selection) ? '已保存，下一次成功备份时生效'
         : '已保存，下一次成功备份时生效。PVE 整理后的勾选和提交的不完全一样，页面按 PVE 保存的显示')
       loadOverview()
-      if (mine() && S.live) refresh(true)
     } catch (e) {
       if (e.code === 'accepted_pending') {
         // 正式保存已经交给 PVE，只是没等到结果（N5）：不说「未保存」。记下这次提交（电脑、基准修订号、实际提交的
-        // 规范形——PVE 整理过时是整理后的那份），草稿换成提交的那份，标成已提交；刷新后以 PVE 上的为准
-        if (mine()) {
-          const sent = canonSel(freeze.body.selection)
-          S.submitted = { pc: c.name, base: freeze.body.base_revision, sel: sent }
+        // 规范形——PVE 整理过时是整理后的那份），草稿换成提交的那份，标成已提交；之后读到 PVE 上的新一版时以它为准
+        if (alive(flow)) {
+          const sent = canonSel(flow.body.selection)
+          S.submitted = { pc: c.name, base: flow.body.base_revision, sel: sent }
           S.draft = cloneSel(sent)
         }
         toast(e.message)
         loadOverview()
-      } else if (e.status !== 401) saveRefused(e)
+      } else if (e.status !== 401) {
+        if (alive(flow)) saveRefused(e); else toast(`未保存：${e.message}`, true)
+      }
     } finally {
-      S.freeze = null; render()
+      if (S.freeze === flow) { S.freeze = null; render() }
     }
   }
   // 已提交、还在等 PVE 确认的草稿：只认同一台电脑、同一个基准修订号（页面上的勾选还是提交时的那一版），
-  // 草稿也还是提交的那份；再改就是新的草稿
+  // 草稿也还是提交的那份；再改就是新的草稿。「刷新」和总览里修订号变了时都按 readSelection 的规则核对
   const submittedNow = (sub) => !!(S.sel && S.sel.revision === sub.base && S.draft && sameSel(S.draft, sub.sel))
   const submitted = () => (S.submitted && S.submitted.pc === S.pc && submittedNow(S.submitted) ? S.submitted : null)
-  async function recheckSubmitted() {
-    const sub = submitted(), name = S.pc, gen = S.gen
-    if (!sub) return
-    try {
-      const data = await get('/api/selection', { source: name })
-      // 读的时候换了电脑、电脑重新打开过、或者这次提交已经不再等（新的基线、新的提交）：这个结果不用
-      if (S.pc !== name || S.gen !== gen || S.submitted !== sub) return
-      if (data.revision === sub.base) { toast('PVE 还没有处理完，请稍后再刷新'); return }
-      const same = sameSel(data.selection, sub.sel)
-      S.submitted = null
-      if (submittedNow(sub)) {
-        // 草稿没动过：换成 PVE 上的
-        S.sel = data; S.selError = null; S.draft = cloneSel(data.selection)
-        toast(same ? '已保存' : 'PVE 上的勾选和提交的不一样，页面按 PVE 上的显示')
-      } else if (same) {
-        // 读的时候又改了：提交的那份 PVE 已经保存，改动是在它上面做的，留着，作为这一版之上的未保存改动
-        S.sel = data; S.selError = null
-        toast('提交的勾选已保存；之后的改动还没保存')
-      } else {
-        // PVE 上是别的勾选：草稿留着不动，保存时 PVE 会按修订号核对
-        toast('PVE 上的勾选和提交的不一样；之后的改动还没保存')
-        return
-      }
-      staleLive(name)
-      loadOverview()
-      if (S.live) refresh(true)
-    } catch (e) {
-      if (e.status !== 401) toast(`读不到勾选：${e.message}`, true)
-    } finally { render() }
-  }
   // 离线时不能扩大备份范围：不提交，说明原因（试算后就看出来的，和正式提交前复核时才发现的，用同一个说明），
   // 并列出这次的全部改动（扩大的和不再同步的都逐条列出，和确认框同一份清单）
-  function offlineRefused(title, freeze) {
-    const L = lists(freeze)
+  function offlineRefused(title, flow) {
+    const L = lists(flow)
     const close = dialog(title, 'i-plug', h('div', null,
       h('p', null, '离线时只能取消勾选。PVE 试算的结果是这次改动会扩大备份范围，要等电脑上线后再保存' + (L.places.length ? '。这次的改动：' : '。')),
       ...changeBlock(L),
@@ -881,7 +935,7 @@ if (typeof document !== 'undefined') (() => {
         h('p', null, e.message),
         h('p', { class: 'mute' }, '重新载入会丢掉这里还没保存的改动，然后显示 PVE 上现在保存的勾选。')),
       [btn('', null, '返回', () => close(), { key: 'dlg:back' }),
-        btn('pri', 'i-undo', '重新载入勾选', () => { close(); staleLive(S.pc); loadSelection().then(() => refresh(true)) }, { key: 'dlg:reload' })])
+        btn('pri', 'i-undo', '重新载入勾选', () => { close(); readSelection('reload') }, { key: 'dlg:reload' })])
       return
     }
     toast(`未保存：${e.message}`, true)
@@ -892,20 +946,21 @@ if (typeof document !== 'undefined') (() => {
   const changeBlock = (L) => [L.places.length ? changeList(L.places) : h('p', null, '备份的内容没有变化。'),
     L.ops.length ? h('p', { class: 'mute' }, '页面上的操作（已经算在上面的变化里，不另计数）：') : null,
     L.ops.length ? changeList(L.ops, ' ops') : null]
-  function confirmSave(c, freeze, notices) {
-    const L = lists(freeze), removes = [...L.places, ...L.ops].some((r) => !r.add)
+  function confirmSave(c, flow, notices) {
+    const L = lists(flow), removes = [...L.places, ...L.ops].some((r) => !r.add)
     let confirmed = false
-    const close = dialog(L.places.length ? `保存 ${L.places.length} 处改动` : '保存勾选', 'i-save', h('div', null,
-      freeze.tidied ? h('p', { class: 'tidied' }, icon('i-info', 's c-teal'),
+    const close = flow.close = dialog(L.places.length ? `保存 ${L.places.length} 处改动` : '保存勾选', 'i-save', h('div', null,
+      flow.tidied ? h('p', { class: 'tidied' }, icon('i-info', 's c-teal'),
         h('span', null, 'PVE 按规则整理了这份勾选，和页面上的草稿不完全一样。下面是整理后的改动，保存的也是整理后的勾选。')) : null,
       ...changeBlock(L),
       h('ul', { class: 'notes-list' }, notices.map((n) => h('li', null, icon('i-info', 's c-teal'), h('span', null, noticeText(n) || n.code)))),
       removes ? h('div', { class: 'keep' }, icon('i-shield', 's c-teal'), h('span', null, keepText(c.keep))) : null,
       h('p', { class: 'mute' }, '保存后，下一次成功备份时生效。')),
-    [btn('', null, '返回修改', () => close(), { key: 'dlg:back' }), btn('pri', 'i-check', '保存', () => { confirmed = true; close(); doSave(c, freeze) }, { key: 'dlg:save' })],
-    () => { if (!confirmed) { S.freeze = null; render() } }, 'foot:save')
+    [btn('', null, '返回修改', () => close(), { key: 'dlg:back' }), btn('pri', 'i-check', '保存', () => { confirmed = true; close(); doSave(c, flow) }, { key: 'dlg:save' })],
+    () => { if (!confirmed && S.freeze === flow) { S.freeze = null; render() } }, 'foot:save')
   }
 
+  // 立即备份是用户的操作，结果只用来提示（不改页面上的任何状态），回来时照实说
   async function backupNow() {
     const c = comp()
     if (!c) return
@@ -963,7 +1018,7 @@ if (typeof document !== 'undefined') (() => {
   }
 
   function back() {
-    if (S.mview === 'preview') { S.file = null; S.preview = null; S.versions = null; S.mview = 'files' } else S.mview = 'list'
+    if (S.mview === 'preview') closeFile(); else S.mview = 'list'
     render()
   }
   function topBar() {
@@ -1036,7 +1091,7 @@ if (typeof document !== 'undefined') (() => {
     const on = !unticks(chk)
     let why = ''
     if (isRoot) why = '根目录本身不能勾选，请勾选里面的文件夹'
-    else if (S.freeze) why = '正在保存勾选，请稍等'
+    else if (busy()) why = busy()
     else if (on && offline()) why = '电脑离线，暂时只能取消勾选'
     else if (!on && untickBlocked(path, isDir)) why = '至少保留一项'
     const label = { all: '已勾选', partial: '部分勾选', none: '未勾选' }[chk]
@@ -1078,9 +1133,10 @@ if (typeof document !== 'undefined') (() => {
   function notes() {
     const c = comp(), out = []
     if (!c) return h('div', { class: 'notes' })
-    const info = stateInfo(c.state), rooted = !!rootOf(c)
-    // 已经请求过立即备份、PVE 还没处理时，不再重复请求；不知道根目录时 PVE 会拒绝，不给这个按钮，只说原因
-    const nowBtn = (label, key) => (!rooted ? null : c.backup_requested
+    const info = stateInfo(c.state), rooted = !!rootOf(c), picked = !!(c.selection && c.selection.items)
+    // 已经请求过立即备份、PVE 还没处理时，不再重复请求；不知道根目录、或者还没有勾选任何内容（N11）时 PVE 会拒绝，
+    // 不给这个按钮，只说原因
+    const nowBtn = (label, key) => (!rooted || !picked ? null : c.backup_requested
       ? btn('sm', 'i-wait', '已请求立即备份', null, { disabled: true, title: '已请求立即备份，等 PVE 下一轮处理', key })
       : btn('sm', 'i-play', label, backupNow, { key }))
     if (!c.online) {
@@ -1106,6 +1162,12 @@ if (typeof document !== 'undefined') (() => {
         h('span', { class: 'txt' }, h('b', null, use.alert), `。${use.text}，含历史时间点。`)))
     }
     if (S.selError) out.push(h('div', { class: 'banner failed', role: 'alert' }, icon('i-bad'), h('span', { class: 'txt' }, `读不到勾选：${S.selError}`)))
+    // PVE 上有了新的一版勾选、页面还没换过去（有本地改动，或者自动读取没读到）：草稿留着，用户决定什么时候重新载入
+    if (baseMoved() && !S.reading) {
+      out.push(h('div', { class: 'banner stale', role: 'status' }, icon('i-info'), h('span', { class: 'txt' }, h('b', null, 'PVE 上的勾选已更新。'),
+        dirty() && !submitted() ? '这里的改动是在旧的勾选上做的，保存时 PVE 会提示冲突；重新载入会丢掉这些改动。' : '页面上显示的还是旧的勾选。'),
+      btn('sm', 'i-undo', '重新载入勾选', () => readSelection('reload'), { key: 'note:reload' })))
+    }
     return h('div', { class: 'notes' }, out)
   }
 
@@ -1198,7 +1260,7 @@ if (typeof document !== 'undefined') (() => {
       const size = S.live && entry ? sizeCell(entry, chk, isUnitDir(draftSel().units, S.cwd, true)) : null
       // 明确的「取消勾选」：部分勾选的文件夹也能一次取消整项（离线时同样可以），最后一项不能取消
       const canUntick = showChecks() && !isRoot && (chk === 'all' || chk === 'partial')
-      const blockedWhy = canUntick ? (S.freeze ? '正在保存勾选，请稍等' : untickBlocked(S.cwd, true) ? '至少保留一项' : '') : ''
+      const blockedWhy = canUntick ? busy() || (untickBlocked(S.cwd, true) ? '至少保留一项' : '') : ''
       return h('aside', { class: 'pv', 'aria-label': '文件夹信息' },
         h('div', { class: 'pv-h' }, icon(entry && entry.unreadable ? 'i-lock' : 'i-folder', 'c-teal'), h('b', { class: 'ell' + (isRoot ? ' mono' : ''), title: S.cwd }, isRoot ? S.cwd : baseName(S.cwd)),
           canUntick ? btn('sm', 'i-x', '取消勾选', () => toggle(S.cwd, true, false), { disabled: !!blockedWhy, title: blockedWhy || `取消勾选整个 ${baseName(S.cwd)}`, key: 'pv:untick' }) : null),
@@ -1281,22 +1343,22 @@ if (typeof document !== 'undefined') (() => {
     if (!c) return null
     const use = usageInfo(c.vault_usage)
     const useEl = use ? h('span', { class: 'usage ell' + (use.tone ? ' c-' + use.tone : ''), title: '含历史时间点' }, icon('i-disk', 's'), use.text) : null
-    // 立即备份：电脑在线时，实时和时间点两种底栏都有；离线、不知道根目录时 PVE 会拒绝，不给
-    const backupBtn = () => (!c.online ? null : c.backup_requested
+    // 立即备份：电脑在线时，实时和时间点两种底栏都有；离线、不知道根目录、还没有勾选任何内容（N11）时 PVE 会拒绝，不给
+    const backupBtn = () => (!c.online || !(c.selection && c.selection.items) ? null : c.backup_requested
       ? btn('', 'i-wait', '已请求立即备份', null, { disabled: true, title: '已请求立即备份，等 PVE 下一轮处理', key: 'foot:backup' })
       : btn('', 'i-play', '立即备份', backupNow, { key: 'foot:backup' }))
     if (dirty() && submitted()) {
       return h('div', { class: 'foot' }, h('span', { class: 'sum' }, footSummary(c.selection)),
         h('span', { class: 'dirtytxt sp' }, icon('i-wait', 's'), '已提交，正在等待 PVE 确认'),
-        btn('', 'i-play', '刷新', recheckSubmitted, { title: '看 PVE 是否已经保存了这次勾选', key: 'foot:recheck' }))
+        btn('', 'i-play', '刷新', () => readSelection('recheck'), { disabled: S.reading, title: '看 PVE 是否已经保存了这次勾选', key: 'foot:recheck' }))
     }
     if (dirty()) {
       const rows = pending(), add = rows.filter((r) => r.add).length, del = rows.length - add
       const what = [add ? `新增 ${add} 项` : '', del ? `取消 ${del} 项` : ''].filter(Boolean).join('，') || '勾选有调整'
       return h('div', { class: 'foot dirty' }, h('span', { class: 'sum' }, footSummary(c.selection)),
         h('span', { class: 'dirtytxt sp' }, icon('i-info', 's'), `未保存：${what}`),
-        btn('', 'i-undo', '撤销', undo, { disabled: !!S.freeze, key: 'foot:undo' }),
-        btn('pri', 'i-save', !S.freeze ? '保存勾选' : S.freeze.sending ? '正在保存…' : '正在确认…', save, { disabled: !!S.freeze, key: 'foot:save' }),
+        btn('', 'i-undo', '撤销', undo, { disabled: !!busy(), key: 'foot:undo' }),
+        btn('pri', 'i-save', !S.freeze ? '保存勾选' : S.freeze.sending ? '正在保存…' : '正在确认…', save, { disabled: !!busy(), key: 'foot:save' }),
         del ? h('span', { class: 'keepline' }, h('span', { class: 'only-d' }, keepText(c.keep)), h('span', { class: 'only-m' }, keepText(c.keep, true))) : null)
     }
     // 不知道根目录：不能勾选，也不能立即备份（PVE 会拒绝）；原因在上面的提示和文件区里，这里不再说怎么勾选
@@ -1315,8 +1377,9 @@ if (typeof document !== 'undefined') (() => {
         h('span', { class: 'sum sp', title: reportedEvery(c.keep) || null }, '还没有选择任何内容。勾选文件夹或文件并保存后会定时自动备份。'),
         btn('pri', 'i-save', '保存勾选', save, { disabled: true, key: 'foot:save' }))
     }
-    // 不预测下一轮的时间：只说上次成功的备份和这份勾选是否已经生效；备份频率放在悬停提示里
-    const status = [c.last_backup ? `上次成功备份 ${when(c.last_backup)}` : '还没有成功备份', appliedText(c.selection)].filter(Boolean).join(' · ')
+    // 不预测下一轮的时间：只说上次成功的备份和这份勾选是否已经生效；备份频率放在悬停提示里。
+    // PVE 上已经是新的一版、页面还显示旧的时（baseMoved），不说生效与否：那说的是页面上没有显示的那一版
+    const status = [c.last_backup ? `上次成功备份 ${when(c.last_backup)}` : '还没有成功备份', baseMoved() ? '' : appliedText(c.selection)].filter(Boolean).join(' · ')
     return h('div', { class: 'foot' }, h('span', { class: 'sum' }, footSummary(c.selection)),
       h('span', { class: 'mute sp ell', title: [status, reportedEvery(c.keep)].filter(Boolean).join('。') }, status), useEl, backupBtn())
   }
@@ -1378,13 +1441,15 @@ if (typeof document !== 'undefined') (() => {
   }
   const cmdBox = (text) => h('div', { class: 'cmd' }, h('code', { tabindex: '0' }, text), icoBtn('i-copy', '复制', () => copyText(text)))
 
+  // 回来时已经换了电脑、或者电脑重新打开过：不再弹出（也不提示）旧的找回命令
   async function restoreDialog(path) {
-    const c = comp()
+    const c = comp(), t = ticket(), snap = S.snap
     let data
-    try { data = await post('/api/restore-command', { source: c.name, snap: S.snap, path }) } catch (e) { if (e.status !== 401) toast(e.message, true); return }
+    try { data = await post('/api/restore-command', { source: c.name, snap, path }) } catch (e) { if (e.status !== 401 && current(t)) toast(e.message, true); return }
+    if (!current(t)) return
     const close = dialog('找回命令', 'i-term', h('div', null,
       h('div', { class: 'field' }, h('label', null, '要找回的内容'), h('div', { class: 'mono' }, path),
-        h('small', null, `${snapText(S.snaps.find((s) => s.name === S.snap) || { name: S.snap })} 的时间点`)),
+        h('small', null, `${snapText(S.snaps.find((s) => s.name === snap) || { name: snap })} 的时间点`)),
       h('p', null, `在 ${c.name} 的终端里运行：`), cmdBox(data.command),
       h('ul', { class: 'checks' },
         h('li', null, icon('i-ok', 's c-ok'), '文件放到 /data/restore/ 下，按时间点和原来的路径存放'),
