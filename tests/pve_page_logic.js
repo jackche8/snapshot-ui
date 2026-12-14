@@ -80,38 +80,33 @@ for (const [pair, source, rootDir, target, isDir, on] of [
   eq(FXALL(`selection_post__saved${pair}`).response.body.selection, r.sel, `saved${pair} answers the same selection`)
 }
 
-// Ticking and unticking (design §4.3); results come back in the canonical form (sorted, code points)
+// Ticking and unticking (design §4.3): every vector of tests/fixtures/selection_vectors.json, made by
+// system/code_vault_common.py (toggle_selection, covered, canonical_selection, selection_notices: the authority)
+const V = JSON.parse(fs.readFileSync(path.join(process.argv[3], '..', 'selection_vectors.json'), 'utf8'))
+eq(V.schema, 1)
+assert(V.toggle.length && V.covered.length && V.canonical.length)
+const differ = [] // every vector the page disagrees with, listed at once
+const same = (a, b) => { try { eq(a, b); return true } catch (_) { return false } }
+for (const v of V.toggle) {
+  const before = JSON.stringify(v.selection)
+  const r = P.toggleSel(v.selection, V.root, v.path, v.is_dir, v.on)
+  if (v.error ? r.error !== v.error || r.sel : !same(r.sel, v.result)) {
+    differ.push(`toggle ${v.name}: page ${JSON.stringify(r.error || r.sel)} / python ${JSON.stringify(v.error || v.result)}`)
+  }
+  eq(JSON.stringify(v.selection), before, `toggle ${v.name}: the input selection is never changed`)
+  // The server's notices for this change (selection_notices): the page has a sentence for each, naming the path
+  for (const n of v.notices) assert(P.noticeText(n).includes(n.path), `toggle ${v.name}: notice ${n.code}`)
+}
+for (const c of V.covered) {
+  for (const probe of c.probes) {
+    const got = typeof P.covered === 'function' ? P.covered(probe.path, c.selection.units, probe.is_dir) : 'no covered()'
+    if (got !== probe.covered) differ.push(`covered ${c.name} ${probe.path} is_dir=${probe.is_dir}: page ${got} / python ${probe.covered}`)
+  }
+}
+eq(differ, [], `${differ.length} of ${V.toggle.length} toggle + ${V.covered.reduce((n, c) => n + c.probes.length, 0)} covered vectors differ`)
+// The page writes the canonical order itself (it never sends duplicates or the other refusals: the server checks those)
+for (const c of V.canonical.filter((x) => !x.error)) eq(P.canonSel(c.input), c.result, `canonical ${c.name}`)
 const T = (s, p, isDir, on) => P.toggleSel(s, root, p, isDir, on)
-const units = (r) => r.sel.units
-const unit = (r, p) => r.sel.units.find((u) => u.path === p)
-eq(sel.units.map((u) => u.path), ['/data/docs', '/data/notes', '/data/projects'])
-let r = T(sel, '/data/projects/old', true, true)
-eq(unit(r, '/data/projects'), { path: '/data/projects', include: null, exclude: ['a[1].log'] }, 're-tick an own exclusion: the rule goes')
-r = T(sel, '/data/projects/app/x.js', false, false)
-eq(unit(r, '/data/projects').exclude, ['a[1].log', 'app/x.js', 'old/'], 'untick inside a unit: a relative raw exclusion, sorted')
-r = T(sel, '/data/projects', true, false)
-eq(units(r).map((u) => u.path), ['/data/docs', '/data/notes'], 'untick a whole unit')
-r = T(sel, '/data/projects', true, true)
-eq(unit(r, '/data/projects'), { path: '/data/projects', include: null, exclude: [] }, 'partial → all clears the exclusions')
-r = T(sel, '/data/notes/other.txt', false, true)
-eq(unit(r, '/data/notes').include, ['build/', 'other.txt', 'plan/', 'todo.md'], 'include mode: add the top-level item')
-r = T(sel, '/data/notes/zz/deep.txt', false, true)
-eq(unit(r, '/data/notes').include, ['build/', 'plan/', 'todo.md', 'zz/'], 'include mode: something deeper adds the whole top-level folder')
-r = T(sel, '/data/notes/todo.md', false, false)
-eq(unit(r, '/data/notes').include, ['build/', 'plan/'])
-r = T(sel, '/data/notes/plan/a.md', false, false)
-eq(unit(r, '/data/notes'), { path: '/data/notes', include: ['build/', 'plan/', 'todo.md'], exclude: ['plan/a.md'] })
-r = T(sel, '/data/restore', true, true)
-eq(units(r).map((u) => u.path), ['/data/docs', '/data/notes', '/data/projects', '/data/restore'])
-r = T({ ...sel, units: [{ path: '/data/a/b', include: null, exclude: ['x/'] }] }, '/data/a', true, true)
-eq(units(r), [{ path: '/data/a', include: null, exclude: [] }], 'a folder above absorbs the units below it')
-eq(T(sel, '/data/README.md', false, true).error, 'root_level_file')
-eq(T(sel, '/data', true, true).error, 'invalid', 'the root itself is not a unit')
-eq(T({ ...sel, units: [sel.units[0]] }, '/data/docs', true, false).error, 'last_unit')
-r = T({ ...sel, units: [{ path: '/data/w/one', include: null, exclude: ['tmp/'] }] }, '/data/w/README.md', false, true)
-eq(units(r), [{ path: '/data/w', include: ['README.md', 'one/'], exclude: ['one/tmp/'] }], 'a file next to a unit merges it into its parent')
-eq(T({ ...sel, units: [{ path: '/data/w/one/two', include: null, exclude: [] }] }, '/data/w/README.md', false, true).error, 'nested_unit')
-eq(T({ ...sel, units: [{ path: '/data/w/one', include: ['a'], exclude: [] }] }, '/data/w/README.md', false, true).error, 'nested_unit')
 eq(sel.units[2].exclude, ['a[1].log', 'old/'], 'the input selection is never changed')
 eq(Object.keys(P.cloneSel(sel)).sort(), ['globals', 'units'], 'only the keys the contract allows')
 assert(P.isTopItem(sel.units, '/data/docs', true) && P.isTopItem(sel.units, '/data/notes/plan', true))
@@ -140,11 +135,25 @@ eq(D(studio, tick(studio, '/data/work', true)), [['/data/work', 'partial', 'all'
 eq(D(studio, T(studio, '/data/work/README.md', false, true).sel), [['/data/work/README.md', 'none', 'all', '新增', true]], 'merging adds only README.md')
 const laptop = SEL('laptop').selection
 eq(D(laptop, untick(laptop, '/home/alice/music', true)), [['/home/alice/music', 'partial', 'none', '不再同步', false]])
-// Offline only shrinks (B8): a partial item can be unticked as a whole; re-ticking or adding is not allowed
-assert(P.onlyShrinks(laptop, P.toggleSel(laptop, '/home/alice', '/home/alice/music', true, false).sel), 'offline: untick a partial unit')
-assert(P.onlyShrinks(laptop, P.toggleSel(laptop, '/home/alice', '/home/alice/code/src', true, false).sel))
-assert(!P.onlyShrinks(laptop, P.toggleSel(laptop, '/home/alice', '/home/alice/code', true, true).sel), 'offline: partial → all adds build/ back')
-assert(!P.onlyShrinks(sel, tick(sel, '/data/restore', true)))
+// Whether a change widens the backup is the server's (selection_widens, decision #20): the page only shows it.
+// Offline the page accepts unticks only: no untick ever widens (every toggle vector that unticks says widens=false)
+for (const v of V.toggle.filter((x) => !x.on && x.result)) assert(v.widens === false, `untick ${v.name} widens`)
+// The change list never reads as "only removals" when the server says it widens (R1); and never shows an addition when it does not
+const L = (saved, next, dry) => P.shownRows(P.selDiff(saved, next), saved, next, dry).map((r) => [r.path, r.label, r.add])
+for (const w of V.widens) {
+  const rows = P.shownRows(P.selDiff(w.saved || { units: [] }, w.selection), w.saved || { units: [] }, w.selection, { widens: w.widens, notices: [] })
+  if (w.widens) assert(rows.some((r) => r.add), `widens ${w.name}: an addition in the list`)
+  else assert(!rows.some((r) => r.add), `widens ${w.name}: no addition in the list`)
+}
+// R1 (the fixture pair): notes becomes the whole folder, then todo.md is unticked — the list says the range grows at notes
+const R1 = FXALL('selection_post__dry_run_notes_whole_but_todo')
+eq(L(sel, R1.request.body.selection, R1.response.body), [['/data/notes', '备份范围有扩大', true], ['/data/notes/todo.md', '不再同步', false]])
+eq(P.widenedAt(sel, R1.request.body.selection, []), ['/data/notes'], 'no notice: the unit that became a whole folder')
+eq(P.widenedAt(sel, R1.request.body.selection, [{ code: 'adds_whole', path: '/data/notes/x', affected: [] }]), ['/data/notes/x'], 'a notice names it')
+const NARROW = FXALL('selection_post__dry_run_notes_uncheck_todo')
+eq(L(sel, NARROW.request.body.selection, NARROW.response.body), [['/data/notes/todo.md', '不再同步', false]], 'narrows only: nothing added')
+const OLD = FXALL('selection_post__dry_run')
+eq(L(sel, OLD.request.body.selection, OLD.response.body), [['/data/projects/old', '恢复同步', true]], 'an addition already listed: nothing more')
 
 // Size column (decision #15)
 const rootLs = FX('live_ls__root').entries, byName = (list, n) => list.find((e) => e.name === n)
@@ -207,6 +216,12 @@ eq(P.expiryText(RC.expires, null), '2026 年 12 月 13 日 12:00 失效')
 eq(P.joinedInfo(desk), { text: 'PVE 上已经保存了这台电脑的勾选：3 项，按原来的勾选继续备份', items: 3 })
 eq(P.joinedInfo(spare), { text: '还没有勾选任何内容，什么都不会备份', items: 0 })
 eq(P.joinedInfo(null).items, null)
+// Exactly one root to browse; none (or more) is an error the page shows, never a fallback to /
+eq(P.pcRoot(desk), '/data'); eq(P.pcRoot({ ...desk, roots: [] }), null); eq(P.pcRoot({ ...desk, roots: ['/a', '/b'] }), null)
+eq(P.pcRoot({ name: 'x' }), null); eq(P.pcRoot(null), null)
+// A folder listed only in part: the number comes from the answer (live lists stop at 20,000, history lists at 5,000)
+eq(P.truncatedText(true, FX('live_ls__too_many').total), '这个文件夹超过 20,000 项，只列出按名称排序的前 20,000 项。')
+eq(P.truncatedText(false, 5000), '这个文件夹在这个时间点里超过 5,000 项，只列出按名称排序的前 5,000 项。')
 
 // An answer that comes back late belongs to the computer, path and view it was asked for (N4)
 const v = { pc: 'desktop', path: '/data/README.md', live: true, snap: null }

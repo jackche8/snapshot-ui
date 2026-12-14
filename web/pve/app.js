@@ -135,10 +135,11 @@ function entryIcon(e) {
 
 // ------------------------------------------------------------------------ 勾选（设计 §4.1、§4.3）
 // 规范形：{globals, units:[{path, include: null | [顶层原名…], exclude: [相对原名…]}]}，目录名以 / 结尾，不转义。
-// 页面按 §4.3 把一次点击改成新的规范形；是否接受由后端的 canonical_selection 判定（保存前先 dry_run）。
+// 页面按 §4.3 把一次点击改成新的规范形，规则逐条对应 system/code_vault_common.py 的 toggle_selection、covered
+// （tests/pve_page_logic.js 用 tests/fixtures/selection_vectors.json 逐条比对）；是否接受仍由服务端判定（保存前先 dry_run）。
 const isDirName = (n) => n.endsWith('/')
 const relName = (rel, isDir) => rel + (isDir ? '/' : '')
-const topName = (rel, isDir) => { const i = rel.indexOf('/'); return i < 0 ? relName(rel, isDir) : rel.slice(0, i + 1) }
+const relUnder = (path, base) => (path.startsWith(base + '/') ? path.slice(base.length + 1) : null)
 function cloneSel(sel) {
   const g = (sel && sel.globals) || {}
   return {
@@ -146,20 +147,35 @@ function cloneSel(sel) {
     units: ((sel && sel.units) || []).map((u) => ({ path: u.path, include: u.include ? [...u.include] : null, exclude: [...(u.exclude || [])] })),
   }
 }
-const unitOf = (units, path) => units.find((u) => isUnder(path, u.path)) || null
-const inInclude = (u, rel, isDir) => u.include === null || u.include.includes(topName(rel, isDir))
-function inExclude(u, rel, isDir) {
-  const me = relName(rel, isDir)
-  return u.exclude.some((e) => e === me || (isDirName(e) && rel.startsWith(e)))
+const unitOf = (units, path) => units.find((u) => u.path === path || relUnder(path, u.path) !== null) || null
+// 一条排除是否作用到 rel：它本身或它所在的文件夹（rsync 不会进入被规则挡住的文件夹）；x/ 只匹配文件夹，x 文件和文件夹都匹配
+function nameMatches(name, rel, isDir) {
+  const body = name.replace(/\/+$/, '')
+  if (rel === body) return isDir || !name.endsWith('/')
+  return rel.startsWith(body + '/')
+}
+// include 的顶层原名严格区分类型（决策 #19）：文件夹 x/ 包含文件夹 x 和它里面的一切；文件 x 只包含文件 x
+function includeMatches(name, rel, isDir) {
+  if (name.endsWith('/')) return (rel === name.slice(0, -1) && isDir) || rel.startsWith(name)
+  return rel === name && !isDir
+}
+// 这份勾选是否备份 path：在某个单元里、被 include 包含（include 模式时），并且没有被排除
+function covered(path, units, isDir) {
+  const u = unitOf(units, path)
+  if (!u) return false
+  const rel = relUnder(path, u.path)
+  if (rel === null) return true
+  if (u.include !== null && !u.include.some((n) => includeMatches(n, rel, isDir))) return false
+  return !u.exclude.some((n) => nameMatches(n, rel, isDir))
 }
 // 按规范形算出的三态（不知道电脑上的规则，所以没有 blocked；blocked 只来自实时列表）
 function draftCheck(units, path, isDir) {
   const u = unitOf(units, path)
-  if (!u) return units.some((x) => x.path !== path && isUnder(x.path, path)) ? 'partial' : 'none'
-  if (u.path === path) return u.include !== null || u.exclude.length ? 'partial' : 'all'
-  const rel = relOf(u.path, path)
-  if (!inInclude(u, rel, isDir) || inExclude(u, rel, isDir)) return 'none'
-  if (isDir && u.exclude.some((e) => e.startsWith(rel + '/'))) return 'partial'
+  if (!u) return units.some((x) => relUnder(x.path, path) !== null) ? 'partial' : 'none'
+  const rel = relUnder(path, u.path)
+  if (rel === null) return u.include !== null || u.exclude.length ? 'partial' : 'all'
+  if (!covered(path, [u], isDir)) return 'none'
+  if (isDir && u.exclude.some((n) => n.startsWith(rel + '/'))) return 'partial'
   return 'all'
 }
 // 这一项本身是不是单元或 include 项：第一期只有这一层有上一轮统计的大小（§5）
@@ -220,61 +236,82 @@ function diffLabel(r, saved) {
   if (r.before === 'partial') return '全部勾选'
   if (r.before === 'all') return '部分不再同步'
   const u = unitOf(saved.units, r.path)
-  const was = !!u && u.path !== r.path && inExclude(u, relOf(u.path, r.path), r.isDir)
+  const rel = u ? relUnder(r.path, u.path) : null
+  const was = rel !== null && u.exclude.some((n) => nameMatches(n, rel, r.isDir))
   return (was ? '恢复同步' : '新增') + (r.after === 'partial' ? '一部分' : '')
 }
-// 离线时只能缩小备份范围
-const onlyShrinks = (from, to) => selDiff(from, to).every((r) => !r.add)
+// 试算说备份范围扩大了（widens），可改动清单里没有新增的一行时（例如 include 变成整个文件夹、再取消其中一项），
+// 补一行「备份范围有扩大」：路径取服务端 notices 的 path；没有提示时取从 include 变成整个文件夹的单元，再不行取有变化的单元。
+function widenedAt(saved, next, notices) {
+  if (notices.length) return uniqSorted(notices.map((n) => n.path))
+  const before = new Map(saved.units.map((u) => [u.path, u]))
+  const whole = next.units.filter((u) => u.include === null && before.has(u.path) && before.get(u.path).include !== null)
+  const changed = whole.length ? whole : next.units.filter((u) => JSON.stringify(u) !== JSON.stringify(before.get(u.path)))
+  return changed.map((u) => u.path)
+}
+function shownRows(rows, saved, next, dry) {
+  if (!dry || dry.widens === false || rows.some((r) => r.add)) return rows
+  const at = widenedAt(saved, next, dry.notices || [])
+  return [...(at.length ? at : ['']).map((path) => ({ path, isDir: true, add: true, label: '备份范围有扩大' })), ...rows]
+}
 function toggleSel(sel, root, path, isDir, on) {
   const r = toggleRaw(sel, root, path, isDir, on)
   return r.sel ? { sel: canonSel(r.sel) } : r
 }
+// 勾选（on）或取消勾选 path。取消本来就不备份的项、勾选已经备份的项：不变。
 function toggleRaw(sel, root, path, isDir, on) {
   const s = cloneSel(sel)
-  const u = unitOf(s.units, path)
-  const drop = (pred) => { s.units = s.units.filter((x) => !pred(x)) }
-  if (on) {
-    if (u) {
-      if (u.path === path) { u.include = null; u.exclude = []; return { sel: s } }
-      const rel = relOf(u.path, path), me = relName(rel, isDir)
-      if (!inInclude(u, rel, isDir)) u.include.push(topName(rel, isDir)) // 加入整个顶层项（adds_whole）
-      // 重新勾选已取消的项：删掉那一条排除，整个恢复（restore_deletes）；部分勾选的文件夹：清掉里面的排除
-      u.exclude = u.exclude.filter((e) => !(e === me || (isDirName(e) && rel.startsWith(e)) || (isDir && e.startsWith(rel + '/'))))
-      return { sel: s }
+  let units = s.units
+  const u = unitOf(units, path)
+  const rel = u ? relUnder(path, u.path) : null
+  if (on && u && rel === null) { // 单元本身：整个文件夹
+    u.include = null; u.exclude = []
+  } else if (on && u) {
+    if (u.include !== null && !u.include.some((n) => includeMatches(n, rel, isDir))) {
+      const k = rel.indexOf('/'), top = k < 0 ? rel : rel.slice(0, k)
+      u.include.push(k >= 0 || isDir ? top + '/' : top) // 加入整个顶层项（adds_whole）
     }
-    if (path === root || !isUnder(path, root)) return { error: 'invalid' }
-    if (isDir) { // 新单元；下面原有的单元全部吸收（absorbs_excludes）
-      drop((x) => isUnder(x.path, path))
-      s.units.push({ path, include: null, exclude: [] })
-      return { sel: s }
-    }
-    const p = parentPath(path)
-    if (p === root) return { error: 'root_level_file' }
-    const below = s.units.filter((x) => isUnder(x.path, p))
-    if (below.some((x) => parentPath(x.path) !== p || x.include !== null)) return { error: 'nested_unit' }
-    drop((x) => below.includes(x))
-    s.units.push({ // 父目录成为 include 模式的单元；原来的直接子单元并进来（merge_gitignore）
-      path: p,
-      include: [...below.map((x) => baseName(x.path) + '/'), baseName(path)],
-      exclude: below.flatMap((x) => x.exclude.map((e) => `${baseName(x.path)}/${e}`)),
-    })
-    return { sel: s }
+    // 勾选未勾选的项或它里面的一项：删掉挡住它的那一条排除，整个恢复（restore_deletes）；部分勾选的文件夹：清掉里面的排除
+    u.exclude = u.exclude.filter((n) => !(nameMatches(n, rel, isDir) || (isDir && n.startsWith(rel + '/'))))
+  } else if (on && (path === root || relUnder(path, root) === null)) {
+    return { error: 'invalid' }
+  } else if (on && isDir) { // 新单元；下面原有的单元全部吸收（absorbs_excludes）
+    units = units.filter((x) => relUnder(x.path, path) === null)
+    units.push({ path, include: null, exclude: [] })
+  } else if (on) { // 文件：父目录成为 include 模式的单元；原来的直接子单元并进来（merge_gitignore）
+    const parent = parentPath(path)
+    if (parent === root) return { error: 'root_level_file' }
+    const below = units.filter((x) => relUnder(x.path, parent) !== null)
+    if (below.some((x) => parentPath(x.path) !== parent || x.include !== null)) return { error: 'nested_unit' }
+    units = units.filter((x) => relUnder(x.path, parent) === null)
+    units.push({ path: parent, include: [...below.map((x) => baseName(x.path) + '/'), baseName(path)],
+      exclude: below.flatMap((x) => x.exclude.map((n) => `${baseName(x.path)}/${n}`)) })
+  } else if (!u) { // 部分勾选的上层：去掉下面所有单元
+    units = units.filter((x) => relUnder(x.path, path) === null)
+  } else if (rel === null) {
+    units = units.filter((x) => x !== u)
+  } else if (covered(path, [u], isDir)) {
+    u.exclude = u.exclude.filter((n) => !n.startsWith(rel + '/'))
+    const top = (u.include || []).find((n) => n === relName(rel, isDir))
+    if (top !== undefined) {
+      u.include = u.include.filter((n) => n !== top)
+      if (!u.include.length) units = units.filter((x) => x !== u)
+    } else u.exclude.push(relName(rel, isDir))
   }
-  if (!u) drop((x) => isUnder(x.path, path)) // 部分勾选的上层：去掉下面所有单元
-  else if (u.path === path) drop((x) => x === u)
-  else {
-    const rel = relOf(u.path, path), me = relName(rel, isDir)
-    if (u.include !== null && !rel.includes('/') && u.include.includes(me)) {
-      u.include = u.include.filter((n) => n !== me)
-      if (isDir) u.exclude = u.exclude.filter((e) => !e.startsWith(me))
-      if (!u.include.length) drop((x) => x === u)
-    } else {
-      u.exclude = u.exclude.filter((e) => !(isDir && e.startsWith(rel + '/')))
-      u.exclude.push(me)
-    }
-  }
+  s.units = units
+  return selectionError(s) || { sel: s }
+}
+// 服务端 canonical_selection 会拒绝、而点击能产生的情况，先在页面上拦下（错误码相同）
+const GLOB = /[*?[\]{}]/, CONTROL = /[\u0000-\u001f\u007f]/
+function selectionError(s) {
   if (!s.units.length) return { error: 'last_unit' }
-  return { sel: s }
+  for (const u of s.units) {
+    if (GLOB.test(u.path)) return { error: 'invalid', message: '路径里带 * ? [ ] { } 的文件夹不能单独勾选，请勾选不带这些字符的上层文件夹' }
+    if (CONTROL.test(u.path) || [...(u.include || []), ...u.exclude].some((n) => CONTROL.test(n))) {
+      return { error: 'invalid', message: '名字里有控制字符，不能单独勾选，请勾选上层文件夹' }
+    }
+  }
+  return null
 }
 
 // ------------------------------------------------------------------------ 显示（设计 §5 的调整）
@@ -364,6 +401,12 @@ function keepText(keep, short) {
 const historyKeep = (keep) => (keep ? `最近 ${keep.keep_all_days} 天的时间点全部保留，之后每天一份保留到 ${keep.keep_daily_days} 天` : '时间点按这台电脑的保留规则保留')
 const everyText = (keep) => (keep ? `每 ${keep.every_minutes} 分钟自动备份` : '按这台电脑的设置自动备份')
 // 添加电脑完成时按 PVE 上的真实勾选说明（已经登记过的电脑重新接入时保留原来的勾选）
+// 这台电脑可浏览的根目录：契约要求恰好一个；没有（或不止一个）时返回 null，页面显式报错，不退回到 /
+const pcRoot = (c) => (c && Array.isArray(c.roots) && c.roots.length === 1 ? c.roots[0] : null)
+// 文件夹太大、只列出了一部分：数量取自回答本身（实时浏览上限 20,000，历史列表上限 5,000，各自不同）
+const truncatedText = (live, listed) => (live
+  ? `这个文件夹超过 ${fmtCount(listed)} 项，只列出按名称排序的前 ${fmtCount(listed)} 项。`
+  : `这个文件夹在这个时间点里超过 ${fmtCount(listed)} 项，只列出按名称排序的前 ${fmtCount(listed)} 项。`)
 function joinedInfo(c) {
   if (!c) return { text: '正在读取这台电脑在 PVE 上的勾选…', items: null }
   const items = (c.selection && c.selection.items) || 0
@@ -375,9 +418,9 @@ const sameView = (a, b) => a.pc === b.pc && a.path === b.path && a.live === b.li
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { stateInfo, fmtSize, fmtCount, toSec, fmtHm, fmtDay, fmtWhen, snapSeconds, snapLabel, joinPath, parentPath,
-    baseName, isUnder, relOf, absOf, crumbs, apiUrl, wizardSteps, entryIcon, cloneSel, canonSel, sameSel, cpCmp, draftCheck,
-    isTopItem, shownCheck, toggleSel, selDiff, onlyShrinks, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
-    keepText, historyKeep, everyText, joinedInfo, sameView, expiryText }
+    baseName, isUnder, relOf, absOf, crumbs, apiUrl, wizardSteps, entryIcon, cloneSel, canonSel, sameSel, cpCmp, covered, draftCheck,
+    isTopItem, shownCheck, toggleSel, selDiff, widenedAt, shownRows, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
+    keepText, historyKeep, everyText, joinedInfo, sameView, expiryText, pcRoot, truncatedText }
 }
 
 // ======================================================================== 页面
@@ -460,7 +503,7 @@ if (typeof document !== 'undefined') (() => {
 
   // ---------- 数据 ----------
   const comp = () => S.computers.find((c) => c.name === S.pc) || null
-  const rootOf = (c) => (c && c.roots && c.roots[0]) || '/'
+  const rootOf = pcRoot
   const keyOf = (path) => `${S.pc}\n${S.live ? 'live' : S.snap}\n${path}`
   const listOf = (path) => S.lists.get(keyOf(path)) || null
   const savedSel = () => (S.sel ? S.sel.selection : { units: [] })
@@ -473,15 +516,17 @@ if (typeof document !== 'undefined') (() => {
   const sensKey = (pc, path) => `${pc}\n${path}`
   const entryAt = (path) => { const L = listOf(parentPath(path)); return L && L.entries ? L.entries.find((e) => e.name === baseName(path)) || null : null }
 
+  function applyOverview(data) {
+    S.computers = data.computers || []
+    S.serverNow = toSec(data.now); S.seenAt = Date.now() / 1000
+    if (S.pc && !comp()) { S.pc = null; S.mview = 'list' }
+    const c = comp()
+    if (c && !c.online && S.live) goHistory('电脑离线，已切到最近的时间点')
+    render()
+  }
   async function loadOverview() {
     try {
-      const data = await get('/api/overview')
-      S.computers = data.computers || []
-      S.serverNow = toSec(data.now); S.seenAt = Date.now() / 1000
-      if (S.pc && !comp()) { S.pc = null; S.mview = 'list' }
-      const c = comp()
-      if (c && !c.online && S.live) goHistory('电脑离线，已切到最近的时间点')
-      render()
+      applyOverview(await get('/api/overview'))
     } catch (e) {
       if (e.status !== 401) toast(e.message, true)
     }
@@ -532,6 +577,7 @@ if (typeof document !== 'undefined') (() => {
     S.pc = name
     const c = comp()
     S.cwd = rootOf(c); S.file = null; S.preview = null; S.versions = null
+    if (!S.cwd) { S.exp = new Set(); S.lists.clear(); S.sel = null; S.draft = null; S.snaps = []; S.snap = null; S.mview = 'files'; render(); return }
     S.exp = new Set([S.cwd]); S.lists.clear(); S.sel = null; S.draft = null; S.snaps = []; S.snapsError = null; S.snap = null
     S.live = !!c.online; S.mview = 'files'
     render()
@@ -577,7 +623,7 @@ if (typeof document !== 'undefined') (() => {
       if (live) {
         const data = await get('/api/live/ls', { source: c.name, root: '0', path: relOf(rootOf(c), path), cursor: more && old ? old.next : undefined })
         for (const e of data.entries) if (e.sensitive) S.sensitive.add(sensKey(c.name, joinPath(path, e.name)))
-        next = { entries: (more && old && old.entries ? old.entries : []).concat(data.entries), next: data.next_cursor, total: data.total, tooMany: data.too_many }
+        next = { live: true, entries: (more && old && old.entries ? old.entries : []).concat(data.entries), next: data.next_cursor, total: data.total, tooMany: data.too_many }
       } else {
         const data = await get('/api/ls', { source: c.name, snap: S.snap, path })
         for (const e of data.entries) if (e.sensitive) S.sensitive.add(sensKey(c.name, joinPath(path, e.name)))
@@ -655,8 +701,9 @@ if (typeof document !== 'undefined') (() => {
   function toggle(path, isDir, on) {
     if (!editable() || S.freeze) return
     const r = toggleSel(S.draft, rootOf(comp()), path, isDir, on)
-    if (r.error) { toast(LOCAL_ERRORS[r.error] || r.error, true); render(); return }
-    if (!S.live && offline() && !onlyShrinks(S.draft, r.sel)) { toast('电脑离线，暂时只能取消勾选', true); render(); return }
+    if (r.error) { toast(r.message || LOCAL_ERRORS[r.error] || r.error, true); render(); return }
+    // 离线时只接受取消勾选：取消勾选从不扩大备份范围（selection_vectors 的 toggle 向量核对过），保存时再以试算的 widens 为准
+    if (!S.live && offline() && on) { toast('电脑离线，暂时只能取消勾选', true); render(); return }
     S.draft = r.sel
     render()
   }
@@ -664,17 +711,18 @@ if (typeof document !== 'undefined') (() => {
 
   // 保存：先冻结要提交的勾选和改动清单；试算、确认清单、正式保存都用这一份，期间不能再改。
   // 勾选以 PVE 的回答为准（selection 是 canonical_selection 的结果）：试算答回来的和草稿不同时，
-  // 按 PVE 整理后的勾选再试算一次、列出整理后的改动，请用户确认后才保存（正式保存总是和紧挨着的试算同一个请求体）。
+  // 按 PVE 整理后的勾选再试算一次、列出整理后的改动，请用户确认后才保存。
+  // 是否扩大备份范围只看最后一次试算的 widens（决策 #20，服务端按集合判断）：电脑离线时 widens=true 一律不保存。
+  // 正式提交前一律复核（submitCheck）：要提交的就是最后一次试算的请求体；电脑现在是否在线重新读总览。
   async function save() {
     const c = comp()
     if (!c || !dirty() || S.freeze) return
-    let freeze = { pc: c.name, rows: selDiff(savedSel(), S.draft),
+    let freeze = { pc: c.name, saved: cloneSel(savedSel()), rows: selDiff(savedSel(), S.draft),
       body: { source: c.name, base_revision: S.sel.revision, selection: canonSel(S.draft) } }
-    if (offline() && freeze.rows.some((r) => r.add)) { offlineAdds(freeze.rows); return }
     S.freeze = freeze; render()
     let dry
     try {
-      dry = await post('/api/selection', { ...freeze.body, dry_run: true })
+      dry = await dryRun(freeze)
       const got = canonSel(dry.selection)
       if (!sameSel(got, freeze.body.selection)) {
         if (sameSel(got, savedSel())) {
@@ -682,9 +730,9 @@ if (typeof document !== 'undefined') (() => {
           toast('PVE 整理后的勾选和已保存的一样，没有要保存的改动')
           return
         }
-        freeze = S.freeze = { ...freeze, tidied: true, rows: selDiff(savedSel(), got), body: { ...freeze.body, selection: got } }
+        freeze = S.freeze = { ...freeze, tidied: true, rows: selDiff(freeze.saved, got), body: { ...freeze.body, selection: got } }
         render()
-        dry = await post('/api/selection', { ...freeze.body, dry_run: true })
+        dry = await dryRun(freeze)
         if (!sameSel(dry.selection, got)) throw { message: 'PVE 整理勾选的结果前后不一致，请刷新页面后再试' }
       }
     } catch (e) {
@@ -692,11 +740,40 @@ if (typeof document !== 'undefined') (() => {
       if (e.status !== 401) saveRefused(e)
       return
     }
-    if (freeze.tidied || (dry.notices || []).length) confirmSave(c, freeze, dry.notices || [])
+    if (offline() && widens(freeze)) { S.freeze = null; render(); offlineRefused('电脑离线，这次改动暂时不能保存', freeze); return }
+    const rows = listRows(freeze)
+    if (freeze.tidied || (dry.notices || []).length || rows.length !== freeze.rows.length) confirmSave(c, freeze, dry.notices || [])
     else doSave(c, freeze)
+  }
+  // 试算一次，并记下这次试算的请求体和回答：正式保存只发这一份（去掉 dry_run），扩大与否也只看这一次的 widens
+  async function dryRun(freeze) {
+    const body = { ...freeze.body, dry_run: true }
+    const res = await post('/api/selection', body)
+    freeze.dry = { body: JSON.stringify(body), res }
+    return res
+  }
+  const widens = (freeze) => !!freeze.dry && freeze.dry.res.widens !== false
+  const listRows = (freeze) => shownRows(freeze.rows, freeze.saved, freeze.body.selection, freeze.dry && freeze.dry.res)
+  // 正式提交前的复核；不通过时返回要告诉用户的话（一个函数），通过时返回 null
+  async function submitCheck(c, freeze) {
+    if (!freeze.dry || freeze.dry.body !== JSON.stringify({ ...freeze.body, dry_run: true })) {
+      return () => toast('未保存：要提交的勾选和最后一次试算的不一样，请重新保存', true)
+    }
+    let pc
+    try {
+      applyOverview(await get('/api/overview'))
+      pc = S.computers.find((x) => x.name === c.name) || null
+    } catch (e) {
+      return e.status === 401 ? () => {} : () => toast(`未保存：读不到电脑现在的状态（${e.message}），请稍后再试`, true)
+    }
+    if (!pc) return () => toast(`未保存：PVE 上已经没有 ${c.name} 这台电脑`, true)
+    if (!pc.online && widens(freeze)) return () => offlineRefused('电脑已经离线，这次改动暂时不能保存', freeze)
+    return null
   }
   async function doSave(c, freeze) {
     S.freeze = { ...freeze, sending: true }; render()
+    const refused = await submitCheck(c, freeze)
+    if (refused) { S.freeze = null; render(); refused(); return }
     try {
       const res = await post('/api/selection', freeze.body)
       const sel = canonSel(res.selection)
@@ -715,11 +792,12 @@ if (typeof document !== 'undefined') (() => {
       S.freeze = null; render()
     }
   }
-  // 离线时草稿里有新增的勾选（在线时加的，后来电脑断开）：不提交，说明原因
-  function offlineAdds(rows) {
-    const close = dialog('电脑离线，新增的勾选暂时不能保存', 'i-plug', h('div', null,
-      h('p', null, '离线时只能取消勾选。下面这些是新增的，要等电脑上线后再保存：'),
-      changeList(rows.filter((r) => r.add)),
+  // 离线时不能扩大备份范围：不提交，说明原因（试算后就看出来的，和正式提交前复核时才发现的，用同一个说明）
+  function offlineRefused(title, freeze) {
+    const adds = listRows(freeze).filter((r) => r.add)
+    const close = dialog(title, 'i-plug', h('div', null,
+      h('p', null, '离线时只能取消勾选。PVE 试算的结果是这次改动会扩大备份范围，要等电脑上线后再保存' + (adds.length ? '：' : '。')),
+      adds.length ? changeList(adds) : null,
       h('p', { class: 'mute' }, '可以先撤销全部改动，只取消勾选后保存；或者等电脑上线。')),
     [btn('', null, '返回', () => close(), { key: 'dlg:back' }), btn('', 'i-undo', '撤销全部改动', () => { close(); undo() }, { key: 'dlg:undo' })], null, 'foot:save')
   }
@@ -739,12 +817,12 @@ if (typeof document !== 'undefined') (() => {
   const changeList = (rows) => h('ul', { class: 'chg' }, rows.map((r) => h('li', null,
     h('span', { class: 'tag ' + (r.add ? 'add' : 'del') }, r.label), h('span', { class: 'mono ell sp', title: r.path }, r.path))))
   function confirmSave(c, freeze, notices) {
-    const removes = freeze.rows.some((r) => !r.add)
+    const rows = listRows(freeze), removes = rows.some((r) => !r.add)
     let confirmed = false
-    const close = dialog(`保存 ${freeze.rows.length} 处改动`, 'i-save', h('div', null,
+    const close = dialog(`保存 ${rows.length} 处改动`, 'i-save', h('div', null,
       freeze.tidied ? h('p', { class: 'tidied' }, icon('i-info', 's c-teal'),
         h('span', null, 'PVE 按规则整理了这份勾选，和页面上的草稿不完全一样。下面是整理后的改动，保存的也是整理后的勾选。')) : null,
-      changeList(freeze.rows),
+      changeList(rows),
       h('ul', { class: 'notes-list' }, notices.map((n) => h('li', null, icon('i-info', 's c-teal'), h('span', null, noticeText(n) || n.code)))),
       removes ? h('div', { class: 'keep' }, icon('i-shield', 's c-teal'), h('span', null, keepText(c.keep))) : null,
       h('p', { class: 'mute' }, c.next_round ? `保存后，下一轮备份（${fmtHm(c.next_round)}）时生效。` : '保存后，下一轮备份时生效。')),
@@ -842,7 +920,7 @@ if (typeof document !== 'undefined') (() => {
     }
     if (!S.computers.length) kids.push(h('div', { class: 'hint' }, '还没有电脑。点右上角的「添加电脑」。'))
     const c = comp()
-    if (c) {
+    if (c && rootOf(c)) {
       const title = S.live ? `${c.name} 上可浏览的目录` : offline() ? `${c.name} 在这个时间点的目录（离线）` : `${c.name} 在这个时间点的目录`
       kids.push(h('div', { class: 'side-sec' }, h('div', { class: 'sh' }, icon('i-folder', 's'), h('span', { class: 'sp ell' }, title)),
         h('div', { class: 'tree', role: 'tree', 'aria-label': title }, treeNode(rootOf(c), null, 0))))
@@ -976,6 +1054,10 @@ if (typeof document !== 'undefined') (() => {
         ? blank('i-pc', '选择左边的一台电脑', '可以浏览它上面的文件、勾选要备份的内容，也可以查看各个时间点的备份。')
         : blank('i-pc', '还没有电脑', '添加一台电脑：页面生成一条命令，在那台电脑上运行一次。', btn('pri', 'i-plus', '添加电脑', () => openWizard())))
     }
+    if (!rootOf(c)) {
+      return h('section', { class: 'list', 'aria-label': '文件' }, blank('i-bad', '没有可浏览的目录',
+        `PVE 上没有登记 ${c.name} 可以浏览的目录，不能浏览、勾选或查看时间点。请用「添加电脑」按原来的名字重新接入这台电脑。`))
+    }
     const head = h('div', { class: 'thead' }, h('span'), h('span', null, '名称'), h('span', { class: 'sz' }, '大小'), h('span', { class: 'tm' }, '修改时间'), h('span'))
     let body
     const L = listOf(S.cwd)
@@ -991,7 +1073,7 @@ if (typeof document !== 'undefined') (() => {
     else if (!L.entries.length) body = blank('i-folder', '空文件夹', '')
     else {
       const rows = L.entries.map((e) => fileRow(e, joinPath(S.cwd, e.name)))
-      body = [L.tooMany ? h('div', { class: 'banner stale slim' }, icon('i-info'), h('span', { class: 'txt' }, '这个文件夹超过 20,000 项，只列出按名称排序的前 20,000 项。')) : null,
+      body = [L.tooMany ? h('div', { class: 'banner stale slim' }, icon('i-info'), h('span', { class: 'txt' }, truncatedText(S.live, L.live ? L.total : L.entries.length))) : null,
         h('div', { class: 'rows', 'data-keep': 'rows', role: 'list' }, rows),
         L.next || L.more ? h('div', { class: 'more' }, `已显示 ${fmtCount(L.entries.length)} / ${fmtCount(L.total)} 项`,
           btn('sm', L.more ? 'i-wait' : 'i-down', L.more ? '正在加载…' : '再加载 200 项', () => load(S.cwd, true), { disabled: L.more, key: 'list:more' })) : null]
@@ -1026,7 +1108,7 @@ if (typeof document !== 'undefined') (() => {
   // ---------- 右栏：预览或文件夹信息 ----------
   function pane() {
     const c = comp()
-    if (!c) return h('aside', { class: 'pv' })
+    if (!c || !rootOf(c)) return h('aside', { class: 'pv' })
     if (!S.file) {
       const L = listOf(S.cwd), entry = entryAt(S.cwd), isRoot = S.cwd === rootOf(c)
       const chk = isRoot ? draftCheck(draftSel().units, S.cwd, true) : entry ? shownCheck(entry, S.cwd, savedSel(), draftSel()) : null

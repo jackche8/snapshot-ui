@@ -26,13 +26,18 @@ def main() -> int:
         print(__doc__)
         return 2
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
-    with tempfile.TemporaryDirectory() as tmp:
-        env["PVE_PAGE_SHOTS"] = tmp
-        run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_pve_page.py"], cwd=ROOT, env=env)
+    # 截图、pytest 的临时目录、浏览器的临时文件都放进同一个临时目录，跑完整个删掉。
+    # 用系统临时目录而不是仓库里的 .pp/tmp/：Chromium 的套接字路径（$TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket）不能超过 107 个字符
+    with tempfile.TemporaryDirectory(prefix="pve-page-render.") as tmp:
+        shots_dir = Path(tmp) / "shots"
+        shots_dir.mkdir()
+        env.update(PVE_PAGE_SHOTS=str(shots_dir), TMPDIR=tmp)
+        run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={tmp}/pytest",
+                              "tests/test_pve_page.py"], cwd=ROOT, env=env)
         if run.returncode != 0:
             print("页面测试没有全部通过，截图没有更新", file=sys.stderr)
             return run.returncode
-        shots = sorted(Path(tmp).glob("*.png"))
+        shots = sorted(shots_dir.glob("*.png"))
         for shot in shots:
             shutil.copyfile(shot, HERE / shot.name)
             print(shot.name)

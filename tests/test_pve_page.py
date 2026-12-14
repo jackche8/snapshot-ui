@@ -65,7 +65,11 @@ def fixture(name: str) -> dict[str, Any]:
 
 class FakeApi:
     """`scene`: fixtures that win over the others for the same request (an error for a folder, another overview).
-    `forward`: endpoints sent to the real page service for this test only."""
+    `forward`: endpoints sent to the real page service for this test only.
+    When several successful fixtures answer the same request and neither the scene nor DEFAULTS picks one, the test
+    fails (no silent choice by name)."""
+
+    DEFAULTS = ("overview__mixed", "session__logged_in")  # the usual answers where other fixtures answer the same request
 
     def __init__(self, upstream: Web, scene: tuple[str, ...] = (), delay_scale: float = 0.0,
                  forward: frozenset[tuple[str, str]] = frozenset()) -> None:
@@ -151,10 +155,14 @@ class FakeApi:
         key = "body" if method == "POST" else "query"
         same = [fx for fx in self.fixtures.values()
                 if (fx["request"]["method"], fx["request"]["path"]) == (method, path) and fx["request"][key] == data]
-        for name in self.scene:
+        for name in [*self.scene, *self.DEFAULTS]:
             if self.fixtures[name] in same:
                 return self.fixtures[name]
         same.sort(key=lambda fx: (fx["response"]["status"] != 200, fx["name"]))
+        ok = [fx["name"] for fx in same if fx["response"]["status"] == 200]
+        if len(ok) > 1:
+            with self.lock:
+                self.bad.append(f"{method} {path} {data}: several fixtures answer it ({ok}); pick one with a scene")
         return same[0] if same else None
 
     def handle(self, h: BaseHTTPRequestHandler, method: str) -> None:
@@ -657,8 +665,9 @@ def test_online_additions_are_not_saved_after_going_offline(fake: Any, ui: Any) 
     pg.locator(".foot .btn.pri").click()
     dlg = pg.locator(".dlg")
     dlg.wait_for()
-    assert "电脑离线，新增的勾选暂时不能保存" in dlg.inner_text() and "/data/restore" in dlg.inner_text()
-    assert api.selection_posts() == [], "nothing is sent while the draft adds something and the computer is offline"
+    assert "电脑离线，这次改动暂时不能保存" in dlg.inner_text() and "/data/restore" in dlg.inner_text()
+    assert api.selection_posts() == [fixture("selection_post__dry_run_restore")["request"]["body"]], \
+        "the dry run only (it says widens=true): no real save while the computer is offline"
     dlg.locator("footer .btn", has_text="撤销全部改动").click()
     assert pg.locator(".foot.dirty").count() == 0
     # History rows of ticked folders can still be unticked offline (package.json is inside the projects unit).
@@ -666,6 +675,127 @@ def test_online_additions_are_not_saved_after_going_offline(fake: Any, ui: Any) 
     pg.wait_for_selector(".rows .trow >> text=package.json")
     t.row("package.json").locator("input").uncheck()
     assert "未保存：取消 1 项" in t.text(".foot.dirty")
+
+
+
+def _go_offline_at_data(api: FakeApi, t: Ui) -> None:
+    """Back to /data with only projects unfolded (the history fixtures cover those), then the computer is found offline."""
+    pg = t.pg
+    t.tree("/data").locator(".nmb").click()
+    t.tree("notes").locator(".chev").click()  # fold notes: no history fixture for /data/notes
+    api.use("live_ls__error_offline", "overview__desktop_offline")
+    t.tree("projects").locator(".chev").click()  # unfolding projects finds the computer offline
+    pg.wait_for_selector("#toast >> text=电脑离线，已切到最近的时间点")
+    pg.wait_for_selector(".rows .trow >> text=oldstuff")
+
+
+def test_offline_draft_that_widens_is_not_saved(fake: Any, ui: Any) -> None:
+    """R1 (decision #20), the reviewer's counterexample (a): notes (include mode) is ticked as a whole folder, then
+    todo.md is unticked.  The change list alone shows only 「不再同步 todo.md」, but other.txt and the rest of notes are
+    now backed up: the dry run says widens=true.  Offline that is not saved, and the list says where the range grows.
+    Only unticking todo.md (widens=false) is saved offline; online the widening change is shown and saved."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    narrow = [fixture(f"selection_post__{k}_notes_uncheck_todo")["request"]["body"] for k in ("dry_run", "saved")]
+    wide = [fixture(f"selection_post__{k}_notes_whole_but_todo")["request"]["body"] for k in ("dry_run", "saved")]
+
+    def open_notes() -> None:
+        pg.wait_for_selector(".rows .trow >> text=notes")
+        t.row("notes").locator(".nmb").click()
+        pg.wait_for_selector(".rows .trow >> text=todo.md")
+
+    def whole_but_todo() -> None:
+        pg.wait_for_selector(".rows .trow >> text=notes")
+        t.row("notes").locator("input").click()  # partial (include mode) → the whole folder
+        open_notes()
+        assert t.row("other.txt").locator("input").is_checked(), "the whole of notes: other.txt is in now"
+        t.row("todo.md").locator("input").uncheck()
+        assert "未保存：取消 1 项" in t.text(".foot.dirty"), "the list alone looks like an untick only"
+
+    # Unticking only todo.md while offline: widens=false, saved.
+    open_notes()
+    t.row("todo.md").locator("input").uncheck()
+    _go_offline_at_data(api, t)
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector("#toast >> text=已保存")
+    assert api.selection_posts() == narrow
+
+    # The widening draft while offline: the dry run goes out, nothing is saved, the list names notes.
+    api.use()
+    pg.reload()
+    whole_but_todo()
+    _go_offline_at_data(api, t)
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector(".dlg >> text=电脑离线，这次改动暂时不能保存")
+    seen = t.text(".dlg")
+    assert "备份范围有扩大" in seen and "/data/notes" in seen, seen
+    t.no_overflow("offline widening refused")
+    t.shot("desktop-offline-widens")
+    assert api.selection_posts() == narrow + wide[:1], "the dry run only"
+    pg.locator(".dlg footer .btn", has_text="返回").click()
+    assert pg.locator(".foot.dirty").count() == 1, "the draft is kept"
+
+    # Online the same change is shown for what it is before it is saved.
+    api.use()
+    pg.reload()
+    whole_but_todo()
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector(".dlg >> text=保存 2 处改动")
+    rows = [r.inner_text() for r in pg.locator(".dlg .chg li").all()]
+    assert rows == ["备份范围有扩大\n/data/notes", "不再同步\n/data/notes/todo.md"], rows
+    pg.locator(".dlg footer .btn.pri").click()
+    pg.wait_for_selector("#toast >> text=已保存")
+    assert api.selection_posts() == narrow + wide[:1] + wide
+
+def test_going_offline_after_the_dry_run_is_checked_before_saving(fake: Any, ui: Any) -> None:
+    """R1 (decision #20, item 2): right before the real save the page reads the overview again.  The dry run went out
+    while desktop was online; by the time the user confirms, desktop is offline: an addition is not saved."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    pg.wait_for_selector(".rows .trow >> text=projects")
+    t.row("projects").locator(".nmb").click()
+    pg.wait_for_selector(".rows .trow >> text=old")
+    t.row("old").locator("input").check()  # re-tick old/: an addition (the dry run has a notice, so a confirmation)
+    pg.locator(".foot .btn.pri").click()
+    dlg = pg.locator(".dlg")
+    dlg.wait_for()
+    overviews = len(api.asked("GET", "/api/overview"))
+    api.use("overview__desktop_offline")  # desktop goes offline now
+    dlg.locator("footer .btn.pri").click()
+    pg.wait_for_selector(".dlg >> text=电脑已经离线，这次改动暂时不能保存")
+    assert "/data/projects/old" in t.text(".dlg") and "离线时只能取消勾选" in t.text(".dlg")
+    assert "离线（最后在线 今天 11:44）" in t.text(".pcrow.on"), t.text(".pcrow.on")
+    assert len(api.asked("GET", "/api/overview")) == overviews + 1, "the overview is read again before the real save"
+    assert api.selection_posts() == [fixture("selection_post__dry_run")["request"]["body"]], "the dry run only, no real save"
+    pg.locator(".dlg footer .btn", has_text="返回").click()
+    assert pg.locator(".foot.dirty").count() == 1, "the draft is kept"
+
+
+def test_offline_tidied_selection_with_additions_is_not_saved(fake: Any, ui: Any) -> None:
+    """R1 (decision #20): offline, the user only unticks; PVE's tidied version of it adds something (its dry run says
+    widens=true).  Nothing is saved.  Injected answers: only an injected answer can differ from
+    the canonical selection the page sends (see test_the_server_selection_is_what_is_saved)."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    dry = fixture("selection_post__dry_run_laptop")["request"]["body"]  # laptop: untick music
+    tidy = copy.deepcopy(dry["selection"])
+    tidy["units"] = sorted(tidy["units"] + [{"path": "/home/alice/music", "include": None, "exclude": []}], key=lambda u: u["path"])
+    dry2 = {**dry, "selection": tidy}
+    for body in (dry, dry2):
+        api.inject("POST", "/api/selection", body, 200,
+                   {"revision": None, "applies_at": None, "notices": [], "selection": tidy, "widens": True})
+    pg.wait_for_selector(".rows .trow >> text=docs")
+    pg.locator(".pcrow", has_text="laptop").click()
+    pg.wait_for_selector(".rows .trow >> text=music")
+    t.row("music").locator("input").click()  # offline: the partial music is unticked as a whole
+    assert "未保存：取消 1 项" in t.text(".foot.dirty")
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector(".dlg >> text=电脑离线，这次改动暂时不能保存")  # PVE's version widens: refused before any confirmation
+    assert "全部勾选" in t.text(".dlg") and "/home/alice/music" in t.text(".dlg"), "PVE's version takes all of music"
+    assert api.selection_posts() == [dry, dry2], "two dry runs, no real save"
 
 
 # ---------------------------------------------------------------------------
@@ -978,10 +1108,10 @@ def test_the_server_selection_is_what_is_saved(fake: Any, ui: Any) -> None:
             u["exclude"] = ["tmp/"]
     dry2 = {**dry, "selection": tidy}
     saved2 = {k: v for k, v in dry2.items() if k != "dry_run"}
-    api.inject("POST", "/api/selection", dry, 200, {"revision": None, "applies_at": None, "notices": [], "selection": tidy})
-    api.inject("POST", "/api/selection", dry2, 200, {"revision": None, "applies_at": None, "notices": [], "selection": tidy})
+    api.inject("POST", "/api/selection", dry, 200, {"revision": None, "applies_at": None, "notices": [], "selection": tidy, "widens": True})
+    api.inject("POST", "/api/selection", dry2, 200, {"revision": None, "applies_at": None, "notices": [], "selection": tidy, "widens": True})
     api.inject("POST", "/api/selection", saved2, 200,
-               {"revision": 9, "applies_at": "2026-12-13T12:00:00Z", "notices": [], "selection": tidy})
+               {"revision": 9, "applies_at": "2026-12-13T12:00:00Z", "notices": [], "selection": tidy, "widens": True})
     t.row("restore").locator("input").check()
     assert "未保存：新增 1 项" in t.text(".foot.dirty")
     pg.locator(".foot .btn.pri").click()
