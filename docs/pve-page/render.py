@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """重新生成本目录里保险库页面（web/pve/）的截图。
 
-截图由 tests/test_pve_page.py 在无头 Chromium（Playwright）里拍下：页面是真实的 web/pve/，
+截图由 tests/test_pve_page.py 和 tests/test_pve_page_save.py 在无头 Chromium（Playwright）里拍下：页面是真实的 web/pve/，
 契约里的接口用 tests/fixtures/pve_api/ 的样例数据回答；只有真密码登录、真实时间点和「添加电脑」两个测试
 把声明过的接口转给真实的页面服务。本脚本只是把测试跑一遍，再把截图拷到这里。
 
@@ -33,7 +33,7 @@ def main() -> int:
         shots_dir.mkdir()
         env.update(PVE_PAGE_SHOTS=str(shots_dir), TMPDIR=tmp)
         run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={tmp}/pytest",
-                              "tests/test_pve_page.py"], cwd=ROOT, env=env)
+                              "tests/test_pve_page.py", "tests/test_pve_page_save.py"], cwd=ROOT, env=env)
         if run.returncode != 0:
             print("页面测试没有全部通过，截图没有更新", file=sys.stderr)
             return run.returncode

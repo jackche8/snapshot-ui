@@ -10,6 +10,7 @@
 | `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量 |
 | `desktop-unsaved.png` | 重新勾选之前取消的文件夹后，底栏显示「未保存」 |
 | `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示 |
+| `desktop-save-widened.png` | 草稿里已经有一条新增（勾选 restore），notes 又从 include 变成整个文件夹：按试算的 `widened` 逐处列出「备份范围有扩大」、按 `narrowed` 逐处列出「不再同步」，页面已经列出的同类行不重复；只要有扩大，保存前一定确认 |
 | `desktop-save-tidied.png` | PVE 整理后的勾选和页面上的草稿不同：先说明，列出整理后的改动，保存的是整理后的勾选 |
 | `desktop-switch-guard.png` | 有没保存的改动时切换电脑，先问一句 |
 | `desktop-loading.png` | 打开文件夹时从电脑读取（1 到 3 秒） |
@@ -18,7 +19,7 @@
 | `desktop-error-timeout.png` | 读取超时，可以重试 |
 | `desktop-quota-stopped.png` | 保险库空间已满、已停止备份（已有时间点不会被删除） |
 | `desktop-offline-history.png` | 离线的电脑：查看最近的时间点，只能取消勾选；部分勾选的项点一下取消整项 |
-| `desktop-offline-widens.png` | 离线时保存一份会扩大备份范围的草稿（include 变成整个文件夹、再取消一项）：按试算的 `widens` 拦下，清单写明「备份范围有扩大」 |
+| `desktop-offline-widens.png` | 离线时保存一份会扩大备份范围的草稿（include 变成整个文件夹、再取消一项）：按试算的 `widens` 拦下，并列出这次的全部改动：扩大的位置按 `widened`、不再同步的位置按 `narrowed` 逐条列出 |
 | `desktop-history-preview.png` | 某个时间点的文件、预览和这个文件在各个时间点的版本 |
 | `desktop-restore-command.png` | 「找回命令」弹窗，有效期按回答里的 `expires` 算 |
 | `desktop-wizard-command.png`、`desktop-wizard-fingerprint.png`、`desktop-wizard-done.png` | 「添加电脑」的三个阶段（用同名电脑 desktop 重新加入的样例：完成时说明 PVE 上保留着原来的勾选） |
@@ -30,7 +31,7 @@
 python3 docs/pve-page/render.py
 ```
 
-它运行 `tests/test_pve_page.py`，再把测试拍下的截图拷到这里。测试的做法：
+它运行 `tests/test_pve_page.py`（浏览、历史、预览、出错、登录、手机、添加电脑）和 `tests/test_pve_page_save.py`（勾选、改动清单、离线、保存被拒），再把测试拍下的截图拷到这里。测试的做法：
 
 - 页面是真实的 `web/pve/`，由真实的页面服务连同它的 CSP 一起提供，在无头 Chromium（Playwright）里打开。
 - 契约（`vault_web/contract.py`）里的接口一律用 `tests/fixtures/pve_api/*.json` 的样例数据回答：GET 按查询参数、

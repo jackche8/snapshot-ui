@@ -85,7 +85,7 @@ for (const [pair, source, rootDir, target, isDir, on] of [
 const V = JSON.parse(fs.readFileSync(path.join(process.argv[3], '..', 'selection_vectors.json'), 'utf8'))
 eq(V.schema, 1)
 assert(V.toggle.length && V.covered.length && V.canonical.length)
-const differ = [] // every vector the page disagrees with, listed at once
+const differ = [] // every toggle / covered vector the page disagrees with (checked at the end)
 const same = (a, b) => { try { eq(a, b); return true } catch (_) { return false } }
 for (const v of V.toggle) {
   const before = JSON.stringify(v.selection)
@@ -103,9 +103,20 @@ for (const c of V.covered) {
     if (got !== probe.covered) differ.push(`covered ${c.name} ${probe.path} is_dir=${probe.is_dir}: page ${got} / python ${probe.covered}`)
   }
 }
-eq(differ, [], `${differ.length} of ${V.toggle.length} toggle + ${V.covered.reduce((n, c) => n + c.probes.length, 0)} covered vectors differ`)
-// The page writes the canonical order itself (it never sends duplicates or the other refusals: the server checks those)
-for (const c of V.canonical.filter((x) => !x.error)) eq(P.canonSel(c.input), c.result, `canonical ${c.name}`)
+// canonical vectors.  Accepted ones: the page writes the canonical order itself, so canonSel must give the same result.
+// Refused ones (duplicates, nested_unit, root_level_file, last_unit, ...): only PVE judges them; the page does not
+// re-implement that check.  What the page does when PVE refuses a dry run is tested in tests/test_pve_page.py
+// (test_refused_dry_runs_keep_the_draft), answering with PVE's own refusal selection_post__error_<code> for every code
+// used here, so each of these codes needs that fixture.
+const accepted = V.canonical.filter((x) => !x.error), refusedCodes = [...new Set(V.canonical.filter((x) => x.error).map((x) => x.error))]
+assert(accepted.length && refusedCodes.length, 'canonical vectors: both accepted and refused ones')
+for (const c of accepted) eq(P.canonSel(c.input), c.result, `canonical ${c.name}`)
+for (const code of refusedCodes) {
+  const file = path.join(process.argv[3], `selection_post__error_${code}.json`)
+  assert(fs.existsSync(file), `refused canonical code ${code}: no fixture selection_post__error_${code} for the page test`)
+  const res = JSON.parse(fs.readFileSync(file, 'utf8')).response
+  eq([res.status, res.body.error.code], [422, code], `selection_post__error_${code}`)
+}
 const T = (s, p, isDir, on) => P.toggleSel(s, root, p, isDir, on)
 eq(sel.units[2].exclude, ['a[1].log', 'old/'], 'the input selection is never changed')
 eq(Object.keys(P.cloneSel(sel)).sort(), ['globals', 'units'], 'only the keys the contract allows')
@@ -137,23 +148,44 @@ const laptop = SEL('laptop').selection
 eq(D(laptop, untick(laptop, '/home/alice/music', true)), [['/home/alice/music', 'partial', 'none', '不再同步', false]])
 // Whether a change widens the backup is the server's (selection_widens, decision #20): the page only shows it.
 // Offline the page accepts unticks only: no untick ever widens (every toggle vector that unticks says widens=false)
-for (const v of V.toggle.filter((x) => !x.on && x.result)) assert(v.widens === false, `untick ${v.name} widens`)
-// The change list never reads as "only removals" when the server says it widens (R1); and never shows an addition when it does not
-const L = (saved, next, dry) => P.shownRows(P.selDiff(saved, next), saved, next, dry).map((r) => [r.path, r.label, r.add])
-for (const w of V.widens) {
-  const rows = P.shownRows(P.selDiff(w.saved || { units: [] }, w.selection), w.saved || { units: [] }, w.selection, { widens: w.widens, notices: [] })
-  if (w.widens) assert(rows.some((r) => r.add), `widens ${w.name}: an addition in the list`)
-  else assert(!rows.some((r) => r.add), `widens ${w.name}: no addition in the list`)
+// Where the backup grows and where it shrinks are the server's too (selection_widened / selection_narrowed, decisions
+// #20, #21): every place in widened shows in the change list as an addition and every place in narrowed as a removal
+// (a row the page already lists of that kind at that path is not repeated), none is left out; widens is exactly
+// "widened is not empty"; with nothing widened there is no addition row, with nothing narrowed no removal row
+const L = (saved, next, dry) => P.shownRows(P.selDiff(saved, next), dry).map((r) => [r.path, r.label, r.add])
+const widenedDiffer = [] // checked at the end
+for (const v of V.toggle.filter((x) => !x.on && x.result && x.widens !== false)) widenedDiffer.push(`toggle ${v.name}: an untick widens (${JSON.stringify(v.widened)})`)
+const checkPlaces = (what, saved, next, res) => {
+  eq(res.widens, res.widened.length > 0, `${what}: widens is "widened is not empty"`)
+  const rows = P.shownRows(P.selDiff(saved, next), res)
+  for (const [field, add] of [['widened', true], ['narrowed', false]]) {
+    const at = rows.filter((r) => r.add === add).map((r) => r.path)
+    const missing = res[field].filter((p) => !at.includes(p))
+    if (missing.length) widenedDiffer.push(`${what}: ${field} ${JSON.stringify(missing)} not listed (list ${JSON.stringify(rows.map((r) => [r.path, r.label]))})`)
+    if (at.length !== new Set(at).size) widenedDiffer.push(`${what}: a ${field} place listed twice`)
+    if (!res[field].length && at.length) widenedDiffer.push(`${what}: rows ${JSON.stringify(at)} although ${field} is empty`)
+  }
 }
+for (const w of V.widens) checkPlaces(`widens ${w.name}`, w.saved || { units: [] }, w.selection, w)
+for (const v of V.toggle.filter((x) => x.result)) checkPlaces(`toggle ${v.name}`, v.selection, v.result, v)
 // R1 (the fixture pair): notes becomes the whole folder, then todo.md is unticked — the list says the range grows at notes
 const R1 = FXALL('selection_post__dry_run_notes_whole_but_todo')
 eq(L(sel, R1.request.body.selection, R1.response.body), [['/data/notes', '备份范围有扩大', true], ['/data/notes/todo.md', '不再同步', false]])
-eq(P.widenedAt(sel, R1.request.body.selection, []), ['/data/notes'], 'no notice: the unit that became a whole folder')
-eq(P.widenedAt(sel, R1.request.body.selection, [{ code: 'adds_whole', path: '/data/notes/x', affected: [] }]), ['/data/notes/x'], 'a notice names it')
+// S2 (review batch 2): notes becomes the whole folder and restore is ticked: both places are listed, though restore
+// already makes an addition row
+const S2 = FXALL('selection_post__dry_run_two_widen')
+eq(S2.response.body.widened, ['/data/notes', '/data/restore'])
+eq(L(sel, S2.request.body.selection, S2.response.body),
+  [['/data/notes', '备份范围有扩大', true], ['/data/notes/todo.md', '不再同步', false], ['/data/restore', '新增', true]])
 const NARROW = FXALL('selection_post__dry_run_notes_uncheck_todo')
 eq(L(sel, NARROW.request.body.selection, NARROW.response.body), [['/data/notes/todo.md', '不再同步', false]], 'narrows only: nothing added')
 const OLD = FXALL('selection_post__dry_run')
 eq(L(sel, OLD.request.body.selection, OLD.response.body), [['/data/projects/old', '恢复同步', true]], 'an addition already listed: nothing more')
+// S1 (review batch 2): projects is unticked and projects/app ticked.  The page's own diff sees no change at the unit
+// boundaries; PVE's narrowed and widened name both places
+const DOWN = FXALL('selection_post__dry_run_unit_moves_down')
+eq(L(sel, DOWN.request.body.selection, DOWN.response.body), [['/data/projects', '不再同步', false], ['/data/projects/app', '备份范围有扩大', true]])
+eq(P.shownRows([], undefined), [], 'no dry run yet: only the rows the page works out')
 
 // Size column (decision #15)
 const rootLs = FX('live_ls__root').entries, byName = (list, n) => list.find((e) => e.name === n)
@@ -236,10 +268,17 @@ for (const code of ['merge_gitignore', 'restore_deletes', 'adds_whole', 'absorbs
 }
 eq(P.noticeText({ code: 'something_new', path: '/x', affected: [] }), '')
 assert(P.noticeText({ code: 'absorbs_excludes', path: '/data/work', affected: ['/data/work/site'] }).includes('/data/work/site'))
-eq(P.LOCAL_ERRORS.last_unit, '至少保留一项'); eq(P.LOCAL_ERRORS.nested_unit, '请勾选上层文件夹')
+// The page's own refusals at a click use PVE's sentence for the same code (invalid has the page's own sentences: the
+// page itself refuses only the root and paths with glob characters, PVE's invalid covers many cases)
+for (const code of ['last_unit', 'nested_unit', 'root_level_file']) eq(P.LOCAL_ERRORS[code], FX(`selection_post__error_${code}`).error.message, code)
 
 // Icons
 eq(P.entryIcon({ type: 'dir', name: 'a' }), 'i-folder'); eq(P.entryIcon({ type: 'dir', name: 'a', unreadable: true }), 'i-lock')
 eq(P.entryIcon({ type: 'file', name: 'x.PNG' }), 'i-image'); eq(P.entryIcon({ type: 'file', name: 'x.md' }), 'i-text')
 eq(P.entryIcon({ type: 'link', name: 'x' }), 'i-link'); eq(P.entryIcon({ type: 'file', name: 'x.bin' }), 'i-file')
+
+// Every disagreement with the vectors (toggle, covered, widened), listed together at the end so one run shows them all
+const probes = V.covered.reduce((n, c) => n + c.probes.length, 0)
+eq([...differ, ...widenedDiffer], [], `${differ.length} toggle/covered and ${widenedDiffer.length} widened/narrowed disagreements ` +
+  `(${V.toggle.length} toggle, ${probes} covered probes, ${V.widens.length} widens vectors)`)
 console.log('ok')

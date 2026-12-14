@@ -159,12 +159,13 @@ function includeMatches(name, rel, isDir) {
   if (name.endsWith('/')) return (rel === name.slice(0, -1) && isDir) || rel.startsWith(name)
   return rel === name && !isDir
 }
-// 这份勾选是否备份 path：在某个单元里、被 include 包含（include 模式时），并且没有被排除
+// 这份勾选是否备份 path：在某个单元里、被 include 包含（include 模式时），并且没有被排除。
+// 单元是文件夹：占了单元路径的文件不备份（rsync 拿到的是 <单元>/）
 function covered(path, units, isDir) {
   const u = unitOf(units, path)
   if (!u) return false
   const rel = relUnder(path, u.path)
-  if (rel === null) return true
+  if (rel === null) return isDir
   if (u.include !== null && !u.include.some((n) => includeMatches(n, rel, isDir))) return false
   return !u.exclude.some((n) => nameMatches(n, rel, isDir))
 }
@@ -173,7 +174,7 @@ function draftCheck(units, path, isDir) {
   const u = unitOf(units, path)
   if (!u) return units.some((x) => relUnder(x.path, path) !== null) ? 'partial' : 'none'
   const rel = relUnder(path, u.path)
-  if (rel === null) return u.include !== null || u.exclude.length ? 'partial' : 'all'
+  if (rel === null) return !isDir ? 'none' : u.include !== null || u.exclude.length ? 'partial' : 'all' // 占了单元路径的文件：不备份
   if (!covered(path, [u], isDir)) return 'none'
   if (isDir && u.exclude.some((n) => n.startsWith(rel + '/'))) return 'partial'
   return 'all'
@@ -182,7 +183,7 @@ function draftCheck(units, path, isDir) {
 function isTopItem(units, path, isDir) {
   const u = unitOf(units, path)
   if (!u) return false
-  if (u.path === path) return true
+  if (u.path === path) return isDir
   const rel = relOf(u.path, path)
   return u.include !== null && !rel.includes('/') && u.include.includes(relName(rel, isDir))
 }
@@ -240,19 +241,16 @@ function diffLabel(r, saved) {
   const was = rel !== null && u.exclude.some((n) => nameMatches(n, rel, r.isDir))
   return (was ? '恢复同步' : '新增') + (r.after === 'partial' ? '一部分' : '')
 }
-// 试算说备份范围扩大了（widens），可改动清单里没有新增的一行时（例如 include 变成整个文件夹、再取消其中一项），
-// 补一行「备份范围有扩大」：路径取服务端 notices 的 path；没有提示时取从 include 变成整个文件夹的单元，再不行取有变化的单元。
-function widenedAt(saved, next, notices) {
-  if (notices.length) return uniqSorted(notices.map((n) => n.path))
-  const before = new Map(saved.units.map((u) => [u.path, u]))
-  const whole = next.units.filter((u) => u.include === null && before.has(u.path) && before.get(u.path).include !== null)
-  const changed = whole.length ? whole : next.units.filter((u) => JSON.stringify(u) !== JSON.stringify(before.get(u.path)))
-  return changed.map((u) => u.path)
-}
-function shownRows(rows, saved, next, dry) {
-  if (!dry || dry.widens === false || rows.some((r) => r.add)) return rows
-  const at = widenedAt(saved, next, dry.notices || [])
-  return [...(at.length ? at : ['']).map((path) => ({ path, isDir: true, add: true, label: '备份范围有扩大' })), ...rows]
+// 改动清单加上 PVE 试算给出的每一处扩大（widened，决策 #20、#21）和每一处不再备份（narrowed）：
+// 已经作为新增行列出的扩大位置、已经作为取消行列出的缩小位置不再重复，其余的逐条补一行
+// 「备份范围有扩大」或「不再同步」。哪里扩大、哪里缩小只看 PVE 的回答，页面不自己推断。
+function shownRows(rows, dry) {
+  if (!dry) return rows
+  const listed = (add) => new Set(rows.filter((r) => r.add === add).map((r) => r.path))
+  const adds = listed(true), dels = listed(false)
+  const more = [...dry.widened.filter((p) => !adds.has(p)).map((path) => ({ path, add: true, label: '备份范围有扩大' })),
+    ...dry.narrowed.filter((p) => !dels.has(p)).map((path) => ({ path, add: false, label: '不再同步' }))]
+  return [...rows, ...more].sort((a, b) => cpCmp(a.path, b.path))
 }
 function toggleSel(sel, root, path, isDir, on) {
   const r = toggleRaw(sel, root, path, isDir, on)
@@ -262,8 +260,13 @@ function toggleSel(sel, root, path, isDir, on) {
 function toggleRaw(sel, root, path, isDir, on) {
   const s = cloneSel(sel)
   let units = s.units
-  const u = unitOf(units, path)
+  let u = unitOf(units, path)
   const rel = u ? relUnder(path, u.path) : null
+  if (u && rel === null && !isDir) {
+    // 占了单元路径的文件不备份（covered）：取消它不变；勾选它就是在父目录里勾选这个文件（单元一起并进父目录）
+    if (!on) return { sel: s }
+    u = null
+  }
   if (on && u && rel === null) { // 单元本身：整个文件夹
     u.include = null; u.exclude = []
   } else if (on && u) {
@@ -291,12 +294,12 @@ function toggleRaw(sel, root, path, isDir, on) {
   } else if (rel === null) {
     units = units.filter((x) => x !== u)
   } else if (covered(path, [u], isDir)) {
-    u.exclude = u.exclude.filter((n) => !n.startsWith(rel + '/'))
     const top = (u.include || []).find((n) => n === relName(rel, isDir))
-    if (top !== undefined) {
-      u.include = u.include.filter((n) => n !== top)
-      if (!u.include.length) units = units.filter((x) => x !== u)
-    } else u.exclude.push(relName(rel, isDir))
+    if (top !== undefined) u.include = u.include.filter((n) => n !== top)
+    else u.exclude.push(relName(rel, isDir))
+    // 取消之后已经没有备份的文件夹 rel 时，它下面的排除一起去掉；同名文件夹还在备份时（文件 x 和文件夹 x/ 都包含，只取消了文件）保留
+    if (!covered(path, [u], true)) u.exclude = u.exclude.filter((n) => n === rel + '/' || !n.startsWith(rel + '/'))
+    if (u.include && !u.include.length) units = units.filter((x) => x !== u)
   }
   s.units = units
   return selectionError(s) || { sel: s }
@@ -419,7 +422,7 @@ const sameView = (a, b) => a.pc === b.pc && a.path === b.path && a.live === b.li
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { stateInfo, fmtSize, fmtCount, toSec, fmtHm, fmtDay, fmtWhen, snapSeconds, snapLabel, joinPath, parentPath,
     baseName, isUnder, relOf, absOf, crumbs, apiUrl, wizardSteps, entryIcon, cloneSel, canonSel, sameSel, cpCmp, covered, draftCheck,
-    isTopItem, shownCheck, toggleSel, selDiff, widenedAt, shownRows, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
+    isTopItem, shownCheck, toggleSel, selDiff, shownRows, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
     keepText, historyKeep, everyText, joinedInfo, sameView, expiryText, pcRoot, truncatedText }
 }
 
@@ -712,7 +715,8 @@ if (typeof document !== 'undefined') (() => {
   // 保存：先冻结要提交的勾选和改动清单；试算、确认清单、正式保存都用这一份，期间不能再改。
   // 勾选以 PVE 的回答为准（selection 是 canonical_selection 的结果）：试算答回来的和草稿不同时，
   // 按 PVE 整理后的勾选再试算一次、列出整理后的改动，请用户确认后才保存。
-  // 是否扩大备份范围只看最后一次试算的 widens（决策 #20，服务端按集合判断）：电脑离线时 widens=true 一律不保存。
+  // 是否扩大备份范围只看最后一次试算的 widens / widened（决策 #20、#21，服务端判断）：扩大时在线一律先确认、
+  // 列出每一处扩大；电脑离线时一律不保存。PVE 还列出了页面清单里没有的缩小位置（narrowed）时，也先确认。
   // 正式提交前一律复核（submitCheck）：要提交的就是最后一次试算的请求体；电脑现在是否在线重新读总览。
   async function save() {
     const c = comp()
@@ -741,11 +745,11 @@ if (typeof document !== 'undefined') (() => {
       return
     }
     if (offline() && widens(freeze)) { S.freeze = null; render(); offlineRefused('电脑离线，这次改动暂时不能保存', freeze); return }
-    const rows = listRows(freeze)
-    if (freeze.tidied || (dry.notices || []).length || rows.length !== freeze.rows.length) confirmSave(c, freeze, dry.notices || [])
-    else doSave(c, freeze)
+    if (freeze.tidied || (dry.notices || []).length || widens(freeze) || listRows(freeze).length !== freeze.rows.length) {
+      confirmSave(c, freeze, dry.notices || [])
+    } else doSave(c, freeze)
   }
-  // 试算一次，并记下这次试算的请求体和回答：正式保存只发这一份（去掉 dry_run），扩大与否也只看这一次的 widens
+  // 试算一次，并记下这次试算的请求体和回答：正式保存只发这一份（去掉 dry_run），扩大与否也只看这一次的 widens / widened
   async function dryRun(freeze) {
     const body = { ...freeze.body, dry_run: true }
     const res = await post('/api/selection', body)
@@ -753,7 +757,7 @@ if (typeof document !== 'undefined') (() => {
     return res
   }
   const widens = (freeze) => !!freeze.dry && freeze.dry.res.widens !== false
-  const listRows = (freeze) => shownRows(freeze.rows, freeze.saved, freeze.body.selection, freeze.dry && freeze.dry.res)
+  const listRows = (freeze) => shownRows(freeze.rows, freeze.dry && freeze.dry.res)
   // 正式提交前的复核；不通过时返回要告诉用户的话（一个函数），通过时返回 null
   async function submitCheck(c, freeze) {
     if (!freeze.dry || freeze.dry.body !== JSON.stringify({ ...freeze.body, dry_run: true })) {
@@ -792,12 +796,13 @@ if (typeof document !== 'undefined') (() => {
       S.freeze = null; render()
     }
   }
-  // 离线时不能扩大备份范围：不提交，说明原因（试算后就看出来的，和正式提交前复核时才发现的，用同一个说明）
+  // 离线时不能扩大备份范围：不提交，说明原因（试算后就看出来的，和正式提交前复核时才发现的，用同一个说明），
+  // 并列出这次的全部改动（扩大的和不再同步的都逐条列出，和确认框同一份清单）
   function offlineRefused(title, freeze) {
-    const adds = listRows(freeze).filter((r) => r.add)
+    const rows = listRows(freeze)
     const close = dialog(title, 'i-plug', h('div', null,
-      h('p', null, '离线时只能取消勾选。PVE 试算的结果是这次改动会扩大备份范围，要等电脑上线后再保存' + (adds.length ? '：' : '。')),
-      adds.length ? changeList(adds) : null,
+      h('p', null, '离线时只能取消勾选。PVE 试算的结果是这次改动会扩大备份范围，要等电脑上线后再保存' + (rows.length ? '。这次的改动：' : '。')),
+      rows.length ? changeList(rows) : null,
       h('p', { class: 'mute' }, '可以先撤销全部改动，只取消勾选后保存；或者等电脑上线。')),
     [btn('', null, '返回', () => close(), { key: 'dlg:back' }), btn('', 'i-undo', '撤销全部改动', () => { close(); undo() }, { key: 'dlg:undo' })], null, 'foot:save')
   }
