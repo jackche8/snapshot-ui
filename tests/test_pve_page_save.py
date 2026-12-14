@@ -251,6 +251,9 @@ def test_offline_computer_unticks_a_partial_item_and_saves(fake: Any, ui: Any) -
     pg.wait_for_selector(".notes >> text=电脑离线")
     pg.wait_for_selector(".rows .trow >> text=music")
     assert pg.locator(".when option[value=live]").is_disabled() and pg.locator(".when select").input_value() == LAPTOP_LATEST
+    foot = pg.locator(".foot")
+    assert foot.locator(".btn", has_text="找回这个文件夹").count() == 1 and foot.locator(".btn", has_text="立即备份").count() == 0, \
+        "offline: no 「立即备份」 (PVE would refuse it)"
     music = t.row("music").locator("input")
     assert music.evaluate("el => el.indeterminate") and music.is_enabled()
     assert t.row("music").locator("label.cbx").get_attribute("title") == "部分勾选，点一下取消整项"

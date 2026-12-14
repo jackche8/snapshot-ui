@@ -25,10 +25,11 @@
 | `desktop-root-unknown-offline.png` | 同样不知道根目录，电脑又连不上：离线优先，只说离线的原因和最后在线时间，不提时间点和勾选；照样不浏览（真实服务，`test_vault_live_host` 那条链） |
 | `desktop-offline-history.png` | 离线的电脑：查看最近的时间点，只能取消勾选；部分勾选的项点一下取消整项 |
 | `desktop-offline-widens.png` | 离线时保存一份会扩大备份范围的草稿（include 变成整个文件夹、再取消一项）：按试算的 `widens` 拦下，并列出这次的全部改动：扩大的位置按 `widened`、不再同步的位置按 `narrowed` 逐条列出 |
-| `desktop-history-preview.png` | 某个时间点的文件、预览和这个文件在各个时间点的版本 |
+| `desktop-history-preview.png` | 某个时间点的文件、预览和这个文件在各个时间点的版本；电脑在线时，时间点的底栏也有「立即备份」（离线、不知道根目录时没有） |
 | `desktop-restore-command.png` | 「找回命令」弹窗，有效期按回答里的 `expires` 算 |
 | `desktop-wizard-command.png`、`desktop-wizard-fingerprint.png`、`desktop-wizard-done.png` | 「添加电脑」的三个阶段（用同名电脑 desktop 重新加入的样例：完成时说明 PVE 上保留着原来的勾选） |
 | `phone-1-computers.png`、`phone-2-files.png`、`phone-3-unsaved.png`、`phone-4-preview.png` | 手机：电脑列表、文件、未保存的勾选、预览 |
+| `phone-5-history.png` | 手机上看某个时间点：底栏有「找回这个文件夹」和「立即备份」 |
 
 ## 怎么生成的
 

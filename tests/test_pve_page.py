@@ -716,6 +716,30 @@ def test_versions_error_offers_a_retry(fake: Any, ui: Any) -> None:
     assert "找不到这个文件或文件夹，或者这个时间点已经不在了" in t.text(".blank")
 
 
+def test_backup_now_from_a_time_point(fake: Any, ui: Any) -> None:
+    """「立即备份」 whenever the computer is online, in either view: looking at a time point, the footer has it next to
+    「找回这个文件夹」 (desktop and phone, no sideways scrolling).  Offline or without a known root it is not offered
+    (test_offline_computer_unticks_a_partial_item_and_saves, _root_unknown_page)."""
+    api = fake()
+    for size, shot in ((DESKTOP, None), (PHONE, "phone-5-history")):
+        t = ui(api.base, size)
+        pg = t.pg
+        if size is PHONE:  # the computer list is the first screen on a phone
+            pg.locator(".pcrow", has_text="desktop").click()
+        t.row("docs").wait_for()
+        pg.locator(".when select").select_option(LATEST)
+        foot = pg.locator(".foot")
+        foot.locator(".btn", has_text="找回这个文件夹").wait_for()
+        assert [b.inner_text() for b in foot.locator(".btn").all()] == ["找回这个文件夹", "立即备份"]
+        t.no_overflow(f"history footer {size['width']}")
+        if shot:
+            t.shot(shot)
+        foot.locator(".btn", has_text="立即备份").click()
+        pg.wait_for_selector("#toast >> text=已请求。PVE 在下一轮开始备份")
+        assert pg.locator(".when select").input_value() == LATEST, "still on the time point"
+    assert [body for path, body in api.posts if path == "/api/backup-now"] == [{"source": "desktop"}] * 2
+
+
 def test_server_time_and_settings_come_from_the_overview(fake: Any, ui: Any) -> None:
     """N5: 「今天」 follows the server's now, not the browser clock; frequency and retention come from the computer's
     report and nothing is promised without one.  The first phase predicts no time: the footer says when the last

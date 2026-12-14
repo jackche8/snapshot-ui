@@ -1243,6 +1243,10 @@ if (typeof document !== 'undefined') (() => {
     if (!c) return null
     const use = usageInfo(c.vault_usage)
     const useEl = use ? h('span', { class: 'usage ell' + (use.tone ? ' c-' + use.tone : ''), title: '含历史时间点' }, icon('i-disk', 's'), use.text) : null
+    // 立即备份：电脑在线时，实时和时间点两种底栏都有；离线、不知道根目录时 PVE 会拒绝，不给
+    const backupBtn = () => (!c.online ? null : c.backup_requested
+      ? btn('', 'i-wait', '已请求立即备份', null, { disabled: true, title: '已请求立即备份，等 PVE 下一轮处理', key: 'foot:backup' })
+      : btn('', 'i-play', '立即备份', backupNow, { key: 'foot:backup' }))
     if (dirty() && submitted()) {
       return h('div', { class: 'foot' }, h('span', { class: 'sum' }, footSummary(c.selection)),
         h('span', { class: 'dirtytxt sp' }, icon('i-wait', 's'), '已提交，正在等待 PVE 确认'),
@@ -1266,7 +1270,7 @@ if (typeof document !== 'undefined') (() => {
       const snap = S.snaps.find((s) => s.name === S.snap)
       return h('div', { class: 'foot' }, icon('i-hist', 'c-mute'), h('span', { class: 'sum' }, snap ? `${snapText(snap)} 的时间点` : S.snapsError ? '读不到时间点' : '还没有时间点'),
         h('span', { class: 'mute sp ell only-d' }, historyKeep(c.keep)),
-        snap ? btn('', 'i-term', '找回这个文件夹', () => restoreDialog(S.cwd), { key: 'foot:restore' }) : null)
+        snap ? btn('', 'i-term', '找回这个文件夹', () => restoreDialog(S.cwd), { key: 'foot:restore' }) : null, backupBtn())
     }
     if (!(c.selection && c.selection.items)) {
       return h('div', { class: 'foot' }, icon('i-info', 'c-mute'), h('span', { class: 'sum sp' }, `还没有选择任何内容。勾选文件夹或文件并保存后，${everyText(c.keep)}。`),
@@ -1275,10 +1279,7 @@ if (typeof document !== 'undefined') (() => {
     // 不预测下一轮的时间：只说上次成功的备份和这份勾选是否已经生效；备份频率放在悬停提示里
     const status = [c.last_backup ? `上次成功备份 ${when(c.last_backup)}` : '还没有成功备份', appliedText(c.selection)].filter(Boolean).join(' · ')
     return h('div', { class: 'foot' }, h('span', { class: 'sum' }, footSummary(c.selection)),
-      h('span', { class: 'mute sp ell', title: `${status}。${everyText(c.keep)}` }, status), useEl,
-      c.backup_requested
-        ? btn('', 'i-wait', '已请求立即备份', null, { disabled: true, title: '已请求立即备份，等 PVE 下一轮处理', key: 'foot:backup' })
-        : btn('', 'i-play', '立即备份', backupNow, { key: 'foot:backup' }))
+      h('span', { class: 'mute sp ell', title: `${status}。${everyText(c.keep)}` }, status), useEl, backupBtn())
   }
 
   // ---------- 弹窗 ----------
