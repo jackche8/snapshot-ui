@@ -305,6 +305,7 @@ pct exec 120 -- journalctl -t code-vault-sync --since "2026-12-13 19:18" --until
 | `GET /api/live/preview` | `source, root, path` | `{kind:text\|image\|binary\|link\|special\|sensitive\|too_large, size, mtime, text?, mime?, data_b64?}`（没有 truncated） |
 | `GET /api/selection` | `source` | `{revision, applied_revision, selection:{globals, units}, updated_at}` |
 | `POST /api/selection` | `{source, base_revision, selection, dry_run?}`（完整规范形）。前端先发 `dry_run:true` 拿到需要提示的事项，用户确认后再正式保存 | `{revision, notices:[merge_gitignore\|restore_deletes\|adds_whole\|absorbs_excludes], selection}`（`dry_run` 时 revision 为 null，也不落盘；不返回生效时间，主管裁决「页面是否承诺生效时间」：第一期不预测，总览也没有 next_round，页面看 pending_revision / applied_revision）。`selection` 是 canonical_selection 的结果，试算和正式保存都返回，页面以它为准，和本地草稿不同时提示用户；错误 `conflict`/`invalid`/`root_level_file`/`last_unit`/`nested_unit`，宿主机没响应时 `host_unavailable` |
+| `GET /api/selection/result` | `id`（正式保存回答 202 `accepted_pending` 时给的 `request_id`） | 正式保存交给宿主机后没在期限内等到结果时，`POST /api/selection` 回答 202 `{"error":{"code":"accepted_pending","message","request_id"}}`；试算没等到结果不回答 202，回答 502 `host_unavailable`（试算不落盘，没有可等的结果）。这个接口凭编号回答那次提交确定的状态，总是 200：`{state: pending\|saved\|refused\|unknown, saved, refused}`。`pending` 还在队列里；`saved` 时 `saved` 就是正式保存成功的回答；`refused` 时 `refused` 是 `{code, message}`，和当场被拒的错误相同；`unknown` 是宿主机上没有这次提交的记录（结果文件留 24 小时，或者这个编号不是一次正式保存）。非 200 只表示问不到，页面继续等（云端，cb0fc1b 之后，见 `after-cb0fc1b.md`） |
 | `/api/snapshots`、`/api/ls`、`/api/preview`、`/api/file`、`/api/versions` | A 版原样 | `ls` 的每一项增加 `sync_state` 和 `sensitive`（`common.history_entry_sensitive`：不是文件夹、名字在敏感名单里）；敏感文件的 `preview` 只给 `kind:"sensitive"`、大小和时间，`file` 返回 403 `sensitive`（决定 #17） |
 | `/api/backup-now`、`/api/restore-command`、`/api/join*` | A 版原样 | A 版原样（`restore-command` 的回答带 `expires`，epoch 秒，页面用它显示有效期） |
 | ~~`POST /api/dirs`~~ | A 版的目录列表修改，已删除（B3） | — |
@@ -360,6 +361,8 @@ Unix 套接字 `root:cvgate 0660`，不挂进网页容器。请求和响应各�
 | 2 | 页面 | 「立即备份」 | 新时间点、状态正常；原有 31 个都还在；`applied_revision=1` |
 
 **电脑端的备份程序不需要任何操作。** 本机页面（127.0.0.1:4330）的保险库目录区域在第一期改为**无条件只读**，并链接到 PVE 页面，不依赖 vault-managed 标记文件（主管决定）。本机页面直接从仓库运行，由主管 `git pull` 后重启用户服务（`systemctl --user restart snapshot-ui.service`）即可，不需要 sudo，也不动备份程序。
+
+> 实现和下面这段设计有几处不同，以 `docs/pve-deploy.md`「回退」一节和 `rollback.sh` 为准：参数是 `--programs`，不核对「只增不减」，不跑一轮，定时器恢复成回退前的状态（用户 2026-12-14 定，见 `after-cb0fc1b.md`）。
 
 **回退**：`bash deploy/pve/rollback.sh --to-baseline`：暂停定时器 → 停用 live、intake、gate，关闭网页容器（不销毁）→ **只把宿主机和容器的程序换回 f3d0b72**，状态文件不动（避免 host_seq 倒退）→ 删除 `vb-desktop` 的密钥副本 → 核对时间点只增不减 → **打印「PVE 勾选与电脑配置的差异」**（多出或缺少的目录、exclude、keep_env、respect_gitignore，以及单元的 include 和 exclude）→ 启用定时器并跑一轮。
 - **快照自动挂载**：f3d0b72 拒绝镜像根下的任何挂载，包括 ZFS 的快照自动挂载。回退时先停 gate，再卸载各镜像数据集 `.zfs/snapshot/` 下的自动挂载（或等 `zfs_expire_snapshot`，默认 300 秒）后再跑那一轮；否则最近 5 分钟内浏览过历史的电脑，这一轮会以 `nested mountpoint` 失败（不删快照，下一轮自愈）。rollback.sh 待按此修改（子任务 5）。

@@ -12,7 +12,7 @@
 | `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示；保存后在下一次成功备份时生效，不写时间 |
 | `desktop-save-widened.png` | 草稿里已经有一条新增（勾选 restore），notes 又从 include 变成整个文件夹：按试算的 `widened` 逐处列出「备份范围有扩大」、按 `narrowed` 逐处列出「不再同步」，页面已经列出的同类行不重复；只要有扩大，保存前一定确认 |
 | `desktop-save-operations.png` | 改动的条数只按 PVE 给出的变化位置（`widened`、`narrowed`）计；页面自己算出的操作（这里是勾选 README.md）另外列在「页面上的操作」里，不另计数。背景里 api、site 在草稿里已经合并进 work，不再是单元，大小显示「—」（不显示上一轮的统计）；work 成了单元，还没统计，显示「下一轮统计」 |
-| `desktop-save-submitted.png` | 正式保存已经交给 PVE、但没等到结果（202 `accepted_pending`）：提示 PVE 的原话，不说「未保存」；草稿留着，底栏标成「已提交，正在等待 PVE 确认」，「刷新」看 PVE 是否已经保存。刷新（以及任何一次读勾选）期间复选框、撤销和保存都不能用，读完再放开；换到别的电脑再回来，只要还是同一个根目录、PVE 还是提交时的修订号，就继续等；根目录变了，之前的提交不再等待，提示一句，按 PVE 上现在的勾选显示 |
+| `desktop-save-submitted.png` | 正式保存已经交给 PVE、但没等到结果（202 `accepted_pending`）：提示 PVE 的原话，不说「未保存」；草稿留着，底栏标成「已提交，正在等待 PVE 确认」。202 的回答带着这次提交的编号（`request_id`），页面凭它问结果（`GET /api/selection/result`）：每次采用总览之后自动问一次，点「刷新」也问。保存了就读一次勾选、提示「已保存」；被拒绝就提示原因（修订号冲突时是冲突确认框），PVE 上没有这次提交的记录就提示「未保存」，这两种草稿都留着；还没处理完就继续等。每台电脑各记各的提交。读勾选期间复选框、撤销和保存都不能用，也不问结果，读完再放开；换到别的电脑再回来，只要还是同一个根目录，就继续等；根目录变了，之前的提交不再等待，提示一句，按 PVE 上现在的勾选显示。正式保存连回答都没有等到（超时、断网）时同样不说「未保存」：页面读一次 PVE 上的勾选，和提交的一样就提示「已保存」 |
 | `desktop-selection-moved.png`、`phone-selection-moved.png` | 总览说 PVE 上已经有新的一版勾选（别处保存的）。页面上没有改动时自动读一次、换上新的；这里还有没保存的改动时（桌面图）草稿留着，提示条说明改动是在旧的勾选上做的、保存时 PVE 会提示冲突，给「重新载入勾选」；自动读取没读到时（手机图）提示条同样给「重新载入勾选」，底栏不说旧的那份是否生效 |
 | `desktop-save-tidied.png` | PVE 整理后的勾选和页面上的草稿不同：先说明，列出整理后的改动，保存的是整理后的勾选 |
 | `desktop-switch-guard.png` | 有没保存的改动时切换电脑，先问一句 |
@@ -38,7 +38,7 @@
 python3 docs/pve-page/render.py
 ```
 
-它运行 `tests/test_pve_page.py`（浏览、历史、预览、出错、登录、手机、添加电脑）和 `tests/test_pve_page_save.py`（勾选、改动清单、离线、保存被拒），再把测试拍下的截图拷到这里。测试的做法：
+它运行 `tests/test_pve_page.py`（浏览、历史、预览、出错、登录、手机、添加电脑）、`tests/test_pve_page_save.py`（勾选、改动清单、离线、保存被拒）和 `tests/test_pve_page_async.py`（没等到结果的保存、迟到的回答、读勾选、列表什么时候重读），再把测试拍下的截图拷到这里。测试的做法：
 
 - 页面是真实的 `web/pve/`，由真实的页面服务连同它的 CSP 一起提供，在无头 Chromium（Playwright）里打开。
 - 契约（`vault_web/contract.py`）里的接口一律用 `tests/fixtures/pve_api/*.json` 的样例数据回答：GET 按查询参数、

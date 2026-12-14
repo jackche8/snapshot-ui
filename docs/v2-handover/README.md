@@ -10,7 +10,8 @@
 | `handover-backend.md` | 子任务 5（部署脚本）的进度、已定口径、剩余工作、未验证项 |
 | `handover-frontend.md` | PVE 页面的异步规则、测试方法、未解决项 |
 | `page-async-inventory.md` | 页面全部 22 个异步入口，以及每个入口对应的令牌、序号、失败处理和测试 |
-| `last-review-st3rrr.md` | 最近一次独立审查报告。V1–V3 和 N13–N16 已在 `cb0fc1b` 修复，**还没有复审** |
+| `last-review-st3rrr.md` | 最近一次独立审查报告。V1–V3 和 N13–N16 已在 `cb0fc1b` 修复，云端已复审通过 |
+| `after-cb0fc1b.md` | **`cb0fc1b` 之后云端做了什么**：复审结论、用户定的 5 件事、改动、还剩什么。下面第 2、3、5 节里和它不一致的地方，以它为准 |
 
 文中出现的 `/data/projects/...` 是主管本机的路径。`.pp/gate/...` 下的证据文件不在仓库里，需要时向主管要。
 
@@ -37,12 +38,14 @@
 |---|---|---|
 | 1 | 自动挂载修复 | 已完成 |
 | 2 | 勾选模型、试算、保存 | 已完成，审查通过 |
-| 3 | 浏览链路端到端、总览、页面联动 | 第三次复审的 V1–V3 已修复，**还要再复审一次** |
+| 3 | 浏览链路端到端、总览、页面联动 | 第三次复审的 V1–V3 已修复，云端复审通过 |
 | 4 | PVE 页面（模板 A，三栏文件管理） | 随子任务 3 一起修复 |
-| 5 | 迁移、install、verify、rollback | ①–④ 已完成；⑥ 文档和 ⑦ 收尾**没做** |
-| 6 | 最终测试、终审、PVE 部署、发布 main | 没开始 |
+| 5 | 迁移、install、verify、rollback | ①–④、⑥ 文档、⑦ 收尾都已完成（见 `after-cb0fc1b.md`） |
+| 6 | 最终测试、终审、PVE 部署、发布 main | 等本地跑完整测试，然后用户部署 |
 
 ## 3. 待办（按优先级）
+
+> 第 1–3 项云端已经做完，结果和现在还剩的事见 `after-cb0fc1b.md`。下面保留交接时的原文。
 
 1. **复审 `cb0fc1b`。** 主管会交给审查员做一次定向复审。审查员如果发现问题，主管会整理成可以直接照着修的条目，交给用户转给你。
 2. **页面上没解决的问题**，详见 `handover-frontend.md`：
@@ -108,8 +111,8 @@
 
 ## 5. 怎么测试
 
-- **单元和集成测试**：`python -m pytest -q tests/`。主管本机是每个文件一个进程并行跑，共 36 个文件。`cb0fc1b`：1176 passed，194 秒；真实 ZFS 20/20 通过。
-- **页面测试**：`tests/test_pve_page.py`、`tests/test_pve_page_save.py`、`tests/test_snapshot_ui_e2e.py`。需要 Playwright 和无头 Chromium。
+- **单元和集成测试**：`python -m pytest -q tests/`。主管本机是每个文件一个进程并行跑，现在共 37 个文件（`cb0fc1b` 时 36 个）。`cb0fc1b`：1176 passed，194 秒；真实 ZFS 20/20 通过。
+- **页面测试**：`tests/test_pve_page.py`、`tests/test_pve_page_save.py`、`tests/test_pve_page_async.py`、`tests/test_snapshot_ui_e2e.py`。需要 Playwright 和无头 Chromium。
 - **页面逻辑测试**：`node tests/pve_page_logic.js web/pve/app.js tests/fixtures/pve_api`。
 - **真实 ZFS 测试**：`sudo bash tests/zfs_it.sh`，共 20 步。需要 root 和 ZFS，由主管在本机运行。
 - **行为改动的要求**：

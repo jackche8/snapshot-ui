@@ -10,8 +10,8 @@
 | ② intake migrate + install.sh（--check、--allow-unmigrated、迁移分支、先 common 后程序、原子写、持锁） | 完成 | 81f2c1a、c0bba93 |
 | ③ verify.sh（程序、基线、live、vb 权限和跨账号、rsync 版本、未迁移的电脑） | 完成 | c0bba93 |
 | ④ rollback.sh + 定时器 trap 规则 | 完成，等主管提交 | 本轮 |
-| ⑥ 文档 | **没做** | |
-| ⑦ 门禁收尾 | **没做**（不精确 umount 的禁用已在 ④ 加上） | |
+| ⑥ 文档 | 完成（云端，`cb0fc1b` 之后） | 见 `after-cb0fc1b.md` |
+| ⑦ 门禁收尾 | 云端跑了不需要浏览器的部分；完整门禁（浏览器、真实 ZFS）由本地跑 | 见 `after-cb0fc1b.md` |
 
 本轮（④）改的文件：`deploy/pve/lib.sh`（新）、`deploy/pve/install.sh`、`deploy/pve/verify.sh`、`deploy/pve/rollback.sh`、`system/code-vault-intake`、`tests/test_pve_deploy.py`、`tests/test_pve_rollback.py`（新）。
 
@@ -38,6 +38,8 @@
 - 可选：`tests/zfs_it.sh` 的 [19/19] 改成调用 rollback.sh 的卸载逻辑。现在 [18b] 自己卸载自动挂载。zfs_it 需要 root，由主管运行。
 
 ### 等主管裁决的两点（④ 有意没做）
+
+> 用户已定（2026-12-14）：第 1 点不做；第 2 点改成恢复回退前的状态（原来停着就保持停着），`rollback.sh` 和测试已改。
 1. 设计 §9 回退里的「核对时间点只增不减」和「启用定时器并跑一轮」，rollback.sh 没有做。原因：
    - f3d0b72 的 code-vault-snap 每一轮都会按保留规则释放、删除到期的快照（`git show f3d0b72:system/code-vault-snap` 约 1979–1998 行），所以跨一轮严格要求「只增不减」会误报；
    - 回退后马上手动跑的一轮，如果离上一轮不到 `min_interval_minutes`（10 分钟），会被限流跳过，等于什么都没验证；
@@ -72,7 +74,7 @@
 - **定时器 trap 规则**（`lib.sh` 的 `timer_pause` / `timer_restore`，install.sh 和 rollback.sh 都用）：
   - 停定时器之前先记下它是否「已启用并且在运行」。
   - 没做完就退出时：原来是这样，就 `enable --now`，打印「[恢复] 定时备份照原来的样子重新启用」；否则保持关闭，stderr 打印「新程序没有装完，定时器未启用，修好后重跑 install.sh」（rollback.sh 打印「回退没有做完，定时器未启用，修好后重跑 rollback.sh[ --programs]」）。
-  - 做完了：启用定时器，然后换掉 trap。
+  - 做完了：install.sh 启用定时器，然后换掉 trap；rollback.sh 恢复成回退前的样子（原来是「已启用并且在运行」才重新启用，否则保持关闭并说明），然后换掉 trap。
 - **vb 权限**：
   - `/var/lib/code-vault-browse`：root:root 0755；
   - `<n>/`：root:vb-<n> 0750；
@@ -90,7 +92,7 @@
      - 备份 v2 程序；
      - 持锁，按反序原子地换回程序；
      - 删除容器里的 `/var/lib/code-vault-browse/<n>/id_pull`。
-  7. 启用定时器。
+  7. 定时器恢复成回退前的样子（见上面的定时器规则）。
 - **红线**：没有任何接口删快照、解 hold、缩短保留期、改宿主机下限；网页容器不放拉取密钥；电脑上不存能写保险库的凭据；保留算法和报告契约 v3 不变。红线测试 `test_no_deploy_script_contains_a_destructive_command` 扫描 lib/install/verify/rollback 四个脚本，也禁止 umount 带任何选项。
 - **测试约束**：
   - 脚本只在替身下运行：pct、zfs、systemctl、findmnt、umount 都是假的，见 `tests/test_pve_deploy.py` 开头。
