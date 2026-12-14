@@ -38,53 +38,113 @@ eq(P.wizardSteps({ state: 'hello', fingerprints: ['x'] }), ['done', 'done', 'now
 eq(P.wizardSteps({ state: 'done' }), ['done', 'done', 'done', 'done'])
 eq(P.wizardSteps({ state: 'failed', fingerprints: ['x'], error: '已取消' }), ['done', 'done', 'bad', 'todo'])
 
-// The fixtures' own selection: draft three-state agrees with what the server said for each entry
-const sel = FX('selection_get__normal').selection
+// The fixtures' own selections: draft three-state agrees with what the server said for each entry
+const SEL = (name) => FX(`selection_get__${name}`)
+const sel = SEL('normal').selection
 const root = '/data'
-for (const [fx, dir] of [['live_ls__root', '/data'], ['live_ls__unit_excludes', '/data/projects'], ['live_ls__include_mode', '/data/notes']]) {
+for (const [selName, fx, dir] of [['normal', 'live_ls__root', '/data'], ['normal', 'live_ls__unit_excludes', '/data/projects'],
+  ['normal', 'live_ls__include_mode', '/data/notes'], ['normal', 'live_ls__excluded_dir', '/data/projects/old'],
+  ['studio', 'live_ls__studio_root', '/data'], ['studio', 'live_ls__studio_work', '/data/work'],
+  ['newpc', 'live_ls__newpc_root', '/data'], ['spare', 'live_ls__spare_root', '/data']]) {
+  const s = SEL(selName).selection
   for (const e of FX(fx).entries) {
     if (e.check === 'blocked') continue
     const p = P.joinPath(dir, e.name)
     // build/ is in the include list though .gitignore names it: the explicit tick wins (contract fixture note)
-    eq(P.draftCheck(sel.units, p, e.type === 'dir'), e.check, `${fx}: ${e.name}`)
-    eq(P.shownCheck(e, p, sel, sel), e.check, `${fx}: ${e.name} (unchanged draft keeps the server's state)`)
+    eq(P.draftCheck(s.units, p, e.type === 'dir'), e.check, `${fx}: ${e.name}`)
+    eq(P.shownCheck(e, p, s, s), e.check, `${fx}: ${e.name} (unchanged draft keeps the server's state)`)
   }
 }
 
-// Ticking and unticking (design §4.3); the results are what the page sends with dry_run first
+// Every save pair in the fixtures is exactly what the page sends for that click: same body, dry run first (B9)
+const FXALL = (name) => JSON.parse(fs.readFileSync(path.join(process.argv[3], name + '.json'), 'utf8'))
+for (const [pair, source, rootDir, target, isDir, on] of [
+  ['', 'normal', '/data', '/data/projects/old', true, true],
+  ['_adds_whole', 'normal', '/data', '/data/notes/archive/2018.md', false, true],
+  ['_plain', 'normal', '/data', '/data/docs', true, false],
+  ['_laptop', 'laptop', '/home/alice', '/home/alice/music', true, false],
+  ['_absorbs', 'studio', '/data', '/data/work', true, true],
+  ['_merge', 'studio', '/data', '/data/work/README.md', false, true],
+  ['_first', 'spare', '/data', '/data/code', true, true],
+  ['_restore', 'normal', '/data', '/data/restore', true, true],
+]) {
+  const got = SEL(source)
+  const r = P.toggleSel(got.selection, rootDir, target, isDir, on)
+  const body = { source: source === 'normal' ? 'desktop' : source, base_revision: got.revision, selection: r.sel }
+  eq(FXALL(`selection_post__saved${pair}`).request.body, body, `saved${pair}`)
+  eq(FXALL(`selection_post__dry_run${pair}`).request.body, { ...body, dry_run: true }, `dry_run${pair}`)
+  for (const n of FXALL(`selection_post__dry_run${pair}`).response.body.notices) assert(P.noticeText(n).includes(n.path), `notice ${pair} ${n.code}`)
+  eq(FXALL(`selection_post__dry_run${pair}`).response.body.notices, FXALL(`selection_post__saved${pair}`).response.body.notices)
+  // The answer's selection (canonical_selection) is what the page keeps; for what the page sends it is the same
+  eq(FXALL(`selection_post__dry_run${pair}`).response.body.selection, r.sel, `dry_run${pair} answers the same selection`)
+  eq(FXALL(`selection_post__saved${pair}`).response.body.selection, r.sel, `saved${pair} answers the same selection`)
+}
+
+// Ticking and unticking (design §4.3); results come back in the canonical form (sorted, code points)
 const T = (s, p, isDir, on) => P.toggleSel(s, root, p, isDir, on)
 const units = (r) => r.sel.units
+const unit = (r, p) => r.sel.units.find((u) => u.path === p)
+eq(sel.units.map((u) => u.path), ['/data/docs', '/data/notes', '/data/projects'])
 let r = T(sel, '/data/projects/old', true, true)
-eq(units(r)[0], { path: '/data/projects', include: null, exclude: ['a[1].log'] }, 're-tick an own exclusion: the rule goes')
+eq(unit(r, '/data/projects'), { path: '/data/projects', include: null, exclude: ['a[1].log'] }, 're-tick an own exclusion: the rule goes')
 r = T(sel, '/data/projects/app/x.js', false, false)
-eq(units(r)[0].exclude, ['old/', 'a[1].log', 'app/x.js'], 'untick inside a unit: a relative raw exclusion')
+eq(unit(r, '/data/projects').exclude, ['a[1].log', 'app/x.js', 'old/'], 'untick inside a unit: a relative raw exclusion, sorted')
 r = T(sel, '/data/projects', true, false)
 eq(units(r).map((u) => u.path), ['/data/docs', '/data/notes'], 'untick a whole unit')
 r = T(sel, '/data/projects', true, true)
-eq(units(r)[0], { path: '/data/projects', include: null, exclude: [] }, 'partial → all clears the exclusions')
+eq(unit(r, '/data/projects'), { path: '/data/projects', include: null, exclude: [] }, 'partial → all clears the exclusions')
 r = T(sel, '/data/notes/other.txt', false, true)
-eq(units(r)[2].include, ['todo.md', 'plan/', 'build/', 'other.txt'], 'include mode: add the top-level item')
+eq(unit(r, '/data/notes').include, ['build/', 'other.txt', 'plan/', 'todo.md'], 'include mode: add the top-level item')
 r = T(sel, '/data/notes/zz/deep.txt', false, true)
-eq(units(r)[2].include, ['todo.md', 'plan/', 'build/', 'zz/'], 'include mode: something deeper adds the whole top-level folder')
+eq(unit(r, '/data/notes').include, ['build/', 'plan/', 'todo.md', 'zz/'], 'include mode: something deeper adds the whole top-level folder')
 r = T(sel, '/data/notes/todo.md', false, false)
-eq(units(r)[2].include, ['plan/', 'build/'])
+eq(unit(r, '/data/notes').include, ['build/', 'plan/'])
 r = T(sel, '/data/notes/plan/a.md', false, false)
-eq(units(r)[2], { path: '/data/notes', include: ['todo.md', 'plan/', 'build/'], exclude: ['plan/a.md'] })
+eq(unit(r, '/data/notes'), { path: '/data/notes', include: ['build/', 'plan/', 'todo.md'], exclude: ['plan/a.md'] })
 r = T(sel, '/data/restore', true, true)
 eq(units(r).map((u) => u.path), ['/data/docs', '/data/notes', '/data/projects', '/data/restore'])
 r = T({ ...sel, units: [{ path: '/data/a/b', include: null, exclude: ['x/'] }] }, '/data/a', true, true)
 eq(units(r), [{ path: '/data/a', include: null, exclude: [] }], 'a folder above absorbs the units below it')
 eq(T(sel, '/data/README.md', false, true).error, 'root_level_file')
 eq(T(sel, '/data', true, true).error, 'invalid', 'the root itself is not a unit')
-eq(T({ ...sel, units: [sel.units[1]] }, '/data/docs', true, false).error, 'last_unit')
+eq(T({ ...sel, units: [sel.units[0]] }, '/data/docs', true, false).error, 'last_unit')
 r = T({ ...sel, units: [{ path: '/data/w/one', include: null, exclude: ['tmp/'] }] }, '/data/w/README.md', false, true)
-eq(units(r), [{ path: '/data/w', include: ['one/', 'README.md'], exclude: ['one/tmp/'] }], 'a file next to a unit merges it into its parent')
+eq(units(r), [{ path: '/data/w', include: ['README.md', 'one/'], exclude: ['one/tmp/'] }], 'a file next to a unit merges it into its parent')
 eq(T({ ...sel, units: [{ path: '/data/w/one/two', include: null, exclude: [] }] }, '/data/w/README.md', false, true).error, 'nested_unit')
 eq(T({ ...sel, units: [{ path: '/data/w/one', include: ['a'], exclude: [] }] }, '/data/w/README.md', false, true).error, 'nested_unit')
-eq(sel.units[0].exclude, ['old/', 'a[1].log'], 'the input selection is never changed')
+eq(sel.units[2].exclude, ['a[1].log', 'old/'], 'the input selection is never changed')
 eq(Object.keys(P.cloneSel(sel)).sort(), ['globals', 'units'], 'only the keys the contract allows')
 assert(P.isTopItem(sel.units, '/data/docs', true) && P.isTopItem(sel.units, '/data/notes/plan', true))
 assert(!P.isTopItem(sel.units, '/data/projects/app', true) && !P.isTopItem(sel.units, '/data/restore', true))
+// Code-point order like Python's sorted(), not UTF-16 order
+eq(P.canonSel({ globals: { exclude: ['\u{10000}', '￿', 'b', 'a', 'a'] }, units: [] }).globals.exclude, ['a', 'b', '￿', '\u{10000}'])
+assert(P.cpCmp('￿', '\u{10000}') < 0 && P.cpCmp('a', 'ab') < 0 && P.cpCmp('b', 'a') > 0 && P.cpCmp('x', 'x') === 0)
+
+// The real change between the saved selection and the draft (B7): not a record of clicks
+const D = (from, to) => P.selDiff(from, to).map((x) => [x.path, x.before, x.after, x.label, x.add])
+const tick = (s, p, isDir) => T(s, p, isDir, true).sel, untick = (s, p, isDir) => T(s, p, isDir, false).sel
+// Review counterexample: re-tick a file in an excluded folder (the whole folder comes back), untick the file again
+let d = untick(tick(sel, '/data/projects/old/notes.txt', false), '/data/projects/old/notes.txt', false)
+eq(d.units[2].exclude, ['a[1].log', 'old/notes.txt'])
+assert(!P.sameSel(sel, d), 'the scope changed, so there is something to save')
+eq(D(sel, d), [['/data/projects/old', 'none', 'partial', '恢复同步一部分', true]])
+eq(D(sel, untick(tick(sel, '/data/restore', true), '/data/restore', true)), [], 'tick then untick: nothing changed')
+assert(P.sameSel(sel, untick(tick(sel, '/data/projects/old', true), '/data/projects/old', true)), 're-tick then untick old/: same as saved')
+eq(D(sel, tick(sel, '/data/projects/old', true)), [['/data/projects/old', 'none', 'all', '恢复同步', true]])
+eq(D(sel, untick(sel, '/data/docs', true)), [['/data/docs', 'all', 'none', '不再同步', false]])
+eq(D(sel, untick(sel, '/data/docs/drafts', true)), [['/data/docs/drafts', 'all', 'none', '不再同步', false]], 'the unit above is not listed again')
+eq(D(sel, untick(sel, '/data/projects', true)), [['/data/projects', 'partial', 'none', '不再同步', false]], 'its own exclusions are part of it')
+eq(D(sel, tick(sel, '/data/notes/archive/2018.md', false)), [['/data/notes/archive', 'none', 'all', '新增', true]])
+const studio = SEL('studio').selection
+eq(D(studio, tick(studio, '/data/work', true)), [['/data/work', 'partial', 'all', '全部勾选', true]])
+eq(D(studio, T(studio, '/data/work/README.md', false, true).sel), [['/data/work/README.md', 'none', 'all', '新增', true]], 'merging adds only README.md')
+const laptop = SEL('laptop').selection
+eq(D(laptop, untick(laptop, '/home/alice/music', true)), [['/home/alice/music', 'partial', 'none', '不再同步', false]])
+// Offline only shrinks (B8): a partial item can be unticked as a whole; re-ticking or adding is not allowed
+assert(P.onlyShrinks(laptop, P.toggleSel(laptop, '/home/alice', '/home/alice/music', true, false).sel), 'offline: untick a partial unit')
+assert(P.onlyShrinks(laptop, P.toggleSel(laptop, '/home/alice', '/home/alice/code/src', true, false).sel))
+assert(!P.onlyShrinks(laptop, P.toggleSel(laptop, '/home/alice', '/home/alice/code', true, true).sel), 'offline: partial → all adds build/ back')
+assert(!P.onlyShrinks(sel, tick(sel, '/data/restore', true)))
 
 // Size column (decision #15)
 const rootLs = FX('live_ls__root').entries, byName = (list, n) => list.find((e) => e.name === n)
@@ -99,6 +159,7 @@ eq(P.sizeCell(byName(rootLs, 'latest'), 'none', false).text, '链接')
 // The line under a name
 const inc = FX('live_ls__include_mode').entries, ux = FX('live_ls__unit_excludes').entries
 eq(P.entryNote(byName(inc, 'build'), 'all'), '已勾选（会盖过 .gitignore 规则 build/）')
+eq(P.entryNote(byName(inc, 'build'), 'partial'), '已勾选一部分（会盖过 .gitignore 规则 build/）', 'a partly ticked override still says so')
 eq(P.entryNote(byName(inc, 'node_modules'), 'blocked'), '自动排除 · node_modules/')
 eq(P.entryNote(byName(inc, 'sub.log'), 'blocked'), '自动排除 · .gitignore 规则 *.log')
 eq(P.entryNote(byName(rootLs, 'README.md'), 'blocked'), '根目录下的文件不能单独勾选，请勾选所在的文件夹')
@@ -108,20 +169,58 @@ eq(P.entryNote(byName(rootLs, 'latest'), 'none'), '链接 → projects/app')
 eq(P.entryNote(byName(ux, 'old'), 'none'), '')
 
 // Foot and quota, from the overview fixtures
-const [desk, laptop, , newpc] = FX('overview__mixed').computers
+const OV = FX('overview__mixed')
+const [desk, laptopPc, , newpc, spare] = OV.computers
+eq(OV.computers.map((c) => c.name), ['desktop', 'laptop', 'studio', 'newpc', 'spare'])
 eq(P.footSummary(desk.selection), '已选 3 项 · 约 7.8 GB · 212,440 个文件（上一轮统计） + 1 项待统计')
 eq(P.footSummary(newpc.selection), '已选 1 项 + 1 项待统计')
-eq(P.footSummary({ items: 0 }), '还没有选择任何内容')
+eq(P.footSummary(spare.selection), '还没有选择任何内容')
 eq(P.usageInfo(desk.vault_usage), { text: '保险库已用 39 GB / 50 GB（78%）', tone: '', alert: '', short: '' })
-eq(P.usageInfo(laptop.vault_usage).alert, '保险库空间已用 88%，接近上限')
+eq(P.usageInfo(laptopPc.vault_usage).alert, '保险库空间已用 88%，接近上限')
 const stopped = FX('overview__quota_stopped').computers[0]
 eq(P.usageInfo(stopped.vault_usage).alert, '保险库空间已满，已停止备份；已有的时间点不会被删除')
 eq(P.usageInfo({ used: null, quota: null, percent: null, warn: false, stopped: false }), null)
+eq(P.stateInfo('empty').label, '未勾选'); eq(P.stateInfo(spare.state).label, '未勾选')
 
-// Every notice the contract can return has a sentence; retention wording
-for (const n of ['merge_gitignore', 'restore_deletes', 'adds_whole', 'absorbs_excludes']) assert(P.noticeText(n).length > 10, n)
-for (const n of FX('selection_post__dry_run').notices) assert(P.noticeText(n), n)
-assert(P.KEEP.includes('7 天') && P.KEEP.includes('30 天') && P.KEEP.includes('不能删除'))
+// Frequency and retention come from the computer's report (keep); without one, no number is promised (N5)
+assert(P.keepText(desk.keep).includes('7 天') && P.keepText(desk.keep).includes('30 天') && P.keepText(desk.keep).includes('不能删除'))
+assert(P.keepText(desk.keep, true).includes('30 天'))
+eq(P.everyText(desk.keep), '每 20 分钟自动备份')
+assert(P.historyKeep(desk.keep).includes('7 天'))
+for (const text of [P.keepText(newpc.keep), P.keepText(newpc.keep, true), P.everyText(newpc.keep), P.historyKeep(newpc.keep)]) {
+  assert(!/\d/.test(text), `no number without a report: ${text}`)
+}
+assert(newpc.keep === null && spare.keep === null)
+
+// Time: the server's now (overview.now), not the browser clock
+eq(P.fmtDay('2026-12-13T09:12:00Z', OV.now), '今天'); eq(P.fmtDay('2026-12-12T23:00:00Z', OV.now), '昨天')
+eq(P.fmtDay('2026-12-13T09:12:00Z', null), '2026 年 12 月 13 日', 'no server time yet: the full date')
+eq(P.fmtDay('2026-12-14T09:12:00Z', OV.now), '明天')
+// Validity of a restore command or a join code comes from the answer's expires and the server's now
+const RC = FXALL('restore_command__file').response.body
+eq(P.expiryText(RC.expires, OV.now), '15 分钟内有效（今天 12:00 失效）')
+eq(P.expiryText(P.toSec(OV.now) + 24 * 3600, OV.now), '24 小时内有效（明天 11:45 失效）')
+eq(P.expiryText(RC.expires, P.toSec(RC.expires)), '已经失效')
+eq(P.expiryText(RC.expires, null), '2026 年 12 月 13 日 12:00 失效')
+
+// Adding a computer: the last step tells the real state (a rejoined name keeps its selection)
+eq(P.joinedInfo(desk), { text: 'PVE 上已经保存了这台电脑的勾选：3 项，按原来的勾选继续备份', items: 3 })
+eq(P.joinedInfo(spare), { text: '还没有勾选任何内容，什么都不会备份', items: 0 })
+eq(P.joinedInfo(null).items, null)
+
+// An answer that comes back late belongs to the computer, path and view it was asked for (N4)
+const v = { pc: 'desktop', path: '/data/README.md', live: true, snap: null }
+assert(P.sameView(v, { ...v }) && P.sameView(v, { ...v, snap: 'x' }), 'live: the time point does not matter')
+assert(!P.sameView(v, { ...v, pc: 'studio' }), 'another computer with the same path')
+assert(!P.sameView(v, { ...v, live: false, snap: 'a' }) && !P.sameView({ ...v, live: false, snap: 'a' }, { ...v, live: false, snap: 'b' }))
+
+// Every notice the contract can return has a sentence that names the path
+for (const code of ['merge_gitignore', 'restore_deletes', 'adds_whole', 'absorbs_excludes']) {
+  const t = P.noticeText({ code, path: '/data/x', affected: ['/data/x/a', '/data/x/b'] })
+  assert(t.length > 10 && t.includes('/data/x'), code)
+}
+eq(P.noticeText({ code: 'something_new', path: '/x', affected: [] }), '')
+assert(P.noticeText({ code: 'absorbs_excludes', path: '/data/work', affected: ['/data/work/site'] }).includes('/data/work/site'))
 eq(P.LOCAL_ERRORS.last_unit, '至少保留一项'); eq(P.LOCAL_ERRORS.nested_unit, '请勾选上层文件夹')
 
 // Icons

@@ -23,6 +23,8 @@ a{color:var(--teal)}
 .btn.pri:hover:not(:disabled){background:#0d5c4d}
 .btn.ico{width:32px;padding:0}
 .btn.plain{border-color:transparent;background:transparent}
+.btn.warn{color:var(--red);border-color:#e9c9c4}
+.btn.warn:hover:not(:disabled){background:var(--red-bg)}
 .btn.sm{height:28px;padding:0 8px;font-size:12px}
 .btn.ico.sm{width:28px;padding:0}
 .chip{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:11px;font-size:12px;white-space:nowrap;background:var(--grey-bg);color:var(--mute)}
@@ -188,6 +190,8 @@ pre.code.wrap span:before{text-indent:0}
 .notes-list{list-style:none;margin:0 0 8px;padding:0}
 .notes-list li{display:flex;gap:8px;align-items:flex-start;padding:4px 0}
 .notes-list .i{margin-top:2px}
+.tidied{display:flex;gap:8px;align-items:flex-start;margin:0 0 8px}
+.tidied .i{margin-top:2px;flex:none}
 .keep{display:flex;gap:8px;padding:10px 12px;border-radius:8px;background:var(--grey-bg);color:var(--mute);font-size:12px}
 
 /* 登录 */
@@ -213,7 +217,7 @@ pre.code.wrap span:before{text-indent:0}
   .foot{margin:8px 10px 10px;padding:8px 10px}
   .foot .sum{flex:1 1 100%}
   .foot .btn.pri{flex:1}
-  .foot .usage{display:none}
+  .foot .usage{flex:1 1 100%;max-width:none}
   .thead,.trow{grid-template-columns:40px minmax(0,1fr) 92px 36px}
   .trow .tm,.thead .tm{display:none}
   .trow{min-height:48px}

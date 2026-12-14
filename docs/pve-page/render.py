@@ -2,12 +2,12 @@
 """重新生成本目录里保险库页面（web/pve/）的截图。
 
 截图由 tests/test_pve_page.py 在无头 Chromium（Playwright）里拍下：页面是真实的 web/pve/，
-契约里的接口用 tests/fixtures/pve_api/ 的样例数据回答，其余接口（登录、时间点、历史、找回命令、添加电脑）
-走真实的页面服务。本脚本只是把测试跑一遍，再把截图拷到这里。
+契约里的接口用 tests/fixtures/pve_api/ 的样例数据回答；只有真密码登录、真实时间点和「添加电脑」两个测试
+把声明过的接口转给真实的页面服务。本脚本只是把测试跑一遍，再把截图拷到这里。
 
 用法（在仓库根目录）：
     python3 docs/pve-page/render.py
-需要 pytest、playwright 和测试用的 Chromium（路径见 tests/test_pve_page.py 的 CHROME）。
+需要 pytest、playwright 和测试用的 Chromium（怎么找浏览器见 tests/test_snapshot_ui_e2e.py 的 find_chrome）。
 不启动任何图形会话：运行前去掉 DISPLAY、WAYLAND_DISPLAY 和 DBUS_SESSION_BUS_ADDRESS。
 """
 import os

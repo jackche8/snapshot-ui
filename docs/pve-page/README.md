@@ -9,15 +9,18 @@
 | --- | --- |
 | `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量 |
 | `desktop-unsaved.png` | 重新勾选之前取消的文件夹后，底栏显示「未保存」 |
-| `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出改动和需要知道的提示 |
+| `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示 |
+| `desktop-save-tidied.png` | PVE 整理后的勾选和页面上的草稿不同：先说明，列出整理后的改动，保存的是整理后的勾选 |
+| `desktop-switch-guard.png` | 有没保存的改动时切换电脑，先问一句 |
 | `desktop-loading.png` | 打开文件夹时从电脑读取（1 到 3 秒） |
 | `desktop-preview-text.png`、`desktop-preview-sensitive.png` | 文本预览；`.env` 一类只显示信息，不显示内容 |
+| `desktop-history-sensitive.png` | 在时间点里重新打开 `.env`：同样只显示信息，没有下载，只有找回命令 |
 | `desktop-error-timeout.png` | 读取超时，可以重试 |
 | `desktop-quota-stopped.png` | 保险库空间已满、已停止备份（已有时间点不会被删除） |
-| `desktop-offline-history.png` | 电脑离线：自动切到最近的时间点，只能取消勾选 |
+| `desktop-offline-history.png` | 离线的电脑：查看最近的时间点，只能取消勾选；部分勾选的项点一下取消整项 |
 | `desktop-history-preview.png` | 某个时间点的文件、预览和这个文件在各个时间点的版本 |
-| `desktop-restore-command.png` | 「找回命令」弹窗 |
-| `desktop-wizard-command.png`、`desktop-wizard-fingerprint.png`、`desktop-wizard-done.png` | 「添加电脑」的三个阶段 |
+| `desktop-restore-command.png` | 「找回命令」弹窗，有效期按回答里的 `expires` 算 |
+| `desktop-wizard-command.png`、`desktop-wizard-fingerprint.png`、`desktop-wizard-done.png` | 「添加电脑」的三个阶段（用同名电脑 desktop 重新加入的样例：完成时说明 PVE 上保留着原来的勾选） |
 | `phone-1-computers.png`、`phone-2-files.png`、`phone-3-unsaved.png`、`phone-4-preview.png` | 手机：电脑列表、文件、未保存的勾选、预览 |
 
 ## 怎么生成的
@@ -29,14 +32,15 @@ python3 docs/pve-page/render.py
 它运行 `tests/test_pve_page.py`，再把测试拍下的截图拷到这里。测试的做法：
 
 - 页面是真实的 `web/pve/`，由真实的页面服务连同它的 CSP 一起提供，在无头 Chromium（Playwright）里打开。
-- 浏览器和页面服务之间的契约（`vault_web/contract.py`：电脑总览、实时列目录、实时预览、读取和保存勾选）用
-  `tests/fixtures/pve_api/*.json` 的样例数据回答。页面发出的每个请求都用 `contract.validate_request` 检查，
+- 契约（`vault_web/contract.py`）里的接口一律用 `tests/fixtures/pve_api/*.json` 的样例数据回答：GET 按查询参数、
+  POST 按整个请求体逐字匹配，没有样例的请求让测试失败。页面发出的每个请求都用 `contract.validate_request` 检查，
   每个回答都用 `contract.validate_response` 检查。
-- 其余接口（登录、时间点、历史浏览、版本、找回命令、立即备份、添加电脑）走真实的同步链路和页面服务；
-  「添加电脑」那一步还会真的运行加入脚本。
-- 浏览器的时钟固定在 2026-12-13 11:45 UTC，和样例数据的时间对得上。历史文件是测试当时真实写下的，
-  所以它们的修改时间会比这个时钟晚。
+- 只有两个测试把声明过的几个接口转给真实的页面服务：真密码登录加真实时间点（历史浏览、版本、找回命令），
+  和「添加电脑」（真的运行加入脚本）。这些回答来自真实服务，不做契约检查，测试只看用户看到的结果。
+- 浏览器的时钟固定在 2026-12-13 11:45 UTC，和样例数据的服务器时间（总览的 `now`）一致；页面的「今天」按服务器时间算。
+  真实时间点里的文件是测试当时写下的，所以它们的修改时间会比这个时钟晚。
 
-`tests/pve_page_logic.js` 用 node 检查页面里的纯函数：勾选三态、大小一栏、底栏汇总、配额提示和勾选的变换。
+`tests/pve_page_logic.js` 用 node 检查页面里的纯函数：勾选三态、大小一栏、底栏汇总、配额提示、勾选的变换
+（每一对试算和正式保存的样例，都必须正好是页面点击后发出的请求体）和草稿与已保存勾选的实际差别。
 
 截图只用来对照版式，页面行为以测试为准。

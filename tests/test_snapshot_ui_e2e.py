@@ -19,9 +19,35 @@ from snapui_env import LONG_NAME, NOW, PROJECT_ROOT, Env
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
-CHROME = os.environ.get("SNAPSHOT_UI_CHROME", "/home/spp/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome")
 SHOTS = PROJECT_ROOT / ".pp" / "gate" / "snapshot-ui-e2e"
 H = 3600
+
+
+def find_chrome() -> str | None:
+    """测试用的 Chromium：先看 SNAPSHOT_UI_CHROME；否则在 Playwright 的浏览器缓存（PLAYWRIGHT_BROWSERS_PATH，
+    默认 ~/.cache/ms-playwright）里取版本号最大的 chromium-*；都没有时返回 None，由 Playwright 用它自带的默认浏览器。
+    tests/test_pve_page.py 也用这个函数。"""
+    if os.environ.get("SNAPSHOT_UI_CHROME"):
+        return os.environ["SNAPSHOT_UI_CHROME"]
+    cache = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache" / "ms-playwright")
+    if cache == "0":  # 浏览器装在 playwright 包里面，交给 Playwright 自己找
+        return None
+    found = [(int(rev), exe) for exe in Path(cache).glob("chromium-*/chrome-linux*/chrome")
+             if exe.is_file() and (rev := exe.parent.parent.name.removeprefix("chromium-")).isdigit()]
+    return str(max(found)[1]) if found else None
+
+
+def launch_chromium(sync_api, p, **kw):
+    """按 find_chrome() 启动无头 Chromium；一个可用的浏览器都没有时跳过（和以前找不到浏览器时一样）。"""
+    chrome = find_chrome()
+    if chrome and not os.path.isfile(chrome):
+        pytest.skip(f"没有找到浏览器 {chrome}")
+    try:
+        return p.chromium.launch(executable_path=chrome, headless=True, **kw)
+    except sync_api.Error as e:
+        if chrome is None and "Executable doesn't exist" in str(e):
+            pytest.skip("没有找到 Playwright 的 Chromium（可以运行 playwright install chromium）")
+        raise
 
 
 def free_port() -> int:
@@ -63,14 +89,9 @@ def base_url(env: Env):
 
 @pytest.fixture(scope="module")
 def browser():
-    if not os.path.exists(CHROME):
-        pytest.skip(f"没有找到浏览器 {CHROME}")
     SHOTS.mkdir(parents=True, exist_ok=True)
     with sync_api.sync_playwright() as p:
-        b = p.chromium.launch(
-            executable_path=CHROME, args=["--lang=zh-CN"],
-            env={**os.environ, "LANG": "zh_CN.UTF-8", "LANGUAGE": "zh_CN:zh"},
-        )
+        b = launch_chromium(sync_api, p, args=["--lang=zh-CN"], env={**os.environ, "LANG": "zh_CN.UTF-8", "LANGUAGE": "zh_CN:zh"})
         yield b
         b.close()
 

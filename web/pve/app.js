@@ -12,6 +12,7 @@ const STATES = {
   stale: { label: '超时', icon: 'i-late', tone: 'stale' },
   offline: { label: '离线', icon: 'i-plug', tone: '' },
   waiting: { label: '等待第一轮', icon: 'i-wait', tone: '' },
+  empty: { label: '未勾选', icon: 'i-empty', tone: '' },
 }
 // 不认识的状态一律按「等待」显示，不会显示成「正常」
 const stateInfo = (state) => STATES[state] || STATES.waiting
@@ -27,6 +28,7 @@ function fmtSize(n) {
 const fmtCount = (n) => (typeof n === 'number' && isFinite(n) ? String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',') : '')
 
 // 接口里的时间是 ISO（UTC）；历史接口沿用 A 版，是秒数。页面一律按浏览器所在时区显示。
+// 「今天」「昨天」按服务器时间（总览的 now）算，不按浏览器的时钟。
 function toSec(t) {
   if (typeof t === 'number' && isFinite(t)) return t
   if (typeof t === 'string') { const ms = Date.parse(t); return isFinite(ms) ? ms / 1000 : null }
@@ -39,21 +41,34 @@ function fmtHm(t) {
   const d = new Date(s * 1000)
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
-// 「今天」「昨天」「12 月 11 日」「2025 年 1 月 2 日」
+// 「今天」「昨天」「12 月 11 日」「2025 年 1 月 2 日」；不知道服务器时间时写全日期
 function fmtDay(t, now) {
-  const s = toSec(t)
+  const s = toSec(t), ns = toSec(now)
   if (s === null) return ''
-  const d = new Date(s * 1000), n = new Date(((toSec(now) !== null ? toSec(now) : Date.now() / 1000)) * 1000)
+  const d = new Date(s * 1000)
+  const md = `${d.getMonth() + 1} 月 ${d.getDate()} 日`
+  if (ns === null) return `${d.getFullYear()} 年 ${md}`
+  const n = new Date(ns * 1000)
   const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
   const diff = Math.round((day(n) - day(d)) / 86400000)
   if (diff === 0) return '今天'
   if (diff === 1) return '昨天'
-  const md = `${d.getMonth() + 1} 月 ${d.getDate()} 日`
+  if (diff === -1) return '明天'
   return d.getFullYear() === n.getFullYear() ? md : `${d.getFullYear()} 年 ${md}`
 }
 function fmtWhen(t, now) {
   const s = toSec(t)
   return s === null ? '' : `${fmtDay(s, now)} ${fmtHm(s)}`
+}
+// 一次性命令、加入码的有效期：按回答里的 expires 和服务器时间算，不写死时长
+function expiryText(expires, now) {
+  const t = toSec(expires), n = toSec(now)
+  if (t === null) return ''
+  if (n === null) return `${fmtWhen(t, null)} 失效`
+  const left = t - n
+  if (left <= 0) return '已经失效'
+  const m = Math.ceil(left / 60)
+  return `${m < 120 ? `${m} 分钟` : `${Math.round(left / 3600)} 小时`}内有效（${fmtWhen(t, n)} 失效）`
 }
 
 // 时间点的时间：报告里有就用报告的；没有就从名字里读（code-20261213T184000Z-xxxxxxxx 是 UTC）。
@@ -162,8 +177,59 @@ function shownCheck(entry, path, saved, draft) {
   const before = draftCheck(saved.units, path, isDir), after = draftCheck(draft.units, path, isDir)
   return entry && entry.check && before === after ? entry.check : after
 }
-const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+// 规范形里的列表按码点排序、不重复，单元按 path 排序（与 vault_web/contract.py 相同）：同一份勾选只有一种写法。
+function cpCmp(a, b) {
+  const A = Array.from(a), B = Array.from(b)
+  for (let i = 0; i < A.length && i < B.length; i++) {
+    const d = A[i].codePointAt(0) - B[i].codePointAt(0)
+    if (d) return d
+  }
+  return A.length - B.length
+}
+const uniqSorted = (xs) => [...new Set(xs)].sort(cpCmp)
+function canonSel(sel) {
+  const s = cloneSel(sel)
+  s.globals.exclude = uniqSorted(s.globals.exclude)
+  for (const u of s.units) { if (u.include) u.include = uniqSorted(u.include); u.exclude = uniqSorted(u.exclude) }
+  s.units.sort((a, b) => cpCmp(a.path, b.path))
+  return s
+}
+const sameSel = (a, b) => JSON.stringify(canonSel(a)) === JSON.stringify(canonSel(b))
+// 已保存的勾选和草稿之间实际改变的备份范围：两边出现过的每个单元、include 项和排除项，前后三态不同的列出来。
+// 已经包含在上层「整个勾选」或「不再同步」里的不再单列；上层的部分勾选变化由下面列出的项说明时，上层也不列。
+const RANK = { none: 0, partial: 1, all: 2 }
+function selDiff(saved, draft) {
+  const bounds = new Map()
+  const note = (p, isDir) => { if (!bounds.has(p)) bounds.set(p, isDir) }
+  for (const s of [saved, draft]) {
+    for (const u of s.units) {
+      note(u.path, true)
+      for (const n of [...(u.include || []), ...u.exclude]) note(joinPath(u.path, n.replace(/\/$/, '')), isDirName(n))
+    }
+  }
+  const rows = [...bounds].map(([path, isDir]) => ({ path, isDir, before: draftCheck(saved.units, path, isDir), after: draftCheck(draft.units, path, isDir) }))
+    .filter((r) => r.before !== r.after)
+  const inside = (r, a) => a.path !== r.path && isUnder(r.path, a.path)
+  const kept = rows.filter((r) => !rows.some((a) => inside(r, a) && a.after !== 'partial'))
+  return kept.filter((r) => !((r.before === 'partial' || r.after === 'partial') && kept.some((d) => inside(d, r))))
+    .map((r) => ({ ...r, add: RANK[r.after] > RANK[r.before], label: diffLabel(r, saved) }))
+    .sort((a, b) => cpCmp(a.path, b.path))
+}
+function diffLabel(r, saved) {
+  if (r.after === 'none') return '不再同步'
+  if (r.before === 'partial') return '全部勾选'
+  if (r.before === 'all') return '部分不再同步'
+  const u = unitOf(saved.units, r.path)
+  const was = !!u && u.path !== r.path && inExclude(u, relOf(u.path, r.path), r.isDir)
+  return (was ? '恢复同步' : '新增') + (r.after === 'partial' ? '一部分' : '')
+}
+// 离线时只能缩小备份范围
+const onlyShrinks = (from, to) => selDiff(from, to).every((r) => !r.add)
 function toggleSel(sel, root, path, isDir, on) {
+  const r = toggleRaw(sel, root, path, isDir, on)
+  return r.sel ? { sel: canonSel(r.sel) } : r
+}
+function toggleRaw(sel, root, path, isDir, on) {
   const s = cloneSel(sel)
   const u = unitOf(s.units, path)
   const drop = (pred) => { s.units = s.units.filter((x) => !pred(x)) }
@@ -180,7 +246,6 @@ function toggleSel(sel, root, path, isDir, on) {
     if (isDir) { // 新单元；下面原有的单元全部吸收（absorbs_excludes）
       drop((x) => isUnder(x.path, path))
       s.units.push({ path, include: null, exclude: [] })
-      s.units.sort(byPath)
       return { sel: s }
     }
     const p = parentPath(path)
@@ -193,7 +258,6 @@ function toggleSel(sel, root, path, isDir, on) {
       include: [...below.map((x) => baseName(x.path) + '/'), baseName(path)],
       exclude: below.flatMap((x) => x.exclude.map((e) => `${baseName(x.path)}/${e}`)),
     })
-    s.units.sort(byPath)
     return { sel: s }
   }
   if (!u) drop((x) => isUnder(x.path, path)) // 部分勾选的上层：去掉下面所有单元
@@ -233,7 +297,9 @@ function sizeCell(e, chk, top) {
 // 名字下面的一行说明
 function entryNote(e, chk) {
   const ex = e.excluded, rule = ex && ex.rule ? ex.rule : ''
-  if (chk === 'all' && ex && ex.by !== 'dir_rule') return `已勾选（会盖过${ex.by === 'gitignore' ? ' .gitignore 规则' : '内置规则'} ${rule}）`.replace(' ）', '）')
+  if ((chk === 'all' || chk === 'partial') && ex && ex.by !== 'dir_rule') {
+    return `${chk === 'all' ? '已勾选' : '已勾选一部分'}（会盖过${ex.by === 'gitignore' ? ' .gitignore 规则' : '内置规则'} ${rule}）`.replace(' ）', '）')
+  }
   if (chk === 'blocked') {
     if (e.block_reason === 'root_level_file') return '根目录下的文件不能单独勾选，请勾选所在的文件夹'
     if (e.block_reason === 'gitignore') return `自动排除 · .gitignore 规则 ${rule}`.trim()
@@ -266,14 +332,18 @@ function usageInfo(u) {
   }
   return { text, tone: '', alert: '', short: '' }
 }
-// dry_run 返回的提示（契约里只有代码，没有路径；改动清单另外列出）
-const NOTICE_TEXT = {
-  absorbs_excludes: '勾选上层文件夹会备份它下面的全部内容，之前在里面取消的项会恢复。',
-  restore_deletes: '重新勾选之前取消的内容，会恢复整个文件夹。停止同步期间在电脑上删掉的文件，也会从最新备份里删掉（以前的时间点仍然保留），可能出现「删除较多」的提醒。',
-  adds_whole: '勾选文件夹里的一项时，会加入它所在的整个顶层文件夹；保存后可以再取消不要的项。',
-  merge_gitignore: '合并后，上层文件夹的 .gitignore 规则也会作用到原来单独勾选的文件夹里面。',
+// dry_run 返回的提示：{code, path, affected}；path 是被勾选、恢复或加入的那一项，affected 是被吸收或合并的原单元
+function noticeText(n) {
+  if (!n || typeof n !== 'object') return ''
+  const p = n.path, aff = (n.affected || []).join('、')
+  switch (n.code) {
+    case 'restore_deletes': return `重新勾选 ${p} 会恢复整个文件夹。停止同步期间在电脑上删掉的文件，也会从最新备份里删掉（以前的时间点仍然保留），可能出现「删除较多」的提醒。`
+    case 'adds_whole': return `勾选里面的一项时，会加入整个 ${p}；保存后可以再取消不要的项。`
+    case 'absorbs_excludes': return `勾选 ${p} 会备份它下面的全部内容，${aff} 里之前取消的项会恢复。`
+    case 'merge_gitignore': return `${aff} 会并入 ${p}，${p} 的 .gitignore 规则也会作用到它们里面。`
+    default: return ''
+  }
 }
-const noticeText = (code) => NOTICE_TEXT[code] || ''
 // 页面自己在点击时就能看出来的（与后端同名错误码），用后端契约里的同一句话
 const LOCAL_ERRORS = {
   root_level_file: '根目录下的单个文件暂不支持，请勾选所在的文件夹',
@@ -281,13 +351,33 @@ const LOCAL_ERRORS = {
   nested_unit: '请勾选上层文件夹',
   invalid: '根目录本身不能勾选，请勾选里面的文件夹',
 }
-const KEEP = '取消勾选只表示以后不再同步。已有的备份照常保留：最近 7 天的时间点全部保留，之后每天一份，保留到 30 天。页面上不能删除备份。'
-const KEEP_SHORT = '取消勾选只是以后不再同步，已有备份照常保留（7 天全部，之后每天一份到 30 天）。'
+// 频率和保留天数来自电脑报告的设置（总览里的 keep）；还没有报告时不写具体数字
+function keepText(keep, short) {
+  if (keep) {
+    return short
+      ? `取消勾选只是以后不再同步，已有备份照常保留（${keep.keep_all_days} 天全部，之后每天一份到 ${keep.keep_daily_days} 天）。`
+      : `取消勾选只表示以后不再同步。已有的备份照常保留：最近 ${keep.keep_all_days} 天的时间点全部保留，之后每天一份，保留到 ${keep.keep_daily_days} 天。页面上不能删除备份。`
+  }
+  return short ? '取消勾选只是以后不再同步，已有备份按保留规则照常保留。'
+    : '取消勾选只表示以后不再同步。已有的备份按这台电脑的保留规则照常保留，页面上不能删除备份。'
+}
+const historyKeep = (keep) => (keep ? `最近 ${keep.keep_all_days} 天的时间点全部保留，之后每天一份保留到 ${keep.keep_daily_days} 天` : '时间点按这台电脑的保留规则保留')
+const everyText = (keep) => (keep ? `每 ${keep.every_minutes} 分钟自动备份` : '按这台电脑的设置自动备份')
+// 添加电脑完成时按 PVE 上的真实勾选说明（已经登记过的电脑重新接入时保留原来的勾选）
+function joinedInfo(c) {
+  if (!c) return { text: '正在读取这台电脑在 PVE 上的勾选…', items: null }
+  const items = (c.selection && c.selection.items) || 0
+  return items ? { text: `PVE 上已经保存了这台电脑的勾选：${items} 项，按原来的勾选继续备份`, items }
+    : { text: '还没有勾选任何内容，什么都不会备份', items: 0 }
+}
+// 异步读回来的预览、版本还属不属于现在看着的那一项：电脑、路径、实时或哪个时间点都要相同
+const sameView = (a, b) => a.pc === b.pc && a.path === b.path && a.live === b.live && (a.live || a.snap === b.snap)
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { stateInfo, fmtSize, fmtCount, toSec, fmtHm, fmtDay, fmtWhen, snapSeconds, snapLabel, joinPath, parentPath,
-    baseName, isUnder, relOf, absOf, crumbs, apiUrl, wizardSteps, entryIcon, cloneSel, draftCheck, isTopItem, shownCheck,
-    toggleSel, sizeCell, entryNote, footSummary, usageInfo, noticeText, NOTICE_TEXT, LOCAL_ERRORS, KEEP, KEEP_SHORT }
+    baseName, isUnder, relOf, absOf, crumbs, apiUrl, wizardSteps, entryIcon, cloneSel, canonSel, sameSel, cpCmp, draftCheck,
+    isTopItem, shownCheck, toggleSel, selDiff, onlyShrinks, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
+    keepText, historyKeep, everyText, joinedInfo, sameView, expiryText }
 }
 
 // ======================================================================== 页面
@@ -295,9 +385,14 @@ if (typeof document !== 'undefined') (() => {
   const $app = document.getElementById('app'), $layer = document.getElementById('layer'), $toast = document.getElementById('toast')
   const SVG = 'http://www.w3.org/2000/svg'
   const S = {
-    started: false, computers: [], pc: null, live: true, snaps: [], snap: null, cwd: null, file: null, preview: null, versions: null,
-    lists: new Map(), sel: null, selError: null, draft: null, changes: new Map(), exp: new Set(), mview: 'list', saving: false, join: null,
+    started: false, computers: [], pc: null, live: true, snaps: [], snapsError: null, snap: null, cwd: null, file: null, preview: null,
+    versions: null, lists: new Map(), sel: null, selError: null, draft: null, freeze: null, exp: new Set(), mview: 'list', join: null,
+    serverNow: null, seenAt: 0, sensitive: new Set(),
   }
+  // 服务器时间：总览给的 now，加上从那以后过去的时间
+  const nowSec = () => (S.serverNow === null ? null : S.serverNow + (Date.now() / 1000 - S.seenAt))
+  const when = (t) => fmtWhen(t, nowSec())
+  const snapText = (snap) => snapLabel(snap, nowSec())
 
   // ---------- 小工具 ----------
   function icon(name, cls) {
@@ -325,7 +420,7 @@ if (typeof document !== 'undefined') (() => {
     }
     return el
   }
-  const btn = (cls, ic, label, onclick, extra) => h('button', { type: 'button', class: 'btn ' + cls, onclick, title: label, ...(extra || {}) },
+  const btn = (cls, ic, label, onclick, extra) => h('button', { type: 'button', class: 'btn ' + (cls || ''), onclick, title: label, ...(extra || {}) },
     ic ? icon(ic) : null, label ? h('span', { class: 'lbl' }, label) : null)
   const icoBtn = (ic, title, onclick, extra) => h('button', { type: 'button', class: 'btn ico', title, 'aria-label': title, onclick, ...(extra || {}) }, icon(ic))
   const blank = (ic, title, text, ...more) => h('div', { class: 'blank' }, icon(ic, 'big'), h('b', null, title), text ? h('p', null, text) : null, ...more)
@@ -373,12 +468,16 @@ if (typeof document !== 'undefined') (() => {
   const editable = () => !!(S.sel && S.draft)
   const offline = () => { const c = comp(); return !!c && !c.online }
   const showChecks = () => editable() && (S.live || offline())
+  const dirty = () => editable() && !sameSel(savedSel(), S.draft)
+  const pending = () => (dirty() ? selDiff(savedSel(), S.draft) : [])
+  const sensKey = (pc, path) => `${pc}\n${path}`
   const entryAt = (path) => { const L = listOf(parentPath(path)); return L && L.entries ? L.entries.find((e) => e.name === baseName(path)) || null : null }
 
   async function loadOverview() {
     try {
       const data = await get('/api/overview')
       S.computers = data.computers || []
+      S.serverNow = toSec(data.now); S.seenAt = Date.now() / 1000
       if (S.pc && !comp()) { S.pc = null; S.mview = 'list' }
       const c = comp()
       if (c && !c.online && S.live) goHistory('电脑离线，已切到最近的时间点')
@@ -392,28 +491,48 @@ if (typeof document !== 'undefined') (() => {
     try {
       const data = await get('/api/selection', { source: name })
       if (S.pc !== name) return
-      S.sel = data; S.selError = null; S.draft = cloneSel(data.selection); S.changes.clear()
+      S.sel = data; S.selError = null; S.draft = cloneSel(data.selection)
     } catch (e) {
       if (S.pc !== name || e.status === 401) return
       S.sel = null; S.draft = null; S.selError = e.message
     }
     render()
   }
+  // 读不到时间点时记下错误（页面显示错误和重试），不当成「还没有时间点」
   async function loadSnaps() {
     const name = S.pc
     try {
       const data = await get('/api/snapshots', { source: name })
-      if (S.pc === name) S.snaps = data.snapshots || []
+      if (S.pc === name) { S.snaps = data.snapshots || []; S.snapsError = null }
     } catch (e) {
-      if (S.pc === name && e.status !== 401) S.snaps = []
+      if (S.pc === name && e.status !== 401) { S.snaps = []; S.snapsError = e }
     }
   }
+  async function retrySnaps() {
+    S.snapsError = null; render()
+    await loadSnaps()
+    if (!S.live && !S.snapsError) { S.snap = S.snap || (S.snaps.length ? S.snaps[0].name : null); refresh(false) }
+    render()
+  }
 
-  async function selectPc(name) {
+  // 有没保存的改动时先问一句，免得切走就丢了
+  function selectPc(name) {
+    if (name === S.pc && S.sel) { S.mview = 'files'; render(); return }
+    if (S.freeze) { toast('正在保存勾选，请稍等', true); return }
+    if (name !== S.pc && dirty()) {
+      const n = pending().length
+      const close = dialog('还有没保存的改动', 'i-info', h('div', null,
+        h('p', null, `${S.pc} 上有 ${n || 1} 处勾选改动还没保存。切换到 ${name} 会丢掉这些改动。`)),
+      [btn('', null, '返回', () => close(), { key: 'dlg:back' }), btn('warn', 'i-x', `丢掉改动，切换到 ${name}`, () => { close(); openPc(name) }, { key: 'dlg:discard' })])
+      return
+    }
+    openPc(name)
+  }
+  async function openPc(name) {
     S.pc = name
     const c = comp()
     S.cwd = rootOf(c); S.file = null; S.preview = null; S.versions = null
-    S.exp = new Set([S.cwd]); S.lists.clear(); S.sel = null; S.draft = null; S.changes.clear(); S.snaps = []; S.snap = null
+    S.exp = new Set([S.cwd]); S.lists.clear(); S.sel = null; S.draft = null; S.snaps = []; S.snapsError = null; S.snap = null
     S.live = !!c.online; S.mview = 'files'
     render()
     await Promise.all([loadSelection(), loadSnaps()])
@@ -457,9 +576,11 @@ if (typeof document !== 'undefined') (() => {
     try {
       if (live) {
         const data = await get('/api/live/ls', { source: c.name, root: '0', path: relOf(rootOf(c), path), cursor: more && old ? old.next : undefined })
+        for (const e of data.entries) if (e.sensitive) S.sensitive.add(sensKey(c.name, joinPath(path, e.name)))
         next = { entries: (more && old && old.entries ? old.entries : []).concat(data.entries), next: data.next_cursor, total: data.total, tooMany: data.too_many }
       } else {
         const data = await get('/api/ls', { source: c.name, snap: S.snap, path })
+        for (const e of data.entries) if (e.sensitive) S.sensitive.add(sensKey(c.name, joinPath(path, e.name)))
         next = { entries: data.entries, next: null, total: data.entries.length, tooMany: !!data.truncated }
       }
     } catch (e) {
@@ -476,26 +597,49 @@ if (typeof document !== 'undefined') (() => {
     render()
   }
 
+  // 敏感文件（.env 一类）：实时列表和历史列表都由服务端标出（sensitive），页面不自己判断名字。
+  // 在历史里只显示信息，不请求预览、不取版本、不经浏览器下载；服务端万一答 kind=sensitive 也一样处理
+  const isSensitive = (path) => S.sensitive.has(sensKey(S.pc, path))
+  const view = () => ({ pc: S.pc, path: S.file, live: S.live, snap: S.snap })
   async function openFile(path) {
     const c = comp()
     S.file = path; S.preview = null; S.versions = null; S.mview = 'preview'
+    const asked = view()
+    const same = () => sameView(asked, view())
+    if (!asked.live && isSensitive(path)) {
+      const e = entryAt(path)
+      S.preview = { kind: 'sensitive', size: e ? e.size : null, mtime: e ? e.mtime : null }
+      render()
+      return
+    }
     render()
-    const live = S.live, snap = S.snap
-    const same = () => S.file === path && S.live === live && S.snap === snap
     try {
-      if (live) {
+      if (asked.live) {
         const data = await get('/api/live/preview', { source: c.name, root: '0', path: relOf(rootOf(c), path) })
+        if (data.kind === 'sensitive') S.sensitive.add(sensKey(c.name, path))
         if (same()) S.preview = { live: true, ...data }
       } else {
-        get('/api/versions', { source: c.name, path }).then((v) => { if (same()) { S.versions = v.versions || []; render() } })
-          .catch(() => { if (same()) { S.versions = []; render() } })
-        const data = await get('/api/preview', { source: c.name, snap, path })
-        if (same()) S.preview = data
+        const data = await get('/api/preview', { source: c.name, snap: asked.snap, path })
+        if (data.kind === 'sensitive') S.sensitive.add(sensKey(c.name, path))
+        if (same()) { S.preview = data; if (data.kind !== 'sensitive') loadVersions() }
       }
     } catch (e) {
       if (e.status === 401 || !same()) return
-      if (live && e.code === 'offline') { c.online = false; goHistory('电脑离线，已切到最近的时间点'); return }
+      if (asked.live && e.code === 'offline') { c.online = false; goHistory('电脑离线，已切到最近的时间点'); return }
       S.preview = { error: e }
+    }
+    render()
+  }
+  // 读不到版本时显示错误和重试，不当成「没有版本」
+  async function loadVersions() {
+    const asked = view(), c = comp()
+    S.versions = null
+    try {
+      const v = await get('/api/versions', { source: c.name, path: asked.path })
+      if (sameView(asked, view())) S.versions = v.versions || []
+    } catch (e) {
+      if (e.status === 401 || !sameView(asked, view())) return
+      S.versions = { error: e }
     }
     render()
   }
@@ -507,54 +651,77 @@ if (typeof document !== 'undefined') (() => {
   }
 
   // ---------- 勾选 ----------
+  // 草稿和已保存的勾选的差别只按两份规范形算（selDiff），不记点击；离线时只接受缩小备份范围的改动。
   function toggle(path, isDir, on) {
-    if (!editable()) return
-    if (on && !S.live) { toast('电脑离线，暂时只能取消勾选', true); render(); return }
+    if (!editable() || S.freeze) return
     const r = toggleSel(S.draft, rootOf(comp()), path, isDir, on)
     if (r.error) { toast(LOCAL_ERRORS[r.error] || r.error, true); render(); return }
+    if (!S.live && offline() && !onlyShrinks(S.draft, r.sel)) { toast('电脑离线，暂时只能取消勾选', true); render(); return }
     S.draft = r.sel
-    S.changes.set(path, { on, isDir })
-    for (const [p, ch] of [...S.changes]) {
-      if (draftCheck(savedSel().units, p, ch.isDir) === draftCheck(S.draft.units, p, ch.isDir)) S.changes.delete(p)
-    }
     render()
   }
-  function undo() { S.draft = cloneSel(savedSel()); S.changes.clear(); render() }
+  function undo() { if (S.freeze) return; S.draft = cloneSel(savedSel()); render() }
 
+  // 保存：先冻结要提交的勾选和改动清单；试算、确认清单、正式保存都用这一份，期间不能再改。
+  // 勾选以 PVE 的回答为准（selection 是 canonical_selection 的结果）：试算答回来的和草稿不同时，
+  // 按 PVE 整理后的勾选再试算一次、列出整理后的改动，请用户确认后才保存（正式保存总是和紧挨着的试算同一个请求体）。
   async function save() {
     const c = comp()
-    if (!c || !editable() || !S.changes.size || S.saving) return
-    const body = { source: c.name, base_revision: S.sel.revision, selection: S.draft }
-    S.saving = true; render()
+    if (!c || !dirty() || S.freeze) return
+    let freeze = { pc: c.name, rows: selDiff(savedSel(), S.draft),
+      body: { source: c.name, base_revision: S.sel.revision, selection: canonSel(S.draft) } }
+    if (offline() && freeze.rows.some((r) => r.add)) { offlineAdds(freeze.rows); return }
+    S.freeze = freeze; render()
     let dry
     try {
-      dry = await post('/api/selection', { ...body, dry_run: true })
+      dry = await post('/api/selection', { ...freeze.body, dry_run: true })
+      const got = canonSel(dry.selection)
+      if (!sameSel(got, freeze.body.selection)) {
+        if (sameSel(got, savedSel())) {
+          S.freeze = null; S.draft = cloneSel(savedSel()); render()
+          toast('PVE 整理后的勾选和已保存的一样，没有要保存的改动')
+          return
+        }
+        freeze = S.freeze = { ...freeze, tidied: true, rows: selDiff(savedSel(), got), body: { ...freeze.body, selection: got } }
+        render()
+        dry = await post('/api/selection', { ...freeze.body, dry_run: true })
+        if (!sameSel(dry.selection, got)) throw { message: 'PVE 整理勾选的结果前后不一致，请刷新页面后再试' }
+      }
     } catch (e) {
-      S.saving = false; render()
+      S.freeze = null; render()
       if (e.status !== 401) saveRefused(e)
       return
     }
-    S.saving = false; render()
-    if ((dry.notices || []).length) confirmSave(c, body, dry.notices)
-    else doSave(c, body)
+    if (freeze.tidied || (dry.notices || []).length) confirmSave(c, freeze, dry.notices || [])
+    else doSave(c, freeze)
   }
-  async function doSave(c, body) {
-    S.saving = true; render()
+  async function doSave(c, freeze) {
+    S.freeze = { ...freeze, sending: true }; render()
     try {
-      const res = await post('/api/selection', body)
+      const res = await post('/api/selection', freeze.body)
+      const sel = canonSel(res.selection)
       if (S.pc === c.name) {
-        S.sel = { ...S.sel, revision: res.revision, selection: cloneSel(body.selection) }
-        S.draft = cloneSel(body.selection); S.changes.clear()
+        S.sel = { ...S.sel, revision: res.revision, selection: sel }
+        S.draft = cloneSel(sel)
         staleLive(c.name)
       }
-      toast(`已保存。下一轮备份（${fmtHm(res.applies_at)}）时生效`)
+      toast(sameSel(sel, freeze.body.selection) ? `已保存。下一轮备份（${fmtHm(res.applies_at)}）时生效`
+        : `已保存。PVE 整理后的勾选和提交的不完全一样，页面按 PVE 保存的显示。下一轮备份（${fmtHm(res.applies_at)}）时生效`)
       loadOverview()
       if (S.pc === c.name && S.live) refresh(true)
     } catch (e) {
       if (e.status !== 401) saveRefused(e)
     } finally {
-      S.saving = false; render()
+      S.freeze = null; render()
     }
+  }
+  // 离线时草稿里有新增的勾选（在线时加的，后来电脑断开）：不提交，说明原因
+  function offlineAdds(rows) {
+    const close = dialog('电脑离线，新增的勾选暂时不能保存', 'i-plug', h('div', null,
+      h('p', null, '离线时只能取消勾选。下面这些是新增的，要等电脑上线后再保存：'),
+      changeList(rows.filter((r) => r.add)),
+      h('p', { class: 'mute' }, '可以先撤销全部改动，只取消勾选后保存；或者等电脑上线。')),
+    [btn('', null, '返回', () => close(), { key: 'dlg:back' }), btn('', 'i-undo', '撤销全部改动', () => { close(); undo() }, { key: 'dlg:undo' })], null, 'foot:save')
   }
   // 勾选变了以后，缓存的实时列表里的三态就旧了：看得见的马上重读，其余的下次展开时重读
   function staleLive(name) { for (const [k, L] of S.lists) if (k.startsWith(`${name}\nlive\n`)) L.stale = true }
@@ -563,23 +730,26 @@ if (typeof document !== 'undefined') (() => {
       const close = dialog('勾选已经在别处改过', 'i-info', h('div', null,
         h('p', null, e.message),
         h('p', { class: 'mute' }, '重新载入会丢掉这里还没保存的改动，然后显示 PVE 上现在保存的勾选。')),
-      [btn('', null, '返回', () => close()), btn('pri', 'i-undo', '重新载入勾选', () => { close(); staleLive(S.pc); loadSelection().then(() => refresh(true)) })])
+      [btn('', null, '返回', () => close(), { key: 'dlg:back' }),
+        btn('pri', 'i-undo', '重新载入勾选', () => { close(); staleLive(S.pc); loadSelection().then(() => refresh(true)) }, { key: 'dlg:reload' })])
       return
     }
     toast(`未保存：${e.message}`, true)
   }
-  function changeList() {
-    return h('ul', { class: 'chg' }, [...S.changes].sort(([a], [b]) => (a < b ? -1 : 1)).map(([p, ch]) => h('li', null,
-      h('span', { class: 'tag ' + (ch.on ? 'add' : 'del') }, ch.on ? '新增' : '不再同步'), h('span', { class: 'mono ell sp', title: p }, p))))
-  }
-  function confirmSave(c, body, notices) {
-    const removes = [...S.changes.values()].some((ch) => !ch.on)
-    const close = dialog(`保存 ${S.changes.size} 处改动`, 'i-save', h('div', null,
-      changeList(),
-      h('ul', { class: 'notes-list' }, notices.map((n) => h('li', null, icon('i-info', 's c-teal'), h('span', null, noticeText(n) || n)))),
-      removes ? h('div', { class: 'keep' }, icon('i-shield', 's c-teal'), h('span', null, KEEP)) : null,
+  const changeList = (rows) => h('ul', { class: 'chg' }, rows.map((r) => h('li', null,
+    h('span', { class: 'tag ' + (r.add ? 'add' : 'del') }, r.label), h('span', { class: 'mono ell sp', title: r.path }, r.path))))
+  function confirmSave(c, freeze, notices) {
+    const removes = freeze.rows.some((r) => !r.add)
+    let confirmed = false
+    const close = dialog(`保存 ${freeze.rows.length} 处改动`, 'i-save', h('div', null,
+      freeze.tidied ? h('p', { class: 'tidied' }, icon('i-info', 's c-teal'),
+        h('span', null, 'PVE 按规则整理了这份勾选，和页面上的草稿不完全一样。下面是整理后的改动，保存的也是整理后的勾选。')) : null,
+      changeList(freeze.rows),
+      h('ul', { class: 'notes-list' }, notices.map((n) => h('li', null, icon('i-info', 's c-teal'), h('span', null, noticeText(n) || n.code)))),
+      removes ? h('div', { class: 'keep' }, icon('i-shield', 's c-teal'), h('span', null, keepText(c.keep))) : null,
       h('p', { class: 'mute' }, c.next_round ? `保存后，下一轮备份（${fmtHm(c.next_round)}）时生效。` : '保存后，下一轮备份时生效。')),
-    [btn('', null, '返回修改', () => close()), btn('pri', 'i-check', '保存', () => { close(); doSave(c, body) })])
+    [btn('', null, '返回修改', () => close(), { key: 'dlg:back' }), btn('pri', 'i-check', '保存', () => { confirmed = true; close(); doSave(c, freeze) }, { key: 'dlg:save' })],
+    () => { if (!confirmed) { S.freeze = null; render() } }, 'foot:save')
   }
 
   async function backupNow() {
@@ -645,24 +815,24 @@ if (typeof document !== 'undefined') (() => {
   function topBar() {
     const c = comp(), inside = S.mview !== 'list' && c
     return h('header', { class: 'top' },
-      inside ? h('button', { type: 'button', class: 'btn ico plain only-m', title: '返回', 'aria-label': '返回', onclick: back }, icon('i-back')) : null,
+      inside ? h('button', { type: 'button', class: 'btn ico plain only-m', title: '返回', 'aria-label': '返回', onclick: back, key: 'top:back' }, icon('i-back')) : null,
       h('h1', null, h('span', { class: 'logo' + (inside ? ' only-d' : '') }, icon('i-shield')), h('span', { class: inside ? 'only-d' : '' }, '备份保险库'),
         inside ? h('span', { class: 'only-m ell' }, c.name) : null),
       h('span', { class: 'sp' }),
-      btn('pri', 'i-plus', '添加电脑', () => openWizard()),
-      icoBtn('i-out', '退出登录', logout))
+      btn('pri', 'i-plus', '添加电脑', () => openWizard(), { key: 'top:add' }),
+      icoBtn('i-out', '退出登录', logout, { key: 'top:logout' }))
   }
 
   // ---------- 左栏：电脑和目录树 ----------
   function stateChip(c) {
-    const info = stateInfo(c.online || c.state === 'waiting' ? c.state : 'offline')
+    const info = stateInfo(c.online ? c.state : 'offline')
     return h('span', { class: 'chip ' + info.tone, title: c.reason ? `${info.label}：${c.reason}` : info.label }, icon(info.icon), info.label)
   }
   function side() {
     const kids = [h('div', { class: 'sh' }, icon('i-pc', 's'), h('span', { class: 'sp' }, `电脑 · ${S.computers.length} 台`))]
     for (const c of S.computers) {
       const on = c.name === S.pc, sel = c.selection || {}, use = usageInfo(c.vault_usage)
-      const sub = [c.online ? '在线' : '离线', c.last_backup ? `上次 ${fmtWhen(c.last_backup)}` : '还没有备份',
+      const sub = [c.online ? '在线' : c.last_seen ? `离线（最后在线 ${when(c.last_seen)}）` : '离线', c.last_backup ? `上次 ${when(c.last_backup)}` : '还没有备份',
         typeof sel.bytes === 'number' ? `已选 ${fmtSize(sel.bytes)}` : sel.items ? `已选 ${sel.items} 项` : null].filter(Boolean).join(' · ')
       kids.push(h('button', { type: 'button', class: 'pcrow' + (on ? ' on' : ''), 'aria-current': on ? 'true' : null, key: 'pc:' + c.name,
         onclick: () => selectPc(c.name) },
@@ -684,7 +854,7 @@ if (typeof document !== 'undefined') (() => {
     const blocked = entry && (entry.check === 'blocked' || entry.unreadable)
     const canExp = !blocked && (!entry || entry.type === 'dir')
     const open = canExp && S.exp.has(path)
-    const chk = showChecks() ? checkCell(path, entry, depth === 0) : null
+    const chk = showChecks() ? checkCell(path, entry, depth === 0, 'tree') : null
     const rows = [h('div', { class: 'tr' + (S.cwd === path ? ' cur' : '') + (blocked ? ' ex' : ''), style: `--d:${depth}`, role: 'treeitem', 'aria-expanded': canExp ? String(open) : null },
       canExp ? h('button', { type: 'button', class: 'chev', 'aria-label': `${open ? '收起' : '展开'} ${baseName(path)}`, key: 'exp:' + path, onclick: () => {
         if (open) S.exp.delete(path); else { S.exp.add(path); const L0 = listOf(path); if (!L0 || L0.stale) { load(path); return } }
@@ -698,8 +868,10 @@ if (typeof document !== 'undefined') (() => {
     for (const e of L.entries || []) if (e.type === 'dir') rows.push(...treeNode(joinPath(path, e.name), e, depth + 1))
     return rows
   }
-  // 复选框：三态；不能勾选的写明原因
-  function checkCell(path, entry, isRoot) {
+  // 复选框：三态；不能勾选的写明原因。部分勾选的项在线时点一下全部勾选，离线时（只能缩小范围）点一下取消整项。
+  // where 区分目录树、文件表和预览栏里的同一项，焦点标识才唯一。
+  const unticks = (chk) => chk === 'all' || (chk === 'partial' && offline())
+  function checkCell(path, entry, isRoot, where) {
     const isDir = !entry || entry.type === 'dir'
     const chk = isRoot ? draftCheck(draftSel().units, path, true) : shownCheck(entry, path, savedSel(), draftSel())
     const name = baseName(path)
@@ -707,16 +879,20 @@ if (typeof document !== 'undefined') (() => {
       const why = entryNote(entry, 'blocked')
       return h('span', { class: 'cbx', title: why, role: 'img', 'aria-label': `${name}：${why}` }, icon(entry.block_reason === 'root_level_file' ? 'i-info' : 'i-ban', 's c-faint'))
     }
+    const on = !unticks(chk)
     let why = ''
     if (isRoot) why = '根目录本身不能勾选，请勾选里面的文件夹'
-    else if (chk === 'none' && !S.live) why = '电脑离线，暂时只能取消勾选'
-    else if (chk === 'all' && toggleSel(draftSel(), rootOf(comp()), path, isDir, false).error === 'last_unit') why = '至少保留一项'
+    else if (S.freeze) why = '正在保存勾选，请稍等'
+    else if (on && offline()) why = '电脑离线，暂时只能取消勾选'
+    else if (!on && untickBlocked(path, isDir)) why = '至少保留一项'
     const label = { all: '已勾选', partial: '部分勾选', none: '未勾选' }[chk]
-    const box = h('input', { type: 'checkbox', key: 'chk:' + path, checked: chk === 'all', disabled: !!why, 'aria-label': `勾选 ${name}（${label}）`,
-      onchange: () => toggle(path, isDir, chk !== 'all') })
+    const hint = chk === 'partial' ? (on ? '点一下全部勾选' : '点一下取消整项') : on ? '点一下勾选' : '点一下取消勾选'
+    const box = h('input', { type: 'checkbox', key: `${where}-chk:${path}`, checked: chk === 'all', disabled: !!why, 'aria-label': `勾选 ${name}（${label}）`,
+      onchange: () => toggle(path, isDir, on) })
     box.indeterminate = chk === 'partial'
-    return h('label', { class: 'cbx', title: why || label }, box)
+    return h('label', { class: 'cbx', title: why || `${label}，${hint}` }, box)
   }
+  const untickBlocked = (path, isDir) => toggleSel(draftSel(), rootOf(comp()), path, isDir, false).error === 'last_unit'
 
   // ---------- 上栏：面包屑和「查看」 ----------
   function bar() {
@@ -727,21 +903,21 @@ if (typeof document !== 'undefined') (() => {
       h('button', { type: 'button', class: 'ell' + (i ? '' : ' mono'), title: x.path, key: 'crumb:' + x.path, onclick: () => openDir(x.path) }, x.label)]))
     const groups = []
     for (const s of S.snaps) {
-      const day = fmtDay(snapSeconds(s)) || '时间不明'
+      const day = fmtDay(snapSeconds(s), nowSec()) || '时间不明'
       if (!groups.length || groups[groups.length - 1].day !== day) groups.push({ day, items: [] })
       groups[groups.length - 1].items.push(s)
     }
     const select = h('select', { 'aria-label': '查看电脑上的实时文件，或某个时间点的备份', key: 'view', onchange: (ev) => setView(ev.target.value) },
       h('option', { value: 'live', selected: S.live, disabled: !c.online }, c.online ? '现在 · 电脑上的实时文件' : '现在 · 电脑离线，不可用'),
-      groups.map((g) => h('optgroup', { label: g.day }, g.items.map((s) => h('option', { value: s.name, selected: !S.live && s.name === S.snap }, snapLabel(s))))))
+      groups.map((g) => h('optgroup', { label: g.day }, g.items.map((s) => h('option', { value: s.name, selected: !S.live && s.name === S.snap }, snapText(s))))))
     const idx = S.live ? -1 : S.snaps.findIndex((s) => s.name === S.snap)
     const older = S.live ? (S.snaps[0] || null) : S.snaps[idx + 1] || null
     const newer = S.live ? null : idx > 0 ? S.snaps[idx - 1] : c.online ? 'live' : null
     return h('div', { class: 'bar' }, nav, h('span', { class: 'sp only-d' }),
       h('div', { class: 'when' + (S.live ? ' live' : '') }, h('span', { class: 'mute only-d' }, '查看'),
-        icoBtn('i-left', '更早的时间点', () => setView(older.name), { disabled: !older }),
+        icoBtn('i-left', '更早的时间点', () => setView(older.name), { disabled: !older, key: 'bar:older' }),
         select,
-        icoBtn('i-right', '更新的时间点', () => setView(newer === 'live' ? 'live' : newer.name), { disabled: !newer })))
+        icoBtn('i-right', '更新的时间点', () => setView(newer === 'live' ? 'live' : newer.name), { disabled: !newer, key: 'bar:newer' })))
   }
 
   // ---------- 提示条 ----------
@@ -749,22 +925,27 @@ if (typeof document !== 'undefined') (() => {
     const c = comp(), out = []
     if (!c) return h('div', { class: 'notes' })
     const info = stateInfo(c.state), sel = c.selection || {}
+    // 已经请求过立即备份、PVE 还没处理时，不再重复请求
+    const nowBtn = (label, key) => (c.backup_requested
+      ? btn('sm', 'i-wait', '已请求立即备份', null, { disabled: true, title: '已请求立即备份，等 PVE 下一轮处理', key })
+      : btn('sm', 'i-play', label, backupNow, { key }))
     if (!c.online) {
+      const seen = c.last_seen ? `最后在线 ${when(c.last_seen)}。` : ''
       out.push(h('div', { class: 'banner stale', role: 'status' }, icon('i-plug'), h('span', { class: 'txt' },
-        h('b', null, '电脑离线'), `（${c.reason || '连不上'}）。实时浏览不可用，正在查看最近的时间点；可以取消已勾选的内容，新增勾选要等电脑上线。`)))
+        h('b', null, '电脑离线'), `（${c.reason || '连不上'}）。${seen}实时浏览不可用，正在查看最近的时间点；可以取消已勾选的内容，新增勾选要等电脑上线。`)))
     } else if (['failed', 'partial', 'stale'].includes(c.state) && !(c.vault_usage && c.vault_usage.stopped)) {
       const tail = S.snaps.length ? `已有的 ${S.snaps.length} 个时间点不受影响。` : ''
       out.push(h('div', { class: 'banner ' + info.tone, role: c.state === 'failed' ? 'alert' : 'status' }, icon(info.icon),
         h('span', { class: 'txt' }, h('b', null, `${info.label}：`), `${c.reason || ''}${/[。！？]$/.test(c.reason || '') ? '' : '。'}${tail}`),
-        btn('sm', 'i-play', '立即重试', backupNow)))
+        nowBtn('立即重试', 'note:retry')))
     } else if (c.state === 'waiting') {
       out.push(h('div', { class: 'banner', role: 'status' }, icon('i-wait'), h('span', { class: 'txt' },
-        `${c.reason || '等待第一轮备份'}${c.next_round ? `（${fmtHm(c.next_round)}）` : ''}。完成前还没有可以找回的时间点。`), btn('sm', 'i-play', '立即备份', backupNow)))
+        `${c.reason || '等待第一轮备份'}${c.next_round ? `（${fmtHm(c.next_round)}）` : ''}。完成前还没有可以找回的时间点。`), nowBtn('立即备份', 'note:backup')))
     }
     // 「已保存，下一轮生效」只在没有新的未保存改动时显示，免得和底栏的「未保存」同时出现
-    if (!S.changes.size && c.online && c.state !== 'waiting' && sel.pending_revision !== null && sel.pending_revision !== undefined && sel.pending_revision !== sel.applied_revision) {
+    if (!dirty() && c.online && c.state !== 'waiting' && sel.pending_revision !== null && sel.pending_revision !== undefined && sel.pending_revision !== sel.applied_revision) {
       out.push(h('div', { class: 'banner ok', role: 'status' }, icon('i-ok'), h('span', { class: 'txt' },
-        h('b', null, '已保存。'), `下一轮备份${c.next_round ? `（${fmtHm(c.next_round)}）` : ''}时生效。`), btn('sm', 'i-play', '立即备份', backupNow)))
+        h('b', null, '已保存。'), `下一轮备份${c.next_round ? `（${fmtHm(c.next_round)}）` : ''}时生效。`), nowBtn('立即备份', 'note:backup')))
     }
     const use = usageInfo(c.vault_usage)
     if (use && use.alert) {
@@ -776,14 +957,16 @@ if (typeof document !== 'undefined') (() => {
   }
 
   // ---------- 中间：文件表 ----------
+  // 读不到文件夹：能重试的给「重试」；「回到上一级」不会走出根目录（在根目录时只给重试）
   function errorBlank(e, path) {
-    const retry = btn('', 'i-play', '重试', () => load(path))
+    const retry = btn('', 'i-play', '重试', () => load(path), { key: 'blank:retry' })
+    const up = path === rootOf(comp()) ? retry : btn('', 'i-back', '回到上一级', () => openDir(parentPath(path)), { key: 'blank:up' })
     switch (e.code) {
       case 'unreadable': return blank('i-lock', '没有读取权限', `${e.message}。这个文件夹仍然可以勾选，备份时读不到的部分会如实显示。`)
-      case 'not_found': return blank('i-empty', e.message, '', btn('', 'i-back', '回到上一级', () => openDir(parentPath(path))))
-      case 'is_link': case 'outside_root': return blank('i-link', e.message, '', btn('', 'i-back', '回到上一级', () => openDir(parentPath(path))))
+      case 'not_found': return S.live ? blank('i-empty', e.message, '', up) : blank('i-empty', '这个时间点里没有这个文件夹', e.message, up)
+      case 'is_link': case 'outside_root': return blank('i-link', e.message, '', up)
       case 'timeout': case 'busy': return blank('i-late', e.message, '', retry)
-      default: return blank('i-bad', e.status === 404 && !S.live ? '这个时间点里还没有这个文件夹' : e.message, '', S.live ? retry : null)
+      default: return e.status === 404 && !S.live ? blank('i-bad', '这个时间点里没有这个文件夹', e.message, up) : blank('i-bad', e.message, '', retry)
     }
   }
   function fileList() {
@@ -796,7 +979,9 @@ if (typeof document !== 'undefined') (() => {
     const head = h('div', { class: 'thead' }, h('span'), h('span', null, '名称'), h('span', { class: 'sz' }, '大小'), h('span', { class: 'tm' }, '修改时间'), h('span'))
     let body
     const L = listOf(S.cwd)
-    if (!S.live && !S.snaps.length) body = blank('i-hist', '还没有时间点', '第一轮备份完成后，这里可以按时间点查看和找回。')
+    if (!S.live && S.snapsError) {
+      body = blank('i-bad', '读不到时间点', S.snapsError.message, btn('', 'i-play', '重试', retrySnaps, { key: 'blank:retry-snaps' }))
+    } else if (!S.live && !S.snaps.length) body = blank('i-hist', '还没有时间点', '第一轮备份完成后，这里可以按时间点查看和找回。')
     else if (!L || (L.loading && !L.entries)) {
       body = [h('div', { class: 'banner loadnote', role: 'status' }, icon('i-play', 'spin'), h('span', { class: 'txt' },
         S.live ? '正在从电脑读取 ' : '正在读取 ', h('b', { class: 'mono' }, S.cwd), S.live ? '…每次打开文件夹要 1 到 3 秒。' : '…')),
@@ -809,7 +994,7 @@ if (typeof document !== 'undefined') (() => {
       body = [L.tooMany ? h('div', { class: 'banner stale slim' }, icon('i-info'), h('span', { class: 'txt' }, '这个文件夹超过 20,000 项，只列出按名称排序的前 20,000 项。')) : null,
         h('div', { class: 'rows', 'data-keep': 'rows', role: 'list' }, rows),
         L.next || L.more ? h('div', { class: 'more' }, `已显示 ${fmtCount(L.entries.length)} / ${fmtCount(L.total)} 项`,
-          btn('sm', L.more ? 'i-wait' : 'i-down', L.more ? '正在加载…' : '再加载 200 项', () => load(S.cwd, true), { disabled: L.more })) : null]
+          btn('sm', L.more ? 'i-wait' : 'i-down', L.more ? '正在加载…' : '再加载 200 项', () => load(S.cwd, true), { disabled: L.more, key: 'list:more' })) : null]
     }
     return h('section', { class: 'list', 'aria-label': S.live ? '电脑上的文件' : '这个时间点的文件' }, head, body)
   }
@@ -830,12 +1015,12 @@ if (typeof document !== 'undefined') (() => {
     const size = S.live ? sizeCell(e, chk, isTopItem(draftSel().units, path, e.type === 'dir'))
       : { text: e.type === 'file' ? fmtSize(e.size) : e.type === 'link' ? '链接' : '' }
     const end = !S.live && (e.type === 'dir' || e.type === 'file')
-      ? icoBtn('i-term', `找回 ${e.name}`, () => restoreDialog(path), { class: 'btn ico sm plain' })
+      ? icoBtn('i-term', `找回 ${e.name}`, () => restoreDialog(path), { class: 'btn ico sm plain', key: 'restore:' + path })
       : e.type === 'dir' ? h('span', { class: 'c-faint' }, icon('i-right', 's')) : h('span')
-    return h('div', { class: cls, role: 'listitem' }, checks ? checkCell(path, e, false) : h('span'), nameEl,
+    return h('div', { class: cls, role: 'listitem' }, checks ? checkCell(path, e, false, 'row') : h('span'), nameEl,
       h('span', { class: 'sz' + (size.faint ? ' faint' : ''), title: size.title || null },
         size.short ? [h('span', { class: 'only-d' }, size.text), h('span', { class: 'only-m' }, size.short)] : size.text),
-      h('span', { class: 'tm' }, fmtWhen(e.mtime)), end)
+      h('span', { class: 'tm' }, when(e.mtime)), end)
   }
 
   // ---------- 右栏：预览或文件夹信息 ----------
@@ -847,33 +1032,38 @@ if (typeof document !== 'undefined') (() => {
       const chk = isRoot ? draftCheck(draftSel().units, S.cwd, true) : entry ? shownCheck(entry, S.cwd, savedSel(), draftSel()) : null
       const auto = (L && L.entries ? L.entries : []).filter((e) => e.check === 'blocked' && e.block_reason !== 'root_level_file')
       const size = S.live && entry ? sizeCell(entry, chk, isTopItem(draftSel().units, S.cwd, true)) : null
+      // 明确的「取消勾选」：部分勾选的文件夹也能一次取消整项（离线时同样可以），最后一项不能取消
+      const canUntick = showChecks() && !isRoot && (chk === 'all' || chk === 'partial')
+      const blockedWhy = canUntick ? (S.freeze ? '正在保存勾选，请稍等' : untickBlocked(S.cwd, true) ? '至少保留一项' : '') : ''
       return h('aside', { class: 'pv', 'aria-label': '文件夹信息' },
-        h('div', { class: 'pv-h' }, icon(entry && entry.unreadable ? 'i-lock' : 'i-folder', 'c-teal'), h('b', { class: isRoot ? 'mono' : '' }, isRoot ? S.cwd : baseName(S.cwd)),
-          null),
+        h('div', { class: 'pv-h' }, icon(entry && entry.unreadable ? 'i-lock' : 'i-folder', 'c-teal'), h('b', { class: 'ell' + (isRoot ? ' mono' : ''), title: S.cwd }, isRoot ? S.cwd : baseName(S.cwd)),
+          canUntick ? btn('sm', 'i-x', '取消勾选', () => toggle(S.cwd, true, false), { disabled: !!blockedWhy, title: blockedWhy || `取消勾选整个 ${baseName(S.cwd)}`, key: 'pv:untick' }) : null),
         h('div', { class: 'meta' }, h('span', null, '位置'), h('b', { class: 'mono' }, S.cwd),
           size ? [h('span', null, '大小'), h('b', { title: size.title || null }, size.text)] : null,
-          S.live && chk ? [h('span', null, '勾选'), h('b', null, { all: '整个文件夹已勾选', partial: '部分勾选', none: '未勾选', blocked: '自动排除，不会备份' }[chk])] : null,
+          showChecks() && chk ? [h('span', null, '勾选'), h('b', null, { all: '整个文件夹已勾选', partial: '部分勾选', none: '未勾选', blocked: '自动排除，不会备份' }[chk])] : null,
           S.live && auto.length ? [h('span', null, '自动排除'), h('b', null, auto.map((e) => e.name).join('、'))] : null,
-          S.live ? null : [h('span', null, '时间点'), h('b', null, snapLabel(S.snaps.find((s) => s.name === S.snap) || { name: S.snap || '' }))]),
+          S.live ? null : [h('span', null, '时间点'), h('b', null, snapText(S.snaps.find((s) => s.name === S.snap) || { name: S.snap || '' }))]),
         h('div', { class: 'pv-none' }, icon('i-eye', 'big'), h('span', null, S.live
           ? '点文件名预览内容。勾选框决定要不要备份，文件夹可以部分勾选。'
           : '点文件名预览这个时间点的内容、查看各个版本。')))
     }
     const name = baseName(S.file), p = S.preview, entry = entryAt(S.file)
+    const sens = !!p && p.kind === 'sensitive'
     let head
-    if (S.live) head = entry && showChecks() ? checkCell(S.file, entry, false) : null
+    if (S.live) head = entry && showChecks() ? checkCell(S.file, entry, false, 'pv') : null
     else {
-      const ok = p && !p.error
-      head = [ok ? h('a', { class: 'btn ico', href: apiUrl('/api/file', { source: c.name, snap: S.snap, path: S.file }), download: name, title: '下载这个版本', 'aria-label': '下载这个版本' }, icon('i-dl')) : null,
-        btn('pri', 'i-term', '找回命令', () => restoreDialog(S.file), { disabled: !ok })]
+      // 敏感文件没有浏览器下载，只有找回命令（决策 #17）
+      const ok = !!p && !p.error && !sens
+      head = [ok ? h('a', { class: 'btn ico', href: apiUrl('/api/file', { source: c.name, snap: S.snap, path: S.file }), download: name, title: '下载这个版本', 'aria-label': '下载这个版本', key: 'pv:dl' }, icon('i-dl')) : null,
+        btn('pri', 'i-term', '找回命令', () => restoreDialog(S.file), { disabled: !(ok || sens), key: 'pv:restore' })]
     }
     const src = S.live
-      ? h('div', { class: 'pv-src' }, icon('i-pc', 's'), ` 电脑上 · 实时${p && p.mtime ? ` · 修改于 ${fmtWhen(p.mtime)}` : ''}`)
-      : h('div', { class: 'pv-src' }, icon('i-hist', 's'), ` ${snapLabel(S.snaps.find((s) => s.name === S.snap) || { name: S.snap || '' })} 的备份`)
+      ? h('div', { class: 'pv-src' }, icon('i-pc', 's'), ` 电脑上 · 实时${p && p.mtime ? ` · 修改于 ${when(p.mtime)}` : ''}`)
+      : h('div', { class: 'pv-src' }, icon('i-hist', 's'), ` ${snapText(S.snaps.find((s) => s.name === S.snap) || { name: S.snap || '' })} 的备份`)
     return h('aside', { class: 'pv', 'aria-label': `预览 ${name}` },
       h('div', { class: 'pv-h' }, icon(entry ? entryIcon(entry) : 'i-file', 'c-mute'), h('b', { title: S.file }, name), head),
       src, previewBody(p, name, entry),
-      h('div', { class: 'pv-foot', 'data-keep': 'pvfoot' }, S.live ? fileMeta(p, entry) : versionsBox()))
+      h('div', { class: 'pv-foot', 'data-keep': 'pvfoot' }, S.live || sens ? fileMeta(p, entry) : versionsBox()))
   }
   function previewBody(p, name, entry) {
     if (!p) return h('div', { class: 'pv-none' }, icon('i-play', 'big spin'), h('span', null, S.live ? '正在从电脑读取…' : '正在读取…'))
@@ -890,7 +1080,8 @@ if (typeof document !== 'undefined') (() => {
         return h('div', { class: 'pv-img' }, h('img', { alt: `${name} 的预览`, src: p.live
           ? `data:${p.mime};base64,${p.data_b64}`
           : apiUrl('/api/file', { source: S.pc, snap: S.snap, path: S.file, inline: 1 }) }))
-      case 'sensitive': return none('i-lock', '敏感文件，只显示信息', '内容不会离开电脑，也不在页面上显示。备份照常进行。')
+      case 'sensitive': return none('i-lock', '敏感文件，只显示信息', '内容不在页面上显示，也不能在浏览器里下载。' +
+        (S.live ? '备份照常进行。' : '需要时用「找回命令」在那台电脑上找回。'))
       case 'too_large': return none('i-file', '文件太大，不能预览', `${fmtSize(p.size)}。文本最多预览 256 KB，图片最多 2 MB。`)
       case 'link': return none('i-link', '这是一个链接', entry && entry.link_target ? `指向 ${entry.link_target}。链接按链接本身备份，不跟进去。` : '链接按链接本身备份，不跟进去。')
       case 'special': return none('i-file', '特殊文件，不能预览', '设备、管道一类的文件只列出。')
@@ -901,17 +1092,21 @@ if (typeof document !== 'undefined') (() => {
     const size = p && typeof p.size === 'number' ? p.size : entry ? entry.size : null
     const mtime = p && p.mtime ? p.mtime : entry ? entry.mtime : null
     return h('div', { class: 'meta' }, h('span', null, '位置'), h('b', { class: 'mono' }, S.file),
-      h('span', null, '大小'), h('b', null, fmtSize(size) || '—'), h('span', null, '修改时间'), h('b', null, fmtWhen(mtime) || '—'))
+      h('span', null, '大小'), h('b', null, fmtSize(size) || '—'), h('span', null, '修改时间'), h('b', null, when(mtime) || '—'))
   }
   function versionsBox() {
     if (!S.versions) return null
+    if (S.versions.error) {
+      return h('div', { class: 'vers-t' }, icon('i-bad', 's c-red'), h('span', { class: 'sp' }, `读不到这个文件的各个版本：${S.versions.error.message}`),
+        btn('sm', 'i-play', '重试', loadVersions, { key: 'pv:versions-retry' }))
+    }
     const changed = S.versions.filter((v) => v.changed).length
     return [h('div', { class: 'vers-t' }, icon('i-layers', 's c-mute'), h('span', { class: 'sp' }, '这个文件在各个时间点的版本'),
       h('small', null, S.versions.length ? `${S.versions.length} 个时间点里有，${changed} 个不同的版本` : '没有')),
     S.versions.map((v) => {
       const cur = v.snap === S.snap
       return h('button', { type: 'button', class: 'ver' + (cur ? ' on' : ''), key: 'ver:' + v.snap, onclick: () => setView(v.snap) },
-        icon('i-clock', 's c-mute'), h('span', { class: 'sp' }, snapLabel({ name: v.snap, time: v.time }) + (cur ? '（所选时间点）' : '')),
+        icon('i-clock', 's c-mute'), h('span', { class: 'sp' }, snapText({ name: v.snap, time: v.time }) + (cur ? '（所选时间点）' : '')),
         h('small', null, (v.changed ? '有改动 · ' : '') + fmtSize(v.size)))
     })]
   }
@@ -922,47 +1117,68 @@ if (typeof document !== 'undefined') (() => {
     if (!c) return null
     const use = usageInfo(c.vault_usage)
     const useEl = use ? h('span', { class: 'usage ell' + (use.tone ? ' c-' + use.tone : ''), title: '含历史时间点' }, icon('i-disk', 's'), use.text) : null
-    if (S.changes.size && editable()) {
-      const add = [...S.changes.values()].filter((x) => x.on).length, del = S.changes.size - add
+    if (dirty()) {
+      const rows = pending(), add = rows.filter((r) => r.add).length, del = rows.length - add
+      const what = [add ? `新增 ${add} 项` : '', del ? `取消 ${del} 项` : ''].filter(Boolean).join('，') || '勾选有调整'
       return h('div', { class: 'foot dirty' }, h('span', { class: 'sum' }, footSummary(c.selection)),
-        h('span', { class: 'dirtytxt sp' }, icon('i-info', 's'), `未保存：${[add ? `新增 ${add} 项` : '', del ? `取消 ${del} 项` : ''].filter(Boolean).join('，')}`),
-        btn('', 'i-undo', '撤销', undo, { disabled: S.saving }),
-        btn('pri', 'i-save', S.saving ? '正在保存…' : '保存勾选', save, { disabled: S.saving }),
-        del ? h('span', { class: 'keepline' }, h('span', { class: 'only-d' }, KEEP), h('span', { class: 'only-m' }, KEEP_SHORT)) : null)
+        h('span', { class: 'dirtytxt sp' }, icon('i-info', 's'), `未保存：${what}`),
+        btn('', 'i-undo', '撤销', undo, { disabled: !!S.freeze, key: 'foot:undo' }),
+        btn('pri', 'i-save', !S.freeze ? '保存勾选' : S.freeze.sending ? '正在保存…' : '正在确认…', save, { disabled: !!S.freeze, key: 'foot:save' }),
+        del ? h('span', { class: 'keepline' }, h('span', { class: 'only-d' }, keepText(c.keep)), h('span', { class: 'only-m' }, keepText(c.keep, true))) : null)
     }
     if (!S.live) {
       const snap = S.snaps.find((s) => s.name === S.snap)
-      return h('div', { class: 'foot' }, icon('i-hist', 'c-mute'), h('span', { class: 'sum' }, snap ? `${snapLabel(snap)} 的时间点` : '还没有时间点'),
-        h('span', { class: 'mute sp ell only-d' }, '最近 7 天的时间点全部保留，之后每天一份保留到 30 天'),
-        snap ? btn('', 'i-term', '找回这个文件夹', () => restoreDialog(S.cwd)) : null)
+      return h('div', { class: 'foot' }, icon('i-hist', 'c-mute'), h('span', { class: 'sum' }, snap ? `${snapText(snap)} 的时间点` : '还没有时间点'),
+        h('span', { class: 'mute sp ell only-d' }, historyKeep(c.keep)),
+        snap ? btn('', 'i-term', '找回这个文件夹', () => restoreDialog(S.cwd), { key: 'foot:restore' }) : null)
     }
     if (!(c.selection && c.selection.items)) {
-      return h('div', { class: 'foot' }, icon('i-info', 'c-mute'), h('span', { class: 'sum sp' }, '还没有选择任何内容。勾选文件夹或文件并保存后，每 20 分钟自动备份一次。'),
-        btn('pri', 'i-save', '保存勾选', save, { disabled: true }))
+      return h('div', { class: 'foot' }, icon('i-info', 'c-mute'), h('span', { class: 'sum sp' }, `还没有选择任何内容。勾选文件夹或文件并保存后，${everyText(c.keep)}。`),
+        btn('pri', 'i-save', '保存勾选', save, { disabled: true, key: 'foot:save' }))
     }
     return h('div', { class: 'foot' }, h('span', { class: 'sum' }, footSummary(c.selection)),
-      h('span', { class: 'mute sp ell' }, c.next_round ? `每 20 分钟自动备份 · 下一轮 ${fmtHm(c.next_round)}` : ''), useEl,
-      btn('', 'i-play', '立即备份', backupNow, { disabled: !(c.selection && c.selection.items) }))
+      h('span', { class: 'mute sp ell' }, c.next_round ? `${everyText(c.keep)} · 下一轮 ${fmtHm(c.next_round)}` : everyText(c.keep)), useEl,
+      c.backup_requested
+        ? btn('', 'i-wait', '已请求立即备份', null, { disabled: true, title: '已请求立即备份，等 PVE 下一轮处理', key: 'foot:backup' })
+        : btn('', 'i-play', '立即备份', backupNow, { key: 'foot:backup' }))
   }
 
   // ---------- 弹窗 ----------
-  const openDialogs = new Set()
-  function dialog(title, ic, body, footer, onclose) {
+  // 只有最上面的弹窗响应按键；Tab 在弹窗里循环；关闭后焦点回到打开它的控件（页面重画过时按 data-key 找回新的那个）。
+  const openDialogs = []
+  const byKey = (key) => [...document.querySelectorAll('[data-key]')].find((x) => x.dataset.key === key) || null
+  // backKey：打开弹窗的控件在这期间可能被禁用或重画（例如保存时冻结的「保存勾选」），关闭后按它找回焦点
+  function dialog(title, ic, body, footer, onclose, backKey) {
     const prev = document.activeElement
+    const prevKey = backKey || (prev && prev.dataset ? prev.dataset.key : null)
     const close = () => {
-      if (!openDialogs.delete(close)) return
+      const i = openDialogs.indexOf(close)
+      if (i < 0) return
+      openDialogs.splice(i, 1)
       shade.remove(); document.removeEventListener('keydown', onkey)
       if (onclose) onclose()
-      if (prev && prev.focus && document.contains(prev)) prev.focus()
+      if (document.querySelector('.shade')) return
+      const back = !backKey && prev && prev !== document.body && document.contains(prev) ? prev : prevKey ? byKey(prevKey) : null
+      if (back && back.focus) back.focus()
     }
-    const onkey = (ev) => { if (ev.key === 'Escape') close() }
+    const focusables = () => [...box.querySelectorAll('button,a[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')]
+      .filter((el) => !el.disabled && el.getClientRects().length)
+    const onkey = (ev) => {
+      if (openDialogs[openDialogs.length - 1] !== close) return
+      if (ev.key === 'Escape') { ev.preventDefault(); close(); return }
+      if (ev.key !== 'Tab') return
+      const f = focusables()
+      if (!f.length) return
+      const i = f.indexOf(document.activeElement)
+      if (ev.shiftKey && i <= 0) { ev.preventDefault(); f[f.length - 1].focus() } else if (!ev.shiftKey && (i < 0 || i === f.length - 1)) { ev.preventDefault(); f[0].focus() }
+    }
     const box = h('div', { class: 'dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
       h('header', null, icon(ic, 'c-teal'), h('span', { class: 'sp' }, title), icoBtn('i-x', '关闭', () => close(), { class: 'btn ico plain' })),
       h('div', { class: 'body' }, body), footer ? h('footer', null, footer) : null)
     const shade = h('div', { class: 'shade', onmousedown: (ev) => { if (ev.target === shade) close() } }, box)
     document.addEventListener('keydown', onkey)
     $layer.appendChild(shade)
-    openDialogs.add(close)
+    openDialogs.push(close)
     const first = box.querySelector('input,textarea,select,.body button,footer button')
     if (first) first.focus()
     return close
@@ -990,12 +1206,12 @@ if (typeof document !== 'undefined') (() => {
     try { data = await post('/api/restore-command', { source: c.name, snap: S.snap, path }) } catch (e) { if (e.status !== 401) toast(e.message, true); return }
     const close = dialog('找回命令', 'i-term', h('div', null,
       h('div', { class: 'field' }, h('label', null, '要找回的内容'), h('div', { class: 'mono' }, path),
-        h('small', null, `${snapLabel(S.snaps.find((s) => s.name === S.snap) || { name: S.snap })} 的时间点`)),
+        h('small', null, `${snapText(S.snaps.find((s) => s.name === S.snap) || { name: S.snap })} 的时间点`)),
       h('p', null, `在 ${c.name} 的终端里运行：`), cmdBox(data.command),
       h('ul', { class: 'checks' },
         h('li', null, icon('i-ok', 's c-ok'), '文件放到 /data/restore/ 下，按时间点和原来的路径存放'),
         h('li', null, icon('i-ok', 's c-ok'), '不覆盖任何已有文件，同名自动加序号'),
-        h('li', null, icon('i-clock', 's c-mute'), '这条命令 15 分钟内有效，只能用一次'))),
+        h('li', null, icon('i-clock', 's c-mute'), `这条命令 ${expiryText(data.expires, nowSec())}，只能用一次`))),
     [btn('pri', 'i-copy', '复制命令', () => copyText(data.command)), btn('', null, '好', () => close())])
   }
 
@@ -1014,11 +1230,19 @@ if (typeof document !== 'undefined') (() => {
         const view = await get('/api/join', { code: j.code })
         if (S.join && S.join.code === view.code) {
           const changed = view.state !== j.state || (view.fingerprints || []).length !== (j.fingerprints || []).length
-          S.join = { ...j, ...view }
-          if (changed) draw()
+          if (changed) joinUpdate(view, draw); else S.join = { ...j, ...view }
         }
       } catch (_) { /* 下一次再问 */ }
     }, 2000)
+  }
+  // 加入完成时重新读总览：完成这一步要按 PVE 上这台电脑的真实勾选说明（同名电脑重新接入会保留原来的勾选）
+  function joinUpdate(view, draw) {
+    const was = S.join
+    S.join = { ...(was || {}), ...view }
+    if (view.state === 'done' && !(was && was.state === 'done')) {
+      loadOverview().then(() => { if (S.join && S.join.code === view.code) { S.join = { ...S.join, checked: true }; draw() } })
+    }
+    draw()
   }
   function wizardBody(draw) {
     const j = S.join, st = wizardSteps(j)
@@ -1058,7 +1282,7 @@ if (typeof document !== 'undefined') (() => {
     const s2kids = []
     if (j && j.command) {
       s2kids.push(cmdBox(j.command))
-      s2kids.push(h('div', { class: 'mute' }, '加入码 24 小时内有效，只能用一次。命令可以重复运行，已装好的部分会跳过。'))
+      s2kids.push(h('div', { class: 'mute' }, `加入码 ${expiryText(j.expires, nowSec())}，只能用一次。命令可以重复运行，已装好的部分会跳过。`))
       if (st[1] === 'now') s2kids.push(h('ul', { class: 'checks' }, h('li', null, icon('i-play', 's spin'), '等待这台电脑报到…')))
       if (st[1] === 'done') {
         s2kids.push(h('ul', { class: 'checks' },
@@ -1079,7 +1303,7 @@ if (typeof document !== 'undefined') (() => {
         s3kids.push(h('div', { class: 'mute' }, '和终端里显示的指纹一样，再点确认。确认之前 PVE 上不会做任何登记。'))
         s3kids.push(h('div', { class: 'acts' },
           btn('pri', 'i-check', '一致，继续', async () => {
-            try { S.join = { ...j, ...(await post('/api/join/confirm', { code: j.code })) }; draw() } catch (e) { toast(e.message, true) }
+            try { joinUpdate(await post('/api/join/confirm', { code: j.code }), draw) } catch (e) { toast(e.message, true) }
           }),
           btn('', 'i-x', '不一致', async () => {
             try { await post('/api/join/cancel', { code: j.code }) } catch (_) { /* 已失效 */ }
@@ -1099,11 +1323,13 @@ if (typeof document !== 'undefined') (() => {
     }
     if (j && st[3] === 'bad') s4kids.push(h('div', { class: 'err' }, j.state === 'expired' ? '加入码已过期。' : (j.error || '登记失败')), restart())
     if (j && j.state === 'done') {
+      const pc = S.computers.find((x) => x.name === j.name) || null
+      const info = pc || !j.checked ? joinedInfo(pc) : { text: '总览里还没有这台电脑，稍后刷新页面查看', items: null }
       s4kids.push(h('ul', { class: 'checks' },
         h('li', null, icon('i-ok', 's c-ok'), '已写入只读拉取授权（只允许 PVE 的同步容器读取）'),
-        h('li', null, icon('i-info', 's c-mute'), '还没有选择任何内容，什么都不会备份'),
+        h('li', { class: 'joined' }, icon(info.items ? 'i-ok' : 'i-info', info.items ? 's c-ok' : 's c-mute'), info.text),
         h('li', null, icon('i-ok', 's c-ok'), '卸载时在这台电脑上运行：')), cmdBox(j.uninstall || 'sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py'),
-      h('div', { class: 'acts' }, btn('pri', 'i-folder', '选择要备份的内容', async () => {
+      h('div', { class: 'acts' }, btn('pri', 'i-folder', info.items ? '查看和修改勾选' : '选择要备份的内容', async () => {
         const name = j.name
         S.join = null
         wizardClose()
