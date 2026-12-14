@@ -131,6 +131,9 @@ class App:
 class Handler(BaseHTTPRequestHandler):
     server_version = "vault-web"
     protocol_version = "HTTP/1.1"
+    # 回答分两次写出去（先头，后正文）。不关 Nagle 的话，正文要等浏览器确认收到了头才发，而浏览器在一条用过的连接上是
+    # 晚确认的（Linux 上约 40 毫秒，有的系统更久）：同一条连接上接着来的每个请求都白等这么久
+    disable_nagle_algorithm = True
     app: App
 
     def log_message(self, fmt: str, *args: Any) -> None:

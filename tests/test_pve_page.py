@@ -108,6 +108,7 @@ class FakeApi:
         self.held: dict[tuple[str, str, str], tuple[threading.Event, bool]] = {}  # answers held back until the test lets them go
         self.calls: list[str] = []
         self.requests: list[tuple[str, str, Any]] = []
+        self.answers: list[tuple[str, str, Any]] = []  # the requests answered here (not forwarded), once the answer is sent
         self.posts: list[tuple[str, Any]] = []
         self.bad: list[str] = []        # contract violations, in what the page sent or what went back
         self.misses: list[str] = []     # requests no fixture covers
@@ -118,6 +119,10 @@ class FakeApi:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # An answer goes out as two writes (head, body).  With Nagle on, the body waits until the browser has
+            # acknowledged the head, and on a connection it has used before a browser acknowledges late (about
+            # 40 ms on Linux): answers would reach the page late and out of the order they were sent in.
+            disable_nagle_algorithm = True
 
             def log_message(self, *_a: Any) -> None:
                 pass
@@ -162,6 +167,11 @@ class FakeApi:
 
     def asked(self, method: str, path: str) -> list[Any]:
         return [data for m, p, data in self.requests if (m, p) == (method, path)]
+
+    def answered(self, method: str, path: str) -> list[Any]:
+        """The requests whose answer has been sent (asked: the ones that have arrived; their answer may not have been
+        picked yet).  Wait for this before changing what the next such request is answered, or holding it back."""
+        return [data for m, p, data in self.answers if (m, p) == (method, path)]
 
     def close(self) -> None:
         self.httpd.shutdown()
@@ -250,7 +260,9 @@ class FakeApi:
             h.end_headers()
             h.wfile.write(out)
         except (BrokenPipeError, ConnectionResetError):
-            pass  # the page gave up on the request (its 50 s limit): the answer was still checked above
+            return  # the page gave up on the request (its 50 s limit): the answer was still checked above
+        with self.lock:
+            self.answers.append((method, url.path, data))
 
     def _forward(self, h: BaseHTTPRequestHandler, method: str, raw: bytes, data: Any = None) -> None:
         """Pass the request to the real page service and its answer back.  For an endpoint of the contract (`data`:

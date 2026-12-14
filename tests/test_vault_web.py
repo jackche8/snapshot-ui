@@ -251,6 +251,25 @@ def test_login_is_required_and_changes_must_come_from_the_page(chain: Chain) -> 
     assert anon.get("/api/overview")[0] == 401, "sessions end after 12 hours"
 
 
+def test_answers_on_a_kept_connection_do_not_wait_for_the_browsers_acknowledgement(chain: Chain) -> None:
+    """The service writes an answer in two pieces (head, then body).  With Nagle's algorithm on, the body is kept back
+    until the browser has acknowledged the head, and on a connection it has used before a browser acknowledges late
+    (about 40 ms on Linux, longer on some systems): every request after the first on a kept connection would wait
+    that long.  The handler turns Nagle off.  Eight requests one after another on one connection: with the wait every one
+    of the later seven takes 40 ms or more; without it, a millisecond or two.  The fastest of them is what is
+    checked, so a busy machine does not fail this."""
+    conn = http.client.HTTPConnection("127.0.0.1", chain.web.port, timeout=60)
+    took = []
+    for _ in range(8):
+        start = time.monotonic()
+        conn.request("GET", "/api/session")
+        resp = conn.getresponse()
+        assert (resp.status, json.loads(resp.read())) == (200, {"logged_in": False, "password_set": True})
+        took.append(time.monotonic() - start)
+    conn.close()
+    assert min(took[1:]) < 0.02, took
+
+
 def test_browse_preview_download_versions_and_restore(chain: Chain, tmp_path: Path) -> None:
     app = chain.projects / "app.py"
     app.write_text("print('v0')\n")

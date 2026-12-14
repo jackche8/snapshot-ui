@@ -15,7 +15,7 @@
 | 5 读勾选加锁 | 所有勾选读取走 `readSelection(why)`，同一时间一个；读的时候 `busy()`：复选框、取消勾选、撤销、保存、刷新都不可用；读不到（含 50 秒超时）时草稿和按钮不动 | 584–622 |
 | 6 基线变化 | 总览修订号大于页面基线：没有本地改动时每个新修订号自动读一次；有改动或自动读失败时提示条「PVE 上的勾选已更新」+「重新载入勾选」，保存仍按旧修订号由 PVE 报冲突。第一次读完勾选时也和已采用的总览核对（N16） | 620, 626–638 |
 | 7 待确认记录 | `S.submitted` 按电脑各记一份：{根目录, 基准修订号, 提交的规范形, PVE 给这次提交的编号 `id`}。不随 `openPc` 清除（换电脑再回来、同一根目录照样等）；读勾选时记录的根目录和现在不同：作废并提示，不当作新根目录的草稿（V3）；读到的修订号不是提交时的那一版：记录作废，按 PVE 上的显示，并说「已保存」或「和提交的不一样」。`submitted()` 只认：打开着这台电脑、同一根目录、勾选还是提交时的那一版、草稿还是提交的那份、有编号 | `readSelection`、`doSave`、`submitted` |
-| 10 提交的结果 | `settle(manual)` 凭编号问 `GET /api/selection/result`，同一次提交同一时间只问一次。什么时候问：每次采用总览之后、每次读到的勾选还是原来那一版之后、点「刷新」读完之后。回答 200 就是确定的状态：`pending` 继续等；`saved` 读一次勾选（规则 7 核对、提示）；`refused` 和 `unknown` 作废记录、草稿留着、说明原因（冲突是冲突框）。问不到（别的状态码、没有回答）不算结果，继续等。**读勾选期间不问，问到的也不用**（`S.reading`）：读完会再问一次，草稿只由读到的勾选和那时还在的记录决定，不会出现「说了未保存、草稿却被读到的勾选换掉」 | `settle`、`saveRefused` |
+| 10 提交的结果 | `settle(manual)` 凭编号问 `GET /api/selection/result`。什么时候问：每次采用总览之后、每次读到的勾选还是原来那一版之后、点「刷新」读完之后；每次都问，不管上一次问的有没有答回来（回答的先后不定：先到的确定结果生效，之后到的发现这次提交已经有了结论，不再用）。回答 200 就是确定的状态：`pending` 继续等；`saved` 读一次勾选（规则 7 核对、提示）；`refused` 和 `unknown` 作废记录、草稿留着、说明原因（冲突是冲突框）。问不到（别的状态码、没有回答）不算结果，继续等。**读勾选期间不问，问到的也不用**（`S.reading`）：读完会再问一次，草稿只由读到的勾选和那时还在的记录决定，不会出现「说了未保存、草稿却被读到的勾选换掉」 | `settle`、`saveRefused` |
 | 8 保存流程绑定 | 第一次冻结时 `flow.t = ticket()`，每一步 `alive(flow)`；`openPc` 调 `dropSave` 关确认框、作废流程 | 832–937 |
 | 9 请求超时 | `api()` 每个请求最多 50 秒（页面服务等宿主机最多 43 秒 = common `LIVE_WEB_SECONDS`），超时 `ApiError(0, 'timeout', …)`，按失败处理（N14） | 509–531 |
 
@@ -45,7 +45,7 @@
 | 20 | 下载这个版本（预览栏的下载按钮，`pv:dl`，1306） | GET /api/file（浏览器导航下载，不经 `api()`） | 不需要：是一个链接，由浏览器自己下载，页面不读回答、不改任何状态；链接的参数在渲染时取当前的电脑、时间点和文件 | 无 | 浏览器保存文件 | 浏览器显示下载失败 | 没有页面测试（e2e 和服务的测试覆盖 /api/file） |
 | 21 | 历史图片预览（`<img src>`，1331） | GET /api/file?inline=1（浏览器加载图片，不经 `api()`） | 不需要：图片元素属于当前渲染，换了文件或电脑后整页重绘，旧元素和它的加载一起丢掉；页面不读回答 | 无 | 显示图片 | 浏览器显示坏图 | P `test_sensitive_files_are_not_opened_in_history`（时间点里的 logo.png） |
 | 22 | 复制命令（`copyText`，1451） | 剪贴板（不是网络请求） | 不需要：用户的操作，结果只是「已复制」或「没能复制」的提示，不改页面状态 | 无 | 提示已复制 | 提示手动复制 | 没有页面测试点「复制」（无头浏览器不给剪贴板权限）；命令框本身见 P `test_dialog_keyboard` |
-| 23 | `settle(manual)`（采用总览后、读勾选后、「刷新」） | GET /api/selection/result?id= | `current(t)`，还要 `submitted()` 仍是发问时的那份记录、没有在读勾选 | 无（`settling`：同一份记录同一时间只问一次） | 规则 10 | 不算结果，继续等；`manual` 时提示「问不到这次提交的结果：…」 | A `test_a_save_accepted_but_not_finished_is_not_called_unsaved`、`test_what_became_of_a_pending_save_is_found_without_a_click[…]`、`test_each_computer_waits_for_its_own_submission` |
+| 23 | `settle(manual)`（采用总览后、读勾选后、「刷新」） | GET /api/selection/result?id= | `current(t)`，还要 `submitted()` 仍是发问时的那份记录、没有在读勾选 | 无（同一份记录可以同时问出去几次：先到的确定结果生效，其余的被前一栏的条件挡掉） | 规则 10 | 不算结果，继续等；`manual` 时提示「问不到这次提交的结果：…」 | A `test_a_save_accepted_but_not_finished_is_not_called_unsaved`、`test_what_became_of_a_pending_save_is_found_without_a_click[…]`、`test_a_question_still_unanswered_does_not_hold_up_the_next_one`、`test_each_computer_waits_for_its_own_submission` |
 
 下载和图片走浏览器自己的连接，不受 `api()` 的 50 秒限制（服务端给文件流的期限是 600 秒，`vault_web/gate.py` 的 `open`）。
 
@@ -58,6 +58,7 @@
 | 列表的戳里没有已生效修订号 | 规则 3 | A `test_listings_are_read_again_when_a_round_applies_the_saved_selection` |
 | 待确认记录只有一个位置，两台电脑会互相顶掉 | 规则 7：按电脑各记一份 | A `test_each_computer_waits_for_its_own_submission` |
 | 被拒绝的结果在读勾选期间到达，草稿被读到的勾选换掉 | 规则 10：读勾选期间不问、问到的也不用 | A `test_a_refusal_that_comes_back_while_the_selection_is_read_keeps_the_draft` |
+| 上一次问的结果还没答回来时，下一次该问的被跳过（本地第一次运行页面测试时发现） | 规则 10：每次都问，先到的确定结果生效 | A `test_a_question_still_unanswered_does_not_hold_up_the_next_one` |
 
 ## 非阻断项
 

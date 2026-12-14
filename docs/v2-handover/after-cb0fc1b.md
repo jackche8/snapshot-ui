@@ -1,6 +1,6 @@
 # `cb0fc1b` 之后云端做了什么
 
-写于 2026-12-14。`README.md` 记的是 `cb0fc1b` 交接时的状态；这份文件记之后的事：复审结论、用户定的 5 件事、改了什么、测了什么、还剩什么。两份不一致的地方以这份为准。
+写于 2026-12-14。`README.md` 记的是 `cb0fc1b` 交接时的状态；这份文件记之后的事：复审结论、用户定的 5 件事、改了什么、测了什么、还剩什么。两份不一致的地方以这份为准。第 1–5 节写的是 `2618e51` 推上去时的状态；本地第一次测试之后的事在第 6 节。
 
 分工（用户定）：云端负责方案、编码、审查；本地会话负责测试、反馈、ppwiki 记录。不再请其他审查员。
 
@@ -44,7 +44,7 @@
 规则和入口的完整清单在 `page-async-inventory.md`（规则 3、7、10，入口 5、15、23，以及「cb0fc1b 之后」一节）。
 
 - **等待确认的提交按电脑各记一份**（`S.submitted` 是一张表：电脑 → 根目录、基准修订号、提交的勾选、编号）。
-- **凭编号问结果**（`settle`）：每次采用总览之后、每次读勾选发现还是原来那一版之后、点「刷新」时各问一次。
+- **凭编号问结果**（`settle`）：每次采用总览之后、每次读勾选发现还是原来那一版之后、点「刷新」时各问一次，不管上一次问的有没有答回来（见第 6 节）。
   - 保存成功：提示「已保存」，页面按 PVE 上的勾选显示。
   - 被拒绝：提示「未保存：原因」，草稿留在页面上，可以改了再保存。
   - 没有记录：提示核对勾选后重新保存。
@@ -61,8 +61,9 @@
 
 ### 3.4 测试
 
-- 页面测试拆成三个文件：`tests/test_pve_page.py`（28 个）、`tests/test_pve_page_save.py`（17 个）、`tests/test_pve_page_async.py`（23 个，展开 33 例）。三个文件可以按文件并行。
+- 页面测试拆成三个文件：`tests/test_pve_page.py`（28 个）、`tests/test_pve_page_save.py`（17 个）、`tests/test_pve_page_async.py`（24 个，展开 34 例）。三个文件可以按文件并行。
 - `tests/test_vault_web.py`、`tests/test_vault_gate.py`、`tests/test_pve_api_contract.py`：202 带编号、问结果的四种状态、试算不回答 202。
+- `tests/test_vault_web.py`：同一条连接上接着来的请求，回答不多等（见第 6 节）。
 - `tests/test_pve_rollback.py`：回退结束后定时备份和回退前一样（启用、没启用，页面层、程序层各一例），并且不启动任何一轮备份。
 - `tests/test_pve_deploy.py`：升级提示的文字；探测脚本每个请求只写一次。
 - `tests/test_vault_selection.py`：核对样例里的提示时，只取 `/api/selection` 的样例。
@@ -105,3 +106,51 @@
 3. **用户在 PVE 上部署**：`install.sh --check` → `install.sh` → `verify.sh`，步骤见 `docs/pve-deploy.md`。部署后在页面上核对每台电脑的勾选，再按 `backend-design.md` 第 9 节的步骤 2 点一次「立即备份」核对。两条澄清对应的功能（「添加电脑」、找回时生成恢复命令）也在这时实测。
 4. **发布**：门禁通过、部署核实之后，把 `v2` 快进合并到 `main`。
 5. **ppwiki**（本地会话维护）：记下第 2 节的 5 个决定；「保险库第 17 轮」归档；两条澄清在第 3 步实测通过后关闭。
+
+## 6. 本地第一次测试（`2618e51`）和之后的修改
+
+### 6.1 本地的结果（本地会话的报告）
+
+| 项 | 结果 |
+|---|---|
+| `python -m pytest -q tests/`，37 个文件，串行 | 1204 个通过，2 个失败，没有跳过，1042 秒 |
+| `node tests/pve_page_logic.js web/pve/app.js tests/fixtures/pve_api` | 通过 |
+| `sudo bash tests/zfs_it.sh` | 20/20 通过，38 秒 |
+| 三个页面测试文件按文件并行 | 78.2 秒（目标 60 秒）：`test_pve_page.py` 61.7 秒，`test_pve_page_save.py` 29.6 秒，`test_pve_page_async.py` 77.9 秒 |
+
+- 云端环境里失败的 3 个测试（第 4 节），本地都通过。
+- 失败的都在 `tests/test_pve_page_async.py`，共 4 个，单独跑这个文件时 4 个都失败，完整串行那一次碰巧过了 2 个：
+  - `test_what_became_of_a_pending_save_is_found_without_a_click[saved]`、`[refused]`、`[unknown]`：结果变了之后的那次轮询，等不到提示；
+  - `test_a_refusal_that_comes_back_while_the_selection_is_read_keeps_the_draft`：结果只问了 2 次，测试要 3 次。
+
+### 6.2 原因
+
+两件事叠在一起。
+
+1. **回答分两次写出去，第二次被拖住约 44 毫秒。** 测试用的假服务和真实的页面服务（`vault_web/server.py`）都是先写头、再写正文，连接是保持的（HTTP/1.1）。没关 Nagle 时，正文要等浏览器确认收到了头才发；浏览器在一条用过的连接上是晚确认的。云端量过：同一条连接上第 2 个请求起，每个回答 43.7–44.1 毫秒；关掉 Nagle 后 0.2–2.0 毫秒。测试里换场景、放行回答的时候，上一个回答其实还没到页面，页面看到的先后就乱了。
+2. **页面同一时间只问一次结果。** 上一次问的还没答回来时，下一次该问的（下一次轮询、点「刷新」）直接跳过。回答一慢，跳过的那次正好是会问到结果的那次。把回答的先后打乱后，用第 1 节的场景脚本在旧页面上复现了本地的两种失败。
+
+第 1 条在真实的页面服务上同样存在：页面每个接口的回答，只要连接是用过的，都多等这一段。
+
+延迟是云端量出来的，两种失败是用场景脚本复现的；浏览器里没有验证过，要等本地重跑（6.5）。
+
+### 6.3 改了什么
+
+- `vault_web/server.py`：页面服务的连接关掉 Nagle（`disable_nagle_algorithm = True`）。测试 `tests/test_vault_web.py::test_answers_on_a_kept_connection_do_not_wait_for_the_browsers_acknowledgement`（把这一行改回去，这个测试失败）。电脑端的页面服务每个回答之后就关连接，没有这个问题，没有动。
+- `web/pve/app.js`：`settle` 去掉「同一时间只问一次」。每次该问就问；先到的确定结果生效，之后到的回答发现这次提交已经有了结论、或者正在读勾选，就不用。点「刷新」时即使上一次问的还没答回来，也有自己的回答和提示。规则见 `page-async-inventory.md` 规则 10、入口 23。
+- `tests/test_pve_page.py`：假服务同样关掉 Nagle；新增 `FakeApi.answered()`（回答已经发出去的请求）。
+- `tests/test_pve_page_async.py`：改变「结果」的场景、或者扣住下一个回答之前，先等上一个回答发出去（`answered`），不再只等请求到达（`asked`）。新增 `test_a_question_still_unanswered_does_not_hold_up_the_next_one`。
+
+### 6.4 云端测了什么
+
+| 项 | 结果 |
+|---|---|
+| `pytest`，37 个文件，非 root 运行 | 1090 个通过，83 个跳过（都是需要浏览器的），3 个失败（还是第 4 节那 3 个，云端环境的原因） |
+| `node --check web/pve/app.js`、`node tests/pve_page_logic.js web/pve/app.js tests/fixtures/pve_api` | 通过 |
+| 页面场景脚本，25 个场景（新增 4 个：回答晚到、回答乱序、读勾选期间到达、上一次问的没答回来时点「刷新」） | 新页面全部正确；这 4 个在 `2618e51` 的页面上出错 |
+| 三个页面测试文件 | **没有运行**（云端没有 Playwright）。改过的测试和新增的测试要在本地第一次运行 |
+
+### 6.5 还剩什么
+
+1. **本地重跑**第 5 节第 1 项的门禁。去掉每个回答约 44 毫秒的等待后，三个页面文件都会变快，快多少没有量过；并行时间仍超过 60 秒的话，云端在文件之间重新分配测试，不跳过任何测试。
+2. 第 5 节第 3–5 项不变。

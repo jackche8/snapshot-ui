@@ -54,7 +54,7 @@ def test_a_save_accepted_but_not_confirmed_is_not_called_unsaved(fake: Any, ui: 
     foot = t.text(".foot")
     assert "未保存" not in foot and pg.locator(".foot.dirty").count() == 0 and pg.locator(".foot .btn.pri").count() == 0, foot
     assert not t.row("todo.md").locator("input").is_checked() and pg.locator(".dlg").count() == 0, "the draft is kept, as sent"
-    until(lambda: api.asked("GET", "/api/selection/result") == [asks], "the page asks what became of the submission, by its id")
+    until(lambda: api.answered("GET", "/api/selection/result") == [asks], "the page asks what became of the submission, by its id")
     t.no_overflow("submitted, not confirmed")
     t.shot("desktop-save-submitted")
     # Changed again it is a new, unsaved draft; back to what was sent, it is the submitted one again.
@@ -412,10 +412,13 @@ def test_a_submission_is_still_waited_for_after_switching_back(fake: Any, ui: An
     t = ui(api.base)
     pg = t.pg
     after = _submitted_untick_todo(api, t)
+    asks = {"id": pending_save()[1]["request_id"]}
+    until(lambda: api.answered("GET", "/api/selection/result") == [asks], "asked once after the 202: still queued")
     pg.locator(".pcrow", has_text="studio").click()
     pg.wait_for_selector(".rows .trow >> text=music")
     pg.locator(".pcrow", has_text="desktop").click()
     pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
+    until(lambda: api.answered("GET", "/api/selection/result") == [asks, asks], "asked again on coming back: still queued")
     t.row("notes").locator(".nmb").click()
     assert not t.row("todo.md").locator("input").is_checked(), "the draft is what was sent"
     api.inject("GET", "/api/selection", DESKTOP_SEL, 200, after)
@@ -721,10 +724,14 @@ def test_a_tidied_save_pve_did_not_finish_is_submitted(fake: Any, ui: Any) -> No
 # ---------------------------------------------------------------------------
 # What became of a save the page could not wait out.  A 202 carries the id PVE gave the submission; the page asks
 # for its result (GET /api/selection/result) after every overview it takes and after every selection read that
-# still shows the old revision, one question at a time and never while the selection is being read.  The answer is
-# final for that submission: saved (the page reads PVE's selection), refused or unknown (the page stops waiting,
-# the draft is an unsaved change again).  A save whose answer never came has no id: the page reads PVE's
-# selection once and says what it finds.
+# still shows the old revision, whether or not an earlier question has been answered, and never while the
+# selection is being read.  The first answer that is final for that submission counts: saved (the page reads
+# PVE's selection), refused or unknown (the page stops waiting, the draft is an unsaved change again); answers
+# that come after it are not used.  A save whose answer never came has no id: the page reads PVE's selection once
+# and says what it finds.
+#
+# The tests wait until the fake API has sent an answer (FakeApi.answered) before they change what the next
+# question is answered or hold it back: a request that has only arrived (asked) may not have its answer yet.
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("became", ["saved", "refused", "unknown"])
@@ -738,9 +745,9 @@ def test_what_became_of_a_pending_save_is_found_without_a_click(fake: Any, ui: A
     pg = t.pg
     after = _submitted_untick_todo(api, t)
     asks = {"id": pending_save()[1]["request_id"]}
-    until(lambda: api.asked("GET", "/api/selection/result") == [asks], "asked once after the 202")
+    until(lambda: api.answered("GET", "/api/selection/result") == [asks], "asked once after the 202: still queued")
     poll(t, api)
-    until(lambda: api.asked("GET", "/api/selection/result") == [asks, asks], "asked again with the poll: still queued")
+    until(lambda: api.answered("GET", "/api/selection/result") == [asks, asks], "asked again with the poll: still queued")
     pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
     if became == "saved":
         api.inject("GET", "/api/selection", DESKTOP_SEL, 200, after)
@@ -778,7 +785,7 @@ def test_a_refusal_that_comes_back_while_the_selection_is_read_keeps_the_draft(f
     pg = t.pg
     _submitted_untick_todo(api, t)
     asks = {"id": pending_save()[1]["request_id"]}
-    until(lambda: api.asked("GET", "/api/selection/result") == [asks], "asked once after the 202")
+    until(lambda: api.answered("GET", "/api/selection/result") == [asks], "asked once after the 202: still queued")
     result_is(api, "refused")
     late = api.hold("GET", "/api/selection/result", asks, once=True)
     poll(t, api)
@@ -787,6 +794,7 @@ def test_a_refusal_that_comes_back_while_the_selection_is_read_keeps_the_draft(f
     pg.locator(".foot .btn", has_text="刷新").click()
     until(lambda: len(api.asked("GET", "/api/selection")) == 2, "the refresh is reading PVE's selection")
     late.set()
+    until(lambda: len(api.answered("GET", "/api/selection/result")) == 2, "the refusal has gone back to the page")
     _handled(t, api)
     assert len(api.asked("GET", "/api/selection/result")) == 2, "not asked again while the selection is read"
     read.set()
@@ -799,6 +807,35 @@ def test_a_refusal_that_comes_back_while_the_selection_is_read_keeps_the_draft(f
     assert len(api.asked("GET", "/api/selection/result")) == 3, "asked once more after the read, then settled"
 
 
+def test_a_question_still_unanswered_does_not_hold_up_the_next_one(fake: Any, ui: Any) -> None:
+    """After a 202 (todo.md unticked) the answer to the question a poll asks is slow (held back).  The next poll asks
+    again all the same and is told PVE refused the submission: 「未保存」 with PVE's reason, the draft kept.  The slow
+    answer (refused as well by now) arrives later: that submission is settled, the page stays as it is and does not
+    ask about it again."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    _submitted_untick_todo(api, t)
+    asks = {"id": pending_save()[1]["request_id"]}
+    until(lambda: api.answered("GET", "/api/selection/result") == [asks], "asked once after the 202: still queued")
+    slow = api.hold("GET", "/api/selection/result", asks, once=True)
+    poll(t, api)
+    until(lambda: len(api.asked("GET", "/api/selection/result")) == 2, "asked with the poll; the answer is slow")
+    result_is(api, "refused")
+    poll(t, api)
+    why = fixture("selection_result__refused")["response"]["body"]["refused"]["message"]
+    pg.wait_for_selector(f"#toast .bad >> text=未保存：{why}")
+    assert len(api.asked("GET", "/api/selection/result")) == 3, "asked again without waiting for the slow answer"
+    slow.set()
+    until(lambda: len(api.answered("GET", "/api/selection/result")) == 3, "the slow answer has gone back to the page")
+    _handled(t, api)
+    pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
+    foot = t.text(".foot.dirty")
+    assert "未保存：取消 1 项" in foot and "已提交" not in foot, foot
+    assert not t.row("todo.md").locator("input").is_checked() and pg.locator(".dlg").count() == 0, "the draft is kept"
+    assert len(api.asked("GET", "/api/selection/result")) == 3, "that submission is settled: not asked again"
+
+
 def test_each_computer_waits_for_its_own_submission(fake: Any, ui: Any) -> None:
     """desktop and laptop each have a save PVE has not finished, under two ids.  The second 202 does not take the
     first one's place: back on desktop the footer still waits, with the draft as sent.  Then PVE refuses desktop's
@@ -807,6 +844,8 @@ def test_each_computer_waits_for_its_own_submission(fake: Any, ui: Any) -> None:
     t = ui(api.base)
     pg = t.pg
     _submitted_untick_todo(api, t)  # desktop, the fixtures' id
+    asks = {"id": pending_save()[1]["request_id"]}
+    until(lambda: api.answered("GET", "/api/selection/result") == [asks], "desktop's submission is asked for: still queued")
     other = "1797162300-fedcba9876543210"
     api.inject("POST", "/api/selection", fixture("selection_post__saved_laptop")["request"]["body"], *pending_save(other))
     result_is(api, "pending", other)
@@ -815,9 +854,10 @@ def test_each_computer_waits_for_its_own_submission(fake: Any, ui: Any) -> None:
     t.row("music").locator("input").click()
     pg.locator(".foot .btn.pri").click()
     pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
-    until(lambda: {"id": other} in api.asked("GET", "/api/selection/result"), "laptop's submission is asked for by its own id")
+    until(lambda: {"id": other} in api.answered("GET", "/api/selection/result"), "laptop's submission is asked for by its own id")
     pg.locator(".pcrow", has_text="desktop").click()
     pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
+    until(lambda: api.answered("GET", "/api/selection/result").count(asks) == 2, "desktop's is asked for again on coming back")
     t.row("notes").locator(".nmb").click()
     assert not t.row("todo.md").locator("input").is_checked(), "desktop's draft is still what was sent"
     # PVE refuses desktop's submission and saves laptop's (revision 6, what was sent).

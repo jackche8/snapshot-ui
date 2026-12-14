@@ -630,22 +630,20 @@ if (typeof document !== 'undefined') (() => {
     render()
     if (why !== 'settled') settle(why === 'recheck')
   }
-  // 已经交给 PVE、还没等到结果的保存：凭提交时 PVE 给的编号问这次提交的结果（GET /api/selection/result），同一次提交
-  // 同一时间只问一次。只在页面还等着它的时候问（submitted：打开着这台电脑、勾选还是提交时的那一版、草稿还是提交的那份）：
-  // 每次读到的勾选还是原来那一版（readSelection）、每次采用总览（applyOverview）之后。回答 200 就是这次提交确定的状态：
-  // 还在排队就继续等；保存了就读 PVE 上的勾选（readSelection 照常核对、提示）；被拒绝、或者 PVE 上没有它的记录，
-  // 就不再等：草稿留着，当作没保存的改动，并说明原因。问不到（别的状态码、没有回答）不算结果，继续等。
+  // 已经交给 PVE、还没等到结果的保存：凭提交时 PVE 给的编号问这次提交的结果（GET /api/selection/result）。
+  // 只在页面还等着它的时候问（submitted：打开着这台电脑、勾选还是提交时的那一版、草稿还是提交的那份）：
+  // 每次读到的勾选还是原来那一版（readSelection）、每次采用总览（applyOverview）之后，各问一次，不管上一次问的
+  // 有没有答回来（回答先后不定：先到的确定结果生效，之后到的发现这次提交已经有了结论，不再用）。回答 200 就是这次提交
+  // 确定的状态：还在排队就继续等；保存了就读 PVE 上的勾选（readSelection 照常核对、提示）；被拒绝、或者 PVE 上没有
+  // 它的记录，就不再等：草稿留着，当作没保存的改动，并说明原因。问不到（别的状态码、没有回答）不算结果，继续等。
   // 读勾选的时候不问、问到的也不用：读完会再问一次，草稿只由读到的勾选和那时还在的提交记录决定。
   // manual：用户点的「刷新」，还在排队、问不到时也说一声
-  let settling = null
   async function settle(manual) {
     const sub = submitted()
-    if (!sub || settling === sub || S.reading) return
+    if (!sub || S.reading) return
     const t = ticket()
-    settling = sub
     let res = null, err = null
     try { res = await get('/api/selection/result', { id: sub.id }) } catch (e) { err = e }
-    if (settling === sub) settling = null
     if (!current(t) || submitted() !== sub || S.reading) return  // 换了电脑、重新打开过、勾选又改了、这次提交已经有了结论，或者正在读勾选
     if (err) { if (manual && err.status !== 401) toast(`问不到这次提交的结果：${err.message}`, true); return }
     if (res.state === 'pending') { if (manual) toast('PVE 还没有处理完，请稍后再刷新'); return }
