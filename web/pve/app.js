@@ -310,6 +310,8 @@ function selectionError(s) {
   if (!s.units.length) return { error: 'last_unit' }
   for (const u of s.units) {
     if (GLOB.test(u.path)) return { error: 'invalid', message: '路径里带 * ? [ ] { } 的文件夹不能单独勾选，请勾选不带这些字符的上层文件夹' }
+    // 单元路径里不能有反斜杠（决策 #24）；单元里面的名字可以有，取消勾选照常写排除
+    if (u.path.includes('\\')) return { error: 'invalid', message: '名字里有反斜杠（\\）的文件夹不能单独勾选，请勾选它的上一层文件夹' }
     if (CONTROL.test(u.path) || [...(u.include || []), ...u.exclude].some((n) => CONTROL.test(n))) {
       return { error: 'invalid', message: '名字里有控制字符，不能单独勾选，请勾选上层文件夹' }
     }
@@ -1040,11 +1042,15 @@ if (typeof document !== 'undefined') (() => {
   }
 
   // ---------- 中间：文件表 ----------
-  // 读不到文件夹：能重试的给「重试」；「回到上一级」不会走出根目录（在根目录时只给重试）
+  // 读不到文件夹：能重试的给「重试」；「回到上一级」不会走出根目录（在根目录时只给重试）。
+  // 名字暂不支持（路径里有反斜杠）时重试也没用：只给「回到上一级」，在上一层勾选它
   function errorBlank(e, path) {
+    const atRoot = path === rootOf(comp())
     const retry = btn('', 'i-play', '重试', () => load(path), { key: 'blank:retry' })
-    const up = path === rootOf(comp()) ? retry : btn('', 'i-back', '回到上一级', () => openDir(parentPath(path)), { key: 'blank:up' })
+    const back = atRoot ? null : btn('', 'i-back', '回到上一级', () => openDir(parentPath(path)), { key: 'blank:up' })
+    const up = back || retry
     switch (e.code) {
+      case 'unsupported_name': return blank('i-bad', e.message, '', back)
       case 'unreadable': return blank('i-lock', '没有读取权限', `${e.message}。这个文件夹仍然可以勾选，备份时读不到的部分会如实显示。`)
       case 'not_found': return S.live ? blank('i-empty', e.message, '', up) : blank('i-empty', '这个时间点里没有这个文件夹', e.message, up)
       case 'is_link': case 'outside_root': return blank('i-link', e.message, '', up)

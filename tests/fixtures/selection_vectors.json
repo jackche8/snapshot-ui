@@ -3000,6 +3000,116 @@
    ],
    "widens": true,
    "narrowed": []
+  },
+  {
+   "name": "check_folder_with_backslash",
+   "note": "勾选名字里有反斜杠的文件夹：它会成为单元，invalid（可以勾选上一层）",
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "path": "/data/b\\s",
+   "is_dir": true,
+   "on": true,
+   "result": null,
+   "error": "invalid",
+   "notices": [],
+   "widened": [],
+   "widens": false,
+   "narrowed": []
+  },
+  {
+   "name": "check_file_in_folder_with_backslash",
+   "note": "勾选这种文件夹里的文件：它的文件夹会成为 include 单元，同样 invalid",
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "path": "/data/b\\s/f.txt",
+   "is_dir": false,
+   "on": true,
+   "result": null,
+   "error": "invalid",
+   "notices": [],
+   "widened": [],
+   "widens": false,
+   "narrowed": []
+  },
+  {
+   "name": "uncheck_backslash_name_in_unit",
+   "note": "单元里面名字带反斜杠的文件夹照常可以取消（排除规则按原样写）",
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "path": "/data/docs/b\\s",
+   "is_dir": true,
+   "on": false,
+   "result": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": [
+       "b\\s/"
+      ]
+     }
+    ]
+   },
+   "error": null,
+   "notices": [],
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/docs/b\\s"
+   ]
   }
  ],
  "covered": [
@@ -3476,6 +3586,78 @@
    },
    "result": null,
    "error": "last_unit"
+  },
+  {
+   "name": "backslash_in_unit_path",
+   "note": "单元路径里有反斜杠：invalid（决定 #24）",
+   "input": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/b\\s",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "result": null,
+   "error": "invalid"
+  },
+  {
+   "name": "backslash_in_names_inside_a_unit",
+   "note": "单元里面的名字可以有反斜杠",
+   "input": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/notes",
+      "include": [
+       "b\\s/",
+       "todo.md"
+      ],
+      "exclude": [
+       "x\\y/"
+      ]
+     }
+    ]
+   },
+   "result": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/notes",
+      "include": [
+       "b\\s/",
+       "todo.md"
+      ],
+      "exclude": [
+       "x\\y/"
+      ]
+     }
+    ]
+   },
+   "error": null
   }
  ],
  "widens": [

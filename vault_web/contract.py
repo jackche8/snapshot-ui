@@ -46,6 +46,7 @@ _LIVE_STATUS = {
     "outside_root": 400,
     "is_link": 400,
     "busy": 429,
+    "unsupported_name": 422,
 }
 # 页面服务自己产生的错误
 _WEB_ERRORS: dict[str, tuple[int, str]] = {

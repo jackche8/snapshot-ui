@@ -1,0 +1,62 @@
+{
+ "name": "live_ls__backslash_names",
+ "states": [
+  "backslash",
+  "all"
+ ],
+ "note": "/data/notes/plan（notes 是 include 模式，plan/ 整个选上）：a\\b 是名字里有反斜杠的文件夹、x\\y.txt 是这样的文件，列表照常给出也能勾选；点开 a\\b 或预览 x\\y.txt 报 unsupported_name（只能回到上一级）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "notes/plan"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "notes/plan",
+   "entries": [
+    {
+     "name": "a\\b",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    },
+    {
+     "name": "q1.md",
+     "type": "file",
+     "size": 830,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    },
+    {
+     "name": "x\\y.txt",
+     "type": "file",
+     "size": 64,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    }
+   ],
+   "next_cursor": null,
+   "total": 3,
+   "too_many": false
+  }
+ }
+}

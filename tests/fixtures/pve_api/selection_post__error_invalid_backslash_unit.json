@@ -1,0 +1,71 @@
+{
+ "name": "selection_post__error_invalid_backslash_unit",
+ "states": [
+  "invalid",
+  "backslash"
+ ],
+ "note": "保存被拒（invalid）：勾选的文件夹名字里有反斜杠，不能作为备份单元，可以勾选它的上一层（决定 #24）",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/b\\s",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "build/",
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "response": {
+  "status": 422,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "invalid",
+    "message": "名字里有反斜杠（\\）的文件夹不能单独作为备份单元，可以勾选它的上一层：/data/b\\s"
+   }
+  }
+ }
+}

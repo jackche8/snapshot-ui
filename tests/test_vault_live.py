@@ -234,6 +234,20 @@ def test_the_backup_names_its_unit_path_literally_too(pc: PC) -> None:
     assert spec.endswith(":/restore/a[[]1]/")
 
 
+def test_a_backslash_in_a_path_is_refused_never_read_elsewhere(pc: PC) -> None:
+    """The computer's rrsync removes backslashes from what it is given and the rsync client escapes them only in some
+    versions and places: `c\\[1]` came back as the contents of the sibling `c[1]`, and a client that does not escape
+    turns `b\\s` into the sibling `bs`.  No escaping is safe across versions, so a path with a backslash is refused
+    with its own code; its parent lists it as it is."""
+    for rel in ("restore/b\\s/in_bs", "restore/bs/in_plain", "restore/c\\[1]/in_c_bs_br", "restore/c[1]/in_c_br",
+                "restore/x\\y.txt", "restore/xy.txt"):
+        pc.put(rel)
+    assert {"b\\s", "c\\[1]", "x\\y.txt"} <= set(pc.ls("restore"))
+    for verb, rel in (("ls", "restore/c\\[1]"), ("ls", "restore/b\\s"), ("preview", "restore/x\\y.txt"),
+                      ("ls", "restore/b\\s/deeper")):
+        assert pc.run(verb, rel) == (3, {"ok": False, "error": "unsupported_name"}), (verb, rel)
+
+
 def test_pages_of_two_hundred_sorted_by_name(pc: PC) -> None:
     for i in range(450):
         pc.put(f"restore/many/f{i:04d}.txt")

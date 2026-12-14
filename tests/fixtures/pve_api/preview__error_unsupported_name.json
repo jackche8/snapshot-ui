@@ -1,0 +1,28 @@
+{
+ "name": "preview__error_unsupported_name",
+ "states": [
+  "unsupported_name",
+  "backslash"
+ ],
+ "note": "预览名字里有反斜杠的文件：unsupported_name",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "notes/plan/x\\y.txt"
+  }
+ },
+ "response": {
+  "status": 422,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "unsupported_name",
+    "message": "路径里有反斜杠（\\），暂时不能在这里展开或预览；可以在上一层勾选它"
+   }
+  }
+ }
+}

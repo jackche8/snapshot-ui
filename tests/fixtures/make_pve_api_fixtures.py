@@ -236,6 +236,16 @@ fx("live_ls__too_many", ["huge", "too_many"], "单层超过 20,000 项：只提�
    "GET", LS, {**Q, "path": "docs/scans"}, 200,
    {"path": "docs/scans", "entries": many("scan_", 0, 200), "next_cursor": "200", "total": 20_000, "too_many": True})
 
+# ---- 名字里有反斜杠（决定 #24 之前的实测：电脑上的 rrsync 会把反斜杠读错）：上一层照常列出，点开或预览报 unsupported_name
+UNSUPPORTED_MSG = cvc.LIVE_ERRORS["unsupported_name"]
+ls("live_ls__backslash_names", ["backslash", "all"],
+   "/data/notes/plan（notes 是 include 模式，plan/ 整个选上）：a\\b 是名字里有反斜杠的文件夹、x\\y.txt 是这样的文件，"
+   "列表照常给出也能勾选；点开 a\\b 或预览 x\\y.txt 报 unsupported_name（只能回到上一级）", "notes/plan", [
+       entry("a\\b", "dir", check="all", sync_state="active"),
+       entry("q1.md", size=830, check="all", sync_state="active"),
+       entry("x\\y.txt", size=64, check="all", sync_state="active"),
+   ])
+
 # ---- live errors
 for code, status, msg, path, states in (
     ("offline", 503, OFFLINE_MSG, "projects", ["offline"]),
@@ -245,6 +255,7 @@ for code, status, msg, path, states in (
     ("is_link", 400, "这是一个符号链接，不能展开或预览", "latest", ["link"]),
     ("outside_root", 400, "这个位置不在可以浏览的根目录里", "projects/link_out", ["outside_root", "link_out"]),
     ("busy", 429, "这台电脑同时读取的请求太多，请稍后再试", "projects", ["busy"]),
+    ("unsupported_name", 422, UNSUPPORTED_MSG, "notes/plan/a\\b", ["unsupported_name", "backslash"]),
 ):
     s, b = err(code, status, msg)
     fx(f"live_ls__error_{code}", states, f"列目录失败：{code}", "GET", LS, {**Q, "path": path}, s, b)
@@ -273,6 +284,9 @@ fx("preview__too_large", ["too_large"], "超过预览上限", "GET", PV, {**Q, "
    {"kind": "too_large", "size": 4_812_331, "mtime": T_PREV})
 fx("preview__binary", ["binary"], "无法预览的二进制文件", "GET", PV, {**Q, "path": "projects/app/bin.dat"}, 200,
    {"kind": "binary", "size": 9000, "mtime": T_PREV})
+s, b = err("unsupported_name", 422, UNSUPPORTED_MSG)
+fx("preview__error_unsupported_name", ["unsupported_name", "backslash"], "预览名字里有反斜杠的文件：unsupported_name", "GET", PV,
+   {**Q, "path": "notes/plan/x\\y.txt"}, s, b)
 fx("preview__link", ["link"], "符号链接：只显示指向，不预览", "GET", PV, {**Q, "path": "latest"}, 200,
    {"kind": "link", "size": 12, "mtime": T_PREV})
 s, b = err("offline", 503, OFFLINE_MSG)
@@ -355,6 +369,13 @@ for code, status, msg, body, states, note in (
 ):
     s, b = err(code, status, msg)
     fx(f"selection_post__error_{code}", states, f"保存被拒（{code}）：{note}", "POST", SEL, body, s, b)
+# 决定 #24：单元路径里有反斜杠时拒绝（文字取自 common，和真实服务一致）；单元里面的名字照常允许
+BACKSLASH = sel(unit("/data/b\\s"), DOCS, NOTES, PROJECTS)
+_clean, _code, _msg = cvc.canonical_selection(BACKSLASH, root="/data")
+s, b = err(_code, 422, cvc.reason_zh(_msg))
+fx("selection_post__error_invalid_backslash_unit", ["invalid", "backslash"],
+   "保存被拒（invalid）：勾选的文件夹名字里有反斜杠，不能作为备份单元，可以勾选它的上一层（决定 #24）", "POST", SEL,
+   {"source": "desktop", "base_revision": 8, "selection": BACKSLASH}, s, b)
 
 # ======================================================================= laptop (offline, root /home/alice)
 LAPTOP = sel(unit("/home/alice/code", None, ["build/"]), unit("/home/alice/documents"), unit("/home/alice/music", ["playlists/"]))

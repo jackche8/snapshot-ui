@@ -31,7 +31,7 @@ REQUIRED_STATES = {
 }
 # 页面上看得到、但样例里故意不给内容的文件夹（点开时假服务回「没有样例数据」）；其余文件夹和文件都能点开
 NOT_OPENED = {
-    ("desktop", "notes/plan"), ("desktop", "notes/build"), ("desktop", "notes/node_modules"),
+    ("desktop", "notes/build"), ("desktop", "notes/node_modules"),
     ("desktop", "projects/node_modules"), ("desktop", "projects/dist"),
     ("studio", "music"), ("studio", "work/api"), ("studio", "work/site"),
     ("newpc", "projects"), ("newpc", "games"), ("spare", "code"), ("spare", "photos"),

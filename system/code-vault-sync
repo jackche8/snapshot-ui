@@ -2025,6 +2025,12 @@ def cmd_browse(cfg: dict[str, Any], argv: list[str], *, rsync_bin: str, ssh_bin:
         if name_err or name is None or rel_err or rel is None or verb not in ("ls", "preview") \
                 or opts.get("root-index") != "0" or not cursor.isdigit() or int(cursor) > cvc.LIVE_LIST_CAP:
             raise BrowseRefused("invalid")
+        if "\\" in rel:
+            # The computer's rrsync strips backslashes and globs what is left; rsync 3.5.2 escapes a backslash
+            # only in an argument without wildcards, and clients before 3.2.4 send arguments unescaped.  Measured
+            # with the real rrsync, `c\[1]` read its sibling `c[1]`: no escaping is the same folder for every
+            # version, so the path is refused, never read elsewhere (tests/test_vault_live.py).
+            raise BrowseRefused("unsupported_name")
         br = Browser(cfg, name, rsync_bin, ssh_bin)
         raw = stdin.read(cvc.MAX_HOST_INPUT_BYTES + 1)
         payload = cvc.load_json_no_dup_keys(raw.decode("utf-8")) if len(raw) <= cvc.MAX_HOST_INPUT_BYTES else None

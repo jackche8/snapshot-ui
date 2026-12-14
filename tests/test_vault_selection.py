@@ -81,6 +81,27 @@ def test_invalid_selections_are_refused_with_a_code(raw: dict[str, Any], code: s
     assert clean is None and got == code and msg
 
 
+BACKSLASH_UNIT_ZH = "名字里有反斜杠（\\）的文件夹不能单独作为备份单元，可以勾选它的上一层：/data/b\\s"
+
+
+def test_a_unit_path_with_a_backslash_is_refused_and_names_inside_a_unit_are_not() -> None:
+    """Decision #24: the backup names its unit path on the computer's rrsync command line, where a backslash is read
+    differently by rsync versions (tests/test_vault_live.py); a name inside a unit goes into a filter rule
+    (rsync_literal) and stays allowed.  The computer's own folder list is refused the same way, with the same words:
+    an old config with such a folder fails loudly and is never skipped."""
+    clean, code, msg = cvc.canonical_selection(_sel(_unit("/data/b\\s")), root="/data")
+    assert (clean, code) == (None, "invalid") and cvc.reason_zh(msg) == BACKSLASH_UNIT_ZH
+    clean, code, _msg = cvc.canonical_selection(_sel(_unit("/data/a", ["x\\y/"], include=["b\\s/", "z"])), root="/data")
+    assert code is None and clean is not None and clean["units"][0]["exclude"] == ["x\\y/"]
+    assert cvc.toggle_selection(_sel(_unit("/data/a")), "/data/b\\s", is_dir=True, on=True, root="/data") == (None, "invalid")
+    assert cvc.toggle_selection(_sel(_unit("/data/a")), "/data/b\\s/f.txt", is_dir=False, on=True,
+                                root="/data") == (None, "invalid")
+    done, err = cvc.toggle_selection(_sel(_unit("/data/a")), "/data/a/b\\s", is_dir=True, on=False, root="/data")
+    assert err is None and done is not None and done["units"][0]["exclude"] == ["b\\s/"]
+    vault, err = cvc.validate_vault_config({"root": "/data", "dirs": ["/data/a", "/data/b\\s"], "exclude": []})
+    assert vault is None and cvc.reason_zh(err) == BACKSLASH_UNIT_ZH
+
+
 @pytest.mark.parametrize("name, literal", [
     ("plain.txt", "plain.txt"),
     ("back\\slash", "back\\slash"),            # no wildcard: rsync does not read '\' as an escape

@@ -494,6 +494,25 @@ def test_previews_and_folder_states(fake: Any, ui: Any) -> None:
     pg.locator(".blank .btn", has_text="回到上一级").click()
     pg.wait_for_selector(".rows .trow >> text=package.json")
 
+    # A name with a backslash (unsupported_name): listed and ticked in its folder, but it cannot be opened or previewed
+    # there; PVE's own sentence, no retry (it cannot help), and the way back up to where it can be ticked.
+    unsupported = fixture("live_ls__error_unsupported_name")["response"]["body"]["error"]["message"]
+    assert fixture("preview__error_unsupported_name")["response"]["body"]["error"]["message"] == unsupported
+    t.tree("/data").locator(".nmb").click()
+    t.row("notes").locator(".nmb").click()
+    t.row("plan").locator(".nmb").click()
+    pg.wait_for_selector(".rows .trow >> text=x\\y.txt")
+    assert t.row("a\\b").locator("input").is_checked(), "ticked through its folder"
+    t.row("a\\b").locator(".nmb").click()
+    pg.wait_for_selector(f".blank >> text={unsupported}")
+    assert [b.inner_text() for b in pg.locator(".blank .btn").all()] == ["回到上一级"], "no retry"
+    pg.locator(".blank .btn", has_text="回到上一级").click()
+    pg.wait_for_selector(".rows .trow >> text=q1.md")
+    assert t.text(".crumbs").endswith("plan"), t.text(".crumbs")
+    t.row("x\\y.txt").locator(".nmb").click()
+    pg.wait_for_selector(f".pv >> text={unsupported}")
+    assert pg.locator(".pv .btn", has_text="重试").count() == 0
+
     # Errors for a folder: busy and timeout offer a retry, with the message from the contract.
     for name, text in (("live_ls__error_busy", "这台电脑同时读取的请求太多，请稍后再试"), ("live_ls__error_timeout", "读取超时，请稍后再试")):
         api.use(name)

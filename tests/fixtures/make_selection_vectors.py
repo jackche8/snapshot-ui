@@ -115,6 +115,13 @@ TOGGLE = [
      UNIT_APP, "/data/projects/app", False, False),
     ("check_file_where_unit_folder_was", "同上，勾选这个文件：等于在 projects 里勾选文件，projects 变成 include 模式，app/ 和 app 都选上",
      UNIT_APP, "/data/projects/app", False, True),
+    # 决定 #24：单元路径不能有反斜杠（勾选这样的文件夹或它里面的文件会让它成为单元：invalid）；单元里面的名字照常
+    ("check_folder_with_backslash", "勾选名字里有反斜杠的文件夹：它会成为单元，invalid（可以勾选上一层）", ONE,
+     "/data/b\\s", True, True),
+    ("check_file_in_folder_with_backslash", "勾选这种文件夹里的文件：它的文件夹会成为 include 单元，同样 invalid", ONE,
+     "/data/b\\s/f.txt", False, True),
+    ("uncheck_backslash_name_in_unit", "单元里面名字带反斜杠的文件夹照常可以取消（排除规则按原样写）", ONE,
+     "/data/docs/b\\s", True, False),
 ]
 
 COVERED = [
@@ -192,6 +199,9 @@ CANONICAL = [
     ("included_and_excluded", "同一项既包含又排除", {"globals": GLOBALS, "units": [unit("/data/notes", ["plan/"], ["plan/"])]}),
     ("overlapping_units", "单元互相重叠", {"globals": GLOBALS, "units": [unit("/data/work"), unit("/data/work/api")]}),
     ("no_units", "没有单元：last_unit", {"globals": GLOBALS, "units": []}),
+    ("backslash_in_unit_path", "单元路径里有反斜杠：invalid（决定 #24）", {"globals": GLOBALS, "units": [unit("/data/b\\s")]}),
+    ("backslash_in_names_inside_a_unit", "单元里面的名字可以有反斜杠", {"globals": GLOBALS, "units": [
+        unit("/data/notes", ["x\\y/"], ["b\\s/", "todo.md"])]}),
 ]
 
 

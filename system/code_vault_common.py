@@ -747,6 +747,10 @@ def validate_vault_dir(
         return None, "vault directory must not contain control or NUL characters"
     if any(ch in GLOB_CHARS for ch in raw_path):
         return None, f"vault directory must not contain glob characters: {raw_path}"
+    if "\\" in raw_path:
+        # Decision #24: the path goes on the computer's rrsync command line, where rsync versions read a
+        # backslash differently (tests/test_vault_live.py); names inside a unit are filter rules (rsync_literal).
+        return None, f"vault directory must not contain a backslash: {raw_path}"
     if not raw_path.startswith("/"):
         return None, f"vault directory must be absolute: {raw_path}"
     if ".." in raw_path.split("/"):
@@ -903,6 +907,7 @@ LIVE_ERRORS: dict[str, str] = {
     "outside_root": "这个位置不在可以浏览的根目录里",
     "is_link": "这是一个符号链接，不能展开或预览",
     "busy": "这台电脑同时读取的请求太多，请稍后再试",
+    "unsupported_name": "路径里有反斜杠（\\），暂时不能在这里展开或预览；可以在上一层勾选它",
 }
 
 
@@ -2411,6 +2416,8 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"^config file not found: (.+)$", r"找不到配置文件 \1"),
         (r"^vault\.dirs must be a list of at most (\d+) paths$", r"保险库目录最多 \1 个"),
         (r"^vault directories overlap: (.+) and (.+)$", r"保险库目录互相包含：\1 和 \2"),
+        (r"^vault directory must not contain a backslash: (.+)$",
+         r"名字里有反斜杠（\）的文件夹不能单独作为备份单元，可以勾选它的上一层：\1"),
         (r"^vault config invalid: (.+)$", r"保险库配置无效：\1"),
         # 管理命令
         (r"^vault directory overlaps with existing directory: (.+) vs (.+)$", r"\1 与已有的保险库目录 \2 互相包含"),
