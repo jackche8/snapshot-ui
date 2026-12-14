@@ -47,6 +47,7 @@ _LIVE_STATUS = {
     "is_link": 400,
     "busy": 429,
     "unsupported_name": 422,
+    "too_complex": 422,
 }
 # 页面服务自己产生的错误
 _WEB_ERRORS: dict[str, tuple[int, str]] = {
@@ -69,6 +70,8 @@ _WEB_ERRORS: dict[str, tuple[int, str]] = {
     "nothing_selected": (409, "还没有勾选要备份的内容"),
     "sensitive": (403, "敏感文件不在浏览器里显示或下载。需要时请用「找回」生成命令，在电脑上恢复"),
     "accepted_pending": (202, "已提交，PVE 还没有处理完，稍后刷新页面查看"),
+    # 勾选保存后太大（宿主机读不了），或这次改动的回答太大（gate 传不回页面）：试算和保存同一个码，旧勾选不变（审查 B5）
+    "selection_too_large": (413, "这次勾选或改动太大，没有保存；请分几次修改"),
 }
 
 
@@ -102,18 +105,19 @@ EXCLUDED_BY = ("builtin", "gitignore", "dir_rule")
 CHECK_STATES = ("all", "partial", "none", "blocked")
 BLOCK_REASONS = ("builtin", "gitignore", "root_level_file")
 SYNC_STATES = ("active", "stopped", "none")
-PREVIEW_KINDS = ("text", "image", "binary", "link", "special", "sensitive", "too_large")
-IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+PREVIEW_KINDS = common().LIVE_PREVIEW_KINDS                              # 审查 N3：取自 common
+IMAGE_MIMES = tuple(dict.fromkeys(common().LIVE_IMAGE_TYPES.values()))   # 容器按扩展名给出的类型（审查 N3：取自 common）
 NOTICES = ("merge_gitignore", "restore_deletes", "adds_whole", "absorbs_excludes")
 NOTICES_WITH_AFFECTED = ("merge_gitignore", "absorbs_excludes")  # 这两种提示还要列出受影响的原单元
 HISTORY_TYPES = ("file", "dir", "link", "other")                  # A 版 code-vault-gate entry_kind
 HISTORY_PREVIEW_KINDS = ("text", "image", "binary", "sensitive")
 JOIN_STATES = ("new", "hello", "queued", "ready", "done", "failed", "expired")
 
-PAGE_SIZE = 200            # 每页最多 200 项（设计 §1）
-LIST_CAP = 20_000          # 单层最多给 20,000 项，超过时 too_many=true
-PREVIEW_TEXT_BYTES = 256 * 1024
-PREVIEW_IMAGE_BYTES = 2 * 1024 * 1024
+# 实时浏览的上限只在 common 里定义一次（容器端 browse 用同一份；审查 N3）
+PAGE_SIZE = common().LIVE_PAGE_SIZE                    # 每页最多 200 项（设计 §1）
+LIST_CAP = common().LIVE_LIST_CAP                      # 单层最多给 20,000 项，超过时 too_many=true
+PREVIEW_TEXT_BYTES = common().LIVE_PREVIEW_TEXT_BYTES
+PREVIEW_IMAGE_BYTES = common().LIVE_PREVIEW_IMAGE_BYTES
 MAX_UNITS = common().VAULT_MAX_DIRS
 MAX_UNIT_RULES = common().MAX_UNIT_RULES
 HISTORY_LIST_CAP = 5000    # A 版 code-vault-gate MAX_LIST_ENTRIES，超过时 truncated=true

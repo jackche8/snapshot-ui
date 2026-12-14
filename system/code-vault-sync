@@ -83,6 +83,7 @@ ALLOWED_SOURCE_ENTRY_KEYS = frozenset(
 
 STATS_FILES_RE = re.compile(r"^Number of files:\s*([0-9,]+)", re.MULTILINE)
 STATS_DELETED_RE = re.compile(r"^Number of deleted files:\s*([0-9,]+)", re.MULTILINE)
+STATS_CREATED_RE = re.compile(r"^Number of created files:\s*([0-9,]+)", re.MULTILINE)
 STATS_XFER_FILES_RE = re.compile(
     r"^Number of (?:regular )?files transferred:\s*([0-9,]+)", re.MULTILINE
 )
@@ -767,6 +768,7 @@ def parse_rsync_stats(stdout_text: str) -> dict[str, int]:
         "files_raw": files_raw,
         "files": max(0, files_raw - 1) if files_raw > 0 else 0,
         "deleted_files": _extract(STATS_DELETED_RE),
+        "created_files": _extract(STATS_CREATED_RE),
         "files_transferred": _extract(STATS_XFER_FILES_RE),
         "bytes_transferred": _extract(STATS_XFER_BYTES_RE),
         "bytes_received": _extract(STATS_RECV_BYTES_RE),
@@ -944,10 +946,12 @@ def sync_directory(
 
     dir_warnings: list[str] = []
     anomalies: list[dict[str, Any]] = []
-    # Decision #22: deletions are judged against what the selection backs up now, never against content
-    # that only keeps its last version in the mirror (unchecked, so rsync neither sends nor deletes it).
-    # Without a clean count under the same rules that is this round's own count before its deletions.
-    base_count = prev_files if prev_files is not None else stats["files"] + stats["deleted_files"]
+    # Decision #22 and its sequel: deletions are judged against what the current scope held before this round,
+    # never against content that only keeps its last version in the mirror (unchecked, so rsync neither sends
+    # nor deletes it) and never counting what this round created.  One way whether the rules changed or not,
+    # from rsync's filtered --stats (all entries, as `files` and `deleted_files`): after - created + deleted.
+    # A change of rules only skips the file-count drop check below (prev_files is None then).
+    base_count = max(0, stats["files"] - stats["created_files"] + stats["deleted_files"])
     alert_threshold = max(cfg["delete_alert_min"], int(base_count * cfg["delete_alert_ratio"]))
 
     missing_dir = rc in (12, 23) and (
@@ -1866,15 +1870,18 @@ def _children(br: Browser, rel: str) -> tuple[list[dict[str, Any]], set[str], bo
     return kids, {k["name"] for k in kids if is_denied(k["path"])}, truncated
 
 
-def _hidden(br: Browser, selection: dict[str, Any], rel: str) -> tuple[dict[str, dict[str, str]], set[str], bool]:
+def _hidden(br: Browser, selection: dict[str, Any],
+            rel: str) -> tuple[dict[str, str] | None, dict[str, dict[str, str]], set[str]]:
     """Why children of `rel` are hidden, from one rsync -vv call with the original rules only (§2.2).
 
     The call runs from the unit root (the nearest unit, or `rel` itself as if it were checked) with
     build_rsync_filter_args: the rules of the backup, in its order, the unit's include list left out
     (classify_filter_rules).  Rules that keep the call on the way to `rel` come last; the
     `hiding` lines of their `- *` are dropped.  A folder on the way that is a link answers `is_link`; one that is
-    hidden lends its rule to every child (key "*").
-    Returns ({child name or "*": hit}, children rsync listed, the call's output is complete).
+    hidden lends its rule to every child.
+    Returns (the rule every child inherits or None, {child name: hit}, children rsync listed); the two are apart so
+    that a child named `*` is only itself (review B4.1).  When the output was cut off, the children it did not reach
+    have no evidence either way: `too_complex`, never a guess (review B4.2).
     """
     full = posixpath.join(br.root, rel) if rel else br.root
     unit = cvc.unit_containing(selection["units"], full)
@@ -1883,13 +1890,15 @@ def _hidden(br: Browser, selection: dict[str, Any], rel: str) -> tuple[dict[str,
     glob = selection["globals"]
     rules = cvc.build_rsync_filter_args({"exclude": glob["exclude"], "keep_env": glob["keep_env"],
                                          "respect_gitignore": glob["respect_gitignore"]},
-                                        unit_path, cvc.classify_filter_rules(unit))
+                                        unit_path, cvc.classify_filter_rules(unit, under))
     parts = under.split("/") if under else []
     # `+ /a` and not `+ /a/`: a link on the way must be listed (as a link) to be refused
     ours = [f"+ {_pattern(parts[:i])}" for i in range(1, len(parts) + 1)]
     ours += [f"+ {_pattern(parts, '/*')}", "- *"]
     _rc, out, err, truncated = br.checked(["--list-only", "-r", "-vv", *rules, *(f"--filter={r}" for r in ours),
                                            br.remote(unit_path[len(br.root) + 1:], contents=True)])
+    if truncated:
+        raise BrowseRefused("too_complex", "the output that tells why items are hidden is too large to read whole")
     own = "*"      # of our rules only `- *` hides anything (`+ /old/` prints like the user's `- /old/`)
     unit_names = cvc.unit_exclude_patterns(unit)
     global_patterns = set(glob["exclude"])
@@ -1916,19 +1925,18 @@ def _hidden(br: Browser, selection: dict[str, Any], rel: str) -> tuple[dict[str,
         if any(e["path"] == on_way and e["type"] == "link" for e in listed):
             raise BrowseRefused("is_link")
         if on_way in hits:
-            return {"*": hits[on_way]}, set(), True
+            return hits[on_way], {}, set()
     prefix = under + "/" if under else ""
     child_hits = {c: h for p, h in hits.items() if (c := _below(p, prefix)) is not None}
     seen = {c for e in listed if (c := _below(e["path"], prefix)) is not None}
-    return child_hits, seen, not truncated
+    return None, child_hits, seen
 
 
 def browse_ls(br: Browser, selection: dict[str, Any], rel: str, cursor: int) -> dict[str, Any]:
     with ThreadPoolExecutor(max_workers=2) as pool:     # two ssh calls at once: one round trip of waiting
         f_kids, f_hidden = pool.submit(_children, br, rel), pool.submit(_hidden, br, selection, rel)
         kids, unreadable, too_long = f_kids.result()
-        hidden, seen, complete = f_hidden.result()
-    inherited = hidden.get("*")
+        inherited, hidden, seen = f_hidden.result()
     full = posixpath.join(br.root, rel) if rel else br.root
     kids.sort(key=lambda e: e["name"])
     too_many = too_long or len(kids) > cvc.LIVE_LIST_CAP
@@ -1938,7 +1946,7 @@ def browse_ls(br: Browser, selection: dict[str, Any], rel: str, cursor: int) -> 
     for k in kids[cursor: cursor + cvc.LIVE_PAGE_SIZE]:
         is_dir = k["type"] == "dir"
         hit = inherited if inherited is not None else hidden.get(k["name"])
-        if hit is None and inherited is None and complete and k["name"] not in seen:
+        if hit is None and inherited is None and k["name"] not in seen:
             hit = {"by": "builtin"}            # hidden, but rsync did not say by what: not checkable (§2.2)
         check, reason, excluded = cvc.live_entry_check(selection["units"], br.root, posixpath.join(full, k["name"]),
                                                        is_dir=is_dir, hit=hit)
@@ -2035,7 +2043,9 @@ def cmd_browse(cfg: dict[str, Any], argv: list[str], *, rsync_bin: str, ssh_bin:
         raw = stdin.read(cvc.MAX_HOST_INPUT_BYTES + 1)
         payload = cvc.load_json_no_dup_keys(raw.decode("utf-8")) if len(raw) <= cvc.MAX_HOST_INPUT_BYTES else None
         selection = payload.get("selection") if isinstance(payload, dict) and set(payload) == {"selection"} else None
-        clean = cvc.canonical_selection(selection, root=br.root)[0] if isinstance(selection, dict) else None
+        # the page's selection, or none yet (a new computer is browsed before its first save: review B1)
+        clean = cvc.canonical_selection(selection, root=br.root, allow_empty=True)[0] \
+            if isinstance(selection, dict) else None
         if clean is None:
             raise BrowseRefused("invalid", "the selection to judge against is missing or invalid")
         answer = browse_ls(br, clean, rel, int(cursor)) if verb == "ls" else browse_preview(br, rel)

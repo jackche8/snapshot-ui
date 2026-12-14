@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__error_too_complex",
+ "states": [
+  "too_complex"
+ ],
+ "note": "列目录失败：too_complex",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "notes/node_modules"
+  }
+ },
+ "response": {
+  "status": 422,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "too_complex",
+    "message": "这一层内容太多，无法确认每一项是否会备份；可以在上一层勾选或取消整个文件夹"
+   }
+  }
+ }
+}

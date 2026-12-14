@@ -138,7 +138,7 @@ ANOMALY_OPTIONAL_PARAMS: dict[str, tuple[str, ...]] = {
     "empty_dir": ("include_unit",),
     "missing_dir": ("include_unit",),
 }
-SELECTION_CHANGED_NOTE = "（可能由勾选变更引起：恢复了之前停止同步的内容）"
+SELECTION_CHANGED_NOTE = "（勾选有变化：如果重新勾选了之前停止同步的内容，部分删除可能来自那里）"
 INCLUDE_EMPTY_REASON = "勾选的文件或文件夹在电脑上都不存在了（可能被删除或改名）"
 ALLOWED_REPORT_KEYS = frozenset(
     {
@@ -908,6 +908,7 @@ LIVE_ERRORS: dict[str, str] = {
     "is_link": "这是一个符号链接，不能展开或预览",
     "busy": "这台电脑同时读取的请求太多，请稍后再试",
     "unsupported_name": "路径里有反斜杠（\\），暂时不能在这里展开或预览；可以在上一层勾选它",
+    "too_complex": "这一层内容太多，无法确认每一项是否会备份；可以在上一层勾选或取消整个文件夹",
 }
 
 
@@ -989,7 +990,8 @@ def _rel_name_error(raw: Any) -> str | None:
 SELECTION_ERROR_CODES = ("invalid", "last_unit", "nested_unit", "root_level_file")
 
 
-def canonical_selection(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, str | None, str | None]:
+def canonical_selection(raw: Any, *, root: str,
+                        allow_empty: bool = False) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """The one validator of a PVE selection, used by intake when saving and by the container
     when a round applies it (same function, same input: the selection and the computer's root).
 
@@ -1003,6 +1005,9 @@ def canonical_selection(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, 
     picked at the root (`root_level_file`) when it has an include list, otherwise just invalid;
     no exclude may name an included top-level item (the `+` rule would win and the page would
     show it as unchecked while it is backed up).
+
+    `allow_empty` (review B1): no units at all is a selection to judge against (nothing saved yet:
+    page_selection, live browsing), never one to save (`last_unit`; intake and rounds keep the default).
     """
     def bad(message: str, code: str = "invalid") -> tuple[None, str, str]:
         return None, code, message
@@ -1028,7 +1033,7 @@ def canonical_selection(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, 
             return bad(f"selection globals.{key} must be a boolean")
     if not isinstance(units, list) or len(units) > VAULT_MAX_DIRS:
         return bad(f"selection units must be a list of at most {VAULT_MAX_DIRS}")
-    if not units:
+    if not units and not allow_empty:
         return None, "last_unit", "at least one unit must stay selected"
     clean_root, root_err = validate_vault_root(root)
     if root_err or clean_root is None:
@@ -1207,8 +1212,11 @@ LIVE_PREVIEW_TEXT_BYTES = 256 * 1024       # whole text up to this size, otherwi
 LIVE_PREVIEW_IMAGE_BYTES = 2 * 1024 * 1024
 LIVE_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                     ".webp": "image/webp"}
+# What a preview says a file is (browse preview): its text or image, or why there is none
+LIVE_PREVIEW_KINDS = ("text", "image", "binary", "link", "special", "sensitive", "too_large")
 LIVE_REL_MAX_BYTES = 4096
-# What a new computer's own config excludes (deploy/pc/join.py DEFAULT_EXCLUDES, kept equal by a test):
+# What a new computer's own config excludes (deploy/pc/join.py DEFAULT_EXCLUDES, which runs on the computer before
+# this module is there; kept equal by test_vault_selection.py):
 # the globals of a computer that has no selection saved on the PVE page yet and no report either.
 DEFAULT_SELECTION_GLOBALS = {
     "exclude": sorted([".pp/tmp/", "node_modules/", ".venv*/", "venv/", "__pycache__/", ".pytest_cache/",
@@ -1250,17 +1258,27 @@ def page_selection(doc: Any, effective_config: Any, *, root: str) -> tuple[int, 
     glob = dict(DEFAULT_SELECTION_GLOBALS)
     if isinstance(effective_config, dict):
         glob.update({k: effective_config[k] for k in ("exclude", "keep_env", "respect_gitignore") if k in effective_config})
-    clean = canonical_selection({"globals": glob, "units": []}, root=root)[0]
+    clean = canonical_selection({"globals": glob, "units": []}, root=root, allow_empty=True)[0]
     return 0, clean if clean is not None else canonical_selection(
-        {"globals": DEFAULT_SELECTION_GLOBALS, "units": []}, root=root)[0]
+        {"globals": DEFAULT_SELECTION_GLOBALS, "units": []}, root=root, allow_empty=True)[0]
 
 
-def classify_filter_rules(unit: dict[str, Any] | None) -> list[str]:
-    """The unit rules of the one rsync call that finds out why items are hidden (design §2.2, B3b):
-    only the unit's own excludes.  An include-mode unit's `+ /name` and `- /*` are left out, so that
-    .gitignore and the global excludes show as themselves and not as `pattern /*`; whether an item
-    is included is decided from the include list (live_entry_check)."""
-    return [f"- {_anchored(name)}" for name in (unit or {}).get("exclude", [])]
+def classify_filter_rules(unit: dict[str, Any] | None, under: str = "") -> list[str]:
+    """The unit rules of the one rsync call that finds out why the items of a folder are hidden (design
+    §2.2), the folder being `under` (relative to the unit, "" for the unit itself).
+
+    Inside a top-level folder the unit includes, these are the backup's own rules (unit_filter_rules):
+    the `+ /name/` that overrides .gitignore and the global excludes for that folder is there, and
+    everything below it is judged in the backup's order (review B3).  Anywhere else only the unit's own
+    excludes: an include-mode unit's `+ /name` and `- /*` are left out, so that .gitignore and the
+    global excludes show as themselves and not as `pattern /*`; whether a top-level item is included is
+    decided from the include list (live_entry_check)."""
+    if unit is None:
+        return []
+    top = under.split("/", 1)[0]
+    if under and unit["include"] is not None and f"{top}/" in unit["include"]:
+        return unit_filter_rules(unit)
+    return [f"- {_anchored(name)}" for name in unit["exclude"]]
 
 
 def unit_exclude_patterns(unit: dict[str, Any] | None) -> dict[str, str]:

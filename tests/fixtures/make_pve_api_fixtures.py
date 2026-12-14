@@ -206,11 +206,12 @@ ls("live_ls__excluded_dir", ["dir_rule", "stopped"], "/data/projects/old：用�
    ])
 ls("live_ls__include_mode", ["include_mode", "all", "none", "builtin", "gitignore", "override"],
    "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；"
-   "other.txt 和 archive/ 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选", "notes", [
+   "other.txt 和 archive/ 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选；"
+   "todo.md 有大小，plan/、build/ 这两个 include 的文件夹没有大小（显示「—」）", "notes", [
        entry("todo.md", size=812, check="all", sync_state="active", stats={"bytes": 812, "files": 1, "at": T_PREV}),
-       entry("plan", "dir", check="all", sync_state="active", stats={"bytes": 51_619, "files": 12, "at": T_PREV}),
-       entry("build", "dir", excluded={"by": "gitignore", "rule": "build/"}, check="all", sync_state="active",
-             stats={"bytes": 0, "files": 0, "at": T_PREV}),
+       # 决定 #23（审查 S7）：include 的文件夹第一期不出大小（镜像里还留着里面取消勾选的内容），页面显示「—」
+       entry("plan", "dir", check="all", sync_state="active"),
+       entry("build", "dir", excluded={"by": "gitignore", "rule": "build/"}, check="all", sync_state="active"),
        entry("other.txt", size=77),
        entry("node_modules", "dir", excluded={"by": "builtin", "rule": "node_modules/"}, check="blocked", block_reason="builtin"),
        entry("sub.log", size=900, excluded={"by": "gitignore", "rule": "*.log"}, check="blocked", block_reason="gitignore"),
@@ -256,6 +257,8 @@ for code, status, msg, path, states in (
     ("outside_root", 400, "这个位置不在可以浏览的根目录里", "projects/link_out", ["outside_root", "link_out"]),
     ("busy", 429, "这台电脑同时读取的请求太多，请稍后再试", "projects", ["busy"]),
     ("unsupported_name", 422, UNSUPPORTED_MSG, "notes/plan/a\\b", ["unsupported_name", "backslash"]),
+    # 审查 B4.2：说明每一项为什么被排除的那次 rsync 输出太大、读不全时，整层拒绝，不猜（取自 common）
+    ("too_complex", 422, cvc.LIVE_ERRORS["too_complex"], "notes/node_modules", ["too_complex"]),
 ):
     s, b = err(code, status, msg)
     fx(f"live_ls__error_{code}", states, f"列目录失败：{code}", "GET", LS, {**Q, "path": path}, s, b)
@@ -369,6 +372,17 @@ for code, status, msg, body, states, note in (
 ):
     s, b = err(code, status, msg)
     fx(f"selection_post__error_{code}", states, f"保存被拒（{code}）：{note}", "POST", SEL, body, s, b)
+# 审查 B5：太大的勾选或改动，试算和正式保存都用 selection_too_large 拒绝（文字和字节数按 intake 的算法得出）
+HUGE = sel(*(unit(f"/data/{d}", None, [f"{j:03d}" + "x" * 95 for j in range(200)]) for d in ("docs", "projects", "restore")))
+_size = cvc.selection_size(HUGE, 9)
+assert _size > cvc.MAX_HOST_INPUT_BYTES
+s, b = err("selection_too_large", 413, f"勾选的内容太大（保存后约 {_size} 字节，上限 {cvc.MAX_HOST_INPUT_BYTES} 字节），"
+           "请减少排除的项目后再保存；上一次保存的勾选不变")
+fx("selection_post__error_selection_too_large", ["selection_too_large"],
+   "保存被拒（selection_too_large）：三个单元各排除 200 项长名字，保存后宿主机读不了；改动太多、回答传不回页面时也是这个码。"
+   "试算和正式保存一样拒绝，旧勾选不变", "POST", SEL, {"source": "desktop", "base_revision": 8, "selection": HUGE,
+                                                    "dry_run": True}, s, b)
+
 # 决定 #24：单元路径里有反斜杠时拒绝（文字取自 common，和真实服务一致）；单元里面的名字照常允许
 BACKSLASH = sel(unit("/data/b\\s"), DOCS, NOTES, PROJECTS)
 _clean, _code, _msg = cvc.canonical_selection(BACKSLASH, root="/data")

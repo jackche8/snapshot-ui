@@ -248,6 +248,11 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
         cvc.format_anomaly_reason("deleted_over_threshold", {"deleted_files": 30, "threshold": 20})
         == "本轮删除 30 个文件，超过阈值 20"
     )
+    # 规则变化后的说明只陈述事实，不说删除就是勾选造成的（主管裁决，§4.5 非阻断 1）
+    assert (
+        cvc.format_anomaly_reason("deleted_over_threshold", {"deleted_files": 30, "threshold": 20, "selection_changed": 1})
+        == "本轮删除 30 个文件，超过阈值 20（勾选有变化：如果重新勾选了之前停止同步的内容，部分删除可能来自那里）"
+    )
 
     # 3) vault-contract-r9.md v2 report contract positive & negative cases
     for st in ("backed_up", "partial", "failed"):

@@ -2216,10 +2216,10 @@ def publish_web_status(source_name: str, **fields: Any) -> str | None:
     path = os.path.join(base, f"{source_name}.json")
     try:
         os.makedirs(base, mode=0o755, exist_ok=True)
-        current, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=cvc.MAX_WEB_FILE_BYTES)
-        if err:
+        current, err = read_web_status(source_name)
+        if current is None:
             return f"cannot publish status of {source_name} for the PVE page: the current one is unreadable ({err}); left as it is"
-        merged = {**(current or {}), **fields, "source": source_name}
+        merged = {**current, **fields, "source": source_name}
         eff = merged.get("effective_config")
         units = {d for d in eff.get("dirs") or [] if isinstance(d, str)} if isinstance(eff, dict) else set()
         merged = cvc.shed_selected_sizes(merged, units, lambda obj: len(cvc.json_file_bytes(obj)) <= cvc.MAX_WEB_FILE_BYTES)
@@ -2230,10 +2230,15 @@ def publish_web_status(source_name: str, **fields: Any) -> str | None:
     return None
 
 
-def read_web_status(source_name: str) -> dict[str, Any]:
-    data, _missing, _err = cvc.safe_read_bounded_json(
+def read_web_status(source_name: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The status published for the PVE page: (status, None); ({}, None) when none was published yet;
+    (None, why) when the file is there but cannot be read as an object within the bound (review N2: never
+    taken for a missing one, and the reason is kept)."""
+    data, missing, err = cvc.safe_read_bounded_json(
         os.path.join(cvc.web_dir(), "status", f"{source_name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES)
-    return data if isinstance(data, dict) else {}
+    if missing:
+        return {}, None
+    return (None, err) if err is not None or data is None else (data, None)
 
 
 def merge_selected_sizes(previous: Any, measured: dict[str, dict[str, int]], wanted: set[str],
@@ -3556,9 +3561,12 @@ def _process_one_source(
                               if ran_revision and host_input else {})
             if confirmed:
                 applied_fields["effective_config"] = sync_res.get("effective_config")
-                if sync_res["outcome"] in ("synced", "partial"):
+                # An unreadable status gets no sizes merged into it: publish_web_status leaves it as it is and
+                # reports why (one warning, from the same read).
+                previous, _unreadable = read_web_status(source_name)
+                if sync_res["outcome"] in ("synced", "partial") and previous is not None:
                     applied_fields["selected_sizes"] = merge_selected_sizes(
-                        read_web_status(source_name).get("selected_sizes"), sync_res.get("selected_sizes") or {},
+                        previous.get("selected_sizes"), sync_res.get("selected_sizes") or {},
                         selected_paths(sync_res.get("effective_config"), host_input), cvc.iso_utc(run_start_ts))
             pub_err = publish_web_status(source_name, report=final_rep, **applied_fields)
             if pub_err:

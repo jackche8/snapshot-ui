@@ -214,11 +214,20 @@ def apply_selection(req: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]
     size = cvc.selection_size(selection, revision + 1)
     if size > cvc.MAX_HOST_INPUT_BYTES:  # saved, it could never be read by a round
         raise IntakeError(f"勾选的内容太大（保存后约 {size} 字节，上限 {cvc.MAX_HOST_INPUT_BYTES} 字节），"
-                          "请减少排除的项目后再保存；上一次保存的勾选不变")
+                          "请减少排除的项目后再保存；上一次保存的勾选不变", "selection_too_large")
     saved = cvc.canonical_selection({"globals": current.get("globals"), "units": current.get("units")}, root=root)[0]
     widened = cvc.selection_widened(saved, selection)
     answer = {"selection": selection, "notices": cvc.selection_notices(saved or {"units": []}, selection),
               "widened": widened, "widens": bool(widened), "narrowed": cvc.selection_narrowed(saved, selection)}
+    # Review B5: every notice and every widened or narrowed place carries a whole path, so the answer grows with the
+    # places changed times the length of their unit's path, not with the selection.  It is measured in the very form
+    # the result file takes (that of a save, so a dry run and a save decide alike) against what the gate reads,
+    # before anything is written; nothing is ever cut from it.
+    answer_size = len(cvc.json_file_bytes(result_document({"ok": True, "revision": revision + 1, **answer})))
+    if answer_size > cvc.MAX_WEB_FILE_BYTES:
+        raise IntakeError(f"这次改动涉及的位置太多（回答约 {answer_size} 字节，上限 {cvc.MAX_WEB_FILE_BYTES} 字节），"
+                          "PVE 无法把结果完整传回页面；请分几次修改，每次少改一些。上一次保存的勾选不变",
+                          "selection_too_large")
     if dry_run:
         return {"revision": None, **answer}
     _write("config", name, cvc.selection_document(selection, revision + 1, cvc.iso_utc(cvc.get_now())))
@@ -442,6 +451,11 @@ def _lock_snap(snap: dict[str, Any]) -> Any:
             time.sleep(2)
 
 
+def result_document(outcome: dict[str, Any]) -> dict[str, Any]:
+    """What <web dir>/result/<id>.json holds for a handled request (the gate passes it on to the page)."""
+    return {**outcome, "finished_at": cvc.iso_utc(cvc.get_now())}
+
+
 def process_queue(bins: Bins | None = None) -> int:
     bins = bins or Bins()
     queue = _web("queue")
@@ -474,7 +488,7 @@ def process_queue(bins: Bins | None = None) -> int:
             cvc.log_msg(bins.logger, "code-vault-intake", f"ERROR: request {request_id} failed: {exc}")
             outcome = {"ok": False, "error": "PVE 上处理请求失败，详情见 PVE 日志", "code": "internal"}
         if re.fullmatch(r"[0-9]{1,12}-[0-9a-f]{16}", request_id):
-            _write("result", request_id, {**outcome, "finished_at": cvc.iso_utc(cvc.get_now())})
+            _write("result", request_id, result_document(outcome))
         os.unlink(path)  # the request file in our own queue; nothing else is ever removed here
         handled += 1
     _expire("result")

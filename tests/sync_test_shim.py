@@ -43,6 +43,8 @@ def main() -> int:
     for const, env_name in (("BROWSE_KEY_DIR", "TEST_BROWSE_KEY_DIR"), ("BROWSE_TMP_DIR", "TEST_BROWSE_TMP_DIR")):
         if os.environ.get(env_name):
             setattr(mod, const, os.environ[env_name])
+    if os.environ.get("TEST_BROWSE_RSYNC_OUTPUT_BYTES"):   # a small cap, so a test reaches it with few files
+        mod.BROWSE_RSYNC_OUTPUT_BYTES = int(os.environ["TEST_BROWSE_RSYNC_OUTPUT_BYTES"])
 
     test_mountinfo = os.environ.get("TEST_MOUNTINFO_PATH")
     if test_mountinfo:

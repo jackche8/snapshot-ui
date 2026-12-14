@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from conftest import base_env, load_script_module
+from conftest import CODE_VAULT_COMMON_PATH, base_env, load_script_module
 from test_vault_sync import CODE_VAULT_SYNC_BIN, SYNC_TEST_SHIM_BIN, setup_sync_env
 
 SELECTION = {
@@ -32,6 +32,7 @@ SELECTION = {
         {"path": "/data/projects", "include": None, "exclude": ["a[1].log", "app/.env", "old/"]},
     ],
 }
+cvc = load_script_module(Path(CODE_VAULT_COMMON_PATH), "code_vault_common_live")
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 
 
@@ -49,6 +50,7 @@ class PC:
         self.outside = tmp / "outside"
         (self.outside / "sub").mkdir(parents=True)
         self.overrides: dict[str, Any] = {}
+        self.overrides_env: dict[str, str] = {}
 
     def put(self, rel: str, data: bytes | str = b"x") -> Path:
         path = self.data / rel
@@ -63,7 +65,7 @@ class PC:
             # the computer accepts the browse copy of the pull key on the same rrsync line
             "TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": {"expected_pull_key": str(self.keys / "desktop" / "id_pull"),
                                                                 **self.overrides}}),
-            "TEST_BROWSE_KEY_DIR": str(self.keys), "TEST_BROWSE_TMP_DIR": str(self.shm)})
+            "TEST_BROWSE_KEY_DIR": str(self.keys), "TEST_BROWSE_TMP_DIR": str(self.shm), **self.overrides_env})
 
     def run(self, verb: str, rel: str, *, selection: Any = SELECTION, cursor: str | None = None,
             argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
@@ -173,6 +175,94 @@ def test_include_mode_shows_the_real_rules_not_the_catch_all(pc: PC) -> None:
     assert _view(got["other.txt"]) == ("none", None, None)
     assert _view(got["todo.md"]) == ("all", None, None) and _view(got["plan"]) == ("all", None, None)
     assert _view(pc.ls("notes/plan")["a.md"]) == ("all", None, None)
+    # Review B3: below an included folder its contents follow the backup's rules, not the rule it overrides
+    assert _view(pc.ls("notes/build")["out.bin"]) == ("all", None, None)
+    assert _view(pc.ls("notes/node_modules/x")["index.js"]) == ("all", None, None)
+
+
+def _backed_up(pc: PC, selection: dict[str, Any], unit_path: str) -> set[str]:
+    """The files the backup of one unit transfers: real rsync with the backup's own filter args
+    (common.build_rsync_filter_args + unit_filter_rules, as code-vault-sync's sync), through the real rrsync."""
+    unit = next(u for u in selection["units"] if u["path"] == unit_path)
+    rules = cvc.build_rsync_filter_args(selection["globals"], unit_path, cvc.unit_filter_rules(unit))
+    sync = load_script_module(Path(CODE_VAULT_SYNC_BIN), "code_vault_sync_backed_up")
+    cfg, err = sync.load_sync_config(str(pc.env_ctx["sync_cfg"]))
+    assert err is None and cfg is not None, err
+    src = cfg["sources"]["desktop"]
+    ssh_e = sync.build_pull_ssh_e(str(pc.env_ctx["ssh_wrapper"]), str(pc.keys / "desktop" / "id_pull"), src["port"], 8,
+                                  str(pc.keys / "desktop" / "known_hosts"))
+    out = subprocess.run(["rsync", "--list-only", "-r", "-l", "--no-protect-args", *rules, "-e", ssh_e,
+                          sync.rrsync_remote_spec(src["pull_target"], unit_path, "/data")], env=pc.env(),
+                         capture_output=True, timeout=60, check=False)
+    assert out.returncode in (0, 23), out.stderr.decode()
+    rel = unit_path[len("/data/"):]
+    return {f"{rel}/{line.split(None, 4)[-1]}" for line in out.stdout.decode().splitlines() if line[:1] == "-"}
+
+
+def _walk(pc: PC, rel: str, selection: dict[str, Any], files: dict[str, str]) -> None:
+    rc, out = pc.run("ls", rel, selection=selection)
+    if rc:
+        return
+    for e in out["entries"]:
+        if e["type"] == "dir":
+            _walk(pc, f"{rel}/{e['name']}", selection, files)
+        elif e["type"] == "file":
+            files[f"{rel}/{e['name']}"] = e["check"]
+
+
+@pytest.mark.parametrize("unit_path", ["/data/notes", "/data/projects"])
+def test_every_file_is_checked_exactly_when_the_backup_takes_it(pc: PC, unit_path: str) -> None:
+    """Review B3: the page's check state of every file in a unit, walked folder by folder, against what the backup's
+    real rsync filter takes.  An include overrides .gitignore and the global excludes for the included folder, and its
+    contents then follow the backup's rules (notes/build/out.bin and notes/node_modules/x/index.js are backed up)."""
+    pc.put("notes/build/deep/keep.txt")
+    pc.put("notes/build/node_modules/y/drop.js")
+    pc.put("notes/build/skip.log")
+    pc.put("notes/node_modules/x/.env", "A=1\n")
+    files: dict[str, str] = {}
+    _walk(pc, unit_path[len("/data/"):], SELECTION, files)
+    taken = _backed_up(pc, SELECTION, unit_path)
+    assert {"notes/build/out.bin", "notes/node_modules/x/index.js", "notes/build/deep/keep.txt"} <= taken \
+        or unit_path != "/data/notes"
+    assert {f for f, check in files.items() if check == "all"} == taken
+    assert set(files) >= taken
+
+
+def test_a_file_named_star_is_only_itself(pc: PC) -> None:
+    """Review B4.1: a folder whose own entry is hidden lends its reason to everything in it.  That is kept apart from
+    the names in the folder: unchecking a file named `*` unchecks that file only."""
+    pc.put("projects/*", "star")
+    pc.put("projects/normal.txt", "selected")
+    star = json.loads(json.dumps(SELECTION))
+    star["units"][1]["exclude"].append("*")
+    got = pc.ls("projects", selection=star)
+    assert _view(got["*"]) == ("none", None, {"by": "dir_rule", "rule": "*"})
+    assert _view(got["normal.txt"]) == ("all", None, None) and _view(got["app"]) == ("partial", None, None)
+    assert _view(got["scratch.tmp"]) == ("blocked", "builtin", {"by": "builtin", "rule": "*.tmp"})
+    assert _view(got["old"]) == ("none", None, {"by": "dir_rule", "rule": "old/"})
+    assert "projects/*" not in _backed_up(pc, star, "/data/projects") and "projects/normal.txt" in _backed_up(
+        pc, star, "/data/projects")
+    pc.put("projects/old/*", "star below a hidden folder")
+    assert {n: _view(e) for n, e in pc.ls("projects/old", selection=star).items()} == {
+        "*": ("none", None, {"by": "dir_rule", "rule": "old/"}), "v1.zip": ("none", None, {"by": "dir_rule", "rule": "old/"})}
+
+
+def test_a_listing_whose_reasons_cannot_all_be_read_is_refused(pc: PC) -> None:
+    """Review B4.2: the call that finds out why items are hidden prints one line per item with its whole path below
+    the unit.  When that output is cut off (its byte cap; made small here), the items it did not reach have no
+    evidence: the listing is refused with its own code instead of guessing them checked."""
+    deep = "projects/" + "/".join(["d" * 120] * 8)
+    for i in range(300):
+        pc.put(f"{deep}/{i:04d}.tmp")
+    pc.put(f"{deep}/seed.md")
+    env = pc.env()
+    rc, full = pc.run("ls", deep)
+    assert rc == 0 and len(full["entries"]) == 200 and full["total"] == 301
+    assert {e["check"] for e in full["entries"] if e["name"].endswith(".tmp")} == {"blocked"}
+    pc.overrides_env = {"TEST_BROWSE_RSYNC_OUTPUT_BYTES": str(64 * 1024)}
+    rc, cut = pc.run("ls", deep)
+    assert (rc, cut["ok"], cut["error"]) == (3, False, "too_complex"), cut
+    assert env == {k: v for k, v in pc.env().items() if k != "TEST_BROWSE_RSYNC_OUTPUT_BYTES"}
 
 
 def test_links_and_paths_that_leave_the_root(pc: PC) -> None:
@@ -234,6 +324,24 @@ def test_the_backup_names_its_unit_path_literally_too(pc: PC) -> None:
     assert spec.endswith(":/restore/a[[]1]/")
 
 
+def test_a_new_computer_is_browsed_before_anything_is_selected(pc: PC) -> None:
+    """Review B1: before the first save (revision 0) the page judges against no units and the computer's
+    globals (common.page_selection).  Browsing must work then: it is how the first selection is made."""
+    assert cvc.page_selection(None, None, root="/data") == (0, {"globals": cvc.DEFAULT_SELECTION_GLOBALS, "units": []})
+    eff = {"root": "/data", "dirs": ["/data/projects"], "exclude": ["*.tmp"], "keep_env": True, "respect_gitignore": True}
+    rev, start = cvc.page_selection(None, eff, root="/data")
+    assert (rev, start) == (0, {"globals": {"exclude": ["*.tmp"], "keep_env": True, "respect_gitignore": True}, "units": []})
+    root = pc.ls("", selection=start)
+    assert {n: e["check"] for n, e in root.items() if e["type"] == "dir"} == {
+        "notes": "none", "projects": "none", "restore": "none", "secret": "none"}
+    projects = pc.ls("projects", selection=start)
+    assert _view(projects["scratch.tmp"]) == ("blocked", "builtin", {"by": "builtin", "rule": "*.tmp"})
+    assert _view(projects["dist"])[:2] == ("blocked", "gitignore") and projects["app"]["check"] == "none"
+    rc, out = pc.run("preview", "README.md", selection=start)
+    assert rc == 0 and out["kind"] == "text" and out["text"] == "# root file\n"
+    assert cvc.canonical_selection(start, root="/data")[1] == "last_unit"      # saving nothing stays refused
+
+
 def test_a_backslash_in_a_path_is_refused_never_read_elsewhere(pc: PC) -> None:
     """The computer's rrsync removes backslashes from what it is given and the rsync client escapes them only in some
     versions and places: `c\\[1]` came back as the contents of the sibling `c[1]`, and a client that does not escape
@@ -246,6 +354,24 @@ def test_a_backslash_in_a_path_is_refused_never_read_elsewhere(pc: PC) -> None:
     for verb, rel in (("ls", "restore/c\\[1]"), ("ls", "restore/b\\s"), ("preview", "restore/x\\y.txt"),
                       ("ls", "restore/b\\s/deeper")):
         assert pc.run(verb, rel) == (3, {"ok": False, "error": "unsupported_name"}), (verb, rel)
+
+
+@pytest.mark.parametrize("chosen, sibling", [
+    ("back\\slash", "backslash"), ("a\\[n]", "a[n]"), ("left\\*.txt", "left*.txt"), ("a\\?", "a?"), ("a[1]", "a1"),
+])
+def test_what_is_read_is_the_folder_asked_for_never_a_look_alike(pc: PC, chosen: str, sibling: str) -> None:
+    """Review B2: two folders whose names rrsync could confuse, with a same-named file of different content in each
+    (real rsync, real rrsync).  A name with a backslash is refused (decision #24); any other is read as itself."""
+    for name in (chosen, sibling):
+        pc.put(f"restore/t/{name}/note.txt", "sibling" if name == sibling else "chosen")
+        pc.put(f"restore/t/{name}/sub/{'sibling' if name == sibling else 'chosen'}.md", "x")
+    rc, out = pc.run("preview", f"restore/t/{chosen}/note.txt")
+    rc2, out2 = pc.run("ls", f"restore/t/{chosen}/sub")
+    assert out.get("text") != "sibling" and [e["name"] for e in out2.get("entries", [])] != ["sibling.md"]
+    if "\\" in chosen:
+        assert (rc, out) == (rc2, out2) == (3, {"ok": False, "error": "unsupported_name"})
+    else:
+        assert (rc, out["text"], rc2, [e["name"] for e in out2["entries"]]) == (0, "chosen", 0, ["chosen.md"])
 
 
 def test_pages_of_two_hundred_sorted_by_name(pc: PC) -> None:
@@ -281,8 +407,10 @@ def test_previews_decide_before_they_fetch(pc: PC) -> None:
     pc.put("restore/edge.txt", "y" * (256 * 1024))
     key = pc.put("restore/id_ed25519", "PRIVATE")
     key.chmod(0)   # a fetch would fail: kind sensitive proves the content was never read
+    os.mkfifo(pc.data / "restore" / "pipe")
+    (pc.data / "restore" / "ln").symlink_to("t.md")
     previews = {name: pc.run("preview", f"restore/{name}")[1] for name in
-                ("t.md", "b.dat", "p.png", "big.txt", "edge.txt", "id_ed25519")}
+                ("t.md", "b.dat", "p.png", "big.txt", "edge.txt", "id_ed25519", "pipe", "ln")}
     key.chmod(0o600)
     assert previews["t.md"] == {"ok": True, "kind": "text", "text": "# title\n", "size": 8,
                                 "mtime": previews["t.md"]["mtime"]}
@@ -292,6 +420,8 @@ def test_previews_decide_before_they_fetch(pc: PC) -> None:
     assert previews["big.txt"]["kind"] == "too_large" and previews["big.txt"]["size"] == 256 * 1024 + 1
     assert previews["edge.txt"]["kind"] == "text" and len(previews["edge.txt"]["text"]) == 256 * 1024
     assert previews["id_ed25519"] == {"ok": True, "kind": "sensitive", "size": 7, "mtime": previews["id_ed25519"]["mtime"]}
+    assert (previews["pipe"]["kind"], previews["ln"]["kind"]) == ("special", "link")
+    assert {p["kind"] for p in previews.values()} == set(cvc.LIVE_PREVIEW_KINDS), "review N3: every kind common lists"
     assert list(pc.shm.iterdir()) == [], "the fetched copies are gone"
     assert pc.run("preview", "restore")[1]["error"] == "invalid", "a folder has no preview"
 

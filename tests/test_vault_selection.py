@@ -368,6 +368,48 @@ def test_narrowed_lists_where_the_backup_stops_exactly() -> None:
     assert cvc.selection_narrowed(saved, {**saved, "globals": {**GLOBALS, "exclude": ["*.tmp"]}}) == [], "looser: widened only"
 
 
+def test_a_new_computer_starts_with_the_globals_its_join_writes() -> None:
+    """Review N3: deploy/pc/join.py runs on the computer before code_vault_common is there, so it keeps its own copy of
+    the default excludes; the page starts a computer with nothing saved from DEFAULT_SELECTION_GLOBALS.  Both say the
+    same, read from join.py's source (it is not imported: it is a script for the computer)."""
+    import ast
+
+    tree = ast.parse((Path(__file__).parents[1] / "deploy" / "pc" / "join.py").read_text(encoding="utf-8"))
+    consts = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+    plan = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "plan_config")
+    vault = next(n.value for n in ast.walk(plan) if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "vault" for t in n.targets))
+    written = {k.value: v for k, v in zip(vault.keys, vault.values) if isinstance(k, ast.Constant)}
+    assert isinstance(written["exclude"], ast.Name) and written["exclude"].id == "DEFAULT_EXCLUDES"
+    joined = {"exclude": sorted(ast.literal_eval(consts["DEFAULT_EXCLUDES"])),
+              "keep_env": ast.literal_eval(written["keep_env"]), "respect_gitignore": ast.literal_eval(written["respect_gitignore"])}
+    assert joined == cvc.DEFAULT_SELECTION_GLOBALS
+    assert cvc.canonical_selection({"globals": joined, "units": []}, root="/data", allow_empty=True)[0] == \
+        {"globals": joined, "units": []}
+
+
+def _items(selection: dict[str, Any] | None) -> set[str]:
+    return {f"{u['path']}/{n.rstrip('/')}" if n else u["path"]
+            for u in (selection or {"units": []})["units"] for n in ["", *(u["include"] or []), *u["exclude"]]}
+
+
+def test_every_place_in_an_answer_is_one_item_of_the_two_selections() -> None:
+    """Review B5: the answer to a save lists places (widened, narrowed, notices with what they affect), each a whole
+    path, while the selection keeps a unit's path once and its rules as names.  By construction every place is a unit
+    or a rule of the old or the new selection, listed once per list, so the number of places is bounded by the two
+    selections; their bytes are not (a long unit path is repeated in each), which intake checks before writing."""
+    pairs = [(v["selection"], v["result"]) for v in VECTORS["toggle"] if v["result"] is not None]
+    pairs += [(v["saved"], v["selection"]) for v in VECTORS["widens"]]
+    assert len(pairs) > 50
+    for old, new in pairs:
+        items = _items(old) | _items(new)
+        notices = cvc.selection_notices(old or {"units": []}, new)
+        for name, places in (("widened", cvc.selection_widened(old, new)), ("narrowed", cvc.selection_narrowed(old, new)),
+                             ("notices", [n["path"] for n in notices]),
+                             *((f"affected by {n['code']}", n["affected"]) for n in notices)):
+            assert len(places) == len(set(places)) and set(places) <= items, (name, old, new, places)
+
+
 def test_widened_agrees_with_checking_every_path() -> None:
     """selection_widened checked by brute force: random selections over a few names, every path up to four levels
     below the root (plus a name no rule uses), files and folders.  Every path the new selection covers and the old

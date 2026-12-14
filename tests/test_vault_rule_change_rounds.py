@@ -90,15 +90,21 @@ def test_rechecking_a_folder_says_its_deletions_may_come_from_the_change(tmp_pat
     assert reasons and not any(cvc.SELECTION_CHANGED_NOTE in r for r in reasons), reasons
 
 
+@pytest.mark.parametrize("added", [False, True], ids=["nothing_added", "240_added"])
 @pytest.mark.parametrize("extra_uncheck", [False, True], ids=["rules_unchanged", "another_file_unchecked"])
 def test_deletions_are_judged_against_the_selection_not_the_stopped_content(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_uncheck: bool) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_uncheck: bool, added: bool) -> None:
     """Decision #22 (reviewer S4) with real rsync.  240 unchecked files keep their last version in the mirror; the
     selection then backs up 26 entries.  24 of them go on the computer.  Whether or not another file is unchecked in
     the same round, that is a deletion over the threshold (20): the stopped content never raises it.  When the rules
     changed only the file-count drop is not judged.  Before: the extra uncheck measured the threshold against the 267
-    entries in the mirror (53) and the round was a clean backed_up, the new baseline."""
-    rig = PageRig(tmp_path, monkeypatch, f"code_vault_intake_deletions_{extra_uncheck}")
+    entries in the mirror (53) and the round was a clean backed_up, the new baseline.
+
+    Decision #22 continued (review batch 2r): the deletions are measured against what the current scope held before
+    the round, in one way whether the rules changed or not (rsync's filtered --stats: after - created + deleted), so
+    240 files created in the same round do not count.  Before: with the extra uncheck the base was after + deleted
+    (266, threshold 53) and the round was a clean backed_up; with unchanged rules it warned."""
+    rig = PageRig(tmp_path, monkeypatch, f"code_vault_intake_deletions_{extra_uncheck}_{added}")
     data, mirror = rig.p["remote_data"], Path(rig.p["mountpoint"]) / "data"
     for i in range(240):
         (data / "notes" / "big").mkdir(parents=True, exist_ok=True)
@@ -119,13 +125,16 @@ def test_deletions_are_judged_against_the_selection_not_the_stopped_content(
     for f in (data / "notes" / "keep").iterdir():
         f.unlink()
     (data / "notes" / "keep").rmdir()
+    for i in range(240 if added else 0):
+        (data / "notes" / "new").mkdir(exist_ok=True)
+        (data / "notes" / "new" / f"n{i:03d}.txt").write_text("new\n")
     st = _page_round(rig, 3960, [{**notes, "exclude": ["a.txt", "big/"] if extra_uncheck else ["big/"]}], 2)
     reasons = _reasons(st)
     assert st["report"]["status"] == "partial", reasons
     deleted = [r for r in reasons if "删除 24 个" in r and "阈值 20" in r]
     assert len(deleted) == 1, reasons
     assert deleted[0].endswith(cvc.SELECTION_CHANGED_NOTE) is extra_uncheck
-    assert any("降幅" in r for r in reasons) is not extra_uncheck, "changed rules: no file-count drop check"
+    assert any("降幅" in r for r in reasons) is (not extra_uncheck and not added), "changed rules: no drop check"
     assert len(list((mirror / "notes" / "big").iterdir())) == 240
 
 
@@ -249,6 +258,16 @@ def test_the_status_for_the_page_stays_within_its_bound_and_is_never_overwritten
     before = path.read_bytes()
     err = snap.publish_web_status("desktop", last_round={"at": "T2", "outcome": "synced"})
     assert err is not None and "unreadable" in err and path.read_bytes() == before
+
+    # Review N2: reading it says which of the two it is, with the reason; only a missing one is empty.
+    assert snap.read_web_status("laptop") == ({}, None), "nothing published yet"
+    status, why = snap.read_web_status("desktop")
+    assert status is None and why is not None and "exceeds" in why and str(path) in why
+    (web / "status" / "studio.json").mkdir()
+    status, why = snap.read_web_status("studio")
+    assert status is None and why is not None and "not a regular file" in why
+    assert snap.publish_web_status("studio", last_round={"at": "T2", "outcome": "synced"}) == \
+        f"cannot publish status of studio for the PVE page: the current one is unreadable ({why}); left as it is"
 
 
 def test_the_sizes_never_make_a_round_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

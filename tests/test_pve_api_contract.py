@@ -31,7 +31,7 @@ REQUIRED_STATES = {
 }
 # 页面上看得到、但样例里故意不给内容的文件夹（点开时假服务回「没有样例数据」）；其余文件夹和文件都能点开
 NOT_OPENED = {
-    ("desktop", "notes/build"), ("desktop", "notes/node_modules"),
+    ("desktop", "notes/build"),
     ("desktop", "projects/node_modules"), ("desktop", "projects/dist"),
     ("studio", "music"), ("studio", "work/api"), ("studio", "work/site"),
     ("newpc", "projects"), ("newpc", "games"), ("spare", "code"), ("spare", "photos"),
@@ -252,6 +252,30 @@ def test_save_flows_are_pairs_and_notices_follow_the_request() -> None:
              for fx in FIXTURES.values() if fx["name"].startswith("selection_get__")}
     for fx in posts:
         assert fx["request"]["body"]["base_revision"] == bases[fx["request"]["body"]["source"]], fx["name"]
+
+
+def test_an_included_folder_has_no_size_as_the_backend_measures_none() -> None:
+    """Decision #23 (review S7): an include-mode unit's included file gets its size from the mirror, an included
+    folder none in phase 1 (the mirror also keeps what was unchecked inside it); the page shows "—".  The listings
+    follow the saved selection of their computer, as the backend does."""
+    roots = _roots()
+    saved = {fx["request"]["query"]["source"]: fx["response"]["body"]["selection"]
+             for fx in FIXTURES.values() if fx["name"].startswith("selection_get__")}
+    included = {(src, f"{u['path']}/{n.rstrip('/')}"): n.endswith("/")
+                for src, sel in saved.items() for u in sel["units"] for n in u["include"] or []}
+    folders = files = 0
+    for fx in FIXTURES.values():
+        if fx["request"]["path"] != "/api/live/ls" or fx["response"]["status"] != 200:
+            continue
+        src = fx["request"]["query"]["source"]
+        for e in fx["response"]["body"]["entries"]:
+            is_folder = included.get((src, posixpath.join(roots[src], fx["request"]["query"]["path"], e["name"])))
+            if is_folder is True:
+                folders += 1
+                assert "stats" not in e, (fx["name"], e["name"])
+            elif is_folder is False and "stats" in e:
+                files += 1
+    assert folders >= 2 and files >= 1
 
 
 def _mutated(name: str, fn) -> dict:

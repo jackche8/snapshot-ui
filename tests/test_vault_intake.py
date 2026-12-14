@@ -207,6 +207,24 @@ def test_what_is_backed_up_changes_only_through_a_checked_selection(host: Host) 
     assert host.fake()["zfs_calls"] == [] and host.fake()["calls"] == []
 
 
+def test_the_first_save_starts_from_the_empty_selection_the_page_browsed_with(host: Host) -> None:
+    """Review B1: a new computer has nothing saved (revision 0); the page starts from common.page_selection (no units,
+    the computer's globals), checks a folder and saves revision 1.  Saving the empty start as it is stays last_unit."""
+    cvc = host.intake.cvc
+    rev, start = cvc.page_selection(None, {"root": "/data", "exclude": ["*.tmp"], "keep_env": True,
+                                          "respect_gitignore": True}, root="/data")
+    assert rev == 0 and start["units"] == []
+    assert _save(host, 0, start).get("code") == "last_unit"
+    first, err = cvc.toggle_selection(start, "/data/projects", is_dir=True, on=True, root="/data")
+    assert err is None and first is not None
+    dry = _save(host, 0, first, dry_run=True)
+    assert (dry["ok"], dry["revision"], dry["widened"], dry["narrowed"]) == (True, None, ["/data/projects"], []), dry
+    saved = _save(host, 0, first)
+    assert (saved["ok"], saved["revision"], saved["selection"]) == (True, 1, first), saved
+    cfg = read_json(host.web / "config" / "desktop.json")
+    assert (cfg["revision"], cfg["units"], cfg["globals"]) == (1, first["units"], start["globals"])
+
+
 @pytest.mark.parametrize("selection, code", [
     ({**SELECTION, "units": []}, "last_unit"),
     ({**SELECTION, "units": [{"path": "/etc", "include": None, "exclude": []}]}, "invalid"),
@@ -310,7 +328,7 @@ def test_a_selection_too_large_for_the_host_is_refused_before_anything_is_writte
     for dry_run in (True, False):
         res = _save(host, 1, wide, dry_run=dry_run)
         assert cfg_path.read_bytes() == before, res
-        assert (res["ok"], res.get("code")) == (False, "invalid") and "太大" in res["error"], res
+        assert (res["ok"], res.get("code")) == (False, "selection_too_large") and "太大" in res["error"], res
 
     # What is accepted is always readable by the next round, even with the longest "back up now" nonce beside it.
     assert _save(host, 1, _wide_selection(2, 98))["revision"] == 2
@@ -318,6 +336,67 @@ def test_a_selection_too_large_for_the_host_is_refused_before_anything_is_writte
     passed, err = snap.load_host_web_input("desktop")
     assert err is None and passed is not None and len(passed) <= cvc.MAX_HOST_INPUT_BYTES
     assert json.loads(passed)["selection"]["units"] == _wide_selection(2, 98)["units"]
+
+
+LONG_UNIT = "/data/" + "/".join(["u" * 200] * 14)       # review B5: every place in the answer repeats this path
+
+
+def _long(excludes: int) -> dict[str, Any]:
+    return {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True},
+            "units": [{"path": LONG_UNIT, "include": None, "exclude": [f"item{i:03d}" for i in range(excludes)]}]}
+
+
+def test_an_answer_too_large_to_reach_the_page_is_refused_before_anything_is_written(host: Host) -> None:
+    """Review B5: a 3 KB selection whose answer lists 200 places under a 2.8 KB unit path (notices, widened, narrowed
+    each give the whole path) came to 1.15 MB: the gate could not read it, and a real save had already been written.
+    The answer is checked in the exact form intake writes, before the config; a dry run and a save of the same
+    change get the same code, and whatever is accepted is read by the real gate."""
+    gate = load_script_module(SYSTEM_DIR / "code-vault-gate", "code_vault_gate_b5")
+    cvc = host.intake.cvc
+    cfg_path = host.web / "config" / "desktop.json"
+
+    def send(base: int, selection: dict[str, Any], dry_run: bool) -> tuple[dict[str, Any], int, dict[str, Any] | None]:
+        res = _save(host, base, selection, dry_run=dry_run)
+        request_id = f"{1000 + host.seq}-{host.seq:016x}"
+        size = (host.web / "result" / f"{request_id}.json").stat().st_size
+        return res, size, gate.r_result({"id": request_id})["result"]
+
+    assert _save(host, 0, _long(0))["revision"] == 1
+    before = cfg_path.read_bytes()
+    assert cvc.selection_size(_long(200), 2) < 8 * 1024
+    for dry_run in (True, False):
+        res, size, read = send(1, _long(200), dry_run)
+        assert (res["ok"], res["code"]) == (False, "selection_too_large") and "分几次" in res["error"], res
+        assert cfg_path.read_bytes() == before and read == res and size < 4096
+    # the largest change that fits: accepted by both, written whole, read whole by the gate; one more is refused by both
+    lo, hi = 0, 200
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if _save(host, 1, _long(mid), dry_run=True)["ok"] else (lo, mid)
+    for n, ok in ((lo, True), (hi, False)):
+        for dry_run in (True, False):
+            if ok and not dry_run:
+                break
+            res, size, read = send(1, _long(n), dry_run)
+            assert res["ok"] is ok and read == res and size <= cvc.MAX_WEB_FILE_BYTES, (n, dry_run, size)
+            assert cfg_path.read_bytes() == before
+    res, size, read = send(1, _long(lo), False)
+    assert res["ok"] and res["revision"] == 2 and read == res and len(res["narrowed"]) == lo
+    assert cvc.MAX_WEB_FILE_BYTES - size < 2 * len(LONG_UNIT) + 200, "the bound is the gate's, not a smaller one"
+
+    # The other way round (the 1.15 MB of the review): taking them all out again widens at each place and notices
+    # each, so it is refused whole; taken out a third at a time, every step is answered and saved.
+    saved = cfg_path.read_bytes()
+    for dry_run in (True, False):
+        res, size, read = send(2, _long(0), dry_run)
+        assert (res["ok"], res["code"], read) == (False, "selection_too_large", res) and cfg_path.read_bytes() == saved
+    revision, left = 2, lo
+    while left:
+        left = max(0, left - lo // 3)
+        res, size, read = send(revision, _long(left), False)
+        assert res["ok"] and read == res and res["revision"] == revision + 1, (left, size)
+        revision += 1
+    assert read_json(cfg_path)["units"][0]["exclude"] == []
 
 
 def test_backup_now_writes_a_fresh_nonce_and_starts_a_round(host: Host) -> None:

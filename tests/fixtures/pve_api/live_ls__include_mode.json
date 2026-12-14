@@ -8,7 +8,7 @@
   "gitignore",
   "override"
  ],
- "note": "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；other.txt 和 archive/ 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选",
+ "note": "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；other.txt 和 archive/ 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选；todo.md 有大小，plan/、build/ 这两个 include 的文件夹没有大小（显示「—」）",
  "request": {
   "method": "GET",
   "path": "/api/live/ls",
@@ -49,12 +49,7 @@
      "sensitive": false,
      "excluded": null,
      "check": "all",
-     "sync_state": "active",
-     "stats": {
-      "bytes": 51619,
-      "files": 12,
-      "at": "2026-12-13T11:20:00Z"
-     }
+     "sync_state": "active"
     },
     {
      "name": "build",
@@ -68,12 +63,7 @@
       "rule": "build/"
      },
      "check": "all",
-     "sync_state": "active",
-     "stats": {
-      "bytes": 0,
-      "files": 0,
-      "at": "2026-12-13T11:20:00Z"
-     }
+     "sync_state": "active"
     },
     {
      "name": "other.txt",
