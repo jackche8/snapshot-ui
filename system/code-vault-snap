@@ -2329,8 +2329,10 @@ def run_container_sync(
 
     # Ruling #4: Non-zero pct exit code is ALWAYS treated as failed, regardless of stdout content!
     # The stdout is only read for the reason code of the first error (a fixed word, never free text)
-    # and, when it is a valid `failed` result with structured anomalies (every unit hit --max-delete,
-    # say), for those anomalies: the round stays failed, but the report says why (design §4.5).
+    # and, when it is a valid `failed` result, for what it says about the round: its structured
+    # anomalies (every unit hit --max-delete, say; design §4.5), the settings it ran with, and whether
+    # the computer answered (common.round_reached; review st3 B3: a computer back online whose PVE
+    # selection no longer fits is online and failed, not still offline).  The round stays failed.
     if rc != 0:
         code = None
         failed_res = None
@@ -2340,7 +2342,7 @@ def run_container_sync(
             code = cvc.first_sync_error_code(failed_res["errors"]) if failed_res else None
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             code = None
-        explained = failed_res if failed_res and failed_res["outcome"] == "failed" and failed_res["anomalies"] else None
+        explained = failed_res if failed_res and failed_res["outcome"] == "failed" else None
         return (
             explained,
             f"container sync exited with non-zero rc={rc} for {name}: {err_txt or '<no stderr>'}",
@@ -3007,12 +3009,13 @@ def _process_one_source(
                 # What the round ran with (effective_config) and the sizes it measured are published only
                 # with its held snapshot, below (review S5): until then the page keeps the last applied ones.
                 served = json.loads(host_input).get("request_nonce") if host_input else None
-                # last_seen: the last round that reached the computer (every round asks it for its
-                # config first), shown while it is offline; an unreachable round leaves it as it was.
+                # last_seen: the last round the computer answered with its own config (every round asks
+                # for it first; common.round_reached), shown while it is offline; an unreachable round, or
+                # one that failed before the computer answered, leaves it as it was.
                 pub_err = publish_web_status(
                     source_name,
                     last_round={"at": cvc.iso_utc(run_start_ts), "outcome": sync_res["outcome"]},
-                    **({"last_seen": cvc.iso_utc(run_start_ts)} if sync_res["outcome"] in cvc.ROUND_REACHED else {}),
+                    **({"last_seen": cvc.iso_utc(run_start_ts)} if cvc.round_reached(sync_res) else {}),
                     **({"served_request": served} if served and sync_res["outcome"] in ("synced", "partial", "empty") else {}),
                 )
                 if pub_err:
@@ -3148,7 +3151,7 @@ def _process_one_source(
                 want_snapshot = True
                 snap_complete = outcome == "synced"
             else:
-                # outcome == "failed" (a non-zero exit only gets here with structured anomalies, see
+                # outcome == "failed" (a non-zero exit gets here with a valid failed result, see
                 # run_container_sync; the exit code is already in client_errors then)
                 sync_attempted = True
                 if sync_res["errors"]:

@@ -140,7 +140,8 @@
    ],
    "next_cursor": null,
    "total": 9,
-   "too_many": false
+   "too_many": false,
+   "history_complete": true
   }
  }
 }

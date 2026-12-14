@@ -55,7 +55,6 @@
   "delay_ms": 0,
   "body": {
    "revision": 9,
-   "applies_at": "2026-12-13T12:00:00Z",
    "notices": [],
    "selection": {
     "globals": {

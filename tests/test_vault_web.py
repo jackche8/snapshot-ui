@@ -112,7 +112,8 @@ class Web:
         self.web_dir, self.intake, self.clock = web_dir, intake, [float(now)]
         _SEQ[0] += 1
         self.sock = f"/tmp/cvweb-{os.getpid()}-{_SEQ[0]}.sock"
-        self.gate_server = load_script_module(GATE_PATH, f"code_vault_gate_web_{_SEQ[0]}").serve(self.sock)
+        self.gate = load_script_module(GATE_PATH, f"code_vault_gate_web_{_SEQ[0]}")    # the host's gate, in process
+        self.gate_server = self.gate.serve(self.sock)
         self.store = store.Store(now=lambda: self.clock[0])
         self.httpd = server.make_server(("127.0.0.1", 0), gate=gate_client.Gate(self.sock), store=self.store)
         self.port = self.httpd.server_address[1]
@@ -194,11 +195,11 @@ class Chain:
         self.mount = Path(self.p["mountpoint"])
         self.web = Web(tmp_path, monkeypatch, self.web_dir, load_script_module(INTAKE_PATH, f"code_vault_intake_web_{_SEQ[0]}"), T0)
 
-    def round(self, at: int, env: dict[str, str] | None = None) -> list[str]:
+    def round(self, at: int, env: dict[str, str] | None = None, expect_rc: int = 0) -> list[str]:
         """One real host round; then expose what fakezfs snapshotted the way ZFS would under .zfs/snapshot."""
         res = _run_routed_snap(self.p, now_ts=T0 + at, extra_env={
             "CODE_VAULT_BOOTTIME": str(32_100 + at), "CODE_VAULT_WEB_DIR": str(self.web_dir), **(env or {})})
-        assert res.returncode == 0, res.stderr
+        assert res.returncode == expect_rc, res.stderr
         names = [s["name"] for s in _zfs_snaps(self.p)]
         for name in names:
             dest = self.mount / ".zfs" / "snapshot" / name
@@ -271,7 +272,8 @@ def test_browse_preview_download_versions_and_restore(chain: Chain, tmp_path: Pa
     c = ov["computers"][0]
     assert (c["state"], c["online"], c["roots"], c["backup_requested"]) == ("ok", True, ["/data"], False)
     assert c["keep"] == {"keep_all_days": 7, "keep_daily_days": 30, "every_minutes": 20}
-    assert c["last_seen"] == _iso(T0 + 1320) and c["last_backup"] is not None and c["next_round"] > ov["now"]
+    assert c["last_seen"] == _iso(T0 + 1320) and c["last_backup"] is not None
+    assert "next_round" not in c, "no time is promised (ruling: the page does not predict when a round runs)"
     # nothing saved on the page yet: the computer's own folder is what is selected, with last round's size
     sel = c["selection"]
     assert (sel["revision"], sel["applied_revision"], sel["pending_revision"], sel["items"], sel["pending_items"]) == (0, None, None, 1, 0)
@@ -426,6 +428,19 @@ def test_until_the_root_is_known_nothing_is_browsed_saved_or_backed_up(chain: Ch
     chain.round(1320)
     c = b.get("/api/overview")[1]["computers"][0]
     assert (c["online"], c["roots"], c["state"]) == (True, ["/data"], "ok"), "the first round that reaches it tells the root"
+    # Review st3: the history has one entry check too.  With the root unknown again (no record, no settings), no
+    # time point's top level is shown, and no file of it is read, listed by version, handed out or restored.
+    snap = b.get("/api/snapshots?source=desktop")[1]["snapshots"][0]["name"]
+    assert b.get(f"/api/ls?source=desktop&snap={snap}&path=/data")[0] == 200
+    write_json(chain.web_dir / "status" / "desktop.json", {})
+    q = f"source=desktop&snap={snap}"
+    for path in ("/", "/data", "/data/projects/app.py"):
+        assert b.get(f"/api/ls?{q}&path={path}") == refused, path
+        assert b.get(f"/api/preview?{q}&path={path}") == refused, path
+        assert b.get(f"/api/versions?source=desktop&path={path}") == refused, path
+        status, payload, _ = b.call("GET", f"/api/file?{q}&path={path}", raw=True)
+        assert (status, json.loads(payload)) == refused, path
+        assert b.post("/api/restore-command", {"source": "desktop", "snap": snap, "path": path}) == refused, path
 
 
 def test_selection_backup_now_and_states(chain: Chain) -> None:
@@ -445,10 +460,10 @@ def test_selection_backup_now_and_states(chain: Chain) -> None:
 
     # A dry run saves nothing; then check a second folder on PVE; the computer's own list stays what it is.
     status, dry = _select(b, [("/data/notes", []), ("/data/projects", [])], 0, dry_run=True)
-    assert status == 200 and (dry["revision"], dry["applies_at"], dry["widens"]) == (None, None, True) and not cfg_path.exists()
+    assert status == 200 and (dry["revision"], dry["widens"]) == (None, True) and not cfg_path.exists()
     status, saved = _select(b, [("/data/notes", []), ("/data/projects", [])], 0)
     c = b.get("/api/overview")[1]["computers"][0]
-    assert status == 200 and saved["revision"] == 1 and saved["applies_at"] == c["next_round"] > b.get("/api/overview")[1]["now"]
+    assert status == 200 and saved["revision"] == 1 and "applies_at" not in saved, "whether it applies: pending_revision"
     assert {k: c["selection"][k] for k in ("revision", "applied_revision", "pending_revision", "items", "pending_items")} == \
         {"revision": 1, "applied_revision": None, "pending_revision": 1, "items": 2, "pending_items": 1}, \
         "notes waits for its first size; projects keeps the one of the last round"
@@ -625,29 +640,95 @@ def test_a_computer_a_round_cannot_reach_is_offline_since_the_last_round_that_di
     assert (c["online"], c["state"], c["last_seen"]) == (True, "ok", _iso(T0 + 2640))
 
 
-def test_the_next_round_is_the_first_host_tick_once_the_computer_is_due() -> None:
-    """Overview next_round and a save's applies_at: the host starts a round every HOST_ROUND_MINUTES (its timer), and
-    the container syncs once every_minutes have passed since the last success; "back up now" does not wait."""
+def test_back_online_with_a_selection_that_no_longer_fits_is_online_and_failed_and_mended_on_the_page(
+        chain: Chain) -> None:
+    """Review st3 B3: whether a round reached the computer and whether it backed up are told apart.  A computer that
+    comes back while its saved selection no longer fits answers the round (with its config, as the cache shows) and
+    the round fails on the selection: it is online and failed with the reason, not still offline, so the page lets
+    it be checked again; the applied revision stays until a round runs with the new one."""
     from vault_web import service
 
-    cvc = load_script_module(SYSTEM_DIR / "code_vault_common.py", "cvc_next_round")
-    timer = (SYSTEM_DIR / "code-vault-snap.timer").read_text()
-    assert f"OnCalendar=*:0/{cvc.HOST_ROUND_MINUTES}\n" in timer, "the interval is the timer's"
-    tick = cvc.HOST_ROUND_MINUTES * 60
-    now = 1_765_599_900 + 7                       # 7 s after a tick
-    assert (now - 7) % tick == 0
-    svc = service.Service(None, None, now=lambda: now)  # type: ignore[arg-type]
-    rep = {"settings": {"every_minutes": 20}, "last_success": now - 100}
-    src: dict[str, Any] = {"name": "desktop", "status": {}}
-    assert svc._next_round(src, rep, now) == -(-(now - 100 + 1200) // tick) * tick, "the first tick once due"
-    for due_already in ({**rep, "last_success": now - 3600}, None):
-        assert svc._next_round(src, due_already, now) == now - 7 + tick, "due now: the next tick, never now"
-    on_tick = now - 7
-    assert svc._next_round(src, None, on_tick) == on_tick + tick, "due exactly on a tick that is now: the next one"
-    asked = {**src, "request": {"nonce": "web-1", "requested_at": cvc.iso_utc(now - 60)}}
-    assert svc._next_round(asked, rep, now) == now - 7 + tick, "back up now: the next tick"
-    served = {**asked, "status": {"served_request": "web-1"}}
-    assert svc._next_round(served, rep, now) > now - 7 + tick, "once served, the interval counts again"
+    (chain.projects / "app.py").write_text("v0\n")
+    (chain.p["remote_data"] / "notes").mkdir(exist_ok=True)
+    (chain.p["remote_data"] / "notes" / "todo.md").write_text("n0\n")
+    chain.round(0)                                                   # the computer's own folders; the root is known
+    b = chain.web.browser().login()
+    assert _select(b, [("/data/projects", [])], 0)[0] == 200
+    chain.round(1320)
+    status_path = chain.web_dir / "status" / "desktop.json"
+    assert read_json(status_path)["applied_revision"] == 1
+    chain.round(2640, env={"TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": {"unreachable": "Connection timed out"}})})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["state"]) == (False, "offline")
+    cfg_path = chain.web_dir / "config" / "desktop.json"
+    write_json(cfg_path, {**read_json(cfg_path), "revision": 2, "units": []})   # saved, and no round can use it
+    chain.round(3960, expect_rc=1)
+    status = read_json(status_path)
+    assert (status["last_round"]["outcome"], status["report"]["status"], status["applied_revision"]) == ("failed", "failed", 1)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["state"], c["last_seen"]) == (True, "failed", _iso(T0 + 3960)), "back online, and failed"
+    assert c["reason"].startswith(service.UNUSABLE_TEXT.split("（")[0])
+    assert (c["selection"]["revision"], c["selection"]["applied_revision"], c["selection"]["pending_revision"]) == \
+        (2, 1, None), "a revision no round can use is not waiting to apply"
+    assert c["keep"] == {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}, "the settings it ran with"
+    assert b.get("/api/selection?source=desktop")[1]["revision"] == 2
+    status_code, saved = _select(b, [("/data/notes", []), ("/data/projects", [])], 2)
+    assert (status_code, saved["revision"], saved["widens"]) == (200, 3, True), "checked again on the page while online"
+    chain.round(5280)
+    status = read_json(status_path)
+    assert (status["report"]["status"], status["applied_revision"]) == ("backed_up", 3)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["state"], c["selection"]["pending_revision"]) == (True, "ok", None)
+    assert (chain.mount / "data" / "notes" / "todo.md").read_text() == "n0\n"
+
+
+def test_a_failed_report_without_the_computers_settings_shows_no_keep_and_keeps_the_contract(chain: Chain) -> None:
+    """Review st3 B2: report v3 has every_minutes null when the round got no config (the container failed before it
+    said anything), and that report is valid.  The overview built from it keeps the contract (Browser.call checks
+    every answer): no half keep, null; a later round with settings shows them again."""
+    write_json(chain.web_dir / "sources" / "desktop.json", {"root": "/data", "host": "192.0.2.10", "port": 22})
+    (chain.projects / "app.py").write_text("v0\n")
+    b = chain.web.browser().login()
+    assert _select(b, [("/data/projects", [])], 0)[0] == 200
+    crash = {"TEST_PCT_FAULTS_JSON": json.dumps({"desktop": {"raw_stdout": "", "sync_rc": 1}})}
+    chain.round(0, env=crash, expect_rc=1)
+    report = read_json(chain.web_dir / "status" / "desktop.json")["report"]
+    assert (report["status"], report["effective_config"]["every_minutes"]) == ("failed", None)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["keep"], c["last_backup"]) == ("failed", None, None)
+    chain.round(1320)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["keep"]) == ("ok", {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30})
+
+
+def test_a_saved_document_that_is_not_a_selection_is_failed_on_the_overview_and_never_overwritten(chain: Chain) -> None:
+    """Review st3 B5 and N2: a config file that reads as JSON but is no selection intake writes (an unknown schema,
+    no valid revision, an empty object) cannot be told, so reading and saving are refused and the file stays; the
+    overview says so (failed, the same reason) instead of showing the last good round with revision 0.  A request
+    file that cannot be read is said as well, not taken for no request."""
+    from vault_web import service
+
+    (chain.projects / "app.py").write_text("v0\n")
+    chain.round(0)
+    b = chain.web.browser().login()
+    assert _select(b, [("/data/projects", [])], 0)[0] == 200
+    chain.round(1320)
+    assert b.get("/api/overview")[1]["computers"][0]["state"] == "ok"
+    cfg_path = chain.web_dir / "config" / "desktop.json"
+    saved = read_json(cfg_path)
+    refused = (422, {"ok": False, "error": {"code": "host_refused", "message": service.UNREADABLE_TEXT["config"]}})
+    for bad in ({**saved, "schema": 77}, {**saved, "revision": None}, {}):
+        write_json(cfg_path, bad)
+        c = b.get("/api/overview")[1]["computers"][0]
+        assert (c["state"], c["reason"], c["selection"]["pending_revision"]) == \
+            ("failed", service.UNREADABLE_TEXT["config"], None), bad
+        assert b.get("/api/selection?source=desktop") == refused, bad
+        assert _select(b, [("/data/projects", [])], 1)[0] == 422 and read_json(cfg_path) == bad, "never overwritten"
+    write_json(cfg_path, saved)
+    assert b.get("/api/overview")[1]["computers"][0]["state"] == "ok"
+    write_json(chain.web_dir / "request" / "desktop.json", [])
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["reason"], c["backup_requested"]) == ("failed", service.UNREADABLE_TEXT["request"], False)
 
 
 # ---------------------------------------------------------------------------
@@ -738,8 +819,8 @@ def test_join_code_is_single_use_bound_to_one_computer_and_confirmed_first(joine
     computers = b.get("/api/overview")[1]["computers"]
     assert sorted(c["name"] for c in computers) == ["desktop", "laptop"]
     laptop = [c for c in computers if c["name"] == "laptop"][0]
-    assert (laptop["state"], laptop["roots"], laptop["online"], laptop["last_seen"], laptop["next_round"]) == \
-        ("empty", ["/home/alice"], True, None, None)
+    assert (laptop["state"], laptop["roots"], laptop["online"], laptop["last_seen"]) == \
+        ("empty", ["/home/alice"], True, None)
     got = b.get("/api/selection?source=laptop")[1]
     assert (got["revision"], got["selection"]["units"], got["updated_at"]) == (0, [], None), "nothing picked yet"
 

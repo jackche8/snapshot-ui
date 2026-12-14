@@ -246,6 +246,22 @@ def test_a_container_that_does_not_answer_in_time_is_a_timeout(host: Host, monke
     assert time.monotonic() - started < 4
 
 
+def test_each_layer_of_a_live_request_waits_longer_than_everything_below_it() -> None:
+    """Review st3 N3: one budget, in common, from the inside out.  code-vault-live reads the request, waits for a
+    slot and runs pct exec; all of that counts toward the gate's deadline, and vault_web waits longer than the gate.
+    The scripts take their values from it rather than keeping their own."""
+    from vault_web import gate as gate_client
+
+    live = load_script_module(LIVE_PATH, "code_vault_live_budget")
+    sync = load_script_module(LIVE_PATH.parent / "code-vault-sync", "code_vault_sync_budget")
+    assert (live.REQUEST_READ_SECONDS, live.WAIT_SECONDS) == (cvc.LIVE_READ_SECONDS, cvc.LIVE_QUEUE_SECONDS)
+    assert sync.BROWSE_SECONDS == cvc.LIVE_CONTAINER_SECONDS < cvc.LIVE_HOST_SECONDS
+    assert cvc.LIVE_HOST_TOTAL_SECONDS == cvc.LIVE_READ_SECONDS + cvc.LIVE_QUEUE_SECONDS + cvc.LIVE_HOST_SECONDS
+    assert cvc.LIVE_HOST_TOTAL_SECONDS < cvc.LIVE_GATE_SECONDS < cvc.LIVE_WEB_SECONDS == gate_client.Gate("x").timeout
+    gate_src = (LIVE_PATH.parent / "code-vault-gate").read_text()
+    assert "deadline = time.monotonic() + cvc.LIVE_GATE_SECONDS" in gate_src, "the gate's deadline is for the whole exchange"
+
+
 def test_two_at_a_time_per_computer_four_in_all_eight_waiting() -> None:
     live = load_script_module(LIVE_PATH, "code_vault_live_limits")
     lim = live.Limits()
@@ -322,8 +338,9 @@ def test_the_page_browses_live_through_the_gate_and_code_vault_live(host: Host, 
     b = page.browser().login()
     status, got = _live(b, "ls", path="projects")
     direct = host.ls("projects")
-    assert status == 200 and {k: v for k, v in got.items() if k != "entries"} == {
+    assert status == 200 and {k: v for k, v in got.items() if k not in ("entries", "history_complete")} == {
         k: v for k, v in direct.items() if k not in ("ok", "entries")} and got["next_cursor"] is None
+    assert got["history_complete"] is True, "what only the host knows: whether the history marks are complete"
     assert [{k: v for k, v in e.items() if k != "sync_state"} for e in got["entries"]] == direct["entries"], \
         "the container's answer as it is, with what only the host knows added"
     states = {e["name"]: e["sync_state"] for e in got["entries"]}
@@ -351,6 +368,66 @@ def test_the_page_browses_live_through_the_gate_and_code_vault_live(host: Host, 
         got_status, body = _live(b, verb, **dict(q))
         assert (got_status, body["error"]["code"]) == (status, code), (verb, q, body)
     assert len(host.calls()) == calls + 2, "only the two the container had to answer reached it"
+
+
+def test_the_live_listing_is_answered_whatever_the_newest_time_point_holds_at_that_place(
+        host: Host, page: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review st3 B1 and N1: the newest time point only adds `stopped`, so the live listing is answered whatever it
+    holds there.  A place that was a file then (projects/old) or a link (notes) and is a folder now has no history
+    children: complete, every item none.  One that is there but cannot be read (restore) is not taken for empty:
+    history_complete is false (the page says the marks are incomplete) and the items are none.  A history listing
+    cut at the gate's cap is incomplete when a name on the page is not in it."""
+    applied = cvc.canonical_selection(SELECTION, root="/data")[0]
+    host.write("status", {"source": "desktop", "applied_revision": 3, "applied_selection": applied,
+                          "effective_config": {"root": "/data"}})
+    hist = host.root / "mirror" / ".zfs" / "snapshot" / "code-20261213-100000" / "data"
+    (hist / "projects").mkdir(parents=True)
+    (hist / "projects" / "old").write_text("a file then")
+    os.symlink("projects", hist / "notes")
+    (hist / "restore").mkdir()
+    (hist / "restore" / "r.txt").write_text("then")
+    host.pc.put("restore/r.txt", "now")
+    snap = json.loads(host.snap.read_text())
+    snap["sources"]["desktop"]["mountpoint"] = str(host.root / "mirror")
+    host.snap.write_text(json.dumps(snap))
+    b = page.browser().login()
+
+    def marks(path: str) -> tuple[bool, dict[str, str]]:
+        status, got = _live(b, "ls", path=path)
+        assert status == 200, (path, got)
+        return got["history_complete"], {e["name"]: e["sync_state"] for e in got["entries"]}
+
+    assert marks("projects/old") == (True, {"v1.zip": "none"}), "a file then, a folder now"
+    complete, notes = marks("notes")
+    assert complete and notes["other.txt"] == notes["sub.log"] == "none" and notes["todo.md"] == "active", "a link then"
+    assert marks("restore") == (True, {"r.txt": "stopped"})
+    (hist / "restore").chmod(0)
+    try:
+        assert marks("restore") == (False, {"r.txt": "none"}), "cannot be read is not empty"
+    finally:
+        (hist / "restore").chmod(0o755)
+    (hist / "restore" / "s.txt").write_text("then")
+    host.pc.put("restore/s.txt", "now")
+    assert marks("restore") == (True, {"r.txt": "stopped", "s.txt": "stopped"})
+    monkeypatch.setattr(page.gate, "MAX_LIST_ENTRIES", 1)
+    complete, cut = marks("restore")
+    assert not complete and sorted(cut.values()) == ["none", "stopped"], "cut at the cap, one of the two not listed"
+
+
+def test_a_cut_history_listing_counts_as_complete_when_every_name_on_the_page_is_in_it() -> None:
+    """N1: only the names on this page are asked about; a cut listing that has all of them is a complete answer."""
+    from vault_web import service
+
+    class CutGate:
+        def get(self, route: str, **_q: str) -> dict[str, Any]:
+            return {"/v1/sources": {"sources": [{"name": "desktop", "status": {}}]},
+                    "/v1/snapshots": {"snapshots": ["code-20261213-100000"]}}.get(
+                route, {"entries": [{"name": "a", "type": "file"}], "truncated": True})
+
+    svc = service.Service(CutGate(), None)  # type: ignore[arg-type]
+    src = {"name": "desktop", "status": {}}
+    assert svc._latest_names(src, "/data/x", {"a"}) == ({"a"}, True)
+    assert svc._latest_names(src, "/data/x", {"a", "b"}) == ({"a"}, False)
 
 
 def test_when_live_browsing_fails_on_the_host_the_page_gets_the_contracts_code(

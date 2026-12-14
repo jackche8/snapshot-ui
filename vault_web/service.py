@@ -35,6 +35,7 @@ UNREADABLE_TEXT = {
     "status": "PVE 上这台电脑的状态文件读不了，详情见 PVE 日志",
     "config": "PVE 上保存的勾选读不了，详情见 PVE 日志；修好之前不能修改勾选",
     "info": "PVE 上这台电脑的加入记录读不了，详情见 PVE 日志",
+    "request": "PVE 上这台电脑的「立即备份」请求读不了，详情见 PVE 日志",   # 审查 st3 N2：不当成没有请求
 }
 # 保存过、但按这台电脑现在的根目录用不了的勾选（例如重新加入时换了根目录）：保留修订号，页面可以重新勾选后保存（审查 N5）
 UNUSABLE_TEXT = "PVE 上保存的勾选在这台电脑上用不了（{}），请重新勾选后保存；在这之前不会备份"
@@ -139,10 +140,8 @@ class Service:
 
     @staticmethod
     def _root(src: dict[str, Any]) -> str | None:
-        """这台电脑的根目录：加入记录里的，没有时取上一轮实际用的（与宿主机 common.web_source_root 同一顺序）。"""
-        info = src.get("info") if isinstance(src.get("info"), dict) else {}
-        root = info.get("root") if isinstance(info.get("root"), str) else Service._effective(src).get("root")
-        return root if isinstance(root, str) else None
+        """这台电脑的根目录：加入记录里的，没有时取上一轮实际用的（common.source_root，宿主机用同一个判断）。"""
+        return _cvc().source_root(src.get("info"), src.get("status"))
 
     def _page_selection(self, src: dict[str, Any]) -> tuple[int, dict[str, Any], str | None]:
         """页面显示、实时浏览据以判断的勾选（common.page_selection）：(修订号, 勾选, 用不了的原因或 None)。
@@ -168,6 +167,13 @@ class Service:
         why = rules.invalid(raw_rep, src["name"])
         return (None, f"报告无法读取：{rules.zh(why)}") if why else (rules.parse(raw_rep), None)
 
+    @staticmethod
+    def _keep(rep: dict[str, Any] | None) -> dict[str, int] | None:
+        """报告里的频率和保留天数。报告 v3 在这一轮没取到电脑的配置时 every_minutes 是 null（失败的报告也合法）：
+        三项凑不齐就是 null，不显示半份设置（审查 st3 B2）。"""
+        keep = {k: (rep["settings"].get(k) if rep else None) for k in ("every_minutes", "keep_all_days", "keep_daily_days")}
+        return keep if all(_int_or_none(v) is not None for v in keep.values()) else None  # type: ignore[return-value]
+
     def _backup_requested(self, src: dict[str, Any], now: float) -> bool:
         """页面请求的「立即备份」：宿主机真正处理过这一个请求（按编号对）之前一直算已请求；最多一小时。"""
         req = src.get("request") if isinstance(src.get("request"), dict) else None
@@ -176,19 +182,11 @@ class Service:
         return bool(asked and isinstance(nonce, str) and self._status(src).get("served_request") != nonce
                     and now - asked < 3600)
 
-    def _next_round(self, src: dict[str, Any], rep: dict[str, Any] | None, now: float) -> float:
-        """下一轮真正同步的大约时间：宿主机每 HOST_ROUND_MINUTES 分钟一轮，容器在距上次成功满 every_minutes
-        之后才同步（「立即备份」不等）。取两者之后的第一轮。"""
-        every = (rep["settings"]["every_minutes"] if rep else None) or _int_or_none(self._effective(src).get("every_minutes")) or 20
-        last = rep["last_success"] if rep else None
-        due = now if last is None or self._backup_requested(src, now) else max(now, last + every * 60)
-        tick = _cvc().HOST_ROUND_MINUTES * 60
-        at = -(-int(due) // tick) * tick
-        return at + tick if at <= now else at
-
-    def _selection_view(self, src: dict[str, Any], revision: int, selection: dict[str, Any] | None) -> dict[str, Any]:
+    def _selection_view(self, src: dict[str, Any], revision: int, selection: dict[str, Any] | None, *,
+                        usable: bool = True) -> dict[str, Any]:
         """底栏和左栏的「已选」：保存过的勾选的单元（还没保存过时是电脑自己在备份的目录），大小取上一轮统计
-        （status 的 selected_sizes，设计 §5）；还没量到的单元算「待统计」。"""
+        （status 的 selected_sizes，设计 §5）；还没量到的单元算「待统计」。用不了的勾选（usable 为假）不算
+        等待生效：哪一轮都不会按它备份（审查 st3 B5）。"""
         status = self._status(src)
         applied = status.get("applied_revision") if _int_or_none(status.get("applied_revision")) else None
         if revision and selection is not None:
@@ -200,7 +198,7 @@ class Service:
         measured = [sizes[u] for u in units if _size_ok(sizes.get(u))]
         return {
             "revision": revision, "applied_revision": applied,
-            "pending_revision": revision if revision and revision != applied else None,
+            "pending_revision": revision if usable and revision and revision != applied else None,
             "items": len(units),
             "bytes": sum(m["bytes"] for m in measured) if measured else None,
             "files": sum(m["files"] for m in measured) if measured else None,
@@ -210,16 +208,19 @@ class Service:
 
     def _computer(self, src: dict[str, Any], now: float) -> dict[str, Any]:
         name, status = src["name"], self._status(src)
-        unreadable = [k for k in ("status", "config", "info") if k in set(src.get("unreadable") or [])]
+        unreadable = [k for k in ("status", "config", "info", "request") if k in set(src.get("unreadable") or [])]
         root = self._root(src)
+        refused = None
         try:
             revision, selection, unusable = self._page_selection(src)
-        except ServiceError:
-            revision, selection, unusable = 0, None, None    # 读不了的原因由下面的 state 和 reason 说明
+        except ServiceError as exc:
+            # 读不了、认不出（未知 schema、修订号无效、空对象）或者不知道根目录：读取和保存照样拒绝，总览照实说，
+            # 不拿「还没保存」和上一轮的报告顶替（审查 st3 B5）
+            revision, selection, unusable, refused = 0, None, None, exc.message
         rep, rep_err = self._report(src)
         last_round = status.get("last_round") if isinstance(status.get("last_round"), dict) else {}
         online = last_round.get("outcome") != "unreachable"
-        view = self._selection_view(src, revision, selection)
+        view = self._selection_view(src, revision, selection, usable=not unusable and refused is None)
         nothing = not view["items"] and not view["pending_items"]
         if not online:
             state, reason = "offline", OFFLINE_TEXT
@@ -227,6 +228,8 @@ class Service:
             state, reason = "failed", UNREADABLE_TEXT[unreadable[0]]
         elif root is None:
             state, reason = "failed", _cvc().NO_ROOT_TEXT
+        elif refused:
+            state, reason = "failed", refused
         elif unusable:
             state, reason = "failed", unusable
         elif isinstance(status.get("settings_error"), str) and status["settings_error"]:
@@ -242,13 +245,12 @@ class Service:
         return {
             "name": name, "online": online, "state": state, "reason": reason,
             "last_backup": _iso(rep["last_success"]) if rep and rep["last_success"] is not None else None,
-            "next_round": None if state == "empty" else _iso(self._next_round(src, rep, now)),
             "roots": [root] if root else [],    # 不知道根目录时为空（只和 failed 一起），不拿 "/" 顶替
             "selection": view,
             "vault_usage": usage_view(status.get("vault_usage"))
             or {"used": None, "quota": None, "percent": None, "warn": False, "stopped": False},
             "last_seen": seen if isinstance(seen, str) and contract.ISO_RE.fullmatch(seen) else None,
-            "keep": {k: rep["settings"][k] for k in ("every_minutes", "keep_all_days", "keep_daily_days")} if rep else None,
+            "keep": self._keep(rep),
             "backup_requested": self._backup_requested(src, now),
         }
 
@@ -269,7 +271,8 @@ class Service:
 
     def selection_post(self, body: dict[str, Any]) -> dict[str, Any]:
         """保存或试算一份勾选：交给宿主机的 intake（与容器同一个 canonical_selection 判断），等它的回答。
-        正式保存时 applies_at 是这台电脑的下一轮；试算不落盘，revision 和 applies_at 都是 null。"""
+        正式保存时返回新的修订号，试算不落盘，revision 是 null。不预测什么时候生效（主管裁决「页面是否承诺生效时间」：
+        第一期不预测）：页面看 selection 的 pending_revision 和 applied_revision。"""
         src = self._source(body.get("source"))
         dry = body.get("dry_run") is True
         try:
@@ -281,9 +284,7 @@ class Service:
                 raise ServiceError("selection_too_large") from None
             raise
         res = self._wait_result(request_id)
-        now = self.now()
         return {"revision": None if dry else res.get("revision"),
-                "applies_at": None if dry else _iso(self._next_round(src, self._report(src)[0], now)),
                 **{k: res.get(k) for k in ("notices", "selection", "widened", "widens", "narrowed")}}
 
     # ---------- 实时浏览 ----------
@@ -313,45 +314,67 @@ class Service:
         if not isinstance(cursor, str) or not cursor.isdigit() or int(cursor) > _cvc().LIVE_LIST_CAP:
             raise ServiceError("invalid", "翻页位置不正确")
         src, root, answer = self._live("/v1/live/ls", q, cursor=str(int(cursor)))
-        return {**answer, "entries": self._live_states(src, root, answer["path"], answer["entries"])}
+        entries, complete = self._live_states(src, root, answer["path"], answer["entries"])
+        return {**answer, "entries": entries, "history_complete": complete}
 
     def _live_states(self, src: dict[str, Any], root: str, rel: str,
-                     entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                     entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
         """容器回答的每一项加上 sync_state 和 stats（设计 §4.4、§5；容器只知道勾选，不知道生效情况和快照）。
 
         sync_state：生效中的勾选覆盖它（common.sync_state，与历史列表同一个判断），而且备份的规则没有挡住它
         （check 不是 blocked：电脑的 .gitignore 或全局排除；被 include 放行的是 all），就是 active；否则最新的
         时间点里还有它（保留最后版本）是 stopped，没有就是 none。stats：上一轮在这个路径量到的大小（单元和
-        include 的文件），只给勾选了的项。"""
+        include 的文件），只给勾选了的项。第二项是 history_complete：stopped 和 none 是否都确实问过历史。"""
         cvc = _cvc()
         folder = posixpath.join(root, rel) if rel else root
         units = self._applied_units(src) or []
-        in_latest = self._latest_names(src, folder)
         sizes = self._status(src).get("selected_sizes")
         sizes = sizes if isinstance(sizes, dict) else {}
+        active = {e["name"] for e in entries if e["check"] != "blocked" and cvc.sync_state(
+            folder.rstrip("/") + "/" + e["name"], units, is_dir=e["type"] == "dir") == "active"}
+        asked = {e["name"] for e in entries} - active
+        in_latest, complete = self._latest_names(src, folder, asked) if asked else (set(), True)
         out = []
         for e in entries:
             full = folder.rstrip("/") + "/" + e["name"]
-            covered = cvc.sync_state(full, units, is_dir=e["type"] == "dir") == "active"
-            state = "active" if covered and e["check"] != "blocked" else "stopped" if e["name"] in in_latest else "none"
+            state = "active" if e["name"] in active else "stopped" if e["name"] in in_latest else "none"
             stats = {"stats": sizes[full]} if e["check"] in ("all", "partial") and _size_ok(sizes.get(full)) else {}
             out.append({**e, "sync_state": state, **stats})
-        return out
+        return out, complete
 
-    def _latest_names(self, src: dict[str, Any], folder: str) -> set[str]:
-        """最新的时间点里这个文件夹的项目名（报告按新到旧排列）。还没有时间点、那里没有这个文件夹、或者宿主机上
-        找不到这台电脑的镜像（gate 404；轮次和总览会报这个问题）时为空：这些只影响 stopped 的标注，不能让实时
-        列表变成「这个位置不存在」。已知限制：gate 的历史列表有条数上限，超出的项目按「没有」算（none）。"""
+    def _latest_names(self, src: dict[str, Any], folder: str, asked: set[str]) -> tuple[set[str], bool]:
+        """这一页要问的名字里，最新的时间点（报告按新到旧排列）的这个文件夹里有哪些，以及回答是否完整（审查 st3
+        B1、N1）。历史只决定 stopped 的标注，读不了时实时列表照常返回，页面按 history_complete 提示标注不完整：
+        - 还没有时间点；那里没有这个路径（gate 404：某一层不在，或者某一层不是文件夹）；宿主机上找不到这台电脑的
+          镜像（同样 404，轮次和总览会报这个问题）：没有历史子项，完整。
+        - 那里的这个对象不是文件夹（原来是文件或链接、现在是文件夹：gate 拒绝列出，400 或 403）：到上一层确认它的
+          类型，确实不是文件夹就同样没有历史子项，完整；确认不了（上一层也读不了、或者没列到它）就是不完整。
+        - 其余读不了的（真正的 403、gate 出错）：不完整，不当成没有。
+        gate 的历史列表最多 contract.HISTORY_LIST_CAP 项，截断时这一页有名字没找到也是不完整。"""
+        name, path, snaps = src["name"], folder.strip("/"), []
         try:
-            snaps = self.snapshots(src["name"])["snapshots"]
+            snaps = self.snapshots(name)["snapshots"]
             if not snaps:
-                return set()
-            data = self.gate.get("/v1/ls", source=src["name"], snap=snaps[0]["name"], path=folder.lstrip("/"))
+                return set(), True
+            data = self.gate.get("/v1/ls", source=name, snap=snaps[0]["name"], path=path)
         except GateError as exc:
             if exc.status == 404:
-                return set()
-            raise
-        return {e["name"] for e in data["entries"]}
+                return set(), True
+            return set(), exc.status in (400, 403) and bool(snaps) and \
+                self._history_type(name, snaps[0]["name"], path) not in (None, "dir")
+        found = {e["name"] for e in data["entries"]} & asked
+        return found, not data["truncated"] or found == asked
+
+    def _history_type(self, name: str, snap: str, path: str) -> str | None:
+        """这个时间点里 path 本身的类型（列出上一层找它），确认不了时为 None。"""
+        parent, _, base = path.rpartition("/")
+        if not base:
+            return None
+        try:
+            data = self.gate.get("/v1/ls", source=name, snap=snap, path=parent)
+        except GateError:
+            return None
+        return next((e["type"] for e in data["entries"] if e["name"] == base), None)
 
     def live_preview(self, q: dict[str, Any]) -> dict[str, Any]:
         return self._live("/v1/live/preview", q)[2]
@@ -374,10 +397,17 @@ class Service:
         snap, path = q.get("snap"), _abs_path(q.get("path"))
         if not isinstance(snap, str) or not (_cvc().SNAP_NAME_UTC_RE.fullmatch(snap) or _cvc().SNAP_NAME_LEGACY_RE.fullmatch(snap)):
             raise ServiceError("invalid", "时间点不正确")
-        root = self._root(src)
-        if root and not _under(path, root):
-            raise ServiceError("outside_root", "这个位置不在这台电脑的备份范围内")
+        self._check_in_root(src, path)
         return src, snap, path
+
+    def _check_in_root(self, src: dict[str, Any], path: str) -> None:
+        """历史接口（列表、版本、预览、下载、找回命令）共用的根目录检查。不知道根目录时拒绝，和实时浏览、勾选、
+        立即备份同一个错误，不拿快照的顶层顶替（审查 st3）；路径不在根目录下是 outside_root。"""
+        root = self._root(src)
+        if root is None:
+            raise ServiceError("host_refused", _cvc().NO_ROOT_TEXT)
+        if not _under(path, root):
+            raise ServiceError("outside_root", "这个位置不在这台电脑的备份范围内")
 
     def _applied_units(self, src: dict[str, Any]) -> list[dict[str, Any]] | None:
         """上一次生效的勾选的单元（宿主机随 applied_revision 一起写进 status）。还没有页面勾选生效过的，
@@ -411,9 +441,7 @@ class Service:
         """同一个文件在各个时间点的版本；和上一个（更早的）时间点相比大小或修改时间变了的标为 changed。"""
         src = self._source(q.get("source"))
         path = _abs_path(q.get("path"))
-        root = self._root(src)
-        if root and not _under(path, root):
-            raise ServiceError("outside_root", "这个位置不在这台电脑的备份范围内")
+        self._check_in_root(src, path)
         found = {v["snap"]: v for v in self.gate.get("/v1/versions", source=src["name"], path=path.lstrip("/"))["versions"]}
         out = []
         for snap in self.snapshots(src["name"])["snapshots"]:

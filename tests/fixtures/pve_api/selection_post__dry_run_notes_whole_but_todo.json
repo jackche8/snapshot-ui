@@ -58,7 +58,6 @@
   "delay_ms": 0,
   "body": {
    "revision": null,
-   "applies_at": null,
    "notices": [],
    "selection": {
     "globals": {

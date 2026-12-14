@@ -28,7 +28,6 @@ MADE: dict[str, str] = {}  # 样例名 → JSON 文本；全部生成完、核�
 NOW = "2026-12-13T11:45:00Z"
 T = "2026-12-13T11:40:00Z"
 T_PREV = "2026-12-13T11:20:00Z"
-T_NEXT = "2026-12-13T12:00:00Z"
 
 
 def epoch(iso):
@@ -54,7 +53,7 @@ KEEP = {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
 
 def computer(name, **kw):
     base = {
-        "name": name, "online": True, "state": "ok", "reason": None, "last_backup": T_PREV, "next_round": T_NEXT,
+        "name": name, "online": True, "state": "ok", "reason": None, "last_backup": T_PREV,
         "roots": ["/data"],
         "selection": {"revision": 7, "applied_revision": 7, "pending_revision": None, "items": 3,
                       "bytes": 8_412_331_008, "files": 212_440, "stats_at": T_PREV, "pending_items": 0},
@@ -121,7 +120,7 @@ def others():
                 selection={"revision": 1, "applied_revision": None, "pending_revision": 1, "items": 1, "bytes": None,
                            "files": None, "stats_at": None, "pending_items": 1},
                 vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0}),
-       computer("spare", state="empty", reason="还没有勾选要备份的内容", last_backup=None, next_round=None, keep=None,
+       computer("spare", state="empty", reason="还没有勾选要备份的内容", last_backup=None, keep=None,
                 selection=EMPTY_SEL, vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0}),
     ]
 
@@ -160,7 +159,8 @@ Q = {"source": "desktop", "root": "0"}
 
 
 def ls(name, states, note, path, entries, query=None, delay_ms=0, **extra):
-    body = {"path": path, "entries": entries, "next_cursor": None, "total": len(entries), "too_many": False, **extra}
+    body = {"path": path, "entries": entries, "next_cursor": None, "total": len(entries), "too_many": False,
+            "history_complete": True, **extra}
     source = (query or Q)["source"]
     for e in entries:
         if e["type"] == "file":
@@ -213,6 +213,12 @@ ls("live_ls__excluded_dir", ["dir_rule", "stopped"], "/data/projects/old：用�
        entry("v1.zip", size=8_812_000, excluded={"by": "dir_rule", "rule": "old/"}, check="none", sync_state="stopped"),
        entry("notes.txt", size=640, excluded={"by": "dir_rule", "rule": "old/"}, check="none", sync_state="stopped"),
    ])
+ls("live_ls__history_incomplete", ["history_incomplete", "none"],
+   "/data/projects/old2：没有勾选，最新的时间点里这个文件夹读不了（或者历史列表被截断、这一页有名字没列到）："
+   "实时列表照常显示，这些项按 none 显示，页面提示「历史标注不完整」", "projects/old2", [
+       entry("draft.txt", size=1_024, check="none"),
+       entry("v2.zip", size=4_096_000, check="none"),
+   ], history_complete=False)
 ls("live_ls__include_mode", ["include_mode", "all", "none", "builtin", "gitignore", "override"],
    "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；"
    "other.txt 和 archive/ 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选；"
@@ -238,13 +244,16 @@ def many(prefix, start, n):
 
 fx("live_ls__huge_page1", ["huge", "paging"], "超大目录第一页：共 12,480 项，每页 200 项，next_cursor 取下一页",
    "GET", LS, {**Q, "path": "docs/photos"}, 200,
-   {"path": "docs/photos", "entries": many("IMG_", 0, 200), "next_cursor": "200", "total": 12_480, "too_many": False})
+   {"path": "docs/photos", "entries": many("IMG_", 0, 200), "next_cursor": "200", "total": 12_480, "too_many": False,
+    "history_complete": True})
 fx("live_ls__huge_page2", ["huge", "paging"], "超大目录第二页（cursor=200）",
    "GET", LS, {**Q, "path": "docs/photos", "cursor": "200"}, 200,
-   {"path": "docs/photos", "entries": many("IMG_", 200, 200), "next_cursor": "400", "total": 12_480, "too_many": False})
+   {"path": "docs/photos", "entries": many("IMG_", 200, 200), "next_cursor": "400", "total": 12_480, "too_many": False,
+    "history_complete": True})
 fx("live_ls__too_many", ["huge", "too_many"], "单层超过 20,000 项：只提供前 20,000 项（按名称排序），页面提示「只显示前 20,000 项」",
    "GET", LS, {**Q, "path": "docs/scans"}, 200,
-   {"path": "docs/scans", "entries": many("scan_", 0, 200), "next_cursor": "200", "total": 20_000, "too_many": True})
+   {"path": "docs/scans", "entries": many("scan_", 0, 200), "next_cursor": "200", "total": 20_000, "too_many": True,
+    "history_complete": True})
 
 # ---- 名字里有反斜杠（决定 #24 之前的实测：电脑上的 rrsync 会把反斜杠读错）：上一层照常列出，点开或预览报 unsupported_name
 UNSUPPORTED_MSG = cvc.LIVE_ERRORS["unsupported_name"]
@@ -312,7 +321,7 @@ fx("preview__error_offline", ["offline"], "预览时电脑离线", "GET", PV, {*
 SEL = "/api/selection"
 
 
-def save_pair(name, states, note, source, base, selection, notices, *, saved, next_round=T_NEXT):
+def save_pair(name, states, note, source, base, selection, notices, *, saved):
     """试算和正式保存成对出现：请求体只差 dry_run；正式保存也返回同样的提示。两者都返回规范形（common.canonical_selection
     的结果，样例里的请求本来就是规范形，所以和请求里的一样）。widened 由 common.selection_widened(saved, selection) 算出，
     widens 是它不为空，narrowed 由 common.selection_narrowed(saved, selection) 算出；saved 是这台电脑已保存的勾选
@@ -323,9 +332,9 @@ def save_pair(name, states, note, source, base, selection, notices, *, saved, ne
     answer = {"notices": notices, "selection": selection, "widened": widened, "widens": bool(widened),
               "narrowed": cvc.selection_narrowed(saved, selection)}
     fx(f"selection_post__dry_run{name}", ["dry_run", *states], f"试算：{note}", "POST", SEL, {**body, "dry_run": True}, 200,
-       {"revision": None, "applies_at": None, **answer})
+       {"revision": None, **answer})
     fx(f"selection_post__saved{name}", ["saved", *states], f"正式保存：{note}", "POST", SEL, body, 200,
-       {"revision": base + 1, "applies_at": next_round, **answer})
+       {"revision": base + 1, **answer})
 
 
 fx("selection_get__normal", ["normal", "pending"], "当前勾选（规范形只存原名，不转义，列表排好序）；revision 8 尚未生效（applied 7）",

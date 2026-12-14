@@ -2224,7 +2224,8 @@
    ],
    "next_cursor": "400",
    "total": 12480,
-   "too_many": false
+   "too_many": false,
+   "history_complete": true
   }
  }
 }

@@ -69,7 +69,8 @@
    ],
    "next_cursor": null,
    "total": 3,
-   "too_many": false
+   "too_many": false,
+   "history_complete": true
   }
  }
 }

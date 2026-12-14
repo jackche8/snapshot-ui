@@ -29,7 +29,6 @@
      "state": "ok",
      "reason": null,
      "last_backup": "2026-12-13T11:20:00Z",
-     "next_round": "2026-12-13T12:00:00Z",
      "roots": [
       "/data"
      ],
@@ -64,7 +63,6 @@
      "state": "offline",
      "reason": "电脑现在连不上（关机、断网或休眠）",
      "last_backup": "2026-12-13T09:00:00Z",
-     "next_round": "2026-12-13T12:00:00Z",
      "roots": [
       "/home/alice"
      ],
@@ -99,7 +97,6 @@
      "state": "failed",
      "reason": "同步容器执行失败（退出码 1）：PVE 上保存的目录设置无效",
      "last_backup": "2026-12-13T11:20:00Z",
-     "next_round": "2026-12-13T12:00:00Z",
      "roots": [
       "/data"
      ],
@@ -134,7 +131,6 @@
      "state": "waiting",
      "reason": "已加入，等待第一轮备份",
      "last_backup": null,
-     "next_round": "2026-12-13T12:00:00Z",
      "roots": [
       "/data"
      ],
@@ -165,7 +161,6 @@
      "state": "empty",
      "reason": "还没有勾选要备份的内容",
      "last_backup": null,
-     "next_round": null,
      "roots": [
       "/data"
      ],

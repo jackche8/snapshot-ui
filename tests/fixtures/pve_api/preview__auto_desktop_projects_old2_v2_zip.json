@@ -1,0 +1,25 @@
+{
+ "name": "preview__auto_desktop_projects_old2_v2_zip",
+ "states": [
+  "binary"
+ ],
+ "note": "列表里每个文件都能点开预览（自动生成的样例）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/old2/v2.zip"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "binary",
+   "size": 4096000,
+   "mtime": "2026-12-13T11:20:00Z"
+  }
+ }
+}

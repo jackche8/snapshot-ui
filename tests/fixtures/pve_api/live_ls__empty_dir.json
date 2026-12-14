@@ -21,7 +21,8 @@
    "entries": [],
    "next_cursor": null,
    "total": 0,
-   "too_many": false
+   "too_many": false,
+   "history_complete": true
   }
  }
 }

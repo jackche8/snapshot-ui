@@ -39,11 +39,11 @@ import code_vault_common as cvc  # noqa: E402
 DEFAULT_SNAP_CONFIG = "/etc/code-vault/snap.json"
 DEFAULT_CONTAINER_SYNC_BIN = "/usr/local/bin/code-vault-sync"   # the same default as code-vault-snap
 MAX_REQUEST_BYTES = 8 * 1024
-REQUEST_READ_SECONDS = 5
+REQUEST_READ_SECONDS = cvc.LIVE_READ_SECONDS
 PER_SOURCE = 2
 IN_ALL = 4
 WAITING = 8
-WAIT_SECONDS = 10
+WAIT_SECONDS = cvc.LIVE_QUEUE_SECONDS     # counts toward the gate's deadline (common: LIVE_HOST_TOTAL_SECONDS)
 MAX_STDERR_BYTES = 64 * 1024
 CONTAINER_CODES = frozenset(cvc.LIVE_ERRORS) | {"invalid"}
 BROWSE_EXIT_REFUSED = 3          # the container's business errors (code-vault-sync browse)

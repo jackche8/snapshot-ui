@@ -1222,14 +1222,31 @@ LIVE_PREVIEW_KINDS = ("text", "image", "binary", "link", "special", "sensitive",
 LIVE_REL_MAX_BYTES = 4096
 # One live request crosses vault_web -> gate -> code-vault-live -> pct exec -> the container; each layer
 # waits a little longer than the one below it, so the lowest one that gives up says why (`timeout`).
+# One time budget for a live request, from the inside out (review st3 N3): each layer waits longer than everything
+# below it, the time spent waiting for a slot included, so an answer on its way is never cut off by the layer above
+# and a timeout is said by the layer that ran out of time.
 LIVE_CONTAINER_SECONDS = 15                # the container's rsync calls for one request
 LIVE_HOST_SECONDS = 22                     # code-vault-live waits for pct exec (container start-up on top)
-LIVE_GATE_SECONDS = 26                     # the gate waits for code-vault-live
-LIVE_WEB_SECONDS = 30                      # vault_web waits for the gate
+LIVE_READ_SECONDS = 5                      # code-vault-live reads the request line (the gate sends it at once)
+LIVE_QUEUE_SECONDS = 10                    # then waits this long at most for a free slot (`busy` after)
+LIVE_HOST_TOTAL_SECONDS = LIVE_READ_SECONDS + LIVE_QUEUE_SECONDS + LIVE_HOST_SECONDS   # read, queue and run
+LIVE_GATE_SECONDS = LIVE_HOST_TOTAL_SECONDS + 3   # the gate's deadline for its whole exchange with code-vault-live
+LIVE_WEB_SECONDS = LIVE_GATE_SECONDS + 3   # vault_web waits for the gate (its socket timeout for every gate call)
 LIVE_STDOUT_LIMITS = {"ls": 4 * 1024 * 1024, "preview": 3 * 1024 * 1024}   # one answer line at most
 LIVE_SOCKET = "/run/code-vault-live/live.sock"
-HOST_ROUND_MINUTES = 5                     # code-vault-snap.timer OnCalendar=*:0/5 (kept equal by a test)
 ROUND_REACHED = ("synced", "partial", "empty", "skipped_not_due")   # sync outcomes after the computer answered
+
+
+def round_reached(result: dict[str, Any]) -> bool:
+    """Whether a round's validated container result shows that the computer answered it with its own config: the
+    page's last_seen (review st3 B3).  Every outcome in ROUND_REACHED did.  A failed one did when it ran with the
+    config the computer sent this round (effective_config with using_fallback_config false) and failed after
+    that, for example on a PVE selection that does not fit; one that ran with the cached config or with none did
+    not.  Whether the round was a backup is the report's business, not this."""
+    if result.get("outcome") in ROUND_REACHED:
+        return True
+    eff = result.get("effective_config")
+    return result.get("outcome") == "failed" and isinstance(eff, dict) and eff.get("using_fallback_config") is False
 # What a new computer's own config excludes (deploy/pc/join.py DEFAULT_EXCLUDES, which runs on the computer before
 # this module is there; kept equal by test_vault_selection.py):
 # the globals of a computer that has no selection saved on the PVE page yet and no report either.
@@ -1608,15 +1625,19 @@ def read_web_object(kind: str, name: str) -> tuple[dict[str, Any] | None, str | 
 NO_ROOT_TEXT = "还没有这台电脑的根目录，请在页面上重新加入这台电脑"
 
 
-def web_source_root(name: str) -> str | None:
-    """rrsync root of a computer: from its enrolment record, else from the last sync result (None: not known;
-    vault_web's Service._root reads the same two places in the same order)."""
-    info = read_web_object("sources", name)[0]
-    if info and isinstance(info.get("root"), str):
+def source_root(info: Any, status: Any) -> str | None:
+    """rrsync root of a computer from its records: the enrolment record (sources/<n>.json), else the config the
+    last sync ran with (status/<n>.json effective_config); None: not known.  The one rule for the host
+    (web_source_root) and for vault_web (Service._root, from the gate's copies of the same files; review st3 N4)."""
+    if isinstance(info, dict) and isinstance(info.get("root"), str):
         return info["root"]
-    status = read_web_object("status", name)[0]
-    eff = status.get("effective_config") if status else None
+    eff = status.get("effective_config") if isinstance(status, dict) else None
     return eff["root"] if isinstance(eff, dict) and isinstance(eff.get("root"), str) else None
+
+
+def web_source_root(name: str) -> str | None:
+    """source_root of a computer from its files in the web dir."""
+    return source_root(read_web_object("sources", name)[0], read_web_object("status", name)[0])
 
 
 def validate_host_vault(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, str | None]:

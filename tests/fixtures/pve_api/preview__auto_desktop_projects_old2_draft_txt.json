@@ -1,0 +1,26 @@
+{
+ "name": "preview__auto_desktop_projects_old2_draft_txt",
+ "states": [
+  "preview_text"
+ ],
+ "note": "列表里每个文件都能点开预览（自动生成的样例）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/old2/draft.txt"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "text",
+   "size": 1024,
+   "mtime": "2026-12-13T11:20:00Z",
+   "text": "（draft.txt 的示例内容）\n"
+  }
+ }
+}

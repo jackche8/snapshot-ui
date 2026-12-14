@@ -22,7 +22,6 @@
      "state": "ok",
      "reason": null,
      "last_backup": "2026-12-13T11:20:00Z",
-     "next_round": "2026-12-13T12:00:00Z",
      "roots": [
       "/data"
      ],
@@ -57,7 +56,6 @@
      "state": "failed",
      "reason": "还没有这台电脑的根目录，请在页面上重新加入这台电脑",
      "last_backup": null,
-     "next_round": "2026-12-13T12:00:00Z",
      "roots": [],
      "selection": {
       "revision": 0,

@@ -1,0 +1,52 @@
+{
+ "name": "live_ls__history_incomplete",
+ "states": [
+  "history_incomplete",
+  "none"
+ ],
+ "note": "/data/projects/old2：没有勾选，最新的时间点里这个文件夹读不了（或者历史列表被截断、这一页有名字没列到）：实时列表照常显示，这些项按 none 显示，页面提示「历史标注不完整」",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/old2"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "projects/old2",
+   "entries": [
+    {
+     "name": "draft.txt",
+     "type": "file",
+     "size": 1024,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    },
+    {
+     "name": "v2.zip",
+     "type": "file",
+     "size": 4096000,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    }
+   ],
+   "next_cursor": null,
+   "total": 2,
+   "too_many": false,
+   "history_complete": false
+  }
+ }
+}

@@ -120,7 +120,8 @@
    ],
    "next_cursor": null,
    "total": 7,
-   "too_many": false
+   "too_many": false,
+   "history_complete": true
   }
  }
 }

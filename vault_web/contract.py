@@ -261,7 +261,8 @@ COMPUTER = {
     "state": enum(*COMPUTER_STATES),
     "reason": nullable("str"),
     "last_backup": nullable("iso"),
-    "next_round": nullable("iso"),
+    # 不预测下一轮的时间（主管裁决「页面是否承诺生效时间」：第一期不预测）：勾选是否已经生效看 selection 的
+    # pending_revision 和 applied_revision
     # 第一期每台电脑正好一个根目录（设计 §3）；不知道根目录时为空，只和 state failed 一起（_check_overview；
     # 离线优先，离线时也可以为空），这时实时浏览、勾选和立即备份都是 host_refused，不拿 "/" 顶替
     "roots": list_of("abs_path", 1),
@@ -304,6 +305,9 @@ LIVE_LS = {
     "next_cursor": nullable("str"),
     "total": "int",
     "too_many": "bool",
+    # 这一页 stopped 和 none 的标注是否都确实问过最新的时间点：历史读不了、或者历史列表被截断而这一页有名字没
+    # 列到时为 false，页面提示「历史标注不完整」（这些项按 none 显示）。实时列表本身不受影响（审查 st3 B1、N1）
+    "history_complete": "bool",
 }
 
 PREVIEW_QUERY = {"source": "source", "root": "str", "path": "str"}
@@ -334,7 +338,7 @@ NOTICE = {"code": enum(*NOTICES), "path": "abs_path", "affected": list_of("abs_p
 # narrowed：common.selection_narrowed(已保存, selection)，不再备份内容的位置（只给用户看，按结构精确判断，不保守），
 #   排好序、互不包含；位置是差异开始的地方（取消 projects、改勾 projects/app：narrowed 是 projects，widened 是 projects/app）。
 #   全局规则收紧时是两份都有的每个单元；还没保存过时为空
-SELECTION_POST = {"revision": nullable("int"), "applies_at": nullable("iso"), "notices": list_of(NOTICE), "selection": SELECTION,
+SELECTION_POST = {"revision": nullable("int"), "notices": list_of(NOTICE), "selection": SELECTION,
                   "widened": list_of("abs_path"), "widens": "bool", "narrowed": list_of("abs_path")}
 
 # ---- 历史类接口（A 版原样，ls 每项加 sync_state）
@@ -500,10 +504,10 @@ def _check_selection_post(body: dict[str, Any], request: dict[str, Any] | None) 
     if errs:
         return errs
     dry = bool((request or {}).get("dry_run"))
-    if dry and (body.get("revision") is not None or body.get("applies_at") is not None):
-        return ["a dry run saves nothing: revision and applies_at are null"]
-    if request is not None and not dry and (body.get("revision") is None or body.get("applies_at") is None):
-        return ["a real save returns the new revision and applies_at"]
+    if dry and body.get("revision") is not None:
+        return ["a dry run saves nothing: revision is null"]
+    if request is not None and not dry and body.get("revision") is None:
+        return ["a real save returns the new revision"]
     if request is not None and not dry and body.get("revision") != request.get("base_revision", -1) + 1:
         return ["a real save returns base_revision + 1"]
     return []

@@ -2223,7 +2223,8 @@
    ],
    "next_cursor": "200",
    "total": 20000,
-   "too_many": true
+   "too_many": true,
+   "history_complete": true
   }
  }
 }
