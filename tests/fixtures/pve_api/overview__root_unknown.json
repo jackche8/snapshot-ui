@@ -1,0 +1,86 @@
+{
+ "name": "overview__root_unknown",
+ "states": [
+  "root_unknown",
+  "failed"
+ ],
+ "note": "oldpc 不知道根目录（没有加入记录，也还没有一轮连上过它）：roots 为空、state failed，说明请重新加入。页面不能拿 / 当根目录：实时浏览、预览、读取和保存勾选、立即备份都会被拒绝（live_ls__root_unknown）。离线的电脑优先显示 offline，那时 roots 也可能为空",
+ "request": {
+  "method": "GET",
+  "path": "/api/overview",
+  "query": {}
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "now": "2026-12-13T11:45:00Z",
+   "computers": [
+    {
+     "name": "desktop",
+     "online": true,
+     "state": "ok",
+     "reason": null,
+     "last_backup": "2026-12-13T11:20:00Z",
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 7,
+      "applied_revision": 7,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-13T11:20:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": {
+      "every_minutes": 20,
+      "keep_all_days": 7,
+      "keep_daily_days": 30
+     },
+     "backup_requested": false
+    },
+    {
+     "name": "oldpc",
+     "online": true,
+     "state": "failed",
+     "reason": "还没有这台电脑的根目录，请在页面上重新加入这台电脑",
+     "last_backup": null,
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [],
+     "selection": {
+      "revision": 0,
+      "applied_revision": null,
+      "pending_revision": null,
+      "items": 0,
+      "bytes": null,
+      "files": null,
+      "stats_at": null,
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": null,
+      "quota": null,
+      "percent": null,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": null,
+     "keep": null,
+     "backup_requested": false
+    }
+   ]
+  }
+ }
+}

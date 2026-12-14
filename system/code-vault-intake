@@ -182,7 +182,7 @@ def apply_selection(req: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]
         raise IntakeError("没有这台电脑", "not_enrolled")
     root = cvc.web_source_root(name)
     if root is None:
-        raise IntakeError("还没有这台电脑的根目录，请在页面上重新加入这台电脑", "host_refused")
+        raise IntakeError(cvc.NO_ROOT_TEXT, "host_refused")
     current = read_page_config(name)
     revision = cvc.saved_selection_revision(current)
     current = current or {}

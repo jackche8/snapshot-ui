@@ -397,6 +397,37 @@ def _select(b: Browser, units: list[tuple[str, list[str]]], base: int, exclude: 
     return b.post("/api/selection", {**body, "dry_run": dry_run} if dry_run is not None else body)
 
 
+def test_until_the_root_is_known_nothing_is_browsed_saved_or_backed_up(chain: Chain) -> None:
+    """Coordinator's ruling: no "/" stands in for a root nobody knows. Before its first round a computer the page did
+    not add has none (no enrolment record, no effective settings): the overview shows no root and why, and every
+    request that would need it is refused with one code and text; the intake (which saves) refuses alike. Offline
+    comes first (state offline, also with no root) until a round reaches the computer."""
+    from vault_web import contract
+
+    b = chain.web.browser().login()
+    no_root = contract.common().NO_ROOT_TEXT
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["name"], c["online"], c["roots"], c["state"], c["reason"]) == ("desktop", True, [], "failed", no_root)
+    refused = (422, {"ok": False, "error": {"code": "host_refused", "message": no_root}})
+    assert b.get("/api/live/ls?source=desktop&root=0&path=") == refused
+    assert b.get("/api/live/preview?source=desktop&root=0&path=projects/app.py") == refused
+    assert b.get("/api/selection?source=desktop") == refused
+    assert _select(b, [("/data/projects", [])], 0, dry_run=True) == refused
+    assert _select(b, [("/data/projects", [])], 0) == refused
+    assert b.post("/api/backup-now", {"source": "desktop"}) == refused
+    assert not (chain.web_dir / "config" / "desktop.json").exists()
+    assert not (chain.web_dir / "request" / "desktop.json").exists()
+    # Offline comes first: a round that cannot reach the computer tells no root either.
+    chain.round(0, env={"TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": {"unreachable": "Connection timed out"}})})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["roots"], c["state"]) == (False, [], "offline")
+    assert b.get("/api/live/ls?source=desktop&root=0&path=") == refused
+    (chain.projects / "app.py").write_text("v0\n")
+    chain.round(1320)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["roots"], c["state"]) == (True, ["/data"], "ok"), "the first round that reaches it tells the root"
+
+
 def test_selection_backup_now_and_states(chain: Chain) -> None:
     (chain.projects / "app.py").write_text("v0\n")
     (chain.p["remote_data"] / "notes").mkdir(exist_ok=True)

@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__root_unknown",
+ "states": [
+  "root_unknown"
+ ],
+ "note": "overview__root_unknown 里的 oldpc：不知道根目录，列目录被拒绝。预览、读取和保存勾选、立即备份是同一个错误码和说明",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "oldpc",
+   "root": "0",
+   "path": ""
+  }
+ },
+ "response": {
+  "status": 422,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "host_refused",
+    "message": "还没有这台电脑的根目录，请在页面上重新加入这台电脑"
+   }
+  }
+ }
+}

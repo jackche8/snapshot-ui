@@ -30,7 +30,6 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".webp": "image/webp", ".bmp": "image/bmp", ".ico": "image/x-icon", ".svg": "image/svg+xml"}
 RESULT_WAIT_SECONDS = 20
 OFFLINE_TEXT = "电脑现在连不上（关机、断网或休眠）"
-NO_ROOT_TEXT = "还没有这台电脑的根目录，请在页面上重新加入这台电脑"
 # 宿主机上读不了的文件（gate 的 unreadable）：页面照实说，不当成「还没有」（审查 N2）
 UNREADABLE_TEXT = {
     "status": "PVE 上这台电脑的状态文件读不了，详情见 PVE 日志",
@@ -150,7 +149,7 @@ class Service:
         读不了时报错，不当成「还没保存」。"""
         root = self._root(src)
         if root is None:
-            raise ServiceError("host_refused", NO_ROOT_TEXT)
+            raise ServiceError("host_refused", _cvc().NO_ROOT_TEXT)
         unreadable = set(src.get("unreadable") or [])
         doc = src.get("config")
         if _cvc().page_selection_blocked(doc, config_unreadable="config" in unreadable,
@@ -159,7 +158,7 @@ class Service:
             raise ServiceError("host_refused", UNREADABLE_TEXT["config" if bad_config else "status"])
         revision, selection, unusable = _cvc().page_selection(doc, self._effective(src), root=root)
         if selection is None:
-            raise ServiceError("host_refused", NO_ROOT_TEXT)
+            raise ServiceError("host_refused", _cvc().NO_ROOT_TEXT)
         return revision, selection, unusable and UNUSABLE_TEXT.format(_cvc().reason_zh(unusable))
 
     def _report(self, src: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -227,7 +226,7 @@ class Service:
         elif unreadable:
             state, reason = "failed", UNREADABLE_TEXT[unreadable[0]]
         elif root is None:
-            state, reason = "failed", NO_ROOT_TEXT
+            state, reason = "failed", _cvc().NO_ROOT_TEXT
         elif unusable:
             state, reason = "failed", unusable
         elif isinstance(status.get("settings_error"), str) and status["settings_error"]:
@@ -244,7 +243,7 @@ class Service:
             "name": name, "online": online, "state": state, "reason": reason,
             "last_backup": _iso(rep["last_success"]) if rep and rep["last_success"] is not None else None,
             "next_round": None if state == "empty" else _iso(self._next_round(src, rep, now)),
-            "roots": [root or "/"],
+            "roots": [root] if root else [],    # 不知道根目录时为空（只和 failed 一起），不拿 "/" 顶替
             "selection": view,
             "vault_usage": usage_view(status.get("vault_usage"))
             or {"used": None, "quota": None, "percent": None, "warn": False, "stopped": False},
@@ -288,18 +287,23 @@ class Service:
                 **{k: res.get(k) for k in ("notices", "selection", "widened", "widens", "narrowed")}}
 
     # ---------- 实时浏览 ----------
-    def _live(self, route: str, q: dict[str, Any], **extra: str) -> dict[str, Any]:
-        """经 gate 交给宿主机的 code-vault-live；回答原样转回（去掉 ok），错误码按契约给状态码。
+    def _live(self, route: str, q: dict[str, Any], **extra: str) -> tuple[dict[str, Any], str, dict[str, Any]]:
+        """经 gate 交给宿主机的 code-vault-live：(这台电脑, 它的根目录, 回答原样去掉 ok)，错误码按契约给状态码。
+        不知道根目录时不浏览（宿主机同样拒绝），和勾选、立即备份同一个错误。
         容器给的说明是中文时（给用户看的）才用，否则用错误码自己的说明。"""
-        name = _name(q.get("source"))
+        _name(q.get("source"))
         if q.get("root") != "0":
             raise ServiceError("invalid", "第一期每台电脑只有一个根目录")
         rel, err = _cvc().validate_rel_path(q.get("path"), allow_root=route == "/v1/live/ls")
         if err or rel is None:
             raise ServiceError("invalid", "路径不正确")
-        answer = self.gate.get(route, source=name, root_index="0", rel=rel, **extra)
+        src = self._source(q.get("source"))
+        root = self._root(src)
+        if root is None:
+            raise ServiceError("host_refused", _cvc().NO_ROOT_TEXT)
+        answer = self.gate.get(route, source=src["name"], root_index="0", rel=rel, **extra)
         if answer.get("ok") is True:
-            return {k: v for k, v in answer.items() if k != "ok"}
+            return src, root, {k: v for k, v in answer.items() if k != "ok"}
         code, message = answer.get("error"), answer.get("message")
         raise ServiceError(code if code in contract.ERRORS else "host_unavailable",
                            message if isinstance(message, str) and CJK_RE.search(message) else None)
@@ -308,18 +312,18 @@ class Service:
         cursor = q.get("cursor", "0")
         if not isinstance(cursor, str) or not cursor.isdigit() or int(cursor) > _cvc().LIVE_LIST_CAP:
             raise ServiceError("invalid", "翻页位置不正确")
-        answer = self._live("/v1/live/ls", q, cursor=str(int(cursor)))
-        src = self._source(q.get("source"))
-        return {**answer, "entries": self._live_states(src, answer["path"], answer["entries"])}
+        src, root, answer = self._live("/v1/live/ls", q, cursor=str(int(cursor)))
+        return {**answer, "entries": self._live_states(src, root, answer["path"], answer["entries"])}
 
-    def _live_states(self, src: dict[str, Any], rel: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _live_states(self, src: dict[str, Any], root: str, rel: str,
+                     entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """容器回答的每一项加上 sync_state 和 stats（设计 §4.4、§5；容器只知道勾选，不知道生效情况和快照）。
 
         sync_state：生效中的勾选覆盖它（common.sync_state，与历史列表同一个判断），而且备份的规则没有挡住它
         （check 不是 blocked：电脑的 .gitignore 或全局排除；被 include 放行的是 all），就是 active；否则最新的
         时间点里还有它（保留最后版本）是 stopped，没有就是 none。stats：上一轮在这个路径量到的大小（单元和
         include 的文件），只给勾选了的项。"""
-        cvc, root = _cvc(), self._root(src) or "/"
+        cvc = _cvc()
         folder = posixpath.join(root, rel) if rel else root
         units = self._applied_units(src) or []
         in_latest = self._latest_names(src, folder)
@@ -350,7 +354,7 @@ class Service:
         return {e["name"] for e in data["entries"]}
 
     def live_preview(self, q: dict[str, Any]) -> dict[str, Any]:
-        return self._live("/v1/live/preview", q)
+        return self._live("/v1/live/preview", q)[2]
 
     # ---------- 浏览 ----------
     def snapshots(self, raw_name: Any) -> dict[str, Any]:

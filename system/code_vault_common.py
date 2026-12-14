@@ -1604,8 +1604,13 @@ def read_web_object(kind: str, name: str) -> tuple[dict[str, Any] | None, str | 
     return (None, err) if err is not None else (data, None)
 
 
+# What the page says when web_source_root is None: nothing is browsed, saved or backed up then (no "/" stands in).
+NO_ROOT_TEXT = "还没有这台电脑的根目录，请在页面上重新加入这台电脑"
+
+
 def web_source_root(name: str) -> str | None:
-    """rrsync root of a computer: from its enrolment record, else from the last sync result."""
+    """rrsync root of a computer: from its enrolment record, else from the last sync result (None: not known;
+    vault_web's Service._root reads the same two places in the same order)."""
     info = read_web_object("sources", name)[0]
     if info and isinstance(info.get("root"), str):
         return info["root"]

@@ -66,6 +66,8 @@ _WEB_ERRORS: dict[str, tuple[int, str]] = {
     "wrong_password": (401, "密码不对"),
     "too_many_requests": (429, "请求太多，请稍后再试"),
     "expired": (410, "已经过期，请在页面上重新开始"),
+    # 说明换成具体原因；不知道这台电脑的根目录时（总览 roots 为空）是 common.NO_ROOT_TEXT，
+    # 实时列表、预览、读取和保存勾选、立即备份都用它
     "host_refused": (422, "PVE 没有接受这个请求"),
     "nothing_selected": (409, "还没有勾选要备份的内容"),
     "sensitive": (403, "敏感文件不在浏览器里显示或下载。需要时请用「找回」生成命令，在电脑上恢复"),
@@ -260,7 +262,9 @@ COMPUTER = {
     "reason": nullable("str"),
     "last_backup": nullable("iso"),
     "next_round": nullable("iso"),
-    "roots": list_of("abs_path", 1, min_len=1),  # 第一期每台电脑正好一个根目录（设计 §3）；空列表是错误
+    # 第一期每台电脑正好一个根目录（设计 §3）；不知道根目录时为空，只和 state failed 一起（_check_overview；
+    # 离线优先，离线时也可以为空），这时实时浏览、勾选和立即备份都是 host_refused，不拿 "/" 顶替
+    "roots": list_of("abs_path", 1),
     "selection": {
         "revision": "int",
         "applied_revision": nullable("int"),
@@ -403,6 +407,8 @@ def _check_overview(body: dict[str, Any]) -> list[str]:
         at = f"computers[{i}]"
         if (c["state"] == "offline") != (c["online"] is False):
             errs.append(f"{at}: state offline goes with online=false and only with it")
+        if not c["roots"] and c["state"] not in ("failed", "offline"):
+            errs.append(f"{at}: roots may be empty only when the state is failed or offline (the root is not known)")
         if c["state"] == "empty" and (c["selection"]["items"] or c["selection"]["pending_items"]):
             errs.append(f"{at}: state empty means nothing is selected")
         if c["vault_usage"]["stopped"] and not c["vault_usage"]["warn"]:

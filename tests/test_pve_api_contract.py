@@ -9,6 +9,7 @@ import posixpath
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -346,7 +347,8 @@ BROKEN = {
                            lambda fx: fx["response"]["body"]["error"].update(code="nested")),
     "more than one root in phase 1": ("overview__mixed",
                                       lambda fx: fx["response"]["body"]["computers"][0].update(roots=["/data", "/home/x"])),
-    "no root (phase 1 has exactly one)": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0].update(roots=[])),
+    "no root on a computer that is not failed": ("overview__mixed",
+                                                 lambda fx: fx["response"]["body"]["computers"][0].update(roots=[])),
     "bad time format": ("overview__mixed",
                         lambda fx: fx["response"]["body"]["computers"][0].update(last_backup="2026-12-13 11:20")),
     "bad source in the query": ("live_ls__root", lambda fx: fx["request"]["query"].update(source="Desk Top")),
@@ -383,14 +385,25 @@ def test_broken_fixtures_are_rejected(label: str) -> None:
     assert contract.validate_fixture(_mutated(name, fn)) != [], label
 
 
-def test_phase_1_needs_exactly_one_root_and_an_empty_list_says_so() -> None:
-    """复审非阻断项：roots 为空以前能通过校验。"""
-    def roots(value: list[str]) -> list[str]:
+def test_phase_1_has_one_root_or_none_only_when_failed_because_it_is_not_known() -> None:
+    """复审非阻断项：roots 为空以前能通过校验。主管裁决：不知道根目录时不编 "/"，roots 为空，只和 failed 一起
+    （离线优先：离线的电脑是 offline，也可以为空）。"""
+    def roots(value: list[str], **kw: Any) -> list[str]:
         return contract.validate_fixture(_mutated("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0]
-                                                  .update(roots=value)))
+                                                  .update(roots=value, **kw)))
     assert roots(["/data"]) == []
-    assert [e for e in roots([]) if "roots" in e] and all(e.endswith("roots: must not be empty") for e in roots([])), roots([])
+    assert roots([]) == ["response: computers[0]: roots may be empty only when the state is failed or offline "
+                         "(the root is not known)"]
+    assert roots([], state="failed", reason="x") == [] and roots([], state="offline", online=False) == []
+    for state in sorted(set(contract.COMPUTER_STATES) - {"failed", "offline"}):
+        assert [e for e in roots([], state=state) if "roots may be empty" in e], state
     assert roots(["/data", "/home/x"]) and roots(["data"])
+    unknown = [c for c in FIXTURES["overview__root_unknown"]["response"]["body"]["computers"] if not c["roots"]]
+    assert [(c["state"], c["reason"]) for c in unknown] == [("failed", contract.common().NO_ROOT_TEXT)]
+    refused = FIXTURES["live_ls__root_unknown"]["response"]
+    assert FIXTURES["live_ls__root_unknown"]["request"]["query"]["source"] == unknown[0]["name"]
+    assert refused == {"status": 422, "delay_ms": 0, "body": {"ok": False, "error": {
+        "code": "host_refused", "message": contract.common().NO_ROOT_TEXT}}}
 
 
 def test_fixtures_are_plain_json_with_stable_formatting() -> None:

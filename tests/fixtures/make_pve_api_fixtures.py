@@ -144,6 +144,15 @@ fx("overview__quota_stopped", ["quota_stopped"], "数据集用量达到上限，
                 vault_usage={"used": 51_539_607_552, "quota": 53_687_091_200, "percent": 96.0, "warn": True, "stopped": True})]})
 fx("overview__no_computers", ["no_computers"], "还没有加入任何电脑", "GET", "/api/overview", {}, 200,
    {"now": NOW, "computers": []})
+# 主管裁决：不知道根目录时不拿 / 顶替（服务端 Service._computer）
+ROOT_UNKNOWN = computer("oldpc", state="failed", reason=cvc.NO_ROOT_TEXT, roots=[], last_backup=None, last_seen=None,
+                        keep=None, selection=EMPTY_SEL,
+                        vault_usage={"used": None, "quota": None, "percent": None, "warn": False, "stopped": False})
+fx("overview__root_unknown", ["root_unknown", "failed"],
+   "oldpc 不知道根目录（没有加入记录，也还没有一轮连上过它）：roots 为空、state failed，说明请重新加入。"
+   "页面不能拿 / 当根目录：实时浏览、预览、读取和保存勾选、立即备份都会被拒绝（live_ls__root_unknown）。"
+   "离线的电脑优先显示 offline，那时 roots 也可能为空",
+   "GET", "/api/overview", {}, 200, {"now": NOW, "computers": [computer("desktop"), ROOT_UNKNOWN]})
 
 # ======================================================================= live ls (desktop, root /data)
 LS = "/api/live/ls"
@@ -264,6 +273,10 @@ for code, status, msg, path, states in (
     fx(f"live_ls__error_{code}", states, f"列目录失败：{code}", "GET", LS, {**Q, "path": path}, s, b)
 s, b = err("unauthorized", 401, "请先登录")
 fx("live_ls__error_unauthorized", ["login"], "登录过期", "GET", LS, {**Q, "path": ""}, s, b)
+s, b = err("host_refused", 422, cvc.NO_ROOT_TEXT)
+fx("live_ls__root_unknown", ["root_unknown"],
+   "overview__root_unknown 里的 oldpc：不知道根目录，列目录被拒绝。预览、读取和保存勾选、立即备份是同一个错误码和说明",
+   "GET", LS, {"source": "oldpc", "root": "0", "path": ""}, s, b)
 
 # ======================================================================= live preview (desktop)
 PV = "/api/live/preview"

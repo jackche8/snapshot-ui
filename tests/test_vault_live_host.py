@@ -369,6 +369,25 @@ def test_when_live_browsing_fails_on_the_host_the_page_gets_the_contracts_code(
     assert (status, body["error"]["code"]) == (502, "host_unavailable")
 
 
+def test_with_no_root_known_the_page_browses_nothing_and_says_why(host: Host, page: Any) -> None:
+    """Coordinator's ruling: no "/" stands in for a root nobody knows (no enrolment record, no round yet). The overview
+    shows no root and the state failed; live listing and preview are refused by the page itself with the same code and
+    text as the selection, before the host is asked (the host would refuse too, as host_unavailable)."""
+    (host.web / "sources" / "desktop.json").unlink()
+    b = page.browser().login()
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["name"], c["roots"], c["state"], c["reason"]) == ("desktop", [], "failed", cvc.NO_ROOT_TEXT)
+    refused = (422, {"ok": False, "error": {"code": "host_refused", "message": cvc.NO_ROOT_TEXT}})
+    assert _live(b, "ls", path="") == refused
+    assert _live(b, "ls", path="projects") == refused
+    assert _live(b, "preview", path="projects/app/main.py") == refused
+    assert b.get("/api/selection?source=desktop") == refused
+    assert host.calls() == []
+    host.write("sources", {"root": "/data", "host": "192.0.2.10", "port": 22})
+    status, body = _live(b, "ls", path="")
+    assert (status, body["path"]) == (200, "") and host.calls()[0]["argv"][-4:] == ["--rel", "", "--cursor", "0"]
+
+
 def test_the_units_put_the_socket_where_the_gate_asks_for_the_gates_group_only() -> None:
     deploy = Path(__file__).resolve().parent.parent / "deploy" / "pve"
     sock = (deploy / "code-vault-live.socket").read_text()
