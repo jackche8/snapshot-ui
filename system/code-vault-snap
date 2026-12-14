@@ -2223,6 +2223,48 @@ def publish_web_status(source_name: str, **fields: Any) -> str | None:
     return None
 
 
+def read_web_status(source_name: str) -> dict[str, Any]:
+    data, _missing, _err = cvc.safe_read_bounded_json(
+        os.path.join(cvc.web_dir(), "status", f"{source_name}.json"), max_bytes=2 * cvc.MAX_REPORT_BYTES)
+    return data if isinstance(data, dict) else {}
+
+
+def merge_selected_sizes(previous: Any, measured: dict[str, dict[str, int]], wanted: set[str],
+                         at: str) -> dict[str, dict[str, Any]]:
+    """Design §5: the sizes the page shows, each with the round it was counted in.  This round's
+    measurements win; a unit or include item not measured this round (its transfer failed, or the
+    time for include items ran out) keeps its last size while it is still selected."""
+    out = {p: v for p, v in previous.items() if p in wanted and isinstance(v, dict)} if isinstance(previous, dict) else {}
+    out.update({p: {**v, "at": at} for p, v in measured.items() if p in wanted})
+    return out
+
+
+def selected_paths(effective_config: Any, host_input: bytes | None) -> set[str]:
+    """The units of the round and, for a PVE selection, its include items: what has a size (§5)."""
+    dirs = effective_config.get("dirs") if isinstance(effective_config, dict) else None
+    wanted = {d for d in dirs if isinstance(d, str)} if isinstance(dirs, list) else set()
+    selection = json.loads(host_input).get("selection") if host_input else None
+    for unit in selection["units"] if isinstance(selection, dict) else []:
+        wanted.update(f"{unit['path']}/{name.rstrip('/')}" for name in unit["include"] or [] if unit["path"] in wanted)
+    return wanted
+
+
+def report_anomalies(anomalies: list[dict[str, Any]], eff_dirs: list[str], pre_snaps: list[dict[str, Any]],
+                     host_floor_all: int) -> list[dict[str, Any]]:
+    """Structured anomalies of a round -> report v3 entries, reasons from the fixed templates only."""
+    if not anomalies:
+        return []
+    # Prefer previous complete snapshot creation for last_snapshot_before; fallback to latest prior snap.
+    prev_complete = [s for s in pre_snaps if s["complete"] is True]
+    ref_snap = prev_complete[-1] if prev_complete else (pre_snaps[-1] if pre_snaps else None)
+    prev_iso = cvc.iso_utc(ref_snap["creation"]) if ref_snap is not None else None
+    rec_until = cvc.iso_utc(ref_snap["creation"] + host_floor_all * 86400) if ref_snap is not None else None
+    eff_dir_set = set(eff_dirs)
+    return [{"dir": a["dir"], "reason": cvc.format_anomaly_reason(a["code"], a["params"]),
+             "last_snapshot_before": prev_iso, "recoverable_until": rec_until}
+            for a in anomalies if a["dir"] in eff_dir_set]
+
+
 def run_container_sync(
     *,
     pct_bin: str,
@@ -2276,17 +2318,21 @@ def run_container_sync(
         return None, f"container sync process error for {name}: {bound_err}", "container sync process error"
 
     # Ruling #4: Non-zero pct exit code is ALWAYS treated as failed, regardless of stdout content!
-    # The stdout is only read for the reason code of the first error (a fixed word, never free text).
+    # The stdout is only read for the reason code of the first error (a fixed word, never free text)
+    # and, when it is a valid `failed` result with structured anomalies (every unit hit --max-delete,
+    # say), for those anomalies: the round stays failed, but the report says why (design §4.5).
     if rc != 0:
         code = None
+        failed_res = None
         try:
             failed_obj = cvc.load_json_no_dup_keys(out_b.decode("utf-8", errors="strict")) if out_b else None
             failed_res, _err = cvc.validate_sync_result(failed_obj, expected_source=name, expected_run_id=run_id)
             code = cvc.first_sync_error_code(failed_res["errors"]) if failed_res else None
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             code = None
+        explained = failed_res if failed_res and failed_res["outcome"] == "failed" and failed_res["anomalies"] else None
         return (
-            None,
+            explained,
             f"container sync exited with non-zero rc={rc} for {name}: {err_txt or '<no stderr>'}",
             f"container sync failed (exit code {rc})" + (f": {code}" if code else ""),
         )
@@ -2592,6 +2638,7 @@ def _process_one_source(
     sync_attempted = False
     report_status = "failed"
     sync_res: dict[str, Any] | None = None
+    detail_err: str | None = None
     enriched_anomalies: list[dict[str, Any]] = []
     triggered_nonce: str | None = None
     truncated_fields: list[str] = []
@@ -2831,9 +2878,14 @@ def _process_one_source(
             client_errors.append("PVE-managed vault settings are unreadable")
         # No sync runs in that case, so no report is sent either; the page that owns these settings
         # is told directly, and the note is cleared again once the settings are readable.
+        # The page shows the dataset's use (history included) against its quota (design §4.4).
+        usage = ({"vault_usage": {"used": ds_used, "quota": ds_quota, "stop_percent": src_cfg["quota_stop_percent"],
+                                  "at": cvc.iso_utc(run_start_ts)}}
+                 if isinstance(ds_used, int) and isinstance(ds_quota, int) and ds_quota > 0 else {})
         publish_web_status(
             source_name,
             settings_error=cvc.reason_zh("PVE-managed vault settings are unreadable") if host_input_err else None,
+            **usage,
         )
 
         pre_check_errors = bool(host_errors)
@@ -2943,11 +2995,16 @@ def _process_one_source(
                 # A page request counts as served once a round has actually dealt with it (a failed or
                 # unreachable round leaves it pending; the container retries it next round).
                 served = json.loads(host_input).get("request_nonce") if host_input else None
+                sizes = ({"selected_sizes": merge_selected_sizes(
+                    read_web_status(source_name).get("selected_sizes"), sync_res.get("selected_sizes") or {},
+                    selected_paths(sync_res.get("effective_config"), host_input), cvc.iso_utc(run_start_ts))}
+                    if sync_res["outcome"] in ("synced", "partial") else {})
                 pub_err = publish_web_status(
                     source_name,
                     effective_config=sync_res.get("effective_config"),
                     last_round={"at": cvc.iso_utc(run_start_ts), "outcome": sync_res["outcome"]},
                     **({"served_request": served} if served and sync_res["outcome"] in ("synced", "partial", "empty") else {}),
+                    **sizes,
                 )
                 if pub_err:
                     host_warnings.append(pub_err)
@@ -3074,28 +3131,7 @@ def _process_one_source(
                             if tmpl_err not in client_errors:
                                 client_errors.append(tmpl_err)
 
-                if sync_res["anomalies"]:
-                    # Prefer previous complete snapshot creation for last_snapshot_before; fallback to latest prior snap.
-                    prev_complete = [s for s in pre_snaps if s["complete"] is True]
-                    ref_snap = prev_complete[-1] if prev_complete else (pre_snaps[-1] if pre_snaps else None)
-                    prev_iso = cvc.iso_utc(ref_snap["creation"]) if ref_snap is not None else None
-                    rec_until = (
-                        cvc.iso_utc(ref_snap["creation"] + host_floor_all * 86400)
-                        if ref_snap is not None
-                        else None
-                    )
-                    eff_dir_set = set(eff_dirs)
-                    for a in sync_res["anomalies"]:
-                        if a["dir"] not in eff_dir_set:
-                            continue
-                        enriched_anomalies.append(
-                            {
-                                "dir": a["dir"],
-                                "reason": cvc.format_anomaly_reason(a["code"], a["params"]),
-                                "last_snapshot_before": prev_iso,
-                                "recoverable_until": rec_until,
-                            }
-                        )
+                enriched_anomalies.extend(report_anomalies(sync_res["anomalies"], eff_dirs, pre_snaps, host_floor_all))
 
                 if outcome == "partial" and not client_errors and not enriched_anomalies:
                     client_errors.append("部分目录同步未完成，请查看 PVE 宿主机日志")
@@ -3103,11 +3139,14 @@ def _process_one_source(
                 want_snapshot = True
                 snap_complete = outcome == "synced"
             else:
-                # outcome == "failed"
+                # outcome == "failed" (a non-zero exit only gets here with structured anomalies, see
+                # run_container_sync; the exit code is already in client_errors then)
                 sync_attempted = True
                 if sync_res["errors"]:
                     host_errors.extend(sync_res["errors"])
-                client_errors.append("同步任务失败，请查看 PVE 宿主机日志")
+                if not detail_err:
+                    client_errors.append("同步任务失败，请查看 PVE 宿主机日志")
+                enriched_anomalies.extend(report_anomalies(sync_res["anomalies"], eff_dirs, pre_snaps, host_floor_all))
                 report_status = "failed"
 
         # 7) Re-verify zero writers + verify `.code-vault-run` dataset proof, then Snapshot -> State(held=False) -> Hold -> Cleanup!
@@ -3503,7 +3542,11 @@ def _process_one_source(
             # page keeps showing the new one as pending.
             ran_revision = sync_res.get("applied_revision") if sync_res is not None else None
             applied = bool(ran_revision) and snapshot_taken and snapshot_held and final_rep["status"] in ("backed_up", "partial")
-            pub_err = publish_web_status(source_name, report=final_rep, **({"applied_revision": ran_revision} if applied else {}))
+            # With the revision goes the selection itself: history marks what it no longer covers as
+            # stopped (design §4.4), and a newer saved revision must not change that before it runs.
+            applied_fields = ({"applied_revision": ran_revision, "applied_selection": json.loads(host_input)["selection"]}
+                              if applied and host_input else {})
+            pub_err = publish_web_status(source_name, report=final_rep, **applied_fields)
             if pub_err:
                 host_warnings.append(pub_err)
             if rep_used_fb:

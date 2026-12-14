@@ -413,8 +413,21 @@ def test_selection_backup_now_and_states(chain: Chain) -> None:
     assert _select(chain, [("/data/projects", [])], 2)["revision"] == 3
     assert _select(chain, [], 3)["code"] == "last_unit"
     assert [d["path"] for d in b.get("/api/overview")[1]["sources"][0]["dirs"]] == ["/data/projects"]
+
+    def history_states(snap: str, path: str) -> dict[str, str]:
+        status, body = b.get(f"/api/ls?source=desktop&snap={snap}&path={path}")
+        assert status == 200, body
+        return {e["name"]: e["sync_state"] for e in body["entries"]}
+
+    assert history_states(names[-1], "/data")["notes"] == "active", "a saved but not yet applied revision changes nothing"
     (chain.p["remote_data"] / "notes" / "todo.md").write_text("n1 must not be copied\n")
     after = chain.round(2640)
+    # Design §4.4: what the applied selection no longer covers keeps its last version and shows as stopped.
+    assert {k: v for k, v in history_states(after[-1], "/data").items() if k in ("notes", "projects")} == \
+        {"notes": "stopped", "projects": "active"}
+    assert history_states(after[-1], "/data/notes")["todo.md"] == "stopped"
+    usage = b.get("/api/overview")[1]["sources"][0]["vault_usage"]
+    assert usage is not None and usage["quota"] > 0 and 0 <= usage["percent"] < 80 and usage["stopped"] is False, usage
     assert set(names) <= set(after), "no snapshot was deleted by unchecking a folder"
     assert (mirror / "notes" / "todo.md").read_text() == "n0\n"
     assert all(s["name"] in after for s in b.get("/api/snapshots?source=desktop")[1]["snapshots"])

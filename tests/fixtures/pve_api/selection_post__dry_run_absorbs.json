@@ -2,7 +2,8 @@
  "name": "selection_post__dry_run_absorbs",
  "states": [
   "dry_run",
-  "absorbs_excludes"
+  "absorbs_excludes",
+  "widens"
  ],
  "note": "试算：勾选 work：备份它下面的全部内容，之前在 site 里取消的 tmp/ 会恢复",
  "request": {
@@ -82,7 +83,8 @@
       "exclude": []
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

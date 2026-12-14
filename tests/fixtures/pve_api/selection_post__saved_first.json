@@ -2,7 +2,8 @@
  "name": "selection_post__saved_first",
  "states": [
   "saved",
-  "nothing_selected"
+  "nothing_selected",
+  "widens"
  ],
  "note": "正式保存：第一次勾选（spare 勾选 code）",
  "request": {
@@ -63,7 +64,8 @@
       "exclude": []
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

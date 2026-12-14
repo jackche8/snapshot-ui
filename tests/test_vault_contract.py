@@ -287,6 +287,36 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
         assert cvc.validate_vault_report(bad_rep, expected_source="desktop")[0] is None, f"should reject: {bad_rep}"
 
 
+def test_optional_anomaly_params_only_pick_another_fixed_template() -> None:
+    """v2 (design §4.5, §4.7): `selection_changed` and `include_unit` are 1 when present, allowed only on their codes,
+    and only change which fixed text the host renders; the report v3 still carries just that text."""
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_contract_optional")
+    eff = {"root": "/data", "source_name": "desktop", "dirs": ["/data/notes"], "exclude": [], "dir_excludes": {},
+           "keep_env": True, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30,
+           "using_fallback_config": False}
+    dirs = {"/data/notes": {"files": 0, "deleted_files": 0, "files_transferred": 0, "bytes_transferred": 0,
+                            "bytes_received": 0, "rsync_rc": 0}}
+
+    def check(code: str, params: dict[str, int]) -> str | None:
+        res = make_v2_sync_result("run_opt_00001", outcome="partial", dirs_override=dirs, eff_override=eff,
+                                  anomalies=[{"dir": "/data/notes", "code": code, "params": params}])
+        return cvc.validate_sync_result(res, expected_source="desktop", expected_run_id="run_opt_00001",
+                                        expected_root="/data")[1]
+
+    for code, params in (("empty_dir", {"include_unit": 1}), ("missing_dir", {"rsync_rc": 23, "include_unit": 1}),
+                         ("max_delete", {"max_delete": 50, "selection_changed": 1}), ("empty_dir", {})):
+        assert check(code, params) is None, (code, params)
+    for code, params in (("empty_dir", {"include_unit": 2}), ("empty_dir", {"include_unit": True}),
+                         ("max_delete", {"max_delete": 50, "include_unit": 1}),
+                         ("missing_dir", {"rsync_rc": 23, "selection_changed": 1}), ("empty_dir", {"other": 1})):
+        assert check(code, params) is not None, (code, params)
+    assert cvc.format_anomaly_reason("empty_dir", {}) == "源目录为空"
+    assert cvc.format_anomaly_reason("empty_dir", {"include_unit": 1}) == cvc.INCLUDE_EMPTY_REASON
+    assert cvc.format_anomaly_reason("missing_dir", {"rsync_rc": 23}) == "源目录不存在或无法访问（rsync rc=23）"
+    assert cvc.format_anomaly_reason("missing_dir", {"rsync_rc": 23, "include_unit": 1}) == \
+        "单元所在的文件夹不存在或无法访问（rsync rc=23）"
+
+
 def test_e2e_r9_host_driven_two_hosts_v2_contract_partial_throttle_offline_and_privacy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

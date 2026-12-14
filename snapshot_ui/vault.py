@@ -373,6 +373,7 @@ def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
 
 MANAGED_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]{1,255}(/[A-Za-z0-9._~/\-]{0,200})?$")
 HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+NUMERIC_LABEL_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9A-Fa-f]*)$")  # 浏览器把最后一段是数字的主机一律当 IPv4 解析
 
 
 def usable_url(raw: Any) -> str | None:
@@ -391,7 +392,10 @@ def usable_url(raw: Any) -> str | None:
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        if parts.netloc.startswith("[") or not all(HOST_LABEL_RE.fullmatch(label) for label in host.split(".")):
+        labels = host.split(".")
+        # 不是合法 IP 的「数字地址」（999.1.1.1、1.2.3、01.2.3.4、0x7f.1）不能当主机名放过
+        if parts.netloc.startswith("[") or NUMERIC_LABEL_RE.fullmatch(labels[-1]) \
+                or not all(HOST_LABEL_RE.fullmatch(label) for label in labels):
             return None
     return raw
 

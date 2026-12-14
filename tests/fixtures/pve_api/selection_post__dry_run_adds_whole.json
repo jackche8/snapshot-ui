@@ -3,7 +3,8 @@
  "states": [
   "dry_run",
   "adds_whole",
-  "include_mode"
+  "include_mode",
+  "widens"
  ],
  "note": "试算：在 include 模式的 notes 里勾选 archive/2018.md：加入整个 archive/",
  "request": {
@@ -107,7 +108,8 @@
       ]
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

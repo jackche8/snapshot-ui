@@ -56,7 +56,10 @@ POLKIT = "/usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy"
 UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
 TIMERS = {"frequent": "*:0/15", "hourly": "hourly", "daily": "daily", "weekly": "weekly"}
 HOST_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) ([A-Za-z0-9+/]{32,1024}={0,2})$")
-AUTH_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa|sk-[\w@.-]+) ([A-Za-z0-9+/]+={0,2})(?:\s|$)")
+# authorized_keys 里 sshd 认得的公钥类型（和 sshkey_type_from_name 一致；不认得的类型按选项处理，与 sshd 相同）
+AUTH_KEY_TYPE_RE = re.compile(r"(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519|sk-ecdsa-sha2-nistp256|"
+                              r"webauthn-sk-ecdsa-sha2-nistp256)(?:-cert-v01)?(?:@openssh\.com)?")
+AUTH_WS = " \t"  # sshd 只把空格和 Tab 当分隔，可以连续多个
 PUBKEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{40,120}={0,2}( [\w.:@-]{1,80})?$")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 ROOT_RE = re.compile(r"^/[A-Za-z0-9._/@+-]{1,199}$")
@@ -137,8 +140,9 @@ class Manifest:
         write_file(MANIFEST, json.dumps(self.data, ensure_ascii=False, indent=1).encode("utf-8") + b"\n", 0o644)
 
 
-def write_file(path: str, data: bytes, mode: int, owner: str | None = None) -> None:
-    """原子写入；目标是链接时拒绝。"""
+def write_file(path: str, data: bytes, mode: int, owner: str | None = None,
+               ids: tuple[int, int] | None = None) -> None:
+    """原子写入；目标是链接时拒绝。ids：写成指定的 (uid, gid)（保留原文件的属主时用）。"""
     real = P(path)
     if os.path.islink(real):
         raise Stop(f"{path} 是一个链接，已停止（不往链接里写）")
@@ -151,6 +155,8 @@ def write_file(path: str, data: bytes, mode: int, owner: str | None = None) -> N
         os.chmod(tmp, mode)
         if owner:
             chown(tmp, owner)
+        if ids is not None:
+            os.chown(tmp, *ids)
         os.rename(tmp, real)
     except BaseException:
         if os.path.exists(tmp):
@@ -158,23 +164,51 @@ def write_file(path: str, data: bytes, mode: int, owner: str | None = None) -> N
         raise
 
 
-def install_file(man: Manifest, name: str, data: bytes, dest: str, mode: int) -> None:
+def usable_by_zfsbackup(dest: str, need: str) -> bool:
+    """zfsbackup 能不能读（need="r"）或执行（need="x"）安装好的文件：按它自己的身份检查，路径上每一层目录都算。"""
+    if PREFIX:  # 仅测试：没有 zfsbackup 账号可切换，按当前身份检查
+        return os.access(P(dest), os.R_OK if need == "r" else os.X_OK)
+    proc = subprocess.run(["runuser", "-u", "zfsbackup", "--", "/usr/bin/test", f"-{need}", dest],
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+    return proc.returncode == 0
+
+
+def install_file(man: Manifest, name: str, data: bytes, dest: str, mode: int, zfsbackup_needs: str | None = None) -> None:
+    """装一个文件。内容已经相同时不重写，但权限也要对：不对就改过来再核对（内容相同不等于能用）。
+    zfsbackup_needs：sshd 以 zfsbackup 身份要读（"r"）或执行（"x"）它，装好后按它的身份核对。"""
     real = P(dest)
     if os.path.isfile(real) and not os.path.islink(real):
         with open(real, "rb") as fh:
-            if fh.read() == data:
+            same = fh.read() == data
+        if same:
+            have = os.stat(real).st_mode & 0o7777
+            if have != mode:
+                os.chmod(real, mode)
+                if os.stat(real).st_mode & 0o7777 != mode:
+                    raise Stop(f"{dest} 的权限改不成 {oct(mode)}（现在是 {oct(have)}），已停止")
+                say("修正", f"{dest} 已是这个版本，权限 {oct(have)} 改为 {oct(mode)}")
+            else:
                 say("跳过", f"{dest} 已是这个版本")
-                return
+            _check_usable(dest, zfsbackup_needs)
+            return
         if dest not in man.data["files"] and dest not in man.data["replaced"]:
             backup = f"{dest}.before-vault-join"
             shutil.copy2(real, P(backup))
             man.data["replaced"][dest] = backup
         write_file(dest, data, mode)
         say("更新", f"{dest}（原文件留在 {man.data['replaced'].get(dest, '原处')}）")
+        _check_usable(dest, zfsbackup_needs)
         return
     write_file(dest, data, mode)
     man.add("files", dest)
     say("安装", dest)
+    _check_usable(dest, zfsbackup_needs)
+
+
+def _check_usable(dest: str, need: str | None) -> None:
+    if need is not None and not usable_by_zfsbackup(dest, need):
+        what = "执行" if need == "x" else "读取"
+        raise Stop(f"{dest} 装好了，但 zfsbackup 不能{what}它（检查它和上层目录的权限），已停止：授权还没有写入")
 
 
 def ensure_dir(path: str, mode: int, owner: str | None = None) -> None:
@@ -220,36 +254,75 @@ def fingerprint(line: str) -> str:
     return f"SHA256:{digest} ({kind})"
 
 
-def _parse_auth(line: str) -> tuple[frozenset[str], str] | None:
-    """authorized_keys 的一行 → (选项集合, "类型 公钥")；注释和空行为 None。选项按逗号拆开，引号里的逗号不算。"""
-    text = line.strip()
-    if not text or text.startswith("#"):
+def _auth_field(text: str) -> tuple[str, str]:
+    """取一个以空格或 Tab 结尾的字段，返回 (字段, 跳过后面连续空白之后剩下的部分)。"""
+    end = len(text)
+    for i, ch in enumerate(text):
+        if ch in AUTH_WS:
+            end = i
+            break
+    return text[:end], text[end:].lstrip(AUTH_WS)
+
+
+def _auth_key(text: str) -> tuple[str, bytes] | None:
+    """text 开头是不是「类型 公钥」（sshkey_read）：是就返回 (类型, 解码后的公钥)。比较公钥按解码后的内容。"""
+    kind, rest = _auth_field(text)
+    blob = _auth_field(rest)[0]
+    if not AUTH_KEY_TYPE_RE.fullmatch(kind) or not blob:
         return None
-    opts_text, rest, quoted = "", text, False
-    if not AUTH_KEY_RE.match(text):
-        for i, ch in enumerate(text):
-            if ch == '"':
-                quoted = not quoted
-            elif ch in " \t" and not quoted:
-                opts_text, rest = text[:i], text[i:].lstrip()
-                break
-        else:
-            return None
-    m = AUTH_KEY_RE.match(rest)
-    if not m:
+    try:
+        return kind, base64.b64decode(blob, validate=True)
+    except ValueError:
         return None
-    opts, cur, quoted = [], "", False
-    for ch in opts_text:
-        if ch == '"':
+
+
+def _auth_options_end(text: str) -> int | None:
+    """选项到第一个不在引号里的空格或 Tab 为止（sshkey_advance_past_options：\\" 不算引号）；引号没闭合为 None。"""
+    quoted, i = False, 0
+    while i < len(text) and (quoted or text[i] not in AUTH_WS):
+        if text[i] == "\\" and text[i + 1:i + 2] == '"':
+            i += 1
+        elif text[i] == '"':
             quoted = not quoted
-        if ch == "," and not quoted:
+        i += 1
+    return None if quoted else i
+
+
+def _auth_options(text: str) -> frozenset[str]:
+    """按不在引号里的逗号拆开。写法不同（大小写、多余的逗号）就算不等价：宁可停下请人核对。"""
+    opts, cur, quoted, i = [], "", False, 0
+    while i < len(text):
+        if text[i] == "\\" and text[i + 1:i + 2] == '"':
+            cur, i = cur + text[i:i + 2], i + 2
+            continue
+        if text[i] == '"':
+            quoted = not quoted
+        if text[i] == "," and not quoted:
             opts.append(cur)
             cur = ""
         else:
-            cur += ch
-    if cur:
-        opts.append(cur)
-    return frozenset(opts), f"{m.group(1)} {m.group(2)}"
+            cur += text[i]
+        i += 1
+    return frozenset([*opts, cur])
+
+
+UNREADABLE = "unreadable"
+
+
+def _parse_auth(line: str) -> tuple[frozenset[str], tuple[str, bytes]] | str | None:
+    """authorized_keys 的一行，按 sshd 的读法（auth_check_authkey_line）→ (选项集合, (类型, 公钥))。
+
+    空行和注释为 None；看不懂的行为 UNREADABLE。注释（公钥后面的部分）不参与比较。
+    """
+    text = line.lstrip(AUTH_WS)
+    if not text or text.startswith("#"):
+        return None
+    key = _auth_key(text)
+    if key is not None:
+        return frozenset(), key
+    end = _auth_options_end(text)
+    key = None if end is None else _auth_key(text[end:].lstrip(AUTH_WS))
+    return UNREADABLE if end is None or key is None else (_auth_options(text[:end]), key)
 
 
 def _read_lines(path: str) -> list[str]:
@@ -258,30 +331,41 @@ def _read_lines(path: str) -> list[str]:
         raise Stop(f"{path} 是一个链接，已停止")
     if not os.path.exists(real):
         return []
-    with open(real, encoding="utf-8", errors="surrogateescape") as fh:
+    with open(real, encoding="utf-8", errors="surrogateescape", newline="") as fh:  # 原样读：\r 也是行的一部分
         lines = fh.read().split("\n")
     return lines[:-1] if lines and lines[-1] == "" else lines
 
 
 def plan_auth_line(man: Manifest, path: str, line: str) -> list[str] | None:
-    """这个授权文件要写成什么样；None 表示不用改。只计算，不写。
+    """加入、重新加入和核对共用的唯一判断：这个授权文件要写成什么样；None 表示已经授权、不用改。只计算，不写。
 
-    只认清单里记为本命令写入的那一行（auth_lines[path].added），换成新的一行；没有就加在最后。
-    其余的行一概不动，带不带本项目的标记都一样（例如以前按说明手写的）。
-    别的行已经用同一把公钥：选项一致（顺序、注释不算）就是已经授权，什么都不改；不一致就停下说明。
+    哪一行是本命令写的，只看清单里记的原文（auth_lines[path].added），不看标记：标记是公开的，谁都能写。
+    其余的行一概不动。别的行已经用同一把公钥：选项一致（顺序、注释、空白不算）就是已经授权；
+    不一致，或者有一行看不懂但带着这把公钥，就判断不了，停下说明，两个授权文件都不改。
+    本命令写的那一行不等于要写的，就换成新的一行；没有就加在最后。
     """
     lines = _read_lines(path)
     want = _parse_auth(line)
+    if not isinstance(want, tuple):
+        raise Stop(f"要写入 {path} 的授权行不对，已停止（没有写入授权）")
     own = (man.data["auth_lines"].get(path) or {}).get("added")
-    same_key = [ln for ln in lines if ln != own and (got := _parse_auth(ln)) is not None and want and got[1] == want[1]]
-    for ln in same_key:
-        if _parse_auth(ln) != want:
-            raise Stop(f"{path} 里已经有一行使用同一把公钥、但写法不等价的授权（不是这个命令写的）。为了不改动你的授权，"
+    own = own if isinstance(own, str) and own in lines else None
+    key_text = base64.b64encode(want[1][1]).decode("ascii")
+    equivalent = False
+    for ln in lines:
+        got = None if ln == own else _parse_auth(ln)
+        if got == UNREADABLE and key_text in ln:
+            raise Stop(f"{path} 里有一行带着同一把公钥，但写法读不懂（例如引号没闭合、换行符不对），判断不了是否等价。"
                        f"已停止，两个授权文件都没有改。请核对那一行，改成下面这样或删掉之后再运行：\n    {line}")
-    if same_key:
+        if isinstance(got, tuple) and got[1] == want[1]:
+            if got[0] != want[0]:
+                raise Stop(f"{path} 里已经有一行使用同一把公钥、但写法不等价的授权（不是这个命令写的）。为了不改动你的授权，"
+                           f"已停止，两个授权文件都没有改。请核对那一行，改成下面这样或删掉之后再运行：\n    {line}")
+            equivalent = True
+    if equivalent or own == line:
         return None
-    if own is not None and own in lines:
-        return None if own == line else [line if ln == own else ln for ln in lines]
+    if own is not None:
+        return [line if ln == own else ln for ln in lines]
     return [*lines, line]
 
 
@@ -329,28 +413,46 @@ def plan_config(zfs: bool) -> tuple[bytes | None, bytes | None]:
     return original, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
 
 
-def write_config(original: bytes | None, data: bytes) -> None:
-    """写入试运行时用过的同一份配置。已有的文件先留一份原样的副本，权限照旧；期间被别人改过就停下。"""
+Attrs = tuple[int, int, int]  # (权限位, uid, gid)
+
+
+def _attrs(path: str) -> Attrs:
+    st = os.stat(path)
+    return st.st_mode & 0o7777, st.st_uid, st.st_gid
+
+
+def final_attrs(original: bytes | None) -> tuple[Attrs, Attrs]:
+    """写入后配置文件和它所在目录会有的 (权限位, uid, gid)：已有的照旧；新建的是本程序（root）建的 0644 文件、
+    0755 目录（ensure_dir、write_file）。试运行按它们摆放候选配置，写入时也照它们写，两边是同一个条件。"""
+    me = (os.geteuid(), os.getegid())
+    folder = P(os.path.dirname(CONFIG))
+    dir_attrs = _attrs(folder) if os.path.isdir(folder) else (0o755, *me)
+    return (_attrs(P(CONFIG)) if original is not None else (0o644, *me)), dir_attrs
+
+
+def write_config(original: bytes | None, data: bytes, checked: Attrs) -> None:
+    """写入试运行时用过的同一份配置，权限和属主也是试运行时的那一份（checked）。已有的文件先留一份原样的副本；
+    期间内容、权限或属主被别人改过就停下。"""
     real = P(CONFIG)
     if original is None:
         if os.path.exists(real):
             raise Stop(f"{CONFIG} 在运行期间被别的程序建出来了，已停止（没有覆盖它）")
-        write_file(CONFIG, data, 0o644)
+        write_file(CONFIG, data, checked[0], ids=checked[1:])
         say("写入", CONFIG)
         return
     with open(real, "rb") as fh:
-        if fh.read() != original:
+        if fh.read() != original or _attrs(real) != checked:
             raise Stop(f"{CONFIG} 在运行期间被别的程序改过，已停止（没有覆盖它）")
-    mode = os.stat(real).st_mode & 0o7777
     shutil.copy2(real, real + ".before-vault-join")
-    write_file(CONFIG, data, mode)
+    write_file(CONFIG, data, checked[0], ids=checked[1:])
     say("更新", f"{CONFIG}：加入保险库设置")
 
 
-def preflight(files: dict[str, bytes], name: str, config: bytes | None) -> None:
+def preflight(files: dict[str, bytes], name: str, config: bytes | None, attrs: tuple[Attrs, Attrs]) -> None:
     """写入或替换任何文件之前，按 sshd 以后运行它的方式（zfsbackup 身份）试运行新的 agent：
     它必须读得到旁边的 code_vault_common.py 和配置，并认出这台电脑的名字。config 不是 None 时，
-    用的是将要写入的那份配置（放在临时目录里）；是 None 时读本机现有的配置。
+    用的是将要写入的那份配置（放在临时目录里），文件和目录的权限、属主和写入后的一样（attrs，见
+    final_attrs）；是 None 时读本机现有的配置。超时等任何异常都当作没通过（由调用方统一清理）。
     还要确认 rrsync 会拒绝指向备份根目录之外的链接（含 `unsafe arg` 检查的版本）。"""
     if not PREFIX:
         try:
@@ -364,16 +466,25 @@ def preflight(files: dict[str, bytes], name: str, config: bytes | None) -> None:
     stage = tempfile.mkdtemp(prefix="vault-join-check-", dir=P("/tmp"))
     try:
         os.chmod(stage, 0o755)
-        staged = [("zfs-vault-agent", files["zfs-vault-agent"], 0o755),
-                  ("code_vault_common.py", files["code_vault_common.py"], 0o644)]
-        if config is not None:
-            staged.append(("config.json", config, 0o644))
-        for fname, data, mode in staged:
-            with open(os.path.join(stage, fname), "wb") as fh:
+        bin_dir, etc_dir = os.path.join(stage, "sbin"), os.path.join(stage, "etc")
+        os.mkdir(bin_dir, 0o755)
+        os.chmod(bin_dir, 0o755)
+        for fname, data, mode in (("zfs-vault-agent", files["zfs-vault-agent"], 0o755),
+                                  ("code_vault_common.py", files["code_vault_common.py"], 0o644)):
+            with open(os.path.join(bin_dir, fname), "wb") as fh:
                 fh.write(data)
-            os.chmod(os.path.join(stage, fname), mode)
-        agent = os.path.join(stage, "zfs-vault-agent")
-        config_path = os.path.join(stage, "config.json") if config is not None else P(CONFIG)
+            os.chmod(os.path.join(bin_dir, fname), mode)
+        agent = os.path.join(bin_dir, "zfs-vault-agent")
+        config_path = os.path.join(etc_dir, "config.json") if config is not None else P(CONFIG)
+        if config is not None:
+            (file_mode, *file_ids), (dir_mode, *dir_ids) = attrs
+            os.mkdir(etc_dir, 0o700)
+            with open(config_path, "wb") as fh:
+                fh.write(config)
+            os.chmod(config_path, file_mode)
+            os.chown(config_path, *file_ids)
+            os.chmod(etc_dir, dir_mode)
+            os.chown(etc_dir, *dir_ids)
         if PREFIX:  # 仅测试：没有 zfsbackup 账号可切换，直接运行，路径换到临时目录下
             cmd = [sys.executable, "-I", agent]
             env: dict[str, str] | None = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -383,9 +494,18 @@ def preflight(files: dict[str, bytes], name: str, config: bytes | None) -> None:
             cmd = ["runuser", "-u", "zfsbackup", "--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8",
                    f"ZFS_AUTOSNAP_CONFIG={config_path}", "SSH_ORIGINAL_COMMAND=config", "/usr/bin/python3", "-I", agent]
             env = None
-        proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+        try:
+            proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+        except subprocess.TimeoutExpired:
+            raise Stop("新的回传程序试运行超过 60 秒没有结束，已停止：没有替换任何文件，原来的程序继续工作") from None
     finally:
+        os.chmod(stage, 0o700)
+        for sub_dir in (bin_dir, etc_dir) if "bin_dir" in locals() else ():
+            if os.path.isdir(sub_dir):
+                os.chmod(sub_dir, 0o700)
         shutil.rmtree(stage, ignore_errors=True)  # 只是上面刚建的临时目录
+        if os.path.exists(stage):
+            raise Stop(f"试运行用的临时目录 {stage} 没能删掉，已停止。请删掉它后再运行这条命令")
     try:
         out = json.loads(proc.stdout.decode("utf-8")) if proc.returncode == 0 else None
     except (UnicodeDecodeError, ValueError):
@@ -420,12 +540,13 @@ def install_timers(man: Manifest) -> None:
 def verify_only() -> int:
     """加入码已经用过：只检查本机装好了什么，不再改动。"""
     say("提示", "这条命令已经用过一次。下面只检查本机的状态，不做改动：")
+    man = Manifest()
     checks = {
         "回传程序 zfs-vault-agent": os.path.isfile(P(f"{SBIN}/zfs-vault-agent")),
         "找回命令 code-vault-restore": os.path.isfile(P(f"{SBIN}/code-vault-restore")),
         "保险库设置": os.path.isfile(P(CONFIG)),
-        "root 的只读拉取授权": _has_mark("/root/.ssh/authorized_keys"),
-        "回传授权": _has_mark("/var/lib/zfsbackup/.ssh/authorized_keys"),
+        "root 的只读拉取授权": authorized(man, "/root/.ssh/authorized_keys"),
+        "回传授权": authorized(man, "/var/lib/zfsbackup/.ssh/authorized_keys"),
         "由页面管理的标记": os.path.isfile(P(MANAGED)),
     }
     for what, ok in checks.items():
@@ -436,11 +557,16 @@ def verify_only() -> int:
     return 1
 
 
-def _has_mark(path: str) -> bool:
+def authorized(man: Manifest, path: str) -> bool:
+    """只核对：上次加入要求的那一行（清单里记的）现在是否仍然授权着。和加入用同一个判断，不看标记。"""
+    line = (man.data.get("auth_expected") or {}).get(path) or (man.data["auth_lines"].get(path) or {}).get("added")
+    if not isinstance(line, str):
+        say("提示", f"{path}：清单里没有记录要核对的授权行，无法确认")
+        return False
     try:
-        with open(P(path), encoding="utf-8", errors="replace") as fh:
-            return any(ln.rstrip().endswith(MARK) for ln in fh)
-    except OSError:
+        return plan_auth_line(man, path, line) is None
+    except Stop as exc:
+        say("提示", str(exc).split("。")[0])  # 只说问题，不说「已停止」：核对从来不改文件
         return False
 
 
@@ -481,6 +607,7 @@ def main() -> int:
     man = Manifest()
     # 先只算出要写的配置，在临时目录里以 zfsbackup 身份试运行新的 agent；通过之前不写任何正式位置
     original_config, new_config = plan_config(zfs)
+    attrs = final_attrs(original_config)
     if PREFIX:  # 仅测试：临时目录里有它的家目录就算账号已存在
         exists = os.path.isdir(P("/var/lib/zfsbackup"))
     else:
@@ -497,12 +624,16 @@ def main() -> int:
         sysrun(["passwd", "-l", "zfsbackup"])
         say("新建", "受限账号 zfsbackup（只能回传配置和报告，不能登录）")
     try:
-        preflight(files, name, new_config)
-    except Stop:
+        preflight(files, name, new_config, attrs)
+    except BaseException as exc:  # 超时、读写错误、中断……都和没通过一样，统一撤销
         if not exists:
-            sysrun(["userdel", "zfsbackup"], check=False)
+            if sysrun(["userdel", "zfsbackup"], check=False) != 0:
+                raise Stop("试运行没有通过，刚为它新建的账号 zfsbackup 也没能删掉。请运行 sudo userdel zfsbackup，"
+                           "再运行这条命令（没有替换任何文件）") from exc
             say("撤销", "试运行没有通过：刚为它新建的账号 zfsbackup 已删除")
-        raise
+        if isinstance(exc, Stop) or not isinstance(exc, Exception):
+            raise
+        raise Stop(f"试运行出错（{type(exc).__name__}: {exc}），已停止：没有替换任何文件，原来的程序继续工作") from exc
     if not exists:
         man.add("users", "zfsbackup")
 
@@ -514,11 +645,11 @@ def main() -> int:
     ensure_dir("/var/lib/zfsbackup", 0o750, "zfsbackup")
     ensure_dir("/var/lib/zfsbackup/.ssh", 0o700, "zfsbackup")
     if new_config is not None:
-        write_config(original_config, new_config)
+        write_config(original_config, new_config, attrs[0])
     ensure_dir(LIB, 0o755)
     install_file(man, "vault-uninstall.py", files["vault-uninstall.py"], f"{LIB}/vault-uninstall.py", 0o755)
-    install_file(man, "code_vault_common.py", files["code_vault_common.py"], f"{SBIN}/code_vault_common.py", 0o644)
-    install_file(man, "zfs-vault-agent", files["zfs-vault-agent"], f"{SBIN}/zfs-vault-agent", 0o755)
+    install_file(man, "code_vault_common.py", files["code_vault_common.py"], f"{SBIN}/code_vault_common.py", 0o644, "r")
+    install_file(man, "zfs-vault-agent", files["zfs-vault-agent"], f"{SBIN}/zfs-vault-agent", 0o755, "x")
     install_file(man, "code-vault-restore", files["code-vault-restore"], f"{SBIN}/code-vault-restore", 0o755)
     if zfs:
         install_file(man, "zfs-autosnap", files["zfs-autosnap"], f"{SBIN}/zfs-autosnap", 0o755)
@@ -560,6 +691,7 @@ def main() -> int:
              f"no-X11-forwarding,restrict {report} {MARK}"),
             ("/root/.ssh/authorized_keys", "root", f'command="/usr/bin/rrsync -ro {root}",from="{ct_ip}",restrict {pull} {MARK}')]
     plans = [plan_auth_line(man, path, line) for path, _owner, line in auth]  # 两个文件都核对过才写第一个
+    man.data["auth_expected"] = {path: line for path, _owner, line in auth}  # 以后只核对时，按同一个判断看这两行
     for (path, owner, line), lines in zip(auth, plans):
         write_auth_line(man, path, line, lines, owner)
     write_file(MANAGED, json.dumps({"url": PARAMS["base_url"], "source": name}).encode("utf-8") + b"\n", 0o644)

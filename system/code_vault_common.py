@@ -127,6 +127,18 @@ ANOMALY_PARAM_SPECS: dict[str, tuple[str, ...]] = {
     "file_drop_over_threshold": ("prev_files", "files", "threshold"),
     "empty_dir": (),
 }
+# v2: optional params, always 1 when present, that only pick another fixed template; the report still
+# carries only the rendered reason (contract v3).
+#   selection_changed (§4.5): a deletion anomaly in a round whose unit rules changed says so;
+#   include_unit (§4.7): the unit backs up only checked items, so "empty" and "missing" mean other things.
+ANOMALY_OPTIONAL_PARAMS: dict[str, tuple[str, ...]] = {
+    "max_delete": ("selection_changed",),
+    "deleted_over_threshold": ("selection_changed",),
+    "empty_dir": ("include_unit",),
+    "missing_dir": ("include_unit",),
+}
+SELECTION_CHANGED_NOTE = "（可能由勾选变更引起：恢复了之前停止同步的内容）"
+INCLUDE_EMPTY_REASON = "勾选的文件或文件夹在电脑上都不存在了（可能被删除或改名）"
 ALLOWED_REPORT_KEYS = frozenset(
     {
         "schema_version",
@@ -176,6 +188,7 @@ ALLOWED_SYNC_RESULT_KEYS = frozenset(
         "stale_subtrees",
         "triggered_by_nonce",
         "applied_revision",
+        "selected_sizes",
         "keep_all_days",
         "keep_daily_days",
         "effective_config",
@@ -185,6 +198,8 @@ ALLOWED_SYNC_RESULT_KEYS = frozenset(
         "truncated_fields",
     }
 )
+# v2 (design §5): sizes of what is selected, per unit and per include item: {abs path: {bytes, files}}.
+MAX_SELECTED_SIZES = 500
 REQUIRED_DIR_STAT_KEYS = (
     "files",
     "deleted_files",
@@ -1104,16 +1119,189 @@ def _anchored(name: str) -> str:
 def unit_filter_rules(unit: dict[str, Any]) -> list[str]:
     """A unit's own rules as rsync filter rules, in order (design §4.2).
 
-    Include mode: `+ /<name>` for each included top-level item, then `- /*` (top level only, so
-    deeper levels keep the usual rules, keep_env included); then the unit's excludes as `- /<name>`.
-    These go before keep_env and the global rules (build_rsync_filter_args, decision #18).
+    Include mode: each included top-level item, then `- /*` (top level only, so deeper levels keep
+    the usual rules, keep_env included); then the unit's excludes as `- /<name>`.  These go before
+    keep_env and the global rules (build_rsync_filter_args, decision #18).
+
+    Includes are strictly typed (decision #19): a folder `x/` is `+ /x/` (folders only); a file `x`
+    is `- /x/` then `+ /x`, so a folder that later takes the file's name is not backed up.  Folders
+    come first, so a unit including both `x/` and `x` keeps both.
     """
     out = []
     if unit["include"] is not None:
-        out += [f"+ {_anchored(name)}" for name in unit["include"]]
+        folders = [name for name in unit["include"] if name.endswith("/")]
+        files = [name for name in unit["include"] if not name.endswith("/")]
+        out += [f"+ {_anchored(name)}" for name in folders]
+        for name in files:
+            out += [f"- {_anchored(name + '/')}", f"+ {_anchored(name)}"]
         out.append("- /*")
     out += [f"- {_anchored(name)}" for name in unit["exclude"]]
     return out
+
+
+# ---- v2 selection: what a selection covers (§4.4) and the page's operations on it (§4.3) ----
+# The page's draft logic (web/pve/app.js) does the same operations in the browser;
+# tests/fixtures/selection_vectors.json is generated from these functions so both are checked
+# against the same cases.  Only the selection's structure counts here: global excludes, built-in
+# rules and .gitignore are applied by rsync and are not seen (design §4.4, known limitation).
+
+def _rel_under(path: str, base: str) -> str | None:
+    """`path` relative to `base` when it lies strictly below it, else None."""
+    return path[len(base) + 1:] if path.startswith(base + "/") else None
+
+
+def _name_matches(name: str, rel: str, is_dir: bool) -> bool:
+    """Whether an exclude (`- /<name>`) matches `rel` itself or one of its folders (rsync never
+    descends into a folder a rule matched).  `x/` matches only a folder; `x` matches a file or a
+    folder, as rsync does: an exclude only ever backs up less.  Includes: _include_matches."""
+    body = name.rstrip("/")
+    if rel == body:
+        return is_dir or not name.endswith("/")
+    return rel.startswith(body + "/")
+
+
+def _include_matches(name: str, rel: str, is_dir: bool) -> bool:
+    """Whether an included top-level name covers `rel`, strictly by type (decision #19): a folder `x/`
+    covers the folder x and everything in it; a file `x` covers only a file x (unit_filter_rules)."""
+    if name.endswith("/"):
+        return (rel == name[:-1] and is_dir) or rel.startswith(name)
+    return rel == name and not is_dir
+
+
+def _unit_of(units: list[dict[str, Any]], path: str) -> dict[str, Any] | None:
+    return next((u for u in units if u["path"] == path or _rel_under(path, u["path"]) is not None), None)
+
+
+def covered(path: str, units: list[dict[str, Any]], *, is_dir: bool) -> bool:
+    """Whether the selection backs up `path`: inside a unit, included (include mode) and not excluded."""
+    unit = _unit_of(units, path)
+    if unit is None:
+        return False
+    rel = _rel_under(path, unit["path"])
+    if rel is None:
+        return True
+    if unit["include"] is not None and not any(_include_matches(n, rel, is_dir) for n in unit["include"]):
+        return False
+    return not any(_name_matches(n, rel, is_dir) for n in unit["exclude"])
+
+
+def sync_state(path: str, units: list[dict[str, Any]], *, is_dir: bool) -> str:
+    """What a backed-up item is now: `active` while the applied selection still covers it (or it is
+    a folder on the way to a unit), `stopped` when it only keeps its last version (design §4.4)."""
+    if covered(path, units, is_dir=is_dir) or (is_dir and any(_rel_under(u["path"], path) is not None for u in units)):
+        return "active"
+    return "stopped"
+
+
+def toggle_selection(selection: dict[str, Any], path: str, *, is_dir: bool, on: bool,
+                     root: str) -> tuple[dict[str, Any] | None, str | None]:
+    """One page operation on a canonical selection (design §4.3): check (`on`) or uncheck `path`.
+
+    Returns (canonical selection, None) or (None, code), code one of SELECTION_ERROR_CODES.
+    Unchecking what is not backed up, or checking what already is, changes nothing.
+    """
+    units = [{"path": u["path"], "include": None if u["include"] is None else list(u["include"]),
+              "exclude": list(u["exclude"])} for u in selection["units"]]
+    unit = _unit_of(units, path)
+    rel = _rel_under(path, unit["path"]) if unit is not None else None
+    if on and unit is not None and rel is None:
+        unit["include"], unit["exclude"] = None, []      # the unit itself: the whole folder again
+    elif on and unit is not None and rel is not None:
+        if unit["include"] is not None and not any(_include_matches(n, rel, is_dir) for n in unit["include"]):
+            top, _sep, below = rel.partition("/")
+            unit["include"].append(f"{top}/" if below or is_dir else top)   # the whole top-level item
+        # Checking an unchecked item, or something inside it, drops that one exclude: all of it is back.
+        unit["exclude"] = [n for n in unit["exclude"]
+                           if not (_name_matches(n, rel, is_dir) or (is_dir and n.startswith(rel + "/")))]
+    elif on and (path == root or _rel_under(path, root) is None):
+        return None, "invalid"
+    elif on and is_dir:                                  # a new unit; the units below it are absorbed
+        units = [u for u in units if _rel_under(u["path"], path) is None]
+        units.append({"path": path, "include": None, "exclude": []})
+    elif on:                                             # a file: its folder becomes an include-mode unit
+        parent = posixpath.dirname(path)
+        if parent == root:
+            return None, "root_level_file"
+        below = [u for u in units if _rel_under(u["path"], parent) is not None]
+        if any(posixpath.dirname(u["path"]) != parent or u["include"] is not None for u in below):
+            return None, "nested_unit"
+        units = [u for u in units if _rel_under(u["path"], parent) is None]
+        units.append({"path": parent,
+                      "include": [posixpath.basename(u["path"]) + "/" for u in below] + [posixpath.basename(path)],
+                      "exclude": [f"{posixpath.basename(u['path'])}/{n}" for u in below for n in u["exclude"]]})
+    elif unit is None:                                   # a partly checked folder above units
+        units = [u for u in units if _rel_under(u["path"], path) is None]
+    elif rel is None:
+        units.remove(unit)
+    elif covered(path, [unit], is_dir=is_dir):
+        unit["exclude"] = [n for n in unit["exclude"] if not n.startswith(rel + "/")]
+        top_item = next((n for n in unit["include"] or [] if n == (f"{rel}/" if is_dir else rel)), None)
+        if top_item is not None:
+            unit["include"].remove(top_item)
+            if not unit["include"]:
+                units.remove(unit)
+        else:
+            unit["exclude"].append(f"{rel}/" if is_dir else rel)
+    clean, code, _msg = canonical_selection({"globals": selection["globals"], "units": units}, root=root)
+    return (clean, None) if clean is not None else (None, code)
+
+
+def selection_notices(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, Any]]:
+    """What the page shows before saving `new` over the saved `old` (design §4.3), from the two
+    canonical selections alone, so the server and the page reach the same notices.
+
+    absorbs_excludes  a new whole-folder unit takes in old units that had rules of their own;
+    merge_gitignore   a new include-mode unit takes in old units (its .gitignore now reaches them);
+    restore_deletes   an exclude of a unit is gone and that item is backed up again;
+    adds_whole        an include-mode unit includes another folder (all of it).
+    """
+    out: list[dict[str, Any]] = []
+    before_at = {u["path"]: u for u in old["units"]}
+    for unit in new["units"]:
+        path, before = unit["path"], before_at.get(unit["path"])
+        if before is None:
+            taken = [u for u in old["units"] if _rel_under(u["path"], path) is not None]
+            if unit["include"] is not None and taken:
+                out.append({"code": "merge_gitignore", "path": path, "affected": [u["path"] for u in taken]})
+            ruled = [u["path"] for u in taken if u["include"] is not None or u["exclude"]]
+            if unit["include"] is None and ruled:
+                out.append({"code": "absorbs_excludes", "path": path, "affected": ruled})
+            continue
+        for name in before["exclude"]:
+            target = f"{path}/{name.rstrip('/')}"
+            if name not in unit["exclude"] and covered(target, [unit], is_dir=name.endswith("/")):
+                out.append({"code": "restore_deletes", "path": target, "affected": []})
+        if before["include"] is not None and unit["include"] is not None:
+            out += [{"code": "adds_whole", "path": f"{path}/{name[:-1]}", "affected": []}
+                    for name in unit["include"] if name.endswith("/") and name not in before["include"]]
+    return sorted(out, key=lambda n: (n["path"], n["code"]))
+
+
+def selection_widens(old: dict[str, Any] | None, new: dict[str, Any]) -> bool:
+    """Whether saving `new` over the saved `old` backs up anything `old` did not (decision #20), as sets:
+    some path, file or folder, that `new` covers and `old` does not, or a global setting that lets
+    more through.  An include-mode unit that becomes a whole folder, and the strict typing of
+    includes (decision #19), count like anything else.  The page blocks such saves while the
+    computer is offline (there only unchecking is allowed).  No saved selection: everything widens.
+
+    Coverage (`covered`) only depends on where a path stands against the "anchors": every unit path
+    and every unit path + included/excluded name, of both selections.  A path equal to an anchor is
+    probed as itself (file and folder); any other path behaves like `<deepest anchor above it>/<a
+    name no rule mentions>`.  So probing those finds every difference.
+    """
+    if old is None:
+        return True
+    go, gn = old["globals"], new["globals"]
+    if set(go["exclude"]) - set(gn["exclude"]) or (gn["keep_env"] and not go["keep_env"]) \
+            or (go["respect_gitignore"] and not gn["respect_gitignore"]):
+        return True       # a global rule removed lets more through (conservative: any removal counts)
+    anchors = set()
+    for unit in old["units"] + new["units"]:
+        anchors.add(unit["path"])
+        anchors.update(f"{unit['path']}/{name.rstrip('/')}" for name in (unit["include"] or []) + unit["exclude"])
+    fresh = "\x00"       # no rule can name it (names have no control characters)
+    probes = [(a, d) for a in anchors for d in (False, True)] + [(f"{a}/{fresh}", False) for a in anchors]
+    return any(covered(p, new["units"], is_dir=d) and not covered(p, old["units"], is_dir=d) for p, d in probes)
 
 
 def selection_vault(pc_vault: dict[str, Any], selection: dict[str, Any], *, root: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -1212,22 +1400,40 @@ def _is_strict_int(val: Any) -> bool:
 
 def format_anomaly_reason(code: str, params: dict[str, int]) -> str:
     """Ruling #3 / vault-contract-r9.md Round 10: Render anomaly reason strictly from host fixed templates."""
+    note = SELECTION_CHANGED_NOTE if params.get("selection_changed") else ""
     if code == "max_delete":
-        return f"触发单次删除上限（max_delete={params['max_delete']}，rsync rc=25）"
+        return f"触发单次删除上限（max_delete={params['max_delete']}，rsync rc=25）{note}"
     if code == "missing_dir":
-        return f"源目录不存在或无法访问（rsync rc={params['rsync_rc']}）"
+        where = "单元所在的文件夹" if params.get("include_unit") else "源目录"
+        return f"{where}不存在或无法访问（rsync rc={params['rsync_rc']}）"
     if code == "partial_transfer":
         return f"部分文件传输失败（rsync rc={params['rsync_rc']}）"
     if code == "deleted_over_threshold":
-        return f"本轮删除 {params['deleted_files']} 个文件，超过阈值 {params['threshold']}"
+        return f"本轮删除 {params['deleted_files']} 个文件，超过阈值 {params['threshold']}{note}"
     if code == "file_drop_over_threshold":
         return (
             f"文件总数由 {params['prev_files']} 降至 {params['files']}，"
             f"降幅超过阈值 {params['threshold']}"
         )
     if code == "empty_dir":
-        return "源目录为空"
+        return INCLUDE_EMPTY_REASON if params.get("include_unit") else "源目录为空"
     return "检测到同步异常"
+
+
+def _validate_selected_sizes(raw: Any, root: str | None) -> tuple[dict[str, dict[str, int]], str | None]:
+    if not isinstance(raw, dict) or len(raw) > MAX_SELECTED_SIZES:
+        return {}, f"must be an object with at most {MAX_SELECTED_SIZES} entries"
+    out: dict[str, dict[str, int]] = {}
+    for path, size in raw.items():
+        if not isinstance(path, str) or path != posixpath.normpath(path) or has_surrogate_or_unencodable(path) \
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in path) or len(path.encode("utf-8")) > 4096 \
+                or not path.startswith(f"{root.rstrip('/')}/" if root else "/") or path == "/":
+            return {}, f"bad path {path!r}"
+        if not isinstance(size, dict) or set(size) != {"bytes", "files"} \
+                or not all(_is_strict_int(v) and 0 <= v <= 10**18 for v in size.values()):
+            return {}, f"bad size for {path!r}"
+        out[path] = {"bytes": size["bytes"], "files": size["files"]}
+    return out, None
 
 
 def validate_sync_result(
@@ -1360,9 +1566,12 @@ def validate_sync_result(
             return None, f"sync-result invalid anomaly code: {code!r}"
         raw_params = item["params"]
         req_keys = ANOMALY_PARAM_SPECS[code]
-        if not isinstance(raw_params, dict) or set(raw_params.keys()) != set(req_keys):
+        opt_keys = tuple(k for k in ANOMALY_OPTIONAL_PARAMS.get(code, ()) if isinstance(raw_params, dict) and k in raw_params)
+        if not isinstance(raw_params, dict) or set(raw_params.keys()) != set(req_keys) | set(opt_keys):
             return None, f"sync-result anomaly params mismatch for code {code!r}"
-        clean_params: dict[str, int] = {}
+        if any(raw_params[k] != 1 or not _is_strict_int(raw_params[k]) for k in opt_keys):
+            return None, f"sync-result anomaly optional params must be 1 for code {code!r}"
+        clean_params: dict[str, int] = {k: 1 for k in opt_keys}
         for pk in req_keys:
             pv = raw_params[pk]
             if not _is_strict_int(pv):
@@ -1397,6 +1606,9 @@ def validate_sync_result(
     applied_revision = raw.get("applied_revision")
     if applied_revision is not None and (not _is_strict_int(applied_revision) or applied_revision < 1):
         return None, f"sync-result invalid applied_revision: {applied_revision!r}"
+    selected_sizes, sizes_err = _validate_selected_sizes(raw.get("selected_sizes", {}), expected_root)
+    if sizes_err:
+        return None, f"sync-result invalid selected_sizes: {sizes_err}"
 
     keep_all_days = raw.get("keep_all_days")
     keep_daily_days = raw.get("keep_daily_days")
@@ -1589,6 +1801,7 @@ def validate_sync_result(
         "stale_subtrees": stale_subtrees,
         "triggered_by_nonce": triggered_by_nonce,
         "applied_revision": applied_revision,
+        "selected_sizes": selected_sizes,
         "keep_all_days": keep_all_days,
         "keep_daily_days": keep_daily_days,
         "effective_config": effective_config,

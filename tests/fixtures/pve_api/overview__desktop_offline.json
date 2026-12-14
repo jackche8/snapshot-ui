@@ -1,0 +1,189 @@
+{
+ "name": "overview__desktop_offline",
+ "states": [
+  "offline",
+  "offline_after_dry_run"
+ ],
+ "note": "和 overview__mixed 相同，只是 desktop 在 11:44 离线了（晚于 11:20 的最后一次备份）：用来测「试算之后电脑才离线」，这时 widens=true 的保存要拦下",
+ "request": {
+  "method": "GET",
+  "path": "/api/overview",
+  "query": {}
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "now": "2026-12-13T11:45:00Z",
+   "computers": [
+    {
+     "name": "desktop",
+     "online": false,
+     "state": "offline",
+     "reason": "电脑现在连不上（关机、断网或休眠）",
+     "last_backup": "2026-12-13T11:20:00Z",
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 8,
+      "applied_revision": 7,
+      "pending_revision": 8,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-13T11:20:00Z",
+      "pending_items": 1
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-13T11:44:00Z",
+     "keep": {
+      "every_minutes": 20,
+      "keep_all_days": 7,
+      "keep_daily_days": 30
+     },
+     "backup_requested": false
+    },
+    {
+     "name": "laptop",
+     "online": false,
+     "state": "offline",
+     "reason": "电脑现在连不上（关机、断网或休眠）",
+     "last_backup": "2026-12-13T09:00:00Z",
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/home/alice"
+     ],
+     "selection": {
+      "revision": 5,
+      "applied_revision": 5,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 3221225472,
+      "files": 48120,
+      "stats_at": "2026-12-13T09:00:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 47244640256,
+      "quota": 53687091200,
+      "percent": 88.0,
+      "warn": true,
+      "stopped": false
+     },
+     "last_seen": "2026-12-13T09:12:00Z",
+     "keep": {
+      "every_minutes": 20,
+      "keep_all_days": 7,
+      "keep_daily_days": 30
+     },
+     "backup_requested": false
+    },
+    {
+     "name": "studio",
+     "online": true,
+     "state": "failed",
+     "reason": "同步容器执行失败（退出码 1）：PVE 上保存的目录设置无效",
+     "last_backup": "2026-12-13T11:20:00Z",
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 3,
+      "applied_revision": 3,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 912680550,
+      "files": 7310,
+      "stats_at": "2026-12-13T11:20:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": {
+      "every_minutes": 20,
+      "keep_all_days": 7,
+      "keep_daily_days": 30
+     },
+     "backup_requested": false
+    },
+    {
+     "name": "newpc",
+     "online": true,
+     "state": "waiting",
+     "reason": "已加入，等待第一轮备份",
+     "last_backup": null,
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 1,
+      "applied_revision": null,
+      "pending_revision": 1,
+      "items": 1,
+      "bytes": null,
+      "files": null,
+      "stats_at": null,
+      "pending_items": 1
+     },
+     "vault_usage": {
+      "used": 0,
+      "quota": 53687091200,
+      "percent": 0.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": null,
+     "backup_requested": true
+    },
+    {
+     "name": "spare",
+     "online": true,
+     "state": "empty",
+     "reason": "还没有勾选要备份的内容",
+     "last_backup": null,
+     "next_round": null,
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 0,
+      "applied_revision": null,
+      "pending_revision": null,
+      "items": 0,
+      "bytes": null,
+      "files": null,
+      "stats_at": null,
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 0,
+      "quota": 53687091200,
+      "percent": 0.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": null,
+     "backup_requested": false
+    }
+   ]
+  }
+ }
+}

@@ -8,6 +8,8 @@
   newpc    刚加入，等第一轮：新勾选尚未生效，还没有时间点，已请求立即备份
   spare    什么都没选：revision 0，还没有时间点
 用法：python3 -I tests/fixtures/make_pve_api_fixtures.py tests/fixtures/pve_api
+只写自己生成的文件，从不删除：目录里有不是这次生成的 JSON（不认识的文件，或以前生成、现在改了名的样例）
+就停下并列出来，什么都不写；以前生成的旧样例请自己 git rm。
 """
 
 import base64
@@ -21,9 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "system"))
 import code_vault_common as cvc  # noqa: E402  (the one sensitive-name rule, decision #17)
 
 OUT = Path(sys.argv[1])
-OUT.mkdir(parents=True, exist_ok=True)
-for old in OUT.glob("*.json"):
-    old.unlink()
+MADE: dict[str, str] = {}  # 样例名 → JSON 文本；全部生成完、核对过目录之后才写
 
 NOW = "2026-12-13T11:45:00Z"
 T = "2026-12-13T11:40:00Z"
@@ -87,9 +87,8 @@ def fx(name, states, note, method, path, data, status, body, delay_ms=0):
     doc = {"name": name, "states": states, "note": note,
            "request": {"method": method, "path": path, key: data},
            "response": {"status": status, "delay_ms": delay_ms, "body": body}}
-    target = OUT / f"{name}.json"
-    assert not target.exists(), name
-    target.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    assert name not in MADE, name
+    MADE[name] = json.dumps(doc, ensure_ascii=False, indent=1) + "\n"
 
 
 def err(code, status, message):
@@ -105,12 +104,12 @@ OFFLINE_MSG = "电脑现在连不上（关机、断网或休眠）"
 # ======================================================================= overview
 EMPTY_SEL = {"revision": 0, "applied_revision": None, "pending_revision": None, "items": 0, "bytes": None,
              "files": None, "stats_at": None, "pending_items": 0}
-fx("overview__mixed", ["normal", "offline", "failed", "waiting", "quota_warn", "pending", "last_seen", "backup_requested",
-                       "nothing_selected"],
-   "五台电脑：desktop 正常（有未生效的新勾选）；laptop 离线（最后在线 09:12，用量接近配额）；studio 失败；"
-   "newpc 刚加入、等第一轮、已请求立即备份；spare 什么都没选。now 是服务器当前时间",
-   "GET", "/api/overview", {}, 200, {"now": NOW, "computers": [
-       computer("desktop", selection={"revision": 8, "pending_revision": 8, "pending_items": 1}),
+DESKTOP_PENDING = {"revision": 8, "pending_revision": 8, "pending_items": 1}
+
+
+def others():
+    """overview__mixed 里 desktop 以外的四台电脑。"""
+    return [
        computer("laptop", online=False, state="offline", reason=OFFLINE_MSG, roots=["/home/alice"],
                 last_backup="2026-12-13T09:00:00Z", last_seen="2026-12-13T09:12:00Z",
                 selection={"revision": 5, "applied_revision": 5, "items": 3, "bytes": 3_221_225_472, "files": 48_120,
@@ -124,7 +123,21 @@ fx("overview__mixed", ["normal", "offline", "failed", "waiting", "quota_warn", "
                 vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0}),
        computer("spare", state="empty", reason="还没有勾选要备份的内容", last_backup=None, next_round=None, keep=None,
                 selection=EMPTY_SEL, vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0}),
-   ]})
+    ]
+
+
+fx("overview__mixed", ["normal", "offline", "failed", "waiting", "quota_warn", "pending", "last_seen", "backup_requested",
+                       "nothing_selected"],
+   "五台电脑：desktop 正常（有未生效的新勾选）；laptop 离线（最后在线 09:12，用量接近配额）；studio 失败；"
+   "newpc 刚加入、等第一轮、已请求立即备份；spare 什么都没选。now 是服务器当前时间",
+   "GET", "/api/overview", {}, 200,
+   {"now": NOW, "computers": [computer("desktop", selection=DESKTOP_PENDING), *others()]})
+fx("overview__desktop_offline", ["offline", "offline_after_dry_run"],
+   "和 overview__mixed 相同，只是 desktop 在 11:44 离线了（晚于 11:20 的最后一次备份）：用来测「试算之后电脑才离线」，"
+   "这时 widens=true 的保存要拦下",
+   "GET", "/api/overview", {}, 200,
+   {"now": NOW, "computers": [computer("desktop", online=False, state="offline", reason=OFFLINE_MSG,
+                                       last_seen="2026-12-13T11:44:00Z", selection=DESKTOP_PENDING), *others()]})
 fx("overview__quota_stopped", ["quota_stopped"], "数据集用量达到上限，已停止备份（不会删除快照）",
    "GET", "/api/overview", {}, 200, {"now": NOW, "computers": [
        computer("desktop", state="failed", reason="保险库数据集用量超过配额上限，已停止备份（不会删除快照）",
@@ -269,27 +282,39 @@ fx("preview__error_offline", ["offline"], "预览时电脑离线", "GET", PV, {*
 SEL = "/api/selection"
 
 
-def save_pair(name, states, note, source, base, selection, notices, next_round=T_NEXT):
+def save_pair(name, states, note, source, base, selection, notices, *, saved, next_round=T_NEXT):
     """试算和正式保存成对出现：请求体只差 dry_run；正式保存也返回同样的提示。两者都返回规范形（common.canonical_selection
-    的结果，样例里的请求本来就是规范形，所以和请求里的一样）。"""
+    的结果，样例里的请求本来就是规范形，所以和请求里的一样）。widens 由 common.selection_widens(saved, selection) 算出，
+    saved 是这台电脑已保存的勾选（还没保存过时是 None）。"""
     body = {"source": source, "base_revision": base, "selection": selection}
+    widens = cvc.selection_widens(saved, selection)
+    states = [*states, "widens" if widens else "narrows_only"]
     fx(f"selection_post__dry_run{name}", ["dry_run", *states], f"试算：{note}", "POST", SEL, {**body, "dry_run": True}, 200,
-       {"revision": None, "applies_at": None, "notices": notices, "selection": selection})
+       {"revision": None, "applies_at": None, "notices": notices, "selection": selection, "widens": widens})
     fx(f"selection_post__saved{name}", ["saved", *states], f"正式保存：{note}", "POST", SEL, body, 200,
-       {"revision": base + 1, "applies_at": next_round, "notices": notices, "selection": selection})
+       {"revision": base + 1, "applies_at": next_round, "notices": notices, "selection": selection, "widens": widens})
 
 
 fx("selection_get__normal", ["normal", "pending"], "当前勾选（规范形只存原名，不转义，列表排好序）；revision 8 尚未生效（applied 7）",
    "GET", SEL, {"source": "desktop"}, 200, {"revision": 8, "applied_revision": 7, "selection": SELECTION, "updated_at": T})
 save_pair("", ["restore_deletes"], "在 projects 里重新勾选 old/：恢复整个 old，停止同步期间删掉的文件也会从最新备份里删掉",
           "desktop", 8, sel(unit("/data/projects", None, ["a[1].log"]), DOCS, NOTES),
-          [notice("restore_deletes", "/data/projects/old")])
+          [notice("restore_deletes", "/data/projects/old")], saved=SELECTION)
 save_pair("_adds_whole", ["adds_whole", "include_mode"], "在 include 模式的 notes 里勾选 archive/2018.md：加入整个 archive/",
           "desktop", 8, sel(PROJECTS, DOCS, unit("/data/notes", ["todo.md", "plan/", "build/", "archive/"])),
-          [notice("adds_whole", "/data/notes/archive")])
-save_pair("_plain", ["remove_unit"], "取消勾选整个 docs：没有要提示的事项，直接保存", "desktop", 8, sel(PROJECTS, NOTES), [])
+          [notice("adds_whole", "/data/notes/archive")], saved=SELECTION)
+save_pair("_plain", ["remove_unit"], "取消勾选整个 docs：没有要提示的事项，直接保存", "desktop", 8, sel(PROJECTS, NOTES), [],
+          saved=SELECTION)
 RESTORE_ADDED = sel(PROJECTS, DOCS, NOTES, unit("/data/restore"))
-save_pair("_restore", ["add_unit"], "勾选 restore（未勾选的空文件夹）：没有要提示的事项", "desktop", 8, RESTORE_ADDED, [])
+save_pair("_restore", ["add_unit"], "勾选 restore（未勾选的空文件夹）：没有要提示的事项", "desktop", 8, RESTORE_ADDED, [],
+          saved=SELECTION)
+# 审查员 R1 的反例（决策 #20）：notes 原来只 include 三项；点 notes 变成整个文件夹，再取消 todo.md。
+# 显示的改动只有「todo.md 不再同步」，但 other.txt 这类原来没选的内容现在会备份：widens=true，离线时页面要拦下
+save_pair("_notes_whole_but_todo", ["include_mode", "include_to_whole"],
+          "notes 从只备份三项改成整个文件夹、再取消 todo.md：原来没选的内容也会开始备份（widens）",
+          "desktop", 8, sel(PROJECTS, DOCS, unit("/data/notes", None, ["todo.md"])), [], saved=SELECTION)
+save_pair("_notes_uncheck_todo", ["include_mode", "remove_item"], "在 include 模式的 notes 里只取消 todo.md：只缩小范围",
+          "desktop", 8, sel(PROJECTS, DOCS, unit("/data/notes", ["plan/", "build/"])), [], saved=SELECTION)
 # 页面真的会发出的请求遇到的拒绝：和 selection_post__dry_run_restore / saved_restore 是同一个请求体，用 scene 选它们
 for code, status, msg, dry, note in (
     ("conflict", 409, "勾选已经在别处改过，请刷新后再保存", True, "试算时发现勾选已经在别处保存成 9"),
@@ -328,7 +353,7 @@ s, b = err("offline", 503, OFFLINE_MSG)
 fx("live_ls__laptop_offline", ["offline"], "离线电脑的实时浏览：根目录也读不到", "GET", LS,
    {"source": "laptop", "root": "0", "path": ""}, s, b)
 save_pair("_laptop", ["offline", "remove_unit"], "离线时取消勾选整个 music（离线只允许取消）", "laptop", 5,
-          sel(unit("/home/alice/code", None, ["build/"]), unit("/home/alice/documents")), [])
+          sel(unit("/home/alice/code", None, ["build/"]), unit("/home/alice/documents")), [], saved=LAPTOP)
 
 # ======================================================================= studio (online, failed; nested units under work/)
 STUDIO = sel(unit("/data/music"), unit("/data/work/api"), unit("/data/work/site", None, ["tmp/"]))
@@ -351,10 +376,11 @@ ls("live_ls__studio_work", ["partial", "all", "none", "absorbs_excludes", "merge
        entry("README.md", size=1_200),
    ], query={**QS, "path": "work"})
 save_pair("_absorbs", ["absorbs_excludes"], "勾选 work：备份它下面的全部内容，之前在 site 里取消的 tmp/ 会恢复", "studio", 3,
-          sel(unit("/data/music"), unit("/data/work")), [notice("absorbs_excludes", "/data/work", "/data/work/site")])
+          sel(unit("/data/music"), unit("/data/work")), [notice("absorbs_excludes", "/data/work", "/data/work/site")],
+          saved=STUDIO)
 save_pair("_merge", ["merge_gitignore"], "勾选 work/README.md：api 和 site 合并成 include 模式的 work，work 的 .gitignore 也会作用到它们里面",
           "studio", 3, sel(unit("/data/music"), unit("/data/work", ["README.md", "api/", "site/"], ["site/tmp/"])),
-          [notice("merge_gitignore", "/data/work", "/data/work/api", "/data/work/site")])
+          [notice("merge_gitignore", "/data/work", "/data/work/api", "/data/work/site")], saved=STUDIO)
 
 # ======================================================================= newpc (waiting) and spare (nothing selected)
 fx("selection_get__newpc", ["pending", "waiting"], "刚加入：第一份勾选（revision 1）等第一轮生效", "GET", SEL, {"source": "newpc"}, 200,
@@ -370,7 +396,7 @@ ls("live_ls__spare_root", ["nothing_selected", "none", "root_level_file"], "spar
     entry("photos", "dir"),
     entry("notes.txt", size=120, check="blocked", block_reason="root_level_file"),
 ], query={"source": "spare", "root": "0", "path": ""})
-save_pair("_first", ["nothing_selected"], "第一次勾选（spare 勾选 code）", "spare", 0, sel(unit("/data/code")), [])
+save_pair("_first", ["nothing_selected"], "第一次勾选（spare 勾选 code）", "spare", 0, sel(unit("/data/code")), [], saved=None)
 
 # ======================================================================= history (A shapes, Unix seconds)
 SNAPS = {
@@ -602,4 +628,11 @@ for (source, path), e in sorted(LISTED["/api/preview"].items()):
            {"snap": name, "time": epoch(t), "type": "file", "size": e["size"], "mtime": e["mtime"], "changed": i == len(snaps) - 1}
            for i, (name, t, _complete) in enumerate(snaps)]})
 
-print(len(list(OUT.glob("*.json"))), "fixtures")
+OUT.mkdir(exist_ok=True)
+unknown = sorted(p.name for p in OUT.glob("*.json") if p.stem not in MADE)
+if unknown:
+    sys.exit(f"{OUT} 里有 {len(unknown)} 个不是这次生成的 JSON，已停止，没有写入任何文件：{', '.join(unknown)}\n"
+             "以前生成、现在不再需要的样例请自己删除（git rm）；不是样例的文件请换一个目录")
+for name, text in MADE.items():
+    (OUT / f"{name}.json").write_text(text, encoding="utf-8")
+print(len(MADE), "fixtures")

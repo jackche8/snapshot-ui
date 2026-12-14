@@ -147,6 +147,8 @@ def test_status_and_backup_now_use_one_judgment_of_what_is_selected(env: Env, se
     "https://:8080", "https://pve.example:99999", "https://pve.example:0", "https://pve.example:", "http:///vault",
     "https://user:pw@pve.example", "https://pve.example/vault?x=1", "https://pve.example/#top", "ftp://pve.example",
     "https://-bad-.example", "https://pve..example", "javascript:ignore",
+    # 不是合法 IP 的数字地址不能当主机名（复审非阻断项）
+    "http://999.1.1.1:8080", "http://192.0.2.256/", "http://1.2.3", "http://01.2.3.4", "http://0x7f.1", "https://pve.123",
 ])
 def test_an_unusable_marker_address_never_hides_the_valid_service_address(env: Env, bad: str) -> None:
     marker = Path(Settings().vault_managed_path)
@@ -159,7 +161,7 @@ def test_an_unusable_marker_address_never_hides_the_valid_service_address(env: E
 
 @pytest.mark.parametrize("good", [
     "https://pve.example", "http://192.168.1.60:8080", "https://pve.example:8443/vault", "http://[fd00::5]:8080/",
-    "https://pve-1.lan/vault/",
+    "https://pve-1.lan/vault/", "http://192.0.2.10:8006", "https://1pve.lan", "https://pve.lan123",
 ])
 def test_a_usable_marker_address_wins(env: Env, good: str) -> None:
     marker = Path(Settings().vault_managed_path)

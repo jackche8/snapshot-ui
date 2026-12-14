@@ -1,0 +1,103 @@
+{
+ "name": "selection_post__dry_run_notes_whole_but_todo",
+ "states": [
+  "dry_run",
+  "include_mode",
+  "include_to_whole",
+  "widens"
+ ],
+ "note": "试算：notes 从只备份三项改成整个文件夹、再取消 todo.md：原来没选的内容也会开始备份（widens）",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": null,
+      "exclude": [
+       "todo.md"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "dry_run": true
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": null,
+   "applies_at": null,
+   "notices": [],
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": null,
+      "exclude": [
+       "todo.md"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "widens": true
+  }
+ }
+}

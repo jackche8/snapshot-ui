@@ -64,6 +64,20 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
+USAGE_WARN_PERCENT = 80.0  # 设计 §4.4：用量达到 80% 时提醒
+
+
+def usage_view(raw: Any) -> dict[str, Any] | None:
+    """保险库数据集已用（含历史时间点）/ 配额：宿主机每轮写进 status 的 vault_usage。
+    stopped：达到这台电脑的 quota_stop_percent，宿主机已停止备份（不删除快照）。"""
+    if not isinstance(raw, dict) or not all(isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool)
+                                            for k in ("used", "quota", "stop_percent")) or raw["quota"] <= 0:
+        return None
+    percent = round(raw["used"] * 100.0 / raw["quota"], 1)
+    return {"used": int(raw["used"]), "quota": int(raw["quota"]), "percent": percent,
+            "warn": percent >= USAGE_WARN_PERCENT, "stopped": percent >= raw["stop_percent"]}
+
+
 class Service:
     def __init__(self, gate: Gate, store: Store, now: Any = time.time) -> None:
         self.gate, self.store, self.now = gate, store, now
@@ -143,6 +157,7 @@ class Service:
             "snapshot_count": rep["snapshot_count"] if rep else 0,
             "keep": {k: rep["settings"][k] for k in ("keep_all_days", "keep_daily_days", "every_minutes")} if rep else None,
             "backup_requested": pending,
+            "vault_usage": usage_view(status.get("vault_usage")),
         }
 
     def overview(self) -> dict[str, Any]:
@@ -173,10 +188,32 @@ class Service:
             raise ServiceError("这个位置不在这台电脑的备份范围内", 404)
         return src, snap, path
 
+    def _applied_units(self, src: dict[str, Any]) -> list[dict[str, Any]] | None:
+        """上一次生效的勾选的单元（宿主机随 applied_revision 一起写进 status）。还没有页面勾选生效过的，
+        按电脑自己的目录列表算（不看它的排除规则）；什么都不知道时返回 None。"""
+        status = src.get("status") or {}
+        root = self._settings(src)["root"]
+        applied = status.get("applied_selection")
+        if isinstance(applied, dict) and root:
+            clean = _cvc().canonical_selection(applied, root=root)[0]
+            if clean is not None:
+                return clean["units"]
+        eff = status.get("effective_config") if isinstance(status.get("effective_config"), dict) else {}
+        dirs = eff.get("dirs")
+        if isinstance(dirs, list) and all(isinstance(d, str) for d in dirs):
+            return [{"path": d, "include": None, "exclude": []} for d in dirs]
+        return None
+
     def ls(self, q: dict[str, Any]) -> dict[str, Any]:
+        """历史目录列表。sync_state：生效中的勾选还覆盖它就是 active，否则 stopped（只保留最后版本，设计 §4.4）。"""
         src, snap, path = self._browse_args(q)
         data = self.gate.get("/v1/ls", source=src["name"], snap=snap, path=path.lstrip("/"))
-        entries = [{**e, "sensitive": _cvc().history_entry_sensitive(e["name"], e["type"])} for e in data["entries"]]
+        units, cvc = self._applied_units(src), _cvc()
+        entries = []
+        for e in data["entries"]:
+            full = path.rstrip("/") + "/" + e["name"]
+            state = cvc.sync_state(full, units, is_dir=e["type"] == "dir") if units is not None else "active"
+            entries.append({**e, "sync_state": state, "sensitive": cvc.history_entry_sensitive(e["name"], e["type"])})
         return {"path": path, "entries": entries, "truncated": data["truncated"]}
 
     def versions(self, q: dict[str, Any]) -> dict[str, Any]:

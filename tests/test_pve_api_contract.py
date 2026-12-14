@@ -82,6 +82,20 @@ def test_fixtures_are_exactly_what_the_maker_writes(tmp_path: Path) -> None:
     assert made == kept, "edit tests/fixtures/make_pve_api_fixtures.py and run it, do not edit the JSON by hand"
 
 
+def test_the_maker_only_writes_its_own_files_and_never_deletes(tmp_path: Path) -> None:
+    """复审 R5：生成器以前先删掉目录里所有 *.json（指错目录就会删掉别的数据）。现在有不认识的 JSON 就停下，什么都不写。"""
+    (tmp_path / "notes.json").write_text('{"mine": true}\n', encoding="utf-8")
+    (tmp_path / "readme.txt").write_text("not json\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-I", str(MAKER), str(tmp_path)], capture_output=True, text=True, check=False)
+    assert run.returncode != 0 and "notes.json" in run.stderr, run
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.json", "readme.txt"], "nothing is written or deleted"
+    assert (tmp_path / "notes.json").read_text(encoding="utf-8") == '{"mine": true}\n'
+    (tmp_path / "notes.json").unlink()
+    for _ in range(2):  # 自己生成的文件可以重复覆盖
+        subprocess.run([sys.executable, "-I", str(MAKER), str(tmp_path)], check=True, capture_output=True)
+        assert (tmp_path / "readme.txt").exists() and len(list(tmp_path.glob("*.json"))) == len(FIXTURES)
+
+
 def test_every_endpoint_has_a_normal_answer_and_every_request_is_unique() -> None:
     for method, path in contract.ENDPOINTS:
         assert any(fx["response"]["status"] == 200 for fx in FIXTURES.values()
@@ -293,6 +307,7 @@ BROKEN = {
                            lambda fx: fx["response"]["body"]["error"].update(code="nested")),
     "more than one root in phase 1": ("overview__mixed",
                                       lambda fx: fx["response"]["body"]["computers"][0].update(roots=["/data", "/home/x"])),
+    "no root (phase 1 has exactly one)": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0].update(roots=[])),
     "bad time format": ("overview__mixed",
                         lambda fx: fx["response"]["body"]["computers"][0].update(last_backup="2026-12-13 11:20")),
     "bad source in the query": ("live_ls__root", lambda fx: fx["request"]["query"].update(source="Desk Top")),
@@ -327,6 +342,16 @@ def test_broken_selections_are_rejected_by_common(label: str) -> None:
 def test_broken_fixtures_are_rejected(label: str) -> None:
     name, fn = BROKEN[label]
     assert contract.validate_fixture(_mutated(name, fn)) != [], label
+
+
+def test_phase_1_needs_exactly_one_root_and_an_empty_list_says_so() -> None:
+    """复审非阻断项：roots 为空以前能通过校验。"""
+    def roots(value: list[str]) -> list[str]:
+        return contract.validate_fixture(_mutated("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0]
+                                                  .update(roots=value)))
+    assert roots(["/data"]) == []
+    assert [e for e in roots([]) if "roots" in e] and all(e.endswith("roots: must not be empty") for e in roots([])), roots([])
+    assert roots(["/data", "/home/x"]) and roots(["data"])
 
 
 def test_fixtures_are_plain_json_with_stable_formatting() -> None:

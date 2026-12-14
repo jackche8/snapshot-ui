@@ -1,0 +1,104 @@
+{
+ "name": "selection_post__saved_notes_uncheck_todo",
+ "states": [
+  "saved",
+  "include_mode",
+  "remove_item",
+  "narrows_only"
+ ],
+ "note": "正式保存：在 include 模式的 notes 里只取消 todo.md：只缩小范围",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "build/",
+       "plan/"
+      ],
+      "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": 9,
+   "applies_at": "2026-12-13T12:00:00Z",
+   "notices": [],
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "build/",
+       "plan/"
+      ],
+      "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "widens": false
+  }
+ }
+}

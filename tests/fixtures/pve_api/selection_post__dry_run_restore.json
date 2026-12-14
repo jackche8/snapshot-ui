@@ -2,7 +2,8 @@
  "name": "selection_post__dry_run_restore",
  "states": [
   "dry_run",
-  "add_unit"
+  "add_unit",
+  "widens"
  ],
  "note": "试算：勾选 restore（未勾选的空文件夹）：没有要提示的事项",
  "request": {
@@ -108,7 +109,8 @@
       "exclude": []
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

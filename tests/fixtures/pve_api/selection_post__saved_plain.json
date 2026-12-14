@@ -2,7 +2,8 @@
  "name": "selection_post__saved_plain",
  "states": [
   "saved",
-  "remove_unit"
+  "remove_unit",
+  "narrows_only"
  ],
  "note": "正式保存：取消勾选整个 docs：没有要提示的事项，直接保存",
  "request": {
@@ -87,7 +88,8 @@
       ]
      }
     ]
-   }
+   },
+   "widens": false
   }
  }
 }

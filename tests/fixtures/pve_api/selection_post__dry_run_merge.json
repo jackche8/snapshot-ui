@@ -2,7 +2,8 @@
  "name": "selection_post__dry_run_merge",
  "states": [
   "dry_run",
-  "merge_gitignore"
+  "merge_gitignore",
+  "widens"
  ],
  "note": "试算：勾选 work/README.md：api 和 site 合并成 include 模式的 work，work 的 .gitignore 也会作用到它们里面",
  "request": {
@@ -95,7 +96,8 @@
       ]
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

@@ -48,7 +48,7 @@ def undo_auth_lines(path: str, record: object) -> None:
         return
     added = record.get("added") if isinstance(record, dict) else None
     restore = [ln for ln in (record.get("replaced") or []) if isinstance(ln, str)] if isinstance(record, dict) else []
-    with open(real, encoding="utf-8", errors="surrogateescape") as fh:
+    with open(real, encoding="utf-8", errors="surrogateescape", newline="") as fh:  # 原样读：\r 也是行的一部分
         lines = fh.read().split("\n")
     if not isinstance(added, str):
         if any(ln.rstrip().endswith(MARK) for ln in lines):
@@ -64,7 +64,7 @@ def undo_auth_lines(path: str, record: object) -> None:
     st = os.stat(real)
     tmp = f"{real}.tmp-{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
         fh.write("".join(ln + "\n" for ln in kept))
     os.chmod(tmp, st.st_mode & 0o777)
     if not PREFIX:

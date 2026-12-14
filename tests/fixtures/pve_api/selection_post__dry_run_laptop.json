@@ -3,7 +3,8 @@
  "states": [
   "dry_run",
   "offline",
-  "remove_unit"
+  "remove_unit",
+  "narrows_only"
  ],
  "note": "试算：离线时取消勾选整个 music（离线只允许取消）",
  "request": {
@@ -79,7 +80,8 @@
       "exclude": []
      }
     ]
-   }
+   },
+   "widens": false
   }
  }
 }

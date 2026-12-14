@@ -15,6 +15,7 @@ Has ZERO ZFS tools or privileges and NO container systemd timer.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import posixpath
@@ -23,6 +24,7 @@ import shlex
 import stat
 import sys
 import tempfile
+import time
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -80,6 +82,11 @@ STATS_XFER_FILES_RE = re.compile(
 )
 STATS_XFER_BYTES_RE = re.compile(r"^Total transferred file size:\s*([0-9,]+)", re.MULTILINE)
 STATS_RECV_BYTES_RE = re.compile(r"^Total bytes received:\s*([0-9,]+)", re.MULTILINE)
+# v2 sizes (design §5): the round's file list is what is backed up of the unit.
+STATS_TOTAL_SIZE_RE = re.compile(r"^Total file size:\s*([0-9,]+)", re.MULTILINE)
+STATS_FILE_KINDS_RE = re.compile(r"^Number of files:\s*[0-9,]+\s*\(([^)]*)\)", re.MULTILINE)
+STATS_REG_RE = re.compile(r"\breg:\s*([0-9,]+)")
+INCLUDE_SIZE_BUDGET_SECONDS = 20
 
 AUTH_OR_PROTO_PATTERNS = (
     "permission denied",
@@ -509,11 +516,21 @@ def _safe_components(path_str: str) -> list[str]:
     parts = [p for p in rel.split("/") if p and p != "."]
     if not parts or any(p == ".." for p in parts):
         raise ValueError(f"invalid relative path: {path_str}")
+    if parts[0] == ".zfs":  # the mirror root is the dataset root: <mirror>/.zfs is ZFS's snapshot directory
+        raise ValueError(f"a synced directory cannot map onto the mirror dataset's .zfs directory: {path_str}")
     return parts
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
     return OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _snapdir_entry(rel: str) -> str | None:
+    """`<snap>` when rel (a mountpoint relative to the mirror root) is exactly `.zfs/snapshot/<snap>`."""
+    parts = rel.split("/")
+    if len(parts) == 3 and parts[:2] == [".zfs", "snapshot"] and parts[2] not in ("", ".", ".."):
+        return parts[2]
+    return None
 
 
 def check_no_nested_mounts(
@@ -523,6 +540,16 @@ def check_no_nested_mounts(
 
     Rejects ANY mount strictly under mirror_root, AND fails closed with '挂载表过大，无法确认'
     if total bytes exceed MAX_MOUNTINFO_BYTES or total lines exceed MAX_MOUNTINFO_LINES.
+
+    The one exception is ZFS's own snapshot automount.  Opening `<dataset mountpoint>/.zfs/snapshot/<snap>`
+    (the gate browsing history, an admin looking at a snapshot) makes ZFS mount that read-only snapshot
+    there for a few minutes, on the host and, by mount propagation, in this container.  It is not a
+    place any round writes to, so it is allowed when, and only when, the mount at mirror_root is one
+    whole ZFS dataset D (fstype zfs, root `/`) and the nested mount is fstype zfs, root `/`, source
+    exactly `D@<snap>` and mountpoint exactly `<mirror_root>/.zfs/snapshot/<snap>`.  Anything else under
+    mirror_root, including any mount deeper inside a snapshot, is still refused.  rsync never reaches
+    `.zfs`: every target is `<mirror_root>/<synced dir>`, and _safe_components refuses a dir whose first
+    component is `.zfs`.
     """
     try:
         st_base = os.lstat(mirror_root)
@@ -537,10 +564,13 @@ def check_no_nested_mounts(
     if not prefixes:
         return f"invalid mirror root path: {mirror_root}"
 
+    roots = {p for p in (norm_raw, norm_real) if p and p != "/"}
     mi_path = MOUNTINFO_PATH if mountinfo_path is None else mountinfo_path
     total_bytes = 0
     line_count = 0
     non_empty_lines = 0
+    root_mounts: set[tuple[str, str, str]] = set()  # (fstype, source, root) of the mounts AT mirror_root
+    snap_mounts: list[tuple[str, str, str]] = []    # (mountpoint, source, snap) of snapshot automounts under it
     try:
         with open(mi_path, "rb") as fh:
             while True:
@@ -562,14 +592,30 @@ def check_no_nested_mounts(
                 if len(fields) < 7 or "-" not in fields[6:]:
                     return f"malformed mountinfo entry in {mi_path}; refusing sync"
                 mp = posixpath.normpath(_unescape_mountinfo_path(fields[4]))
+                sep = fields.index("-", 6)
+                fstype = fields[sep + 1] if len(fields) > sep + 1 else ""
+                source = _unescape_mountinfo_path(fields[sep + 2]) if len(fields) > sep + 2 else ""
+                mount_root = _unescape_mountinfo_path(fields[3])
+                if mp in roots:
+                    root_mounts.add((fstype, source, mount_root))
                 for pref in prefixes:
                     if mp.startswith(pref):
-                        return f"nested mountpoint detected under mirror root {mirror_root}: {mp}"
+                        snap = _snapdir_entry(mp[len(pref):])
+                        if snap is None or fstype != "zfs" or mount_root != "/":
+                            return f"nested mountpoint detected under mirror root {mirror_root}: {mp}"
+                        snap_mounts.append((mp, source, snap))
+                        break
     except OSError as exc:
         return f"failed to read mountinfo {mi_path}: {exc}"
 
     if non_empty_lines == 0:
         return f"mountinfo {mi_path} is empty; refusing sync"
+    if snap_mounts:
+        (fstype, dataset, mount_root), = root_mounts if len(root_mounts) == 1 else (("", "", ""),)
+        whole_dataset = fstype == "zfs" and mount_root == "/" and bool(dataset) and "@" not in dataset
+        for mp, source, snap in snap_mounts:
+            if not whole_dataset or source != f"{dataset}@{snap}":
+                return f"nested mountpoint detected under mirror root {mirror_root}: {mp}"
     return None
 
 
@@ -719,7 +765,67 @@ def parse_rsync_stats(stdout_text: str) -> dict[str, int]:
         "files_transferred": _extract(STATS_XFER_FILES_RE),
         "bytes_transferred": _extract(STATS_XFER_BYTES_RE),
         "bytes_received": _extract(STATS_RECV_BYTES_RE),
+        "selected": _selected_size(stdout_text),
     }
+
+
+def _selected_size(stdout_text: str) -> dict[str, int] | None:
+    """`Total file size` and the regular files of `Number of files: N (reg: R, dir: D, ...)` (rsync 3.1+;
+    no `reg:` in the brackets means no regular file).  None when the output has neither."""
+    total, kinds = STATS_TOTAL_SIZE_RE.search(stdout_text), STATS_FILE_KINDS_RE.search(stdout_text)
+    if total is None or kinds is None:
+        return None
+    reg = STATS_REG_RE.search(kinds.group(1))
+    return {"bytes": int(total.group(1).replace(",", "")), "files": int(reg.group(1).replace(",", "")) if reg else 0}
+
+
+def unit_filter_sig(filter_args: list[str]) -> str:
+    """Design §4.5: what a unit is synced with (its compiled filter rules, the global three included)."""
+    return hashlib.sha256(json.dumps(filter_args, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _tree_size(top: str, deadline: float) -> dict[str, int] | None:
+    """Regular files under `top` in the mirror, without following links; None when out of time."""
+    st = os.lstat(top)
+    if stat.S_ISREG(st.st_mode):
+        return {"bytes": st.st_size, "files": 1}
+    total, files, todo = 0, 0, [top] if stat.S_ISDIR(st.st_mode) else []
+    while todo:
+        if time.monotonic() > deadline:
+            return None
+        try:
+            with os.scandir(todo.pop()) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        todo.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                        files += 1
+        except OSError:
+            continue
+    return {"bytes": total, "files": files}
+
+
+def measure_include_items(mirror_root: str, units: list[dict[str, Any]], sizes: dict[str, dict[str, int]],
+                          budget: float = INCLUDE_SIZE_BUDGET_SECONDS) -> None:
+    """Design §5: each included top-level item of a unit this round synced cleanly, read from the
+    mirror (a file: lstat; a folder: only that folder is walked).  All of them together get `budget`
+    seconds; what is not reached is left out (the page shows "—") and tried again next round."""
+    deadline = time.monotonic() + budget
+    for unit in units:
+        if unit["include"] is None or unit["path"] not in sizes:
+            continue
+        for name in unit["include"]:
+            path = f"{unit['path']}/{name.rstrip('/')}"
+            if len(sizes) >= cvc.MAX_SELECTED_SIZES:
+                return
+            try:
+                size = _tree_size(os.path.join(mirror_root, path.lstrip("/")), deadline)
+            except OSError:
+                continue  # not in the mirror (gone on the computer)
+            if size is None:
+                return
+            sizes[path] = size
 
 
 def rrsync_remote_spec(pull_target: str, src_dir: str, rrsync_root: str) -> str:
@@ -740,10 +846,17 @@ def sync_directory(
     rsync_bin: str,
     ssh_bin: str,
     unit_rules: list[str] | None = None,
+    selection_changed: bool = False,
+    include_unit: bool = False,
+    sizes: dict[str, dict[str, int]] | None = None,
 ) -> tuple[dict[str, int], list[str], list[dict[str, Any]], str | None, bool]:
     """Sync one directory into /mirror/<name>/<rel>/.
 
     Returns (dir_result, dir_warnings, structured_anomalies, hard_error_or_none, is_unreachable).
+    `selection_changed`: the unit's rules differ from the last clean round (design §4.5), so a
+    deletion anomaly says it may come from the change.  `include_unit`: the unit backs up only its
+    checked items (§4.7), so "empty" and "missing" anomalies get the texts that say what they mean.  `sizes` collects the unit's size (§5) when
+    the transfer completed.
     """
     rel = src_dir.lstrip("/")
     dst_dir = os.path.join(src_mirror_dir, rel)
@@ -845,13 +958,15 @@ def sync_directory(
         or "change_dir" in stderr_lower
     )
 
+    changed = {"selection_changed": 1} if selection_changed else {}
+    kind = {"include_unit": 1} if include_unit else {}
     if rc == 25:
         anomalies.append(
-            {"dir": src_dir, "code": "max_delete", "params": {"max_delete": max_delete}}
+            {"dir": src_dir, "code": "max_delete", "params": {"max_delete": max_delete, **changed}}
         )
     if missing_dir:
         anomalies.append(
-            {"dir": src_dir, "code": "missing_dir", "params": {"rsync_rc": rc}}
+            {"dir": src_dir, "code": "missing_dir", "params": {"rsync_rc": rc, **kind}}
         )
     elif rc == 23:
         anomalies.append(
@@ -866,7 +981,7 @@ def sync_directory(
             {
                 "dir": src_dir,
                 "code": "deleted_over_threshold",
-                "params": {"deleted_files": stats["deleted_files"], "threshold": alert_threshold},
+                "params": {"deleted_files": stats["deleted_files"], "threshold": alert_threshold, **changed},
             }
         )
     if (
@@ -886,7 +1001,9 @@ def sync_directory(
             }
         )
     if rc in (0, 24, 25) and stats["files"] == 0:
-        anomalies.append({"dir": src_dir, "code": "empty_dir", "params": {}})
+        anomalies.append({"dir": src_dir, "code": "empty_dir", "params": {**kind}})
+    if sizes is not None and rc in (0, 24) and stats["selected"] is not None:
+        sizes[src_dir] = stats["selected"]
 
     # Ruling #4: Only rc in (0, 24) counts as dir success; EVERY non-(0, 24) dir carries explicit `error`!
     hard_err: str | None = None
@@ -1059,6 +1176,8 @@ def cmd_sync(
         using_fallback = False
         triggered_by_nonce: str | None = None
         unit_rules: dict[str, list[str]] | None = None
+        selection_units: list[dict[str, Any]] = []
+        selected_sizes: dict[str, dict[str, int]] = {}
         applied_revision: int | None = None
         unreachable_info: dict[str, Any] | None = None
         outcome = "failed"
@@ -1178,6 +1297,7 @@ def cmd_sync(
                     else:
                         active_vault = merged
                         unit_rules = {u["path"]: cvc.unit_filter_rules(u) for u in selection["units"]}
+                        selection_units = selection["units"]
                         applied_revision = host_input["revision"]
 
             # Step 2: Schedule gate + immediate backup request_nonce override.
@@ -1277,14 +1397,18 @@ def cmd_sync(
             pre_sync_failed = bool(errors)
             hard_errors: list[str] = []
             new_dir_counts: dict[str, int] = {}
+            new_sigs: dict[str, str] = {}
             rsync_unreachable = False
 
             if active_vault is not None and not pre_sync_failed:
                 active_set = set(active_vault["dirs"])
+                # Design §4.4: a former unit is stale only when no current unit covers it any more (one merged
+                # into an include-mode parent, or absorbed by a checked parent, is still backed up).
+                cover_units = selection_units or [{"path": d, "include": None, "exclude": []} for d in active_set]
                 stale_candidates = sorted(
                     d
                     for d in (known_from_state - active_set)
-                    if d.startswith(f"{src['rrsync_root']}/")
+                    if d.startswith(f"{src['rrsync_root']}/") and not cvc.covered(d, cover_units, is_dir=True)
                 )
                 existing_counts, found_stale, prep_err = prep_mirror_dirs(
                     src_mirror_dir, active_vault["dirs"], stale_candidates
@@ -1296,6 +1420,7 @@ def cmd_sync(
                 else:
                     stale_subtrees = found_stale
                     dir_file_counts = state.get("dir_file_counts", {})
+                    last_sigs = state.get("unit_filter_sigs") if isinstance(state.get("unit_filter_sigs"), dict) else {}
                     for src_dir in active_vault["dirs"]:
                         prev_cnt_raw = dir_file_counts.get(src_dir)
                         prev_cnt = (
@@ -1303,6 +1428,15 @@ def cmd_sync(
                             if isinstance(prev_cnt_raw, int) and not isinstance(prev_cnt_raw, bool)
                             else None
                         )
+                        # Design §4.5: rules that changed since the last clean round make the file count
+                        # baseline meaningless (no drop check this round) and explain deletions.  The new
+                        # signature is kept only together with a new baseline (a clean round), so the
+                        # change keeps counting until one is taken.
+                        rules_now = unit_rules.get(src_dir) if unit_rules is not None else None
+                        sig = unit_filter_sig(cvc.build_rsync_filter_args(active_vault, src_dir, rules_now))
+                        rules_changed = last_sigs.get(src_dir) != sig
+                        if rules_changed:
+                            prev_cnt = None
                         dir_res, dir_warns, dir_anoms, hard_err, is_unreach = sync_directory(
                             cfg=cfg,
                             src=src,
@@ -1313,7 +1447,10 @@ def cmd_sync(
                             prev_files=prev_cnt,
                             rsync_bin=rsync_bin,
                             ssh_bin=ssh_bin,
-                            unit_rules=unit_rules.get(src_dir) if unit_rules is not None else None,
+                            unit_rules=rules_now,
+                            selection_changed=rules_changed,
+                            include_unit=any(u["path"] == src_dir and u["include"] is not None for u in selection_units),
+                            sizes=selected_sizes,
                         )
                         dirs_report[src_dir] = dir_res
                         warnings.extend(dir_warns)
@@ -1335,6 +1472,9 @@ def cmd_sync(
                             errors.append(hard_err)
                         elif not dir_anoms:
                             new_dir_counts[src_dir] = dir_res["files"]
+                            new_sigs[src_dir] = sig
+                    if not rsync_unreachable:
+                        measure_include_items(src_mirror_dir, selection_units, selected_sizes)
 
                     if rsync_unreachable and not hard_errors and not anomalies:
                         unreachable_info = _record_unreachable(state, started_at)
@@ -1391,6 +1531,9 @@ def cmd_sync(
                                     dfc = state.setdefault("dir_file_counts", {})
                                     for d, cnt in new_dir_counts.items():
                                         dfc[d] = cnt
+                                    # A clean round: every current unit, and only those (a unit dropped and
+                                    # added again later counts as changed).
+                                    state["unit_filter_sigs"] = new_sigs
                                     save_sync_state(sync_state_path, state)
                         elif all_dirs_present and ok_dir_count >= 1 and non_ok_have_error:
                             # Ruling #4: partial requires >=1 dir with rc in (0, 24) and all other dirs carrying explicit rc + error!
@@ -1460,6 +1603,7 @@ def cmd_sync(
             "stale_subtrees": [] if outcome == "unreachable" else stale_subtrees,
             "triggered_by_nonce": None if outcome == "unreachable" else triggered_by_nonce,
             "applied_revision": applied_revision if outcome in ("synced", "partial") else None,
+            "selected_sizes": selected_sizes if outcome in ("synced", "partial") else {},
             "keep_all_days": active_vault["keep_all_days"] if active_vault else None,
             "keep_daily_days": active_vault["keep_daily_days"] if active_vault else None,
             "effective_config": eff_cfg_out,

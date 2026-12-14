@@ -2,7 +2,8 @@
  "name": "selection_post__saved_absorbs",
  "states": [
   "saved",
-  "absorbs_excludes"
+  "absorbs_excludes",
+  "widens"
  ],
  "note": "正式保存：勾选 work：备份它下面的全部内容，之前在 site 里取消的 tmp/ 会恢复",
  "request": {
@@ -81,7 +82,8 @@
       "exclude": []
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

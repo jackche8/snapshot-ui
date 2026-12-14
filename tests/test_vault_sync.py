@@ -1559,6 +1559,104 @@ def test_r11_item2_agent_only_enoent_means_missing_eio_and_symlink_fail_closed(
     assert read_json(report_path)["run_id"] == "run_r11_ok00"
 
 
+SNAP = "code-20261214T112301Z-aca73a29"
+
+
+def test_r11_item1_the_mirror_datasets_own_snapshot_automount_is_not_a_nested_mount(tmp_path: Path) -> None:
+    """Browsing history opens `<mountpoint>/.zfs/snapshot/<snap>`, and ZFS automounts that snapshot for a few
+    minutes (host, and the container through propagation).  zfs_it [16/18] found the next round refused with
+    "nested mountpoint".  Only that exact automount is let through; every other mount under the mirror root,
+    and a synced dir mapping onto `.zfs`, is still refused, and rsync never runs."""
+    paths = setup_sync_env(tmp_path / "automount", vault_dirs=["/data/projects"])
+    (paths["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
+    mirror = str(paths["mirror_dir"])
+    base = "27 2 0:24 / / rw,relatime shared:1 - zfs rpool/ROOT rw\n"
+    root_line = f"40 27 0:50 / {mirror} rw,relatime shared:20 - zfs vault/sources/desktop rw,xattr,posixacl\n"
+
+    def snap_line(mp: str, source: str, *, fstype: str = "zfs", root: str = "/") -> str:
+        return f"90 40 0:91 {root} {mp} ro,relatime shared:44 - {fstype} {source} ro,xattr,posixacl\n"
+
+    automount = snap_line(f"{mirror}/.zfs/snapshot/{SNAP}", f"vault/sources/desktop@{SNAP}")
+    mi_ok = tmp_path / "mountinfo_automount"
+    mi_ok.write_text(base + root_line + automount, encoding="utf-8")
+    rsync_log = tmp_path / "rsync_spy.log"
+    rsync_spy = tmp_path / "rsync_spy.sh"
+    rsync_spy.write_text(f'#!/bin/sh\necho "$@" >> "{rsync_log}"\nexec /usr/bin/rsync "$@"\n', encoding="utf-8")
+    rsync_spy.chmod(0o755)
+    proc, res = run_sync_cmd(paths, now_ts=1797150000, run_id="run_automount_ok",
+                             extra_env={"TEST_MOUNTINFO_PATH": str(mi_ok), "RSYNC_BIN": str(rsync_spy)})
+    assert proc.returncode == 0 and res["outcome"] == "synced", (proc.stderr, res.get("errors"))
+    assert rsync_log.exists() and (paths["mirror_dir"] / "data" / "projects" / "app.py").is_file()
+
+    sync_mod = load_script_module(Path(CODE_VAULT_SYNC_BIN), "code_vault_sync_automount")
+    refused = {
+        "another dataset's snapshot": base + root_line + snap_line(f"{mirror}/.zfs/snapshot/{SNAP}",
+                                                                   f"vault/sources/laptop@{SNAP}"),
+        "snapshot name differs": base + root_line + snap_line(f"{mirror}/.zfs/snapshot/{SNAP}",
+                                                              "vault/sources/desktop@other"),
+        "not a snapshot": base + root_line + snap_line(f"{mirror}/.zfs/snapshot/{SNAP}", "vault/sources/desktop"),
+        "not zfs": base + root_line + snap_line(f"{mirror}/.zfs/snapshot/{SNAP}", "tmpfs", fstype="tmpfs"),
+        "part of a snapshot": base + root_line + snap_line(f"{mirror}/.zfs/snapshot/{SNAP}",
+                                                          f"vault/sources/desktop@{SNAP}", root="/data"),
+        "deeper inside a snapshot": base + root_line + automount + snap_line(
+            f"{mirror}/.zfs/snapshot/{SNAP}/data", f"vault/sources/desktop@{SNAP}"),
+        "elsewhere in .zfs": base + root_line + snap_line(f"{mirror}/.zfs/{SNAP}", f"vault/sources/desktop@{SNAP}"),
+        "mirror root is not a mount": base + automount,
+        "mirror root is part of a dataset": base + root_line.replace(" / ", " /sub ", 1) + automount,
+        "two mounts at the mirror root": base + root_line + root_line.replace("vault/sources/desktop",
+                                                                             "vault/sources/other") + automount,
+        "a nested dataset next to it": base + root_line + automount + snap_line(f"{mirror}/data/projects",
+                                                                                "vault/sources/desktop/projects"),
+    }
+    for label, text in refused.items():
+        mi = tmp_path / "mountinfo_refused"
+        mi.write_text(text, encoding="utf-8")
+        err = sync_mod.check_no_nested_mounts(mirror, mountinfo_path=str(mi))
+        assert err is not None and "nested mountpoint" in err, label
+    assert sync_mod.check_no_nested_mounts(mirror, mountinfo_path=str(mi_ok)) is None
+
+    mi = tmp_path / "mountinfo_refused"
+    mi.write_text(refused["another dataset's snapshot"], encoding="utf-8")
+    rsync_log.unlink()
+    proc, res = run_sync_cmd(paths, now_ts=1797150000 + 3 * 3600, run_id="run_automount_bad",
+                             extra_env={"TEST_MOUNTINFO_PATH": str(mi), "RSYNC_BIN": str(rsync_spy)})
+    assert proc.returncode != 0 and res["outcome"] == "failed" and not rsync_log.exists()
+    assert any("nested mountpoint" in e for e in res["errors"]), res["errors"]
+
+    # rsync and --delete never reach .zfs: no synced dir may map onto it
+    with pytest.raises(ValueError, match=".zfs"):
+        sync_mod._safe_components("/.zfs/snapshot/x")
+    _, _, prep_err = sync_mod.prep_mirror_dirs(mirror, ["/.zfs/snapshot"], [])
+    assert prep_err is not None and ".zfs" in prep_err
+    assert not (paths["mirror_dir"] / ".zfs").exists()
+    assert sync_mod._safe_components("/data/.zfs") == ["data", ".zfs"]  # a folder named .zfs deeper down is a folder
+
+
+def test_a_former_unit_still_covered_by_a_current_one_is_not_stale(tmp_path: Path) -> None:
+    """Design §4.4: stale_subtrees lists former units that no current unit covers any more.  Units merged into an
+    include-mode parent are still backed up; before, every former path that was not itself a unit was listed."""
+    paths = setup_sync_env(tmp_path / "stale", vault_dirs=["/data/old", "/data/work/api", "/data/work/site"])
+    data = paths["remote_data"]
+    for rel in ("old/x.txt", "work/api/a.py", "work/site/s.html", "work/README.md"):
+        (data / rel).parent.mkdir(parents=True, exist_ok=True)
+        (data / rel).write_text("x\n", encoding="utf-8")
+    proc, first = run_sync_cmd(paths, now_ts=1797150000, run_id="run_stale_1")
+    assert proc.returncode == 0 and first["outcome"] == "synced", first["errors"]
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_stale_test")
+    merged = {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True},
+              "units": [{"path": "/data/work", "include": ["README.md", "api/", "site/"], "exclude": []}]}
+    host_input = cvc.host_input_bytes({"vault": None, "request_nonce": None, "selection": merged, "revision": 1})
+    env = base_env({"CODE_VAULT_SYNC_CONFIG": str(paths["sync_cfg"]), "TEST_MIRROR_BASE_DIR": str(paths["mirror_base"]),
+                    "CODE_VAULT_NOW": str(1797150000 + 3 * 3600), "SSH_BIN": str(paths["ssh_wrapper"]),
+                    "LOGGER_BIN": FAKELOGGER_BIN, "FAKELOGGER_LOG": str(paths["sync_log"]), "TEST_AGENT_BIN": AGENT_BIN,
+                    "TEST_HOSTS_MAP_JSON": json.dumps(paths["hosts_map"])})
+    proc = subprocess.run([SYNC_TEST_SHIM_BIN, "sync", "--source", "desktop", "--run-id", "run_stale_2",
+                           "--host-config-stdin"], env=env, input=host_input, capture_output=True, check=False)
+    second = json.loads(proc.stdout)
+    assert proc.returncode == 0 and second["outcome"] == "synced", (second["errors"], proc.stderr)
+    assert second["stale_subtrees"] == ["/data/old"]
+
+
 def test_r12_mountinfo_beyond_4mb_detects_nested_mount_and_overlimit_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -2,7 +2,8 @@
  "name": "selection_post__saved_restore",
  "states": [
   "saved",
-  "add_unit"
+  "add_unit",
+  "widens"
  ],
  "note": "正式保存：勾选 restore（未勾选的空文件夹）：没有要提示的事项",
  "request": {
@@ -107,7 +108,8 @@
       "exclude": []
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

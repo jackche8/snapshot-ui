@@ -366,6 +366,36 @@ def test_rejoin_then_round_c_selection_saved_on_the_page(world: World) -> None:
     assert cached["dirs"] == PC_VAULT["dirs"] and cached["exclude"] == PC_VAULT["exclude"] and cached["keep_env"] is True
 
 
+def test_rejoin_then_round_g_programs_back_to_f3d0b72_after_v2_rounds(world: World) -> None:
+    """设计 §9：回退只换程序。v2 写过的东西（同步状态里的 unit_filter_sigs、status 里的 applied_selection、
+    selected_sizes、vault_usage）f3d0b72 都要读得懂：下一轮照常同步、拍快照、报告被电脑端接受，快照只增不减。"""
+    seed = _timeline_until_rejoin(world)
+    cfg_path = world.web / "config" / f"{SRC}.json"
+    current = read_json(cfg_path).get("revision", 0) if cfg_path.exists() else 0
+    saved = world.intake({"kind": "selection", "source": SRC, "base_revision": current, "selection": PVE_SELECTION}, T_DUE - 60)
+    assert saved["ok"] is True, saved
+    world.put("projects/tools/run.sh", "echo\n")
+    _assert_due_round_synced(world, seed, world.round(T_DUE))
+    narrower = {**PVE_SELECTION, "units": [{**PVE_SELECTION["units"][0], "exclude": ["old/", "tools/"]}, PVE_SELECTION["units"][1]]}
+    again = world.intake({"kind": "selection", "source": SRC, "base_revision": saved["revision"], "selection": narrower},
+                         T_DUE + 20 * 60)
+    assert again["ok"] is True, again
+    v2 = world.round(T_DUE + 25 * 60)
+    assert v2.returncode == 0, v2.stdout + v2.stderr
+    assert read_json(world.report)["status"] == "backed_up"
+    assert set(world.sync_state()["unit_filter_sigs"]) == {u["path"] for u in narrower["units"]}
+    assert {"applied_selection", "selected_sizes", "vault_usage"} <= set(world.status())
+    before, seq = [s["name"] for s in world.snapshots()], read_json(world.report)["host_seq"]
+
+    back = world.round(T_DUE + 50 * 60, old=True)
+    assert back.returncode == 0, back.stdout + back.stderr
+    report = read_json(world.report)  # 写进去了，说明电脑端的 f3d0b72 agent 接受了报告
+    assert (report["status"], report["errors"]) == ("backed_up", []) and report["host_seq"] > seq, report
+    after = [s["name"] for s in world.snapshots()]
+    assert after[:len(before)] == before and len(after) == len(before) + 1, (before, after)
+    assert world.mirror("projects/tools/run.sh").is_file(), "what v2 stopped syncing is still in the mirror"
+
+
 def _bundle(*, broken_agent: bool) -> bytes:
     from vault_web.server import PC_BUNDLE
 

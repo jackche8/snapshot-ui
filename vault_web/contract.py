@@ -135,8 +135,8 @@ class _Nullable:
 
 
 class _List:
-    def __init__(self, spec: Any, max_len: int | None = None) -> None:
-        self.spec, self.max_len = spec, max_len
+    def __init__(self, spec: Any, max_len: int | None = None, min_len: int = 0) -> None:
+        self.spec, self.max_len, self.min_len = spec, max_len, min_len
 
 
 class _Enum:
@@ -157,8 +157,8 @@ def nullable(spec: Any) -> _Nullable:
     return _Nullable(spec)
 
 
-def list_of(spec: Any, max_len: int | None = None) -> _List:
-    return _List(spec, max_len)
+def list_of(spec: Any, max_len: int | None = None, min_len: int = 0) -> _List:
+    return _List(spec, max_len, min_len)
 
 
 def enum(*values: str) -> _Enum:
@@ -213,6 +213,8 @@ def _check(spec: Any, value: Any, where: str) -> list[str]:
             return [f"{where}: expected a list"]
         if spec.max_len is not None and len(value) > spec.max_len:
             return [f"{where}: more than {spec.max_len} items"]
+        if len(value) < spec.min_len:
+            return [f"{where}: fewer than {spec.min_len} items" if value else f"{where}: must not be empty"]
         errs: list[str] = []
         for i, item in enumerate(value):
             errs += _check(spec.spec, item, f"{where}[{i}]")
@@ -253,7 +255,7 @@ COMPUTER = {
     "reason": nullable("str"),
     "last_backup": nullable("iso"),
     "next_round": nullable("iso"),
-    "roots": list_of("abs_path", 1),  # 第一期每台电脑一个根目录（设计 §3）
+    "roots": list_of("abs_path", 1, min_len=1),  # 第一期每台电脑正好一个根目录（设计 §3）；空列表是错误
     "selection": {
         "revision": "int",
         "applied_revision": nullable("int"),
@@ -316,7 +318,10 @@ SELECTION_POST_BODY = {"source": "source", "base_revision": "int", "selection": 
 # 保存前要提示的事项：path 是被勾选、恢复或加入的那一项；affected 是被吸收或合并的原单元（只有两种提示带）
 NOTICE = {"code": enum(*NOTICES), "path": "abs_path", "affected": list_of("abs_path", MAX_UNITS)}
 # selection：common.canonical_selection 给出的规范形（试算和正式保存都返回）。页面以它为准，和本地草稿不同时提示用户
-SELECTION_POST = {"revision": nullable("int"), "applies_at": nullable("iso"), "notices": list_of(NOTICE), "selection": SELECTION}
+# widens：common.selection_widens(已保存, selection)，按集合判断是否备份了已保存的勾选没有备份的内容（决策 #20）；
+#   页面在电脑离线时拦下 widens=true 的保存（离线只允许缩小范围），试算之后电脑才离线也一样
+SELECTION_POST = {"revision": nullable("int"), "applies_at": nullable("iso"), "notices": list_of(NOTICE), "selection": SELECTION,
+                  "widens": "bool"}
 
 # ---- 历史类接口（A 版原样，ls 每项加 sync_state）
 SOURCE_QUERY = {"source": "source"}

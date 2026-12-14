@@ -3,7 +3,8 @@
  "states": [
   "saved",
   "adds_whole",
-  "include_mode"
+  "include_mode",
+  "widens"
  ],
  "note": "正式保存：在 include 模式的 notes 里勾选 archive/2018.md：加入整个 archive/",
  "request": {
@@ -106,7 +107,8 @@
       ]
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

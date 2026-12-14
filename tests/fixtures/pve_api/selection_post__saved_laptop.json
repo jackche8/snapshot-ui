@@ -3,7 +3,8 @@
  "states": [
   "saved",
   "offline",
-  "remove_unit"
+  "remove_unit",
+  "narrows_only"
  ],
  "note": "正式保存：离线时取消勾选整个 music（离线只允许取消）",
  "request": {
@@ -78,7 +79,8 @@
       "exclude": []
      }
     ]
-   }
+   },
+   "widens": false
   }
  }
 }

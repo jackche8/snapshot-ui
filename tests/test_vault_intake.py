@@ -3,7 +3,7 @@
 Red lines covered here:
   * the page can only save a checked selection (with its revision), ask for a backup, or add a computer;
   * nothing it sends can delete a snapshot, release a hold or touch retention;
-  * removing a directory only stops future syncs; existing snapshots stay;
+  * removing a directory only stops future syncs (the real rounds are in test_vault_page_rounds.py);
   * a computer name that is already registered is never re-keyed or taken over.
 """
 
@@ -18,11 +18,7 @@ from typing import Any
 
 import pytest
 
-import fakezfs
 from conftest import CODE_VAULT_COMMON_PATH, SYSTEM_DIR, load_script_module, read_json, write_json
-from test_vault_known_issues import T0
-from test_vault_day_uncertain import _zfs_snaps
-from test_vault_report_order import _run_routed_snap, _setup_routed_env
 
 INTAKE_PATH = SYSTEM_DIR / "code-vault-intake"
 HOST_KEY = "ssh-ed25519 " + "A" * 68
@@ -257,6 +253,20 @@ def test_both_a_dry_run_and_a_save_answer_with_the_canonical_selection(host: Hos
     assert {k: read_json(host.web / "config" / "desktop.json")[k] for k in ("globals", "units")} == canonical
 
 
+def test_a_dry_run_tells_what_the_saved_selection_would_change(host: Host) -> None:
+    """The notices come from common.selection_notices(saved, new): re-checking old/ restores all of it."""
+    first = _save(host, 0)
+    assert (first["notices"], first["widens"]) == ([], True), "nothing saved yet: nothing to warn about, all of it is new"
+    back = {**SELECTION, "units": [SELECTION["units"][0], {**SELECTION["units"][1], "exclude": []}]}
+    dry = _save(host, 1, back, dry_run=True)
+    assert dry["notices"] == [{"code": "restore_deletes", "path": "/data/projects/build", "affected": []}], dry
+    assert dry["widens"] is True, "decision #20: re-checking build/ backs up more"
+    saved = _save(host, 1, back)
+    assert (saved["notices"], saved["widens"]) == (dry["notices"], True), "a save returns the same answer"
+    less = {**back, "units": [back["units"][1]]}
+    assert _save(host, 2, less, dry_run=True)["widens"] is False, "dropping a unit only backs up less"
+
+
 @pytest.mark.parametrize("content", [b"{not json", b"[]", b'{"schema": 9, "revision": 4}', b'{"schema": 2}'])
 def test_a_saved_selection_that_cannot_be_read_is_never_overwritten(host: Host, content: bytes) -> None:
     cfg_path = host.web / "config" / "desktop.json"
@@ -439,218 +449,3 @@ def test_join_rejects_bad_input_before_touching_anything(host: Host, field: str,
         assert not (host.web / "join").exists() or os.listdir(host.web / "join") == []
     fake = host.fake()
     assert fake["zfs_calls"] == [] and fake["calls"] == [] and read_json(host.snap_json) == before
-
-
-# ---------------------------------------------------------------------------
-# End to end: PVE-managed directories drive the real host + container + agent chain.
-# ---------------------------------------------------------------------------
-
-
-class PageRig:
-    """Real host rounds (routed code-vault-snap with the container's code-vault-sync) and the real intake."""
-
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, module: str) -> None:
-        self.p = _setup_routed_env(tmp_path / "pve", min_interval_minutes=10)
-        self.web = tmp_path / "web"
-        (self.web / "queue").mkdir(parents=True)
-        monkeypatch.setenv("CODE_VAULT_WEB_DIR", str(self.web))
-        monkeypatch.setenv("CODE_VAULT_SNAP_CONFIG", str(self.p["snap_cfg"]))
-        monkeypatch.setenv("SYSTEMCTL_BIN", "/bin/true")
-        monkeypatch.setenv("LOGGER_BIN", "/bin/true")
-        self.intake = load_script_module(INTAKE_PATH, module)
-        self.seq = 0
-
-    def ask(self, body: dict[str, Any]) -> dict[str, Any]:
-        self.seq += 1
-        rid = f"{2000 + self.seq}-{self.seq:016x}"
-        write_json(self.web / "queue" / f"{rid}.json", {**body, "id": rid})
-        self.intake.process_queue()
-        return read_json(self.web / "result" / f"{rid}.json")
-
-    def rnd(self, at: int) -> Any:
-        return _run_routed_snap(self.p, now_ts=T0 + at,
-                                extra_env={"CODE_VAULT_BOOTTIME": str(32_100 + at), "CODE_VAULT_WEB_DIR": str(self.web)})
-
-
-def test_removing_a_directory_on_the_page_only_stops_future_syncs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_e2e")
-    p, web, ask, rnd = rig.p, rig.web, rig.ask, rig.rnd
-    cfg = read_json(p["desktop_cfg"])
-    cfg["vault"]["dirs"] = ["/data/projects", "/data/notes"]
-    write_json(p["desktop_cfg"], cfg)
-    (p["remote_data"] / "notes").mkdir(exist_ok=True)
-    app, note = p["remote_data"] / "projects" / "app.py", p["remote_data"] / "notes" / "todo.md"
-    app.write_text("v0\n")
-    note.write_text("n0\n")
-
-    # Round 1: nothing set on the page yet, the PC's own list drives (smooth migration).
-    assert rnd(0).returncode == 0
-    mirror = Path(p["mountpoint"]) / "data"
-    assert (mirror / "projects" / "app.py").read_text() == "v0\n" and (mirror / "notes" / "todo.md").read_text() == "n0\n"
-    status = read_json(web / "status" / "desktop.json")
-    assert status["report"]["status"] == "backed_up" and status["effective_config"]["root"] == "/data"
-    assert sorted(status["effective_config"]["dirs"]) == ["/data/notes", "/data/projects"]
-    snaps1 = [s["name"] for s in _zfs_snaps(p)]
-    assert len(snaps1) == 1
-
-    # The page removes /data/notes and asks for a backup now.
-    globs = {"exclude": cfg["vault"]["exclude"], "keep_env": True, "respect_gitignore": True}
-    only_projects = {"globals": globs, "units": [{"path": "/data/projects", "include": None, "exclude": []}]}
-    assert ask({"kind": "selection", "source": "desktop", "base_revision": 0, "selection": only_projects})["revision"] == 1
-    saved = (web / "config" / "desktop.json").read_bytes()
-    assert ask({"kind": "backup_now", "source": "desktop"})["ok"] is True
-    nonce = read_json(web / "request" / "desktop.json")["nonce"]
-    app.write_text("v1\n")
-    note.write_text("n1 must not be copied\n")
-    # The host's own minimum interval is a floor the page cannot get around.
-    assert rnd(120).returncode == 0
-    assert (mirror / "projects" / "app.py").read_text() == "v0\n" and len(_zfs_snaps(p)) == 1
-    r2 = rnd(660)  # past the host floor, still inside the PC's 20 minute schedule: the request forces it
-    assert r2.returncode == 0, r2.stderr
-    assert (mirror / "projects" / "app.py").read_text() == "v1\n"
-    assert (mirror / "notes" / "todo.md").read_text() == "n0\n", "a removed directory is no longer synced"
-    rep = read_json(p["report_path"])
-    assert rep["status"] == "backed_up" and rep["effective_config"]["dirs"] == ["/data/projects"]
-    assert rep["triggered_by_nonce"] == nonce
-    snaps2 = [s["name"] for s in _zfs_snaps(p)]
-    assert snaps2[: len(snaps1)] == snaps1 and len(snaps2) == 2, "history stays; removing a directory deletes nothing"
-    assert not any(c[0] in ("destroy", "release") for c in fakezfs.load_state(str(p["zfs_state"]))["history"])
-    # The PC's own list is no longer what counts, even though it still names /data/notes.
-    assert "/data/notes" in read_json(p["desktop_cfg"])["vault"]["dirs"]
-
-    # The same request is not served twice.
-    p["pct_log"].write_text("")
-    assert rnd(1320).returncode == 0
-    assert len(_zfs_snaps(p)) == 2
-
-    # A request made on the PC itself still works beside the page's, and neither replays the other.
-    p["request_file"].parent.mkdir(parents=True, exist_ok=True)
-    p["request_file"].write_text("pc-request-1\n")
-    app.write_text("v1b\n")
-    assert rnd(1980).returncode == 0  # 11 minutes after the last sync: only the PC's request can force it
-    assert (mirror / "projects" / "app.py").read_text() == "v1b\n"
-    assert read_json(p["report_path"])["triggered_by_nonce"] == "pc-request-1"
-    assert rnd(2640).returncode == 0
-    assert len(_zfs_snaps(p)) == 3, "the page's older request is not served a second time"
-    app.write_text("v1\n")
-    assert rnd(3300).returncode == 0 and len(_zfs_snaps(p)) == 4  # the regular 20 minute schedule
-
-    # A settings file that cannot be used stops the sync instead of silently using the PC's list again.
-    (web / "config" / "desktop.json").write_text("{not json")
-    app.write_text("v2\n")
-    r4 = rnd(5400)
-    assert r4.returncode != 0
-    assert (mirror / "projects" / "app.py").read_text() == "v1\n", "no sync with unusable settings"
-    assert len(_zfs_snaps(p)) == 4
-    assert read_json(web / "status" / "desktop.json")["settings_error"] == "PVE 上保存的目录设置无法读取"
-    # The page cannot paper over it (that would restart the revision); once it is repaired on PVE, syncing resumes.
-    res = ask({"kind": "selection", "source": "desktop", "base_revision": 1, "selection": only_projects})
-    assert (res["ok"], res["code"]) == (False, "host_refused")
-    assert (web / "config" / "desktop.json").read_text() == "{not json"
-    (web / "config" / "desktop.json").write_bytes(saved)
-    assert rnd(7200).returncode == 0
-    assert (mirror / "projects" / "app.py").read_text() == "v2\n"
-    status = read_json(web / "status" / "desktop.json")
-    assert status["settings_error"] is None and status["report"]["status"] == "backed_up"
-    assert not any(c[0] in ("destroy", "release") for c in fakezfs.load_state(str(p["zfs_state"]))["history"])
-
-
-def test_a_selection_counts_as_applied_once_a_held_snapshot_was_taken_with_it(tmp_path: Path,
-                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
-    """Decision #16 (revised): applied_revision moves once a round ran with the selection and its snapshot was taken
-    and held (report backed_up or partial).  A failed round, no snapshot or no hold keeps the last applied one."""
-    rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_b5")
-    status_path = rig.web / "status" / "desktop.json"
-    globs = {"exclude": read_json(rig.p["desktop_cfg"])["vault"]["exclude"], "keep_env": True, "respect_gitignore": True}
-
-    def select(base: int, *paths: str) -> None:
-        units = [{"path": path, "include": None, "exclude": []} for path in paths]
-        res = rig.ask({"kind": "selection", "source": "desktop", "base_revision": base,
-                       "selection": {"globals": globs, "units": units}})
-        assert res["revision"] == base + 1, res
-
-    def fails_once(cmd: str) -> None:
-        st = fakezfs.load_state(str(rig.p["zfs_state"]))
-        st["fail_rules"].append({"cmd": cmd, "once": True, "stderr": f"injected: {cmd} failed"})
-        fakezfs.save_state(str(rig.p["zfs_state"]), st)
-
-    def after_round(at: int) -> tuple[str, Any]:
-        rig.rnd(at)
-        status = read_json(status_path)
-        return status["report"]["status"], status.get("applied_revision")
-
-    for rel in ("projects/app.py", "desktop/note.txt", "backup/b.txt"):
-        (rig.p["remote_data"] / rel).parent.mkdir(parents=True, exist_ok=True)
-        (rig.p["remote_data"] / rel).write_text("v0\n")
-    assert rig.rnd(0).returncode == 0
-    select(0, "/data/projects")
-    fails_once("snapshot")
-    assert after_round(1320) == ("failed", None), "the round ran with the selection, but took no snapshot"
-    assert read_json(status_path)["effective_config"]["dirs"] == ["/data/projects"] and len(_zfs_snaps(rig.p)) == 1
-    assert after_round(2640) == ("backed_up", 1)
-
-    # A file that cannot be read in the new selection: partial, with a snapshot taken and held -> in effect.
-    select(1, "/data/projects", "/data/desktop")
-    locked = rig.p["remote_data"] / "desktop" / "locked.txt"
-    locked.write_text("x\n")
-    locked.chmod(0)
-    assert not os.access(locked, os.R_OK), "needs a user that cannot read a mode-000 file (not root)"
-    assert after_round(3960) == ("partial", 2)
-
-    # Snapshot taken but not held: not in effect; the last applied one stays.
-    select(2, "/data/projects", "/data/desktop", "/data/backup")
-    fails_once("hold")
-    assert after_round(5280) == ("failed", 2)
-    locked.chmod(0o644)
-    assert after_round(6600) == ("backed_up", 3)
-
-
-def test_an_unchecked_env_file_stays_out_of_the_mirror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Decision #18, with real rsync: an explicit uncheck wins over keep_env; keep_env still wins over the
-    global excludes and .gitignore."""
-    rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_b6")
-    data, mirror = rig.p["remote_data"], Path(rig.p["mountpoint"]) / "data"
-    (data / "projects" / "app").mkdir(parents=True, exist_ok=True)
-    (data / "projects" / "app" / "main.py").write_text("v0\n")
-    (data / "projects" / "lib").mkdir(exist_ok=True)
-    (data / "projects" / "lib" / ".gitignore").write_text(".env\n")
-    assert rig.rnd(0).returncode == 0
-    globs = {"exclude": [*read_json(rig.p["desktop_cfg"])["vault"]["exclude"], "*.local"], "keep_env": True,
-             "respect_gitignore": True}
-    unit = {"path": "/data/projects", "include": None, "exclude": ["app/.env", "app/.env.prod"]}
-    res = rig.ask({"kind": "selection", "source": "desktop", "base_revision": 0, "selection": {"globals": globs, "units": [unit]}})
-    assert res["revision"] == 1, res
-    for rel in ("app/.env", "app/.env.prod", "lib/.env", "lib/.env.local", "app/.env.test"):
-        (data / "projects" / rel).write_text("TOKEN=synthetic\n")
-    assert rig.rnd(1320).returncode == 0
-    assert read_json(rig.web / "status" / "desktop.json")["applied_revision"] == 1
-    copied = {rel: (mirror / "projects" / rel).is_file()
-              for rel in ("app/.env", "app/.env.prod", "lib/.env", "lib/.env.local", "app/.env.test")}
-    assert copied == {"app/.env": False, "app/.env.prod": False,  # unchecked by the user
-                      "lib/.env": True,                            # keep_env beats .gitignore
-                      "lib/.env.local": True,                      # keep_env beats a global exclude
-                      "app/.env.test": True}, copied               # keep_env, not unchecked
-
-
-def test_an_include_unit_backs_up_exactly_the_checked_top_level_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Design §4.2 with real rsync: `+ /<name>` per included item, `- /*`, then the unit's excludes, keep_env,
-    the global excludes and .gitignore.  Names are literal (a[1].md is not a1.md)."""
-    rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_include")
-    data, mirror = rig.p["remote_data"], Path(rig.p["mountpoint"]) / "data"
-    files = ("notes/todo.md", "notes/a[1].md", "notes/a1.md", "notes/other.txt", "notes/.env", "notes/plan/a.md",
-             "notes/plan/old/x.md", "notes/plan/.env", "notes/plan/build.log", "notes/plan/node_modules/m.js",
-             "notes/skip/b.md", "projects/app.py")
-    for rel in files:
-        (data / rel).parent.mkdir(parents=True, exist_ok=True)
-        (data / rel).write_text("v0\n")
-    (data / "notes" / "plan" / ".gitignore").write_text("*.log\n")
-    assert rig.rnd(0).returncode == 0
-    globs = {"exclude": read_json(rig.p["desktop_cfg"])["vault"]["exclude"], "keep_env": True, "respect_gitignore": True}
-    units = [{"path": "/data/notes", "include": ["a[1].md", "plan/", "todo.md"], "exclude": ["plan/old/"]},
-             {"path": "/data/projects", "include": None, "exclude": []}]
-    res = rig.ask({"kind": "selection", "source": "desktop", "base_revision": 0, "selection": {"globals": globs, "units": units}})
-    assert res["revision"] == 1, res
-    assert rig.rnd(1320).returncode == 0
-    assert read_json(rig.web / "status" / "desktop.json")["applied_revision"] == 1
-    got = {rel for rel in files if (mirror / rel).is_file()}
-    assert got == {"notes/todo.md", "notes/a[1].md", "notes/plan/a.md", "notes/plan/.env", "projects/app.py"}, sorted(got)

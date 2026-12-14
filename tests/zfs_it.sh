@@ -14,7 +14,9 @@
 #     B4 (0700 + distinct UIDs + real /etc/passwd & lxc.idmap check + source_name),
 #     R9-8/R10-4 (zfs-vault-agent v2 contract check rejecting failed+ok=true + `.vault.lock`),
 #     B9 (seed-map unmounted child rejection + vault-preview complete=false),
-#     B11 (`env` override + rc=1 + reason/state/snapshot count assertions).
+#     B11 (`env` override + rc=1 + reason/state/snapshot count assertions),
+#     v2 [16/19]–[19/19]: history browsing through the real gate (ZFS snapshot automount under the mirror root)
+#     followed by a synced round; unchecking; include-mode merge; rollback of the programs to BASELINE_REV.
 # Run as root by supervisor: `sudo bash tests/zfs_it.sh`
 set -euo pipefail
 
@@ -1142,3 +1144,210 @@ for _ds in "${VAULT_POOL}/sources/desktop" "${VAULT_POOL}/sources/laptop"; do
   done
 done
 echo "PASS: R17 wall-clock rollback continued syncing, snapshotting with vault hold, and delivering valid v3 host_seq report"
+
+# ---------------------------------------------------------------------------------------------------------------
+# v2 (PVE page selection, design §4.4, §4.5, §4.3 merge, §9 rollback).  The page's saves go through the real
+# code-vault-intake (as the gate hands them over); rounds are the real host + container, desktop only.
+# BASELINE_REV: the programs a rollback goes back to (default f3d0b72, the version in production before v2).
+BASELINE_REV="${BASELINE_REV:-f3d0b72}"
+WEB_DIR="${WORK_DIR}/web"
+mkdir -p "${WEB_DIR}/queue"
+chmod 0755 "$WEB_DIR" "${WEB_DIR}/queue"
+export CODE_VAULT_WEB_DIR="$WEB_DIR"
+V2_T="$T_ROLLBACK_2"
+V2_BOOT="$BOOT_ROLLBACK_2"
+V2_SAVES=0
+V2_STATUS="${WEB_DIR}/status/desktop.json"
+DESK_DS="${VAULT_POOL}/sources/desktop"
+
+v2_round() {  # one desktop round 30 minutes (wall and monotonic) after the last one
+  V2_T="$(( V2_T + 1800 ))"
+  V2_BOOT="$(( V2_BOOT + 1800 ))"
+  run_snap_subcmd "$V2_T" "$V2_BOOT" run --source desktop
+}
+
+v2_save() {  # v2_save <base_revision> <selection JSON>: a page save, answered by the real intake
+  V2_SAVES="$(( V2_SAVES + 1 ))"
+  local rid
+  rid="$(( 3000 + V2_SAVES ))-$(printf '%016x' "$(( 3000 + V2_SAVES ))")"
+  python3 - "${WEB_DIR}/queue/${rid}.json" "$rid" "$1" "$2" <<'PY'
+import json, sys
+path, rid, base, selection = sys.argv[1], sys.argv[2], int(sys.argv[3]), json.loads(sys.argv[4])
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump({"kind": "selection", "source": "desktop", "base_revision": base, "selection": selection, "id": rid}, fh,
+              separators=(",", ":"))
+PY
+  env CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" LOGGER_BIN=/bin/true SYSTEMCTL_BIN=/bin/true \
+    python3 "${SYS_DIR}/code-vault-intake"
+  python3 - "${WEB_DIR}/result/${rid}.json" "$(( $1 + 1 ))" <<'PY'
+import json, sys
+res = json.load(open(sys.argv[1]))
+assert res.get("ok") is True and res.get("revision") == int(sys.argv[2]), res
+PY
+}
+
+v2_snapshots() { zfs list -H -t snapshot -o name -s createtxg -d 1 "$DESK_DS"; }
+
+v2_all_kept_and_held() {  # v2_all_kept_and_held <file with the snapshot names before>
+  local s
+  while read -r s; do
+    zfs list -H -t snapshot -o name "$s" >/dev/null 2>&1 || { echo "FAIL: v2 snapshot ${s} was deleted" >&2; exit 1; }
+  done < "$1"
+  v2_snapshots | while read -r s; do
+    zfs holds -H "$s" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
+      || { echo "FAIL: v2 snapshot ${s} has no vault hold" >&2; exit 1; }
+  done
+}
+
+v2_check() {  # v2_check <applied revision|->: the round backed up with no anomaly (and applied that revision)
+  python3 - "$V2_STATUS" "$1" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+rep = st["report"]
+assert rep["status"] == "backed_up" and rep["ok"] is True and rep["anomalies"] == [], rep
+assert sys.argv[2] == "-" or st.get("applied_revision") == int(sys.argv[2]), (st.get("applied_revision"), sys.argv[2])
+PY
+}
+
+v2_automounts() { findmnt -rn -o TARGET,SOURCE,FSTYPE | awk -v p="${VAULT_MNT_DESK}/.zfs/snapshot/" 'index($1, p) == 1'; }
+
+echo "[16/19] v2 history browsing: the gate opens a snapshot, ZFS automounts it under the mirror root; the next round still syncs"
+GATE_SNAP="$(v2_snapshots | tail -n 1)"
+GATE_SNAP="${GATE_SNAP##*@}"
+CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" python3 - "$SYS_DIR" "$GATE_SNAP" <<'PY'
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("code_vault_gate_it", sys.argv[1] + "/code-vault-gate")
+spec = importlib.util.spec_from_loader(loader.name, loader)
+gate = importlib.util.module_from_spec(spec)
+loader.exec_module(gate)
+assert sys.argv[2] in gate.r_snapshots({"source": "desktop"})["snapshots"]
+names = [e["name"] for e in gate.r_ls({"source": "desktop", "snap": sys.argv[2], "path": "data"})["entries"]]
+assert "projects" in names, names
+PY
+v2_automounts | awk -v t="${VAULT_MNT_DESK}/.zfs/snapshot/${GATE_SNAP}" -v s="${DESK_DS}@${GATE_SNAP}" \
+  '$1 == t && $2 == s && $3 == "zfs" { found=1 } END { exit !found }' \
+  || { echo "FAIL: v2 the gate's browse left no snapshot automount; this step cannot test anything" >&2; v2_automounts >&2; exit 1; }
+# Before the fix: the mount rule of BASELINE_REV (unchanged from R11-1 until v2) refuses this mirror; after: accepted.
+V2_OLD_SYS="${WORK_DIR}/v2_old_sys"
+mkdir -p "$V2_OLD_SYS"
+for f in code-vault-sync code_vault_common.py; do
+  git -c safe.directory='*' -C "$PROJECT_DIR" show "${BASELINE_REV}:system/${f}" > "${V2_OLD_SYS}/${f}"
+done
+for d in "$V2_OLD_SYS" "$SYS_DIR"; do
+  python3 - "${d}/code-vault-sync" "$VAULT_MNT_DESK" "$([[ "$d" == "$SYS_DIR" ]] && echo new || echo old)" <<'PY'
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("code_vault_sync_it", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sync = importlib.util.module_from_spec(spec)
+loader.exec_module(sync)
+err = sync.check_no_nested_mounts(sys.argv[2])
+if sys.argv[3] == "old":
+    assert err is not None and "nested mountpoint" in err and "/.zfs/snapshot/" in err, err
+else:
+    assert err is None, err
+print(f"  {sys.argv[3]} mount rule: {'refuses' if err else 'accepts'} the mirror with the snapshot automount")
+PY
+done
+v2_round  # nothing saved on the page yet: the computer's own list; the page now knows the root
+v2_check -
+v2_automounts | grep -q . || { echo "FAIL: v2 the automount was gone before the round; nothing was tested" >&2; exit 1; }
+echo "PASS: v2 a round right after browsing history through the gate synced with the snapshot automount in place"
+
+echo "[17/19] v2 unchecking: the folder stays in the mirror and in every snapshot; changed rules raise no file-drop alarm"
+SEL_BASE='{"globals":{"exclude":[".pp/tmp/",".tox/",".venv*/","node_modules/"],"keep_env":true,"respect_gitignore":true},"units":[{"path":"/data/backup","include":null,"exclude":[]},{"path":"/data/projects","include":null,"exclude":[]}]}'
+SEL_NOBIG='{"globals":{"exclude":[".pp/tmp/",".tox/",".venv*/","node_modules/"],"keep_env":true,"respect_gitignore":true},"units":[{"path":"/data/backup","include":null,"exclude":[]},{"path":"/data/projects","include":null,"exclude":["bigv2/"]}]}'
+v2_save 0 "$SEL_BASE"
+mkdir -p "${PROJ_ROOT}/bigv2"
+for i in $(seq -w 0 59); do printf 'x%s\n' "$i" > "${PROJ_ROOT}/bigv2/f${i}.txt"; done
+v2_round
+v2_check 1
+[[ "$(find "${DST_DESK_PROJ}/bigv2" -type f | wc -l)" -eq 60 ]]
+v2_save 1 "$SEL_NOBIG"
+V2_BEFORE="${WORK_DIR}/v2_snaps_before_uncheck"
+v2_snapshots > "$V2_BEFORE"
+v2_round
+v2_check 2  # no file_drop_over_threshold although 60 of ~70 files left the transfer
+[[ "$(find "${DST_DESK_PROJ}/bigv2" -type f | wc -l)" -eq 60 ]] \
+  || { echo "FAIL: v2 unchecked folder was removed from the mirror" >&2; exit 1; }
+V2_LATEST="$(v2_snapshots | tail -n 1)"
+[[ "$(find "${VAULT_MNT_DESK}/.zfs/snapshot/${V2_LATEST##*@}/data/projects/bigv2" -type f | wc -l)" -eq 60 ]] \
+  || { echo "FAIL: v2 latest snapshot lost the unchecked folder's last version" >&2; exit 1; }
+v2_all_kept_and_held "$V2_BEFORE"
+printf 'after_uncheck\n' > "${PROJ_ROOT}/demo/app.py"
+v2_round
+v2_check 2  # the new baseline holds
+echo "PASS: v2 unchecked folder kept (mirror + snapshots + holds), no false file-drop alarm after the rules changed"
+
+echo "[18/19] v2 include mode: checking a file merges the direct child units into an include-mode unit"
+WORK_SRC="${WORK_DIR}/mnt-src/data/work"
+mkdir -p "${WORK_SRC}/api" "${WORK_SRC}/site/tmp"
+printf 'api\n' > "${WORK_SRC}/api/a.py"
+printf 'site\n' > "${WORK_SRC}/site/s.html"
+printf 'tmp\n' > "${WORK_SRC}/site/tmp/t.txt"
+printf 'readme\n' > "${WORK_SRC}/README.md"
+printf 'other\n' > "${WORK_SRC}/other.txt"
+SEL_SPLIT='{"globals":{"exclude":[".pp/tmp/",".tox/",".venv*/","node_modules/"],"keep_env":true,"respect_gitignore":true},"units":[{"path":"/data/backup","include":null,"exclude":[]},{"path":"/data/projects","include":null,"exclude":["bigv2/"]},{"path":"/data/work/api","include":null,"exclude":[]},{"path":"/data/work/site","include":null,"exclude":["tmp/"]}]}'
+v2_save 2 "$SEL_SPLIT"
+v2_round
+v2_check 3
+SEL_MERGED="$(python3 - "$SYS_DIR" "$SEL_SPLIT" <<'PY'
+import json, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import code_vault_common as cvc
+merged, code = cvc.toggle_selection(json.loads(sys.argv[2]), "/data/work/README.md", is_dir=False, on=True, root="/data")
+assert code is None and merged["units"][-1] == {"path": "/data/work", "include": ["README.md", "api/", "site/"],
+                                                "exclude": ["site/tmp/"]}, (code, merged)
+print(json.dumps(merged, separators=(",", ":")))
+PY
+)"
+v2_save 3 "$SEL_MERGED"
+v2_round
+v2_check 4
+MIR_WORK="${VAULT_MNT_DESK}/data/work"
+[[ -f "${MIR_WORK}/README.md" && -f "${MIR_WORK}/api/a.py" && -f "${MIR_WORK}/site/s.html" ]] \
+  || { echo "FAIL: v2 merged include unit missing included items" >&2; exit 1; }
+[[ ! -e "${MIR_WORK}/other.txt" && ! -e "${MIR_WORK}/site/tmp" ]] \
+  || { echo "FAIL: v2 merged include unit copied an item it does not include" >&2; exit 1; }
+python3 - "$V2_STATUS" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+sizes = st["selected_sizes"]
+for path, files in (("/data/work/README.md", 1), ("/data/work/api", 1), ("/data/work/site", 1)):
+    assert sizes[path]["files"] == files and sizes[path]["bytes"] > 0, (path, sizes)
+assert sizes["/data/work"]["files"] == 3, sizes
+assert st["applied_selection"]["units"][-1]["path"] == "/data/work", st["applied_selection"]
+assert st["vault_usage"]["quota"] > 0 and st["vault_usage"]["used"] > 0, st["vault_usage"]
+PY
+echo "PASS: v2 include-mode merge synced exactly the included items; sizes, applied selection and usage published"
+
+echo "[19/19] v2 rollback drill: only the programs go back to ${BASELINE_REV}; one more round; snapshots only grow, host_seq rises"
+# BASELINE_REV refuses every mount under the mirror root, ZFS's snapshot automounts included ([16/19] shows it).
+# After a rollback no gate opens snapshots and the automounts expire (zfs_expire_snapshot, 300 s by default);
+# the drill unmounts the ones this run left instead of waiting.
+v2_automounts | while read -r _target _rest; do umount "$_target" || true; done  # one may expire meanwhile
+[[ -z "$(v2_automounts)" ]] || { echo "FAIL: v2 snapshot automounts still present before the rollback round" >&2; exit 1; }
+V2_SEQ_BEFORE="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["host_seq"])' "$SRC_REPORT_DESK")"
+V2_BEFORE_RB="${WORK_DIR}/v2_snaps_before_rollback"
+v2_snapshots > "$V2_BEFORE_RB"
+while read -r _mode _type _blob _path; do
+  _name="${_path#system/}"
+  git -c safe.directory='*' -C "$PROJECT_DIR" show "${BASELINE_REV}:${_path}" > "${SYS_DIR}/${_name}"
+  if [[ "$_mode" == "100755" ]]; then chmod 0755 "${SYS_DIR}/${_name}"; else chmod 0644 "${SYS_DIR}/${_name}"; fi
+done < <(git -c safe.directory='*' -C "$PROJECT_DIR" ls-tree "$BASELINE_REV" system/)
+v2_round
+v2_all_kept_and_held "$V2_BEFORE_RB"
+[[ "$(v2_snapshots | wc -l)" -eq $(( $(wc -l < "$V2_BEFORE_RB") + 1 )) ]] \
+  || { echo "FAIL: v2 rollback round did not add exactly one snapshot" >&2; exit 1; }
+[[ "$(zfs list -H -t snapshot -o codevault:complete "$(v2_snapshots | tail -n 1)")" == "1" ]]
+[[ "$(find "${DST_DESK_PROJ}/bigv2" -type f | wc -l)" -eq 60 && -f "${MIR_WORK}/README.md" ]] \
+  || { echo "FAIL: v2 rollback round deleted what v2 had backed up" >&2; exit 1; }
+python3 - "$SRC_REPORT_DESK" "$V2_SEQ_BEFORE" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["schema_version"] == 3 and rep["status"] == "backed_up" and rep["ok"] is True, rep
+assert rep["host_seq"] > int(sys.argv[2]), (rep["host_seq"], sys.argv[2])
+PY
+echo "PASS: v2 rollback to ${BASELINE_REV} programs read the v2 state, added one held snapshot, kept all others, host_seq rose"

@@ -2,7 +2,8 @@
  "name": "selection_post__dry_run",
  "states": [
   "dry_run",
-  "restore_deletes"
+  "restore_deletes",
+  "widens"
  ],
  "note": "试算：在 projects 里重新勾选 old/：恢复整个 old，停止同步期间删掉的文件也会从最新备份里删掉",
  "request": {
@@ -102,7 +103,8 @@
       ]
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }

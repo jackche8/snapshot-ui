@@ -2,7 +2,8 @@
  "name": "selection_post__dry_run_first",
  "states": [
   "dry_run",
-  "nothing_selected"
+  "nothing_selected",
+  "widens"
  ],
  "note": "试算：第一次勾选（spare 勾选 code）",
  "request": {
@@ -64,7 +65,8 @@
       "exclude": []
      }
     ]
-   }
+   },
+   "widens": true
   }
  }
 }
