@@ -16,7 +16,9 @@
 
 ## 1. 分支和红线
 
-- **`main`**：生产版本，即 f3d0b72。PVE 和本机都在运行它。
+- **`main`**：目前指向 `a489992`，即上一版 PVE 部署（A、B、C 三部分）。这一版已于 12-13 从 PVE 卸载。
+  - 生产上 PVE 和本机实际运行的是 `f3d0b72`，它是 main 的祖先。
+  - `v2` 基于 main，以后可以快进合并。
   - 在复审通过、并且部署核实之前，不要合并到 main。
 - **`v2`**：本分支，新功能在这里开发。
   - 请在 `v2` 上继续开发，或者从它拉出新分支，推送后通知用户。
@@ -106,9 +108,7 @@
 
 ## 5. 怎么测试
 
-- **单元和集成测试**：`python -m pytest -q tests/`。主管本机是每个文件一个进程并行跑，36 个文件。
-  - `cb0fc1b` 的结果见主管反馈。
-  - 上一版 `c0bba93` 是 1133 passed，141 秒。
+- **单元和集成测试**：`python -m pytest -q tests/`。主管本机是每个文件一个进程并行跑，共 36 个文件。`cb0fc1b`：1176 passed，194 秒；真实 ZFS 20/20 通过。
 - **页面测试**：`tests/test_pve_page.py`、`tests/test_pve_page_save.py`、`tests/test_snapshot_ui_e2e.py`。需要 Playwright 和无头 Chromium。
 - **页面逻辑测试**：`node tests/pve_page_logic.js web/pve/app.js tests/fixtures/pve_api`。
 - **真实 ZFS 测试**：`sudo bash tests/zfs_it.sh`，共 20 步。需要 root 和 ZFS，由主管在本机运行。
