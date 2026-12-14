@@ -2165,36 +2165,45 @@ def build_snapshot_report_summary(
     return items, last_success_iso, last_snapshot_iso, truncated, None
 
 
-def load_host_web_input(source_name: str) -> tuple[bytes | None, str | None]:
-    """Part B: directories/excludes and the "back up now" request set on the PVE page for one source.
+def load_host_web_input(
+    source_name: str, now_ts: float
+) -> tuple[bytes | None, dict[str, Any] | None, str | None]:
+    """What the PVE page has set: one source's directories/excludes and "back up now" request, and
+    the global settings (schedule and retention for every source).
 
-    Returns the JSON handed to `code-vault-sync --host-config-stdin`, or None when the page has set
-    nothing for this source (the PC's own config then keeps driving).  A file that exists but cannot
-    be used is an error: silently falling back to the PC's list could sync a directory the user removed.
+    Returns (the JSON handed to `code-vault-sync --host-config-stdin`, the global settings in force,
+    error).  Both are None when the page has set nothing (the PC's own config then keeps driving).
+    A file that exists but cannot be used is an error: silently falling back to the PC's values
+    could sync a directory the user removed, or prune with a shorter retention than the one saved.
     """
     payload: dict[str, Any] = {"vault": None, "request_nonce": None}
-    found = False
-    for kind, key in (("config", "vault"), ("request", "request_nonce")):
-        path = os.path.join(cvc.web_dir(), kind, f"{source_name}.json")
+    settings: dict[str, Any] | None = None
+    for kind, name in (("config", source_name), ("request", source_name), cvc.GLOBAL_SETTINGS_FILE):
+        path = os.path.join(cvc.web_dir(), kind, f"{name}.json")
         if not os.path.lexists(path):
             continue
         data, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=cvc.MAX_HOST_INPUT_BYTES)
         if err or data is None:
-            return None, f"cannot read PVE-managed {kind} for {source_name}: {err or 'not found'}"
+            what = "global settings" if kind == "settings" else f"{kind} for {source_name}"
+            return None, None, f"cannot read PVE-managed {what}: {err or 'not found'}"
         if kind == "config":
             vault = {k: data[k] for k in cvc.HOST_VAULT_KEYS if k in data}
             if set(data.keys()) - set(cvc.HOST_VAULT_KEYS) - {"schema", "updated_at"} or "dirs" not in vault:
-                return None, f"PVE-managed config for {source_name} has unexpected content"
+                return None, None, f"PVE-managed config for {source_name} has unexpected content"
             payload["vault"] = vault
-        else:
+        elif kind == "request":
             nonce = cvc.validate_request_nonce(data.get("nonce"))
             if nonce is None:
-                return None, f"PVE-managed backup request for {source_name} has an invalid nonce"
+                return None, None, f"PVE-managed backup request for {source_name} has an invalid nonce"
             payload["request_nonce"] = nonce
-        found = True
-    if not found:
-        return None, None
-    return json.dumps(payload, ensure_ascii=False).encode("utf-8"), None
+        else:
+            settings, _pending, settings_err = cvc.resolve_global_settings(data, now_ts)
+            if settings_err or settings is None:
+                return None, None, f"PVE-managed global settings are unusable: {settings_err}"
+            payload["settings"] = {k: settings[k] for k in cvc.GLOBAL_VAULT_KEYS}
+    if payload == {"vault": None, "request_nonce": None}:
+        return None, None, None
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8"), settings, None
 
 
 def publish_web_status(source_name: str, **fields: Any) -> str | None:
@@ -2586,6 +2595,7 @@ def _process_one_source(
     host_floor_daily = max(cvc.HOST_FLOOR_KEEP_DAILY_DAYS, cfg["keep_daily_days_floor"], host_floor_all)
     effective_keep_all = host_floor_all
     effective_keep_daily = host_floor_daily
+    global_settings: dict[str, Any] | None = None
     eff_every_minutes: int | None = None
     eff_dirs: list[str] = []
     eff_using_fallback = False
@@ -2810,15 +2820,25 @@ def _process_one_source(
                 state["consistency_failure"] = None
                 save_host_state(state_path, state)
 
-        host_input, host_input_err = load_host_web_input(source_name)
+        host_input, global_settings, host_input_err = load_host_web_input(source_name, run_start_ts)
+        host_input_note = (
+            "PVE-managed global settings are unreadable"
+            if host_input_err and "global settings" in host_input_err
+            else "PVE-managed vault settings are unreadable"
+        )
         if host_input_err:
             host_errors.append(host_input_err)
-            client_errors.append("PVE-managed vault settings are unreadable")
+            client_errors.append(host_input_note)
+        if global_settings is not None:
+            # Retention saved on the PVE page: the host applies it itself (still never below its
+            # floors), whatever the PC's config says and whether or not the PC is reachable.
+            effective_keep_all = max(host_floor_all, global_settings["keep_all_days"])
+            effective_keep_daily = max(host_floor_daily, global_settings["keep_daily_days"], effective_keep_all)
         # No sync runs in that case, so no report is sent either; the page that owns these settings
         # is told directly, and the note is cleared again once the settings are readable.
         publish_web_status(
             source_name,
-            settings_error=cvc.reason_zh("PVE-managed vault settings are unreadable") if host_input_err else None,
+            settings_error=cvc.reason_zh(host_input_note) if host_input_err else None,
         )
 
         pre_check_errors = bool(host_errors)
@@ -2975,12 +2995,13 @@ def _process_one_source(
                     was_truncated = True
 
             host_warnings.extend(sync_res["warnings"])
-            if sync_res["keep_all_days"] is not None:
-                effective_keep_all = max(host_floor_all, sync_res["keep_all_days"])
-            if sync_res["keep_daily_days"] is not None:
-                effective_keep_daily = max(host_floor_daily, sync_res["keep_daily_days"], effective_keep_all)
-            else:
-                effective_keep_daily = max(host_floor_daily, effective_keep_all)
+            if global_settings is None:  # otherwise already set above from the page's global settings
+                if sync_res["keep_all_days"] is not None:
+                    effective_keep_all = max(host_floor_all, sync_res["keep_all_days"])
+                if sync_res["keep_daily_days"] is not None:
+                    effective_keep_daily = max(host_floor_daily, sync_res["keep_daily_days"], effective_keep_all)
+                else:
+                    effective_keep_daily = max(host_floor_daily, effective_keep_all)
 
             eff_raw = sync_res.get("effective_config")
             if isinstance(eff_raw, dict):

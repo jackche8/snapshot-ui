@@ -87,24 +87,44 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     r.close()
 
 
-def test_gate_interface_is_read_plus_three_requests_and_nothing_else(rig: Rig) -> None:
-    """Red line: no route deletes snapshots, releases holds or changes retention."""
+def test_gate_interface_is_read_plus_four_requests_and_nothing_else(rig: Rig) -> None:
+    """Red line: no route deletes snapshots, releases holds or touches the host's retention floors.
+    Retention changes only as a "settings" request, which intake applies under the delayed-shortening rule."""
     assert set(rig.gate.ROUTES) == {
         ("GET", "/v1/sources"), ("GET", "/v1/snapshots"), ("GET", "/v1/ls"), ("GET", "/v1/versions"),
-        ("GET", "/v1/join"), ("GET", "/v1/result"), ("GET", "/v1/file"), ("GET", "/v1/tar"),
+        ("GET", "/v1/join"), ("GET", "/v1/result"), ("GET", "/v1/settings"), ("GET", "/v1/file"), ("GET", "/v1/tar"),
         ("POST", "/v1/requests"),
     }
-    assert rig.gate.REQUEST_KINDS == ("config", "backup_now", "join")
+    assert rig.gate.REQUEST_KINDS == ("config", "backup_now", "join", "settings")
     for method in ("DELETE", "PUT", "PATCH"):
         assert rig.call(method, "/v1/snapshots?source=desktop")[0] == 501
-    for url in ("/v1/destroy", "/v1/release", "/v1/retention", "/v1/hold", "/v1/keep", "/"):
+        assert rig.call(method, "/v1/settings")[0] == 501
+    for url in ("/v1/destroy", "/v1/release", "/v1/retention", "/v1/hold", "/v1/keep", "/v1/settings", "/"):
         assert rig.call("POST", url, {"source": "desktop", "snap": SNAP_A})[0] == 404
     snaps_before = sorted(os.listdir(rig.mounts["desktop"] / ".zfs" / "snapshot"))
-    for kind in ("delete_snapshot", "release", "set_retention", "prune", "destroy"):
+    for kind in ("delete_snapshot", "release", "set_retention", "prune", "destroy", "floors", "snap_config"):
         status, _, _ = rig.call("POST", "/v1/requests", {"kind": kind, "source": "desktop", "snap": SNAP_A})
         assert status == 400
     assert sorted(os.listdir(rig.mounts["desktop"] / ".zfs" / "snapshot")) == snaps_before
     assert os.listdir(rig.web / "queue") == []
+
+
+def test_gate_shows_the_global_settings_and_only_queues_a_change(rig: Rig) -> None:
+    """The gate reads the settings file and queues a request; it never writes the file itself."""
+    assert rig.get("/v1/settings") == (200, {"settings": None})
+    wanted = {"every_minutes": 30, "keep_all_days": 14, "keep_daily_days": 60, "keep_env": True,
+              "respect_gitignore": True, "quota": "100G"}
+    status, payload, _ = rig.call("POST", "/v1/requests", {"kind": "settings", "settings": wanted})
+    assert status == 200
+    request_id = json.loads(payload)["id"]
+    assert json.loads((rig.web / "queue" / f"{request_id}.json").read_text()) == {
+        "kind": "settings", "settings": wanted, "id": request_id}
+    assert rig.get("/v1/settings") == (200, {"settings": None}), "queued is not applied"
+    assert not (rig.web / "settings").exists()
+    write_json(rig.web / "settings" / "global.json", {"schema": 1, **wanted})
+    assert rig.get("/v1/settings")[1]["settings"]["keep_all_days"] == 14
+    (rig.web / "settings" / "global.json").write_text("{broken")
+    assert rig.get("/v1/settings") == (200, {"settings": None})
 
 
 def test_gate_never_starts_another_program_or_removes_vault_files() -> None:

@@ -86,6 +86,8 @@ else
     [[ -z "$keys" ]] && ok "网页容器里没有拉取密钥，也没有任何 SSH 私钥" || bad "网页容器里有密钥文件：$keys"
     pct exec "$WEB_CTID" -- test -e /mirror 2>/dev/null && bad "网页容器里有 /mirror" || ok "网页容器里看不到保险库的数据"
     pct exec "$WEB_CTID" -- systemctl is-active --quiet vault-web.service && ok "网页服务在运行" || bad "网页服务没有在运行（pct exec $WEB_CTID -- journalctl -u vault-web -n 50）"
+    pct exec "$WEB_CTID" -- test -s /var/lib/vault-web/auth.json 2>/dev/null && ok "登录密码已经设置" \
+      || note "还没有设置登录密码：现在就打开页面设置（第一个打开页面的人设置密码）"
     wuid="$(pct exec "$WEB_CTID" -- systemctl show -p User --value vault-web.service 2>/dev/null || true)"
     [[ "$wuid" == vaultweb ]] && ok "网页服务不是以 root 运行" || bad "网页服务的运行账号是「$wuid」（应该是 vaultweb）"
   else
@@ -104,9 +106,9 @@ if [[ -S "$SOCK" ]]; then
   esac
 fi
 
-# 6. 网页：没有登录时什么都不给；没有删除类的地址
+# 6. 网页：没有登录时什么都不给（没有密码时只能设置密码）；没有删除类的地址
 if [[ -n "$WEB_IP" && -z "$R" ]]; then
-  python3 -B - "http://${WEB_IP%/*}:$WEB_PORT" <<'PY' && ok "网页没有登录时不给任何数据，也没有删除、解锁、改保留期的地址" || bad "网页的检查没有通过（见上面一行）"
+  python3 -B - "http://${WEB_IP%/*}:$WEB_PORT" <<'PY' && ok "网页没有登录时不给任何数据，也没有删除、解锁、单独改保留期的地址" || bad "网页的检查没有通过（见上面一行）"
 import sys, urllib.request, urllib.error
 base = sys.argv[1]
 def status(method, path):
@@ -120,8 +122,11 @@ def status(method, path):
         print(f"连不上 {base}：{exc}")
         sys.exit(1)
 bad = []
-if status("GET", "/api/overview") != 401:
-    bad.append("GET /api/overview 没有要求登录")
+for path in ("/api/overview", "/api/settings"):
+    if status("GET", path) != 401:
+        bad.append(f"GET {path} 没有要求登录")
+if status("POST", "/api/settings") != 401 or status("POST", "/api/password") != 401:
+    bad.append("没有登录也能改全局配置或登录密码")
 for method, path in (("DELETE", "/api/snapshots"), ("POST", "/api/snapshots/delete"), ("POST", "/api/release"),
                      ("POST", "/api/retention"), ("POST", "/api/destroy"), ("PUT", "/api/overview")):
     if status(method, path) < 400:

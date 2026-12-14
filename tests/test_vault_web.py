@@ -1,7 +1,9 @@
 """Part B: the PVE web service (vault_web) on top of the real gate, the real intake and the real sync chain.
 
 Red lines checked here:
-  - the page's whole interface is a closed list with no way to delete snapshots, release locks or change retention;
+  - the page's whole interface is a closed list with no way to delete snapshots, release locks or touch the
+    host's retention floors; retention changes only in the global settings, where a shorter one waits 7 days;
+  - there is no default password: the first visit sets it, once; changing it needs the current one;
   - every /api route needs a login, and changes need the page's own header and origin;
   - removing a directory only stops future syncs; restore goes through a one-time ticket and never overwrites;
   - a join code works for one computer, for 24 hours, and nothing reaches the host before the user confirms.
@@ -24,6 +26,7 @@ from typing import Any
 
 import pytest
 
+import fakezfs
 from conftest import PROJECT_ROOT, SYSTEM_DIR, load_script_module, read_json, write_json
 from test_vault_day_uncertain import _zfs_snaps
 from test_vault_intake import HOST_KEY, OTHER_KEY, Host
@@ -124,10 +127,13 @@ def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
         ("GET", "/api/snapshots"), ("GET", "/api/ls"), ("GET", "/api/preview"), ("GET", "/api/file"),
         ("GET", "/api/versions"), ("POST", "/api/dirs"), ("POST", "/api/backup-now"),
         ("POST", "/api/restore-command"), ("POST", "/api/join"), ("GET", "/api/join"),
-        ("POST", "/api/join/confirm"), ("POST", "/api/join/cancel")}
-    assert {r for r, (_h, login) in server.ROUTES.items() if not login} == {("GET", "/api/session"), ("POST", "/api/login")}
+        ("POST", "/api/join/confirm"), ("POST", "/api/join/cancel"),
+        ("POST", "/api/setup"), ("POST", "/api/password"), ("GET", "/api/settings"), ("POST", "/api/settings")}
+    # Without a login: look at the session, log in, and (only while no password exists) set the first password.
+    assert {r for r, (_h, login) in server.ROUTES.items() if not login} == {
+        ("GET", "/api/session"), ("POST", "/api/login"), ("POST", "/api/setup")}
     assert server.JOIN_ROUTES == {("GET", "install.py"), ("GET", "bundle.tar"), ("POST", "hello"), ("GET", "wait"), ("POST", "done")}
-    assert gate_client.REQUEST_KINDS == ("config", "backup_now", "join")
+    assert gate_client.REQUEST_KINDS == ("config", "backup_now", "join", "settings")
     assert not [m for m in dir(server.Handler) if m.startswith("do_") and m not in ("do_GET", "do_POST")]
     # The web container's code runs no commands at all and never names a snapshot-changing verb.
     for path in sorted((PROJECT_ROOT / "vault_web").glob("*.py")):
@@ -386,6 +392,233 @@ def test_folders_excludes_backup_now_and_states(chain: Chain) -> None:
     src = b.get("/api/overview")[1]["sources"][0]
     assert src["state"] == "failed" and src["reason"].startswith("报告无法读取"), "a broken report never shows as fine"
     assert chain.p["snap_cfg"].read_bytes() == snap_json_before, "nothing the page did touched the host's retention settings"
+
+
+# ---------------------------------------------------------------------------
+# First visit sets the password; changing it; the global settings
+# ---------------------------------------------------------------------------
+
+NEW_PASSWORD = "a much better password"
+SETTINGS = {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30, "keep_env": True,
+            "respect_gitignore": True, "quota": "50G"}
+DAY = 86400
+
+
+def test_first_visit_sets_the_password_once_and_there_is_no_default(joiner: tuple[Host, Web], tmp_path: Path) -> None:
+    from vault_web import server
+
+    _host, web = joiner
+    auth = tmp_path / "web-state" / "auth.json"
+    auth.unlink()  # a fresh install: nothing has set a password
+    b = web.browser()
+    assert b.get("/api/session") == (200, {"logged_in": False, "password_set": False})
+    for guess in ("", "admin", "password", "code-vault", PASSWORD):
+        assert b.post("/api/login", {"password": guess})[0] in (401, 429), "no password works before one is set"
+    for (method, path), (_name, need_login) in server.ROUTES.items():
+        if need_login:
+            assert b.call(method, path, {} if method == "POST" else None)[0] == 401, (method, path)
+
+    # Setting it is a change like any other: it has to come from the page itself, and the password has to be usable.
+    assert b.post("/api/setup", {"password": NEW_PASSWORD}, headers={"X-Requested-With": None})[0] == 403
+    assert b.post("/api/setup", {"password": NEW_PASSWORD}, headers={"Origin": "http://evil.example"})[0] == 403
+    for bad in ("short", "", None, 12345678901, ["a" * 12], "x" * 1025):
+        status, body = b.post("/api/setup", {"password": bad})
+        assert status == 400 and "密码" in body["error"], bad
+    assert not auth.exists() and b.cookie is None
+
+    status, body, resp = b.call("POST", "/api/setup", {"password": NEW_PASSWORD})
+    assert (status, body) == (200, {"ok": True}) and "HttpOnly" in resp.getheader("Set-Cookie")
+    assert b.get("/api/session")[1] == {"logged_in": True, "password_set": True}
+    assert b.get("/api/overview")[0] == 200, "setting the password logs this browser in (even right after wrong tries)"
+    saved = auth.read_text()
+    assert NEW_PASSWORD not in saved and (auth.stat().st_mode & 0o777) == 0o600
+
+    # From now on setup is closed to everyone, logged in or not; only the password gets in.
+    other = web.browser()
+    for who in (other, b):
+        status, body = who.post("/api/setup", {"password": "someone else's password"})
+        assert status == 409 and "已经设置过" in body["error"]
+    assert auth.read_text() == saved
+    web.clock[0] += 61
+    assert other.post("/api/login", {"password": "someone else's password"})[0] == 401
+    assert other.post("/api/login", {"password": NEW_PASSWORD})[0] == 200
+
+    # A damaged password file does not reopen setup to whoever visits next; `set-password` on the host repairs it.
+    auth.write_text("{broken")
+    assert other.get("/api/session")[1]["password_set"] is True
+    assert web.browser().post("/api/setup", {"password": "someone else's password"})[0] == 409
+    assert web.browser().post("/api/login", {"password": NEW_PASSWORD})[0] == 401
+    done = subprocess.run([sys.executable, "-B", "-m", "vault_web", "set-password"], input=PASSWORD + "\n", text=True,
+                          capture_output=True, check=False, cwd=PROJECT_ROOT, env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)})
+    assert done.returncode == 0, done.stderr
+    assert web.browser().post("/api/login", {"password": PASSWORD})[0] == 200
+
+
+def test_changing_the_password_needs_the_current_one_and_ends_other_sessions(joiner: tuple[Host, Web]) -> None:
+    _host, web = joiner
+    me, elsewhere = web.browser().login(), web.browser().login()
+    assert web.browser().post("/api/password", {"current": PASSWORD, "new": NEW_PASSWORD})[0] == 401, "needs a login"
+    assert me.post("/api/password", {"current": PASSWORD, "new": NEW_PASSWORD}, headers={"X-Requested-With": None})[0] == 403
+    status, body = me.post("/api/password", {"current": "not the password", "new": NEW_PASSWORD})
+    assert (status, body["error"]) == (403, "现在的密码不对")
+    assert me.post("/api/password", {"new": NEW_PASSWORD})[0] == 403
+    for bad in ("short", "", None, 42, "x" * 1025):
+        status, body = me.post("/api/password", {"current": PASSWORD, "new": bad})
+        assert status == 400 and "密码" in body["error"], bad
+    assert elsewhere.get("/api/overview")[0] == 200 and web.browser().login()
+
+    status, body = me.post("/api/password", {"current": PASSWORD, "new": NEW_PASSWORD})
+    assert status == 200 and body["ok"] is True and "其他设备" in body["note"]
+    assert me.get("/api/overview")[0] == 200, "the browser that changed it stays logged in"
+    assert elsewhere.get("/api/overview")[0] == 401, "every other session ends"
+    fresh = web.browser()
+    assert fresh.post("/api/login", {"password": PASSWORD})[0] == 401, "the old password is gone"
+    assert fresh.post("/api/login", {"password": NEW_PASSWORD})[0] == 200
+
+    # A stolen session cannot guess the current password forever: wrong tries count like wrong logins.
+    for _ in range(4):  # together with the wrong tries above this passes the limit of five
+        me.post("/api/password", {"current": "guess", "new": "another password"})
+    assert me.post("/api/password", {"current": NEW_PASSWORD, "new": "another password"})[0] == 429
+    web.clock[0] += 61
+    assert me.post("/api/password", {"current": NEW_PASSWORD, "new": "another password"})[0] == 200
+    assert web.browser().post("/api/login", {"password": "another password"})[0] == 200
+
+
+def _destroyed(chain: Chain) -> list[str]:
+    return [c[-1] for c in fakezfs.load_state(str(chain.p["zfs_state"]))["history"] if c[0] == "destroy"]
+
+
+def test_global_settings_drive_every_round_and_a_shorter_retention_waits(chain: Chain, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settings saved on the page replace each computer's own schedule and retention.  Keeping longer is
+    immediate; keeping shorter takes effect seven days later, and never goes below the host's floors."""
+    app = chain.projects / "app.py"
+    snap_json_before = chain.p["snap_cfg"].read_bytes()
+
+    def rnd(at: int, text: str) -> list[str]:
+        app.write_text(text)
+        names = chain.round(at)
+        monkeypatch.setenv("CODE_VAULT_NOW", str(chain.web.clock[0]))  # the in-process intake shares the rounds' clock
+        return names
+
+    def report() -> dict[str, Any]:
+        return read_json(chain.web_dir / "status" / "desktop.json")["report"]
+
+    day0 = rnd(0, "v0\n")
+    day0 = rnd(1320, "v1\n")
+    day0 = rnd(2640, "v2\n")
+    assert len(day0) == 3
+    b = chain.web.browser().login()
+
+    # Nothing saved yet: the page shows what the computers use now, so saving it as shown changes nothing.
+    status, view = b.get("/api/settings")
+    assert status == 200 and view["saved"] is False and view["pending"] is None and view["error"] is None
+    assert view["values"] == SETTINGS
+    assert view["limits"] == {"every_minutes": [10, 1440], "keep_all_days": [7, 3650], "keep_daily_days": [30, 3650]}
+    assert view["delay_days"] == 7
+    assert not (chain.web_dir / "settings").exists()
+
+    # Out of bounds, unknown keys, the host's floors: refused before anything reaches the host.
+    for bad in ({**SETTINGS, "keep_all_days": 1}, {**SETTINGS, "keep_daily_days": 7}, {**SETTINGS, "every_minutes": 1},
+                {**SETTINGS, "keep_all_days_floor": 1}, {**SETTINGS, "min_interval_minutes": 1},
+                {**SETTINGS, "quota": "lots"}, {k: v for k, v in SETTINGS.items() if k != "keep_env"}, None, "all"):
+        status, body = b.post("/api/settings", {"settings": bad})
+        assert status == 400 and body["error"], bad
+    assert b.post("/api/settings", {"settings": {**SETTINGS, "keep_all_days": 1}})[1]["error"] == "「全部保留」要填 7 到 3650 之间的整数（天）"
+    assert b.post("/api/settings", SETTINGS)[0] == 400, "the values go under `settings`, nothing is guessed"
+    assert not os.listdir(chain.web_dir / "queue") and not (chain.web_dir / "settings").exists()
+
+    # Keep longer, back up every 30 minutes: in force from the next round, whatever the computer's own file says.
+    longer = {**SETTINGS, "every_minutes": 30, "keep_all_days": 21, "keep_daily_days": 60, "quota": "200G"}
+    status, view = b.post("/api/settings", {"settings": longer})
+    assert status == 200 and view["ok"] is True and view["saved"] is True and view["values"] == longer
+    assert view["pending"] is None and view["note"] == "已保存，下一轮备份开始生效"
+    assert read_json(chain.p["desktop_cfg"])["vault"]["keep_all_days"] == 7, "the computer's own file is not touched"
+    names = rnd(2640 + 1320, "v3\n")
+    assert len(names) == 3, "22 minutes after the last sync is inside the new 30 minute interval"
+    first_day = rnd(2640 + 1860, "v3\n")
+    assert len(first_day) == 4
+    eff = report()["effective_config"]
+    assert (eff["every_minutes"], eff["keep_all_days"], eff["keep_daily_days"]) == (30, 21, 60)
+    assert b.get("/api/overview")[1]["sources"][0]["keep"] == {"keep_all_days": 21, "keep_daily_days": 60, "every_minutes": 30}
+
+    # Day 8: under the computer's own 7 days the three snapshots of day 0 would be thinned to one. They are all kept.
+    names = rnd(8 * DAY, "v4\n")
+    assert set(day0) <= set(names) and _destroyed(chain) == []
+
+    # Ask for the shortest retention the page allows: saved, but not in force for seven days.
+    b.login()
+    status, view = b.post("/api/settings", {"settings": {**longer, "keep_all_days": 7, "keep_daily_days": 30}})
+    assert status == 200 and view["values"] == longer, "what is in force has not changed"
+    due = int(chain.web.clock[0]) + 7 * DAY
+    assert view["pending"] == {"keep_all_days": 7, "keep_daily_days": 30, "effective_at": due}
+    assert view["note"] == "已保存。保留时间改短要等 7 天才生效，在这之前可以随时改回来"
+    names = rnd(9 * DAY, "v5\n")
+    assert set(day0) <= set(names) and _destroyed(chain) == []
+    assert (report()["effective_config"]["keep_all_days"], report()["effective_config"]["keep_daily_days"]) == (21, 60)
+    b.login()
+    assert b.get("/api/settings")[1]["pending"]["effective_at"] == due
+    names = rnd(15 * DAY - 600, "v6\n")  # ten minutes before the date
+    assert set(day0) <= set(names) and _destroyed(chain) == []
+
+    # Seven days after the request the shorter retention applies: the first day is thinned to its last snapshot.
+    names = rnd(15 * DAY + 1800, "v7\n")
+    eff = report()["effective_config"]
+    assert (eff["keep_all_days"], eff["keep_daily_days"]) == (7, 30)
+    assert [n for n in first_day if n in names] == [max(first_day)]
+    assert sorted(name.split("@")[-1] for name in _destroyed(chain)) == sorted(first_day)[:3]
+    b.login()
+    view = b.get("/api/settings")[1]
+    assert view["pending"] is None and (view["values"]["keep_all_days"], view["values"]["keep_daily_days"]) == (7, 30)
+    assert chain.p["snap_cfg"].read_bytes() == snap_json_before, "the host's own floors were never rewritten"
+
+
+def test_a_shorter_retention_can_be_taken_back_and_unusable_settings_stop_the_round(chain: Chain, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = chain.projects / "app.py"
+
+    def rnd(at: int, text: str, ok: bool = True) -> subprocess.CompletedProcess[str]:
+        app.write_text(text)
+        res = _run_routed_snap(chain.p, now_ts=T0 + at, extra_env={
+            "CODE_VAULT_BOOTTIME": str(32_100 + at), "CODE_VAULT_WEB_DIR": str(chain.web_dir)})
+        assert (res.returncode == 0) is ok, res.stderr
+        chain.web.clock[0] = T0 + at + 30
+        monkeypatch.setenv("CODE_VAULT_NOW", str(chain.web.clock[0]))
+        return res
+
+    rnd(0, "v0\n")
+    rnd(1320, "v1\n")
+    b = chain.web.browser().login()
+    longer = {**SETTINGS, "keep_all_days": 14, "keep_daily_days": 60}
+    assert b.post("/api/settings", {"settings": longer})[0] == 200
+    assert b.post("/api/settings", {"settings": SETTINGS})[1]["pending"] is not None
+    # Changed your mind (or someone else asked for it): saving the longer values again cancels it.
+    view = b.post("/api/settings", {"settings": longer})[1]
+    assert view["pending"] is None and view["values"] == longer
+    rnd(8 * DAY, "v2\n")
+    rnd(13 * DAY, "v3\n")  # under the cancelled 7 days the first day would have been thinned
+    assert _destroyed(chain) == [], "the cancelled change never took effect"
+
+    # A settings file that cannot be used stops the round: the host never falls back to a shorter retention.
+    path = chain.web_dir / "settings" / "global.json"
+    good = path.read_text()
+    mirror = chain.mount / "data" / "projects" / "app.py"
+    for broken in ("{not json", json.dumps({**json.loads(good), "keep_all_days": 1}),
+                   json.dumps({**json.loads(good), "pending_keep": {"keep_all_days": 1, "keep_daily_days": 1, "effective_at": 0}}),
+                   json.dumps({k: v for k, v in json.loads(good).items() if k != "keep_daily_days"})):
+        path.write_text(broken)
+        rnd(13 * DAY + 3600, "v4\n", ok=False)
+        assert mirror.read_text() == "v3\n" and _destroyed(chain) == []
+        assert read_json(chain.web_dir / "status" / "desktop.json")["settings_error"] == "PVE 上保存的全局配置无法读取"
+    b.login()
+    src = b.get("/api/overview")[1]["sources"][0]
+    assert (src["state"], src["reason"]) == ("failed", "PVE 上保存的全局配置无法读取")
+    # Saving again on the page repairs it; what the computers last ran with (14/60) is the baseline, so
+    # asking for less at that moment still waits its seven days.
+    view = b.post("/api/settings", {"settings": SETTINGS})[1]
+    assert view["ok"] is True and view["error"] is None
+    assert (view["values"]["keep_all_days"], view["values"]["keep_daily_days"]) == (14, 60) and view["pending"] is not None
+    rnd(13 * DAY + 7200, "v4\n")
+    assert mirror.read_text() == "v4\n" and _destroyed(chain) == []
+    assert read_json(chain.web_dir / "status" / "desktop.json")["settings_error"] is None
 
 
 # ---------------------------------------------------------------------------

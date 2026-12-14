@@ -1149,12 +1149,14 @@ def cmd_sync(
                     f"both remote config ({remote_err}) and cached config ({cached_err}) are invalid; stopping sync"
                 )
 
-            # Part B: directories and excludes managed on the PVE page replace the PC's own lists.
-            # Identity, root, schedule and retention still come from the PC's validated config.
+            # Part B: what is managed on the PVE page replaces the PC's own values: this computer's
+            # directories and excludes, and the global schedule, retention and switches.
+            # Identity and root still come from the PC's validated config.
             if host_input is not None:
-                if host_input.get("vault") is not None and active_vault is not None and not errors:
+                managed = {**(host_input.get("vault") or {}), **(host_input.get("settings") or {})}
+                if managed and active_vault is not None and not errors:
                     merged, merge_err = cvc.apply_host_vault(
-                        active_vault, host_input["vault"], expected_root=src["rrsync_root"]
+                        active_vault, managed, expected_root=src["rrsync_root"]
                     )
                     if merge_err or merged is None:
                         errors.append(f"host vault settings invalid: {merge_err}")
@@ -1560,7 +1562,8 @@ HOST_INPUT_FLAG = "--host-config-stdin"
 
 
 def read_host_input(stream: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Read `{"vault": {...} | null, "request_nonce": "..." | null}` handed over by code-vault-snap."""
+    """Read `{"vault": {...} | null, "request_nonce": "..." | null, "settings": {...}}` handed over
+    by code-vault-snap (`settings`, the page's global settings, is present only once they are saved)."""
     raw = stream.read(cvc.MAX_HOST_INPUT_BYTES + 1)
     if len(raw) > cvc.MAX_HOST_INPUT_BYTES:
         return None, f"host input exceeds {cvc.MAX_HOST_INPUT_BYTES} bytes"
@@ -1568,15 +1571,18 @@ def read_host_input(stream: Any) -> tuple[dict[str, Any] | None, str | None]:
         data = cvc.load_json_no_dup_keys(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except (ValueError, UnicodeDecodeError) as exc:
         return None, f"host input is not valid JSON: {exc}"
-    if not isinstance(data, dict) or set(data.keys()) - {"vault", "request_nonce"}:
-        return None, "host input must be an object with only vault and request_nonce"
+    if not isinstance(data, dict) or set(data.keys()) - {"vault", "request_nonce", "settings"}:
+        return None, "host input must be an object with only vault, request_nonce and settings"
+    settings = data.get("settings")
+    if settings is not None and (not isinstance(settings, dict) or set(settings.keys()) != set(cvc.GLOBAL_VAULT_KEYS)):
+        return None, f"host input settings must contain exactly {list(cvc.GLOBAL_VAULT_KEYS)}"
     vault = data.get("vault")
     if vault is not None and (not isinstance(vault, dict) or set(vault.keys()) - set(cvc.HOST_VAULT_KEYS)):
         return None, f"host input vault may only contain {list(cvc.HOST_VAULT_KEYS)}"
     nonce = data.get("request_nonce")
     if nonce is not None and cvc.validate_request_nonce(nonce) is None:
         return None, "host input request_nonce is invalid"
-    return {"vault": vault, "request_nonce": nonce}, None
+    return {"vault": vault, "request_nonce": nonce, "settings": settings}, None
 
 
 def main(argv: list[str] | None = None) -> int:

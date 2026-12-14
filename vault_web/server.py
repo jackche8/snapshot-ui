@@ -1,7 +1,9 @@
 """保险库页面的 HTTP 接口。
 
 登录后才能用 /api/ 下的接口；/j/<加入码>/ 和 /r/<找回票据> 凭一次性的码访问，供电脑上运行的命令使用。
-ROUTES 是全部接口，其中没有删除快照、释放锁、修改保留期的接口，也没有任何接口能做到这些事。
+还没有登录密码时（刚装好），不登录能做的只有一件事：设置密码（/api/setup）；设置之后这个接口不再接受请求。
+ROUTES 是全部接口，其中没有删除快照、释放锁的接口，也没有任何接口能做到这些事。
+保留时间在全局配置里改（/api/settings）：改长立即生效，改短由 PVE 宿主机推迟生效，而且不会低于宿主机的下限。
 """
 
 from __future__ import annotations
@@ -52,7 +54,9 @@ PC_BUNDLE = (
 # 全部接口：(方法, 路径) → (处理函数名, 是否需要登录)。
 ROUTES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/session"): ("session", False),
+    ("POST", "/api/setup"): ("setup", False),
     ("POST", "/api/login"): ("login", False),
+    ("POST", "/api/password"): ("password", True),
     ("POST", "/api/logout"): ("logout", True),
     ("GET", "/api/overview"): ("overview", True),
     ("GET", "/api/snapshots"): ("snapshots", True),
@@ -62,6 +66,8 @@ ROUTES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/versions"): ("versions", True),
     ("POST", "/api/dirs"): ("dirs", True),
     ("POST", "/api/backup-now"): ("backup_now", True),
+    ("GET", "/api/settings"): ("settings", True),
+    ("POST", "/api/settings"): ("settings_save", True),
     ("POST", "/api/restore-command"): ("restore_command", True),
     ("POST", "/api/join"): ("join_start", True),
     ("GET", "/api/join"): ("join_status", True),
@@ -248,6 +254,20 @@ class Handler(BaseHTTPRequestHandler):
     def r_session(self, _q: dict[str, Any]) -> None:
         self._json(200, {"logged_in": self.app.store.session_ok(self._session()), "password_set": has_password()})
 
+    def _logged_in(self, token: str) -> None:
+        self._json(200, {"ok": True}, {"Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"})
+
+    def r_setup(self, body: dict[str, Any]) -> None:
+        """第一次打开页面：设置登录密码。只在还没有密码时有效。"""
+        try:
+            token = self.app.store.setup(body.get("password"))
+        except ValueError as exc:
+            raise ServiceError(str(exc)) from None
+        if token is None:
+            self._fail(409, "登录密码已经设置过了，请直接登录")
+            return
+        self._logged_in(token)
+
     def r_login(self, body: dict[str, Any]) -> None:
         if self.app.store.locked():
             self._fail(429, "密码输错次数太多，请一分钟后再试")
@@ -256,7 +276,20 @@ class Handler(BaseHTTPRequestHandler):
         if token is None:
             self._fail(401, "密码不对")
             return
-        self._json(200, {"ok": True}, {"Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"})
+        self._logged_in(token)
+
+    def r_password(self, body: dict[str, Any]) -> None:
+        if self.app.store.locked():
+            self._fail(429, "密码输错次数太多，请一分钟后再试")
+            return
+        try:
+            changed = self.app.store.change_password(self._session(), body.get("current"), body.get("new"))
+        except ValueError as exc:
+            raise ServiceError(str(exc)) from None
+        if not changed:
+            self._fail(403, "现在的密码不对")
+            return
+        self._json(200, {"ok": True, "note": "密码已修改，其他设备上的登录已失效"})
 
     def r_logout(self, _body: dict[str, Any]) -> None:
         self.app.store.logout(self._session())
@@ -288,7 +321,14 @@ class Handler(BaseHTTPRequestHandler):
         self._head(200, image if inline and image else "application/octet-stream", int(resp.headers.get("Content-Length") or 0), extra)
         self._pipe(conn, resp)
 
-    # ---------- 改动：只有这三类 ----------
+    # ---------- 全局配置 ----------
+    def r_settings(self, _q: dict[str, Any]) -> None:
+        self._json(200, self.app.service.settings())
+
+    def r_settings_save(self, body: dict[str, Any]) -> None:
+        self._json(200, self.app.service.change_settings(body))
+
+    # ---------- 每台电脑的改动：只有这三类 ----------
     def r_dirs(self, body: dict[str, Any]) -> None:
         self._json(200, self.app.service.change_dirs(body))
 

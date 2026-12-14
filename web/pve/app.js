@@ -1,6 +1,6 @@
 // 保险库页面（PVE）。没有构建步骤；所有来自电脑的文字（文件名、路径、原因）只用 textContent 放进页面。
-// 这个页面能做的改动只有三类：改目录和排除规则、请求立即备份、添加电脑。它没有删除时间点或改保留期的入口，
-// 后端也没有这样的地址。
+// 这个页面能做的改动：每台电脑改目录和排除规则、请求立即备份；添加电脑；全局配置（备份间隔、保留时间、登录密码等）。
+// 它没有删除时间点的入口，后端也没有这样的地址；保留时间改短由 PVE 宿主机推迟生效，而且不会低于宿主机的下限。
 'use strict'
 
 // ---------------------------------------------------------------- 纯函数（tests/pve_page_logic.test.js 用 node 测）
@@ -99,12 +99,34 @@ function wizardSteps(join) {
   return [0, 1, 2, 3].map((i) => (i < nowAt ? 'done' : i === nowAt ? 'now' : 'todo'))
 }
 
+// 设置或修改密码时，提交前先在页面上查一遍；返回要显示的问题，没问题返回空串。长度规则和后端一致（后端仍会再查）。
+const MIN_PASSWORD_LEN = 10
+function passwordProblem(password, again) {
+  if (password.length < MIN_PASSWORD_LEN) return `密码至少 ${MIN_PASSWORD_LEN} 个字符`
+  return password === again ? '' : '两次输入的密码不一样'
+}
+
+// 全局配置表单 → 请求体。数字框里不是整数的原样交给后端，由后端说明哪一项不对。
+const SETTING_NUMBERS = ['every_minutes', 'keep_all_days', 'keep_daily_days']
+function settingsBody(form) {
+  const num = (raw) => (/^\d{1,9}$/.test(String(raw).trim()) ? Number(String(raw).trim()) : String(raw))
+  const out = { keep_env: !!form.keep_env, respect_gitignore: !!form.respect_gitignore, quota: String(form.quota).trim().toUpperCase() }
+  for (const key of SETTING_NUMBERS) out[key] = num(form[key])
+  return out
+}
+// 还没到期的「改短保留时间」：表单里填的是将要改成的值，这句话说明现在按什么执行、怎么取消。
+function pendingNote(pending, values, now) {
+  if (!pending) return ''
+  return `保留时间将在 ${fmtTime(pending.effective_at, now)} 改为：全部保留 ${pending.keep_all_days} 天，每天一份保留 ${pending.keep_daily_days} 天。` +
+    `在那之前仍按全部保留 ${values.keep_all_days} 天、每天一份保留 ${values.keep_daily_days} 天执行；想取消，把下面两项改回这两个数再保存。`
+}
+
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|svg)$/i
 const entryIcon = (e) => (e.type === 'dir' ? 'i-folder' : e.type === 'link' ? 'i-link' : IMAGE_EXT.test(e.name) ? 'i-image' : 'i-file')
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { stateInfo, fmtSize, fmtTime, snapSeconds, snapLabel, joinPath, parentPath, baseName, isUnder, crumbs,
-    droppedPath, apiUrl, keepNote, wizardSteps, entryIcon }
+    droppedPath, apiUrl, keepNote, wizardSteps, entryIcon, passwordProblem, settingsBody, pendingNote }
 }
 
 // ---------------------------------------------------------------- 页面
@@ -187,25 +209,33 @@ if (typeof document !== 'undefined') (() => {
 
   // ---------- 登录 ----------
   let loginShown = false, pollTimer = null
+  const pwInput = (id, label, auto) => h('input', { id, type: 'password', autocomplete: auto, 'aria-label': label, placeholder: label, required: true })
+  // 还没有登录密码（刚装好，第一次打开）时，这里是「设置密码」；之后是「登录」。
   function showLogin(passwordSet = true) {
     if (loginShown) return
     loginShown = true
     for (const close of [...openDialogs]) close()
     clearInterval(pollTimer)
     const err = h('div', { class: 'err', role: 'alert' })
-    const input = h('input', { id: 'login-password', type: 'password', autocomplete: 'current-password', 'aria-label': '密码', placeholder: '密码', required: true })
+    const input = passwordSet ? pwInput('login-password', '密码', 'current-password')
+      : pwInput('login-password', `新密码（至少 ${MIN_PASSWORD_LEN} 个字符）`, 'new-password')
+    const again = passwordSet ? null : pwInput('login-password2', '再输入一次', 'new-password')
     const form = h('form', { onsubmit: async (ev) => {
       ev.preventDefault()
-      err.textContent = ''
+      err.textContent = again ? passwordProblem(input.value, again.value) : ''
+      if (err.textContent) return
       try {
-        await post('/api/login', { password: input.value })
+        await post(again ? '/api/setup' : '/api/login', { password: input.value })
         loginShown = false
         start()
-      } catch (e) { err.textContent = e.message; input.select() }
+      } catch (e) {
+        if (again && e.status === 409) { loginShown = false; showLogin(); toast(e.message, true); return } // 别处刚设好了密码
+        err.textContent = e.message; input.select()
+      }
     } },
     h('h1', null, h('span', { class: 'logo' }, icon('i-shield', 'i-w')), '保险库'),
-    passwordSet ? null : h('div', { class: 'mute' }, '还没有设置登录密码。在 PVE 上运行 deploy/pve/install.sh 会生成一个；改密码的命令见 docs/pve-deploy.md。'),
-    input, err, h('button', { type: 'submit', class: 'btn pri' }, icon('i-lock', 'i-w'), '登录'))
+    again ? h('div', { class: 'mute' }, '第一次使用：请先设置登录密码。以后打开这个页面都用它登录，可以在「全局配置」里修改。') : null,
+    input, again, err, h('button', { type: 'submit', class: 'btn pri' }, icon('i-lock', 'i-w'), again ? '设置密码并进入' : '登录'))
     $app.replaceChildren(h('div', { class: 'login' }, form))
     input.focus()
   }
@@ -308,6 +338,7 @@ if (typeof document !== 'undefined') (() => {
           onclick: () => { document.body.dataset.view = 'list' } }, icon('i-menu')),
         h('h1', null, h('span', { class: 'logo' }, icon('i-shield', 'i-w')), '保险库'),
         btn('pri', 'i-plus', '添加电脑', () => openWizard()),
+        icoBtn('i-gear', '全局配置', () => openSettings(), 'i-mute'),
         icoBtn('i-out', '退出登录', async () => { try { await post('/api/logout') } catch (_) { /* 已退出 */ } showLogin() }, 'i-mute')),
       $side, $main))
   }
@@ -574,6 +605,74 @@ if (typeof document !== 'undefined') (() => {
       close()
       await act(() => post('/api/dirs', { source: name, action: 'excludes', dir, dir_exclude: lines(own), exclude: lines(all) }), '已保存，下一轮生效')
     })])
+  }
+
+  // ---------- 全局配置：对所有电脑生效的参数，和登录密码 ----------
+  async function openSettings() {
+    let data
+    try { data = await get('/api/settings') } catch (e) { if (e.status !== 401) toast(e.message, true); return }
+    const v = { ...data.values, ...(data.pending ? { keep_all_days: data.pending.keep_all_days, keep_daily_days: data.pending.keep_daily_days } : {}) }
+    const lim = data.limits
+    const field = (input, label, hint) => h('div', { class: 'field' }, h('label', { for: input.id }, label), input, hint ? h('small', null, hint) : null)
+    const num = (key) => h('input', { id: 'set-' + key, type: 'number', inputmode: 'numeric', min: String(lim[key][0]), max: String(lim[key][1]), value: String(v[key]) })
+    const check = (key, label) => {
+      const input = h('input', { id: 'set-' + key, type: 'checkbox', checked: !!v[key] })
+      return [input, h('label', { class: 'check' }, input, label)]
+    }
+    const every = num('every_minutes'), keepAll = num('keep_all_days'), keepDaily = num('keep_daily_days')
+    const [keepEnv, keepEnvRow] = check('keep_env', '保留 .env 密钥文件')
+    const [gitignore, gitignoreRow] = check('respect_gitignore', '遵守各仓库的 .gitignore')
+    const quota = h('input', { id: 'set-quota', type: 'text', spellcheck: 'false', autocomplete: 'off', value: v.quota })
+    const err = h('div', { class: 'err', role: 'alert' })
+    const save = async () => {
+      err.textContent = ''
+      const settings = settingsBody({ every_minutes: every.value, keep_all_days: keepAll.value, keep_daily_days: keepDaily.value,
+        keep_env: keepEnv.checked, respect_gitignore: gitignore.checked, quota: quota.value })
+      try {
+        const res = await post('/api/settings', { settings })
+        close()
+        toast(res.note || '已保存')
+        refresh()
+      } catch (e) {
+        if (e.status === 401) return
+        if (e.status === 202) { close(); toast(e.message); return }
+        err.textContent = e.message
+      }
+    }
+
+    const pwErr = h('div', { class: 'err', role: 'alert' })
+    const cur = pwInput('pw-current', '现在的密码', 'current-password')
+    const next = pwInput('pw-new', `新密码（至少 ${MIN_PASSWORD_LEN} 个字符）`, 'new-password')
+    const again = pwInput('pw-again', '再输入一次新密码', 'new-password')
+    const changePassword = async (ev) => {
+      ev.preventDefault()
+      pwErr.textContent = passwordProblem(next.value, again.value)
+      if (pwErr.textContent) return
+      try {
+        const res = await post('/api/password', { current: cur.value, new: next.value })
+        for (const el of [cur, next, again]) el.value = ''
+        toast(res.note || '密码已修改')
+      } catch (e) { if (e.status !== 401) pwErr.textContent = e.message }
+    }
+
+    const close = dialog('全局配置', 'i-gear', h('div', null,
+      data.error ? h('p', { class: 'warn', role: 'alert' }, data.error) : null,
+      data.pending ? h('p', { class: 'warn' }, pendingNote(data.pending, data.values, S.now)) : null,
+      h('h3', null, '备份'),
+      h('p', { class: 'mute' }, data.saved ? '对所有电脑生效。' : '对所有电脑生效。还没有保存过：下面是各台电脑现在在用的值，保存后以这里为准，各台电脑自己设的频率和保留时间不再使用。'),
+      field(every, '自动备份间隔（分钟）', `${lim.every_minutes[0]}–${lim.every_minutes[1]}。PVE 每隔这么久同步一次每台电脑。`),
+      field(keepAll, '全部保留（天）', `这些天内的每个时间点都保留。不少于 ${lim.keep_all_days[0]} 天。`),
+      field(keepDaily, '每天一份保留（天）', `更早的每天留一份。不少于 ${lim.keep_daily_days[0]} 天，也不少于上面的天数。`),
+      h('p', { class: 'mute' }, `保留时间改长立即生效；改短要等 ${data.delay_days} 天才生效，这期间可以改回来。不会低于 PVE 宿主机设定的下限。`),
+      keepEnvRow, gitignoreRow,
+      field(quota, '新加电脑的空间配额', '只对以后添加的电脑生效，例如 50G、200G、1T。'),
+      err,
+      h('div', { class: 'acts' }, btn('pri', 'i-check', '保存', save)),
+      h('h3', null, '登录密码'),
+      h('form', { onsubmit: changePassword }, field(cur, '现在的密码'), field(next, '新密码'), field(again, '再输入一次'), pwErr,
+        h('div', { class: 'acts' }, h('button', { type: 'submit', class: 'btn' }, icon('i-lock'), h('span', null, '修改密码')))),
+      h('p', { class: 'mute' }, '忘记密码时，在 PVE 上重设，命令见 docs/pve-deploy.md。')),
+    null)
   }
 
   async function restoreDialog(path) {

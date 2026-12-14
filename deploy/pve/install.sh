@@ -199,7 +199,7 @@ id cvgate >/dev/null 2>&1 || {
   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --comment "Code vault read-only gate" cvgate
   say 新建 "账号 cvgate（只跑只读小接口）"
 }
-install -d -m 0755 "$WEB" "$WEB/config" "$WEB/request" "$WEB/status" "$WEB/join" "$WEB/result" "$WEB/sources" "$SOCK"
+install -d -m 0755 "$WEB" "$WEB/config" "$WEB/request" "$WEB/status" "$WEB/join" "$WEB/result" "$WEB/sources" "$WEB/settings" "$SOCK"
 install -d -m 0700 "$WEB/queue"
 own cvgate:cvgate "$WEB/queue" "$SOCK"
 for u in code-vault-gate.service code-vault-intake.path code-vault-intake.service; do
@@ -290,12 +290,9 @@ pct exec "$WEB_CTID" -- bash -euo pipefail -c '
   systemctl enable vault-web.service >/dev/null 2>&1
   systemctl restart vault-web.service'
 say 完成 "网页程序已装进容器 $WEB_CTID"
-NEW_PASSWORD=""
-if ! pct exec "$WEB_CTID" -- test -s /var/lib/vault-web/auth.json; then
-  NEW_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')"
-  printf '%s\n' "$NEW_PASSWORD" | pct exec "$WEB_CTID" -- runuser -u vaultweb -- env VAULT_WEB_STATE=/var/lib/vault-web \
-    PYTHONPATH=/opt/snapshot-ui python3 -B -m vault_web set-password >/dev/null
-fi
+# 登录密码不在这里生成：第一次打开页面时由用户自己设置（没有默认密码）。
+PASSWORD_SET=yes
+pct exec "$WEB_CTID" -- test -s /var/lib/vault-web/auth.json || PASSWORD_SET=no
 
 # ---------- 6. 记录这次部署，重新启用定时备份 ----------
 python3 -B - "$RECORD" "$WEB_CTID" "$WEB_IP" "$GW" "$WEB_PORT" "$GATE_HARDENING" "${FIRST_BACKUP:-}" "${BACKUP#"$R"}" "$MODE" <<'PY'
@@ -321,8 +318,8 @@ say 完成 "定时备份已启用"
 
 echo
 echo "保险库页面：$WEB_URL"
-if [[ -n "$NEW_PASSWORD" ]]; then
-  echo "登录密码：$NEW_PASSWORD   （只显示这一次，请记下。改密码见 docs/pve-deploy.md）"
+if [[ "$PASSWORD_SET" == no ]]; then
+  echo "登录密码：还没有。现在就打开页面设置（第一个打开页面的人设置密码，所以不要放着不管）。"
 else
   echo "登录密码没有变。"
 fi

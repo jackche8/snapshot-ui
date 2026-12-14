@@ -130,7 +130,12 @@ def test_page_files_keep_to_the_rules(joiner: tuple[Any, Web]) -> None:
     called = set(re.findall(r"'(/api/[a-z/-]+)'", js))
     known = {path for _method, path in server.ROUTES}
     assert called and called <= known, called - known
-    assert not re.search(r"/api/[a-z/-]*(delete|destroy|release|rollback|prune|hold|retention)|keep_all_days\s*:|keep_daily_days\s*:", js, re.I)
+    assert not re.search(r"/api/[a-z/-]*(delete|destroy|release|rollback|prune|hold|retention)", js, re.I)
+    # Retention is named in exactly one request: the global settings form, which the host bounds and delays.
+    assert js.count("post('/api/settings'") == 1 and js.count("settingsBody({") == 1
+    assert not re.search(r"keep_all_days_floor|keep_daily_days_floor|min_interval_minutes|max_delete_ratio", js)
+    for other in re.findall(r"post\('(/api/[a-z/-]+)', (\{[^\n]*)", js):
+        assert other[0] == "/api/settings" or not re.search(r"keep_all_days|keep_daily_days|every_minutes", other[1]), other
     assert "method: 'DELETE'" not in js and "'PUT'" not in js
     # Every icon the script uses is defined in the page.
     icons = set(re.findall(r"'(i-[a-z]+)'", js)) - {"i-ok", "i-red", "i-amber", "i-mute", "i-teal", "i-w"} | {"i-ok"}
@@ -405,6 +410,173 @@ def test_login_logout_small_screen_and_error_states(chain: Chain, open_page: Any
     page.click("退出登录")
     seen = page.wait("登录")
     assert "/data/projects" not in seen["app"] and seen["layer"] == ""
+
+
+# ---------------------------------------------------------------------------
+# First visit, the global settings and the password
+# ---------------------------------------------------------------------------
+
+NEW_PASSWORD = "a much better password"
+
+
+@needs_node
+def test_first_visit_asks_for_a_new_password_instead_of_a_login(joiner: tuple[Any, Web], tmp_path: Path, open_page: Any) -> None:
+    _host, web = joiner
+    (tmp_path / "web-state" / "auth.json").unlink()  # a fresh install: no password yet
+    page = open_page(web, login=False)
+    seen = page.wait("设置密码并进入")
+    assert "第一次使用：请先设置登录密码" in seen["app"] and "添加电脑" not in seen["app"]
+    assert page.must("field", id="login-password")["attrs"]["autocomplete"] == "new-password"
+    page.shot("first-visit-set-password")
+
+    page.must("type", id="login-password", value="short")
+    page.must("type", id="login-password2", value="short")
+    page.must("submit")
+    page.wait("密码至少 10 个字符")
+    page.must("type", id="login-password", value=NEW_PASSWORD)
+    page.must("type", id="login-password2", value=NEW_PASSWORD + " typo")
+    page.must("submit")
+    page.wait("两次输入的密码不一样")
+    assert page.must("calls")["calls"] == ["GET /api/session"], "nothing was sent while the form was wrong"
+    assert not (tmp_path / "web-state" / "auth.json").exists()
+
+    page.must("type", id="login-password2", value=NEW_PASSWORD)
+    page.must("submit")
+    page.wait("添加电脑")  # straight in, no second login
+    assert "POST /api/setup" in page.must("calls")["calls"]
+
+    # Anyone who opens the page from now on gets the ordinary login, and only the new password works.
+    other = open_page(web, login=False)
+    seen = other.must("snapshot")["app"]
+    assert "设置密码" not in seen and "第一次使用" not in seen
+    assert other.must("field", id="login-password")["attrs"]["autocomplete"] == "current-password"
+    other.must("type", id="login-password", value=PASSWORD)
+    other.must("submit")
+    other.wait("密码不对")
+    other.must("type", id="login-password", value=NEW_PASSWORD)
+    other.must("submit")
+    other.wait("添加电脑")
+
+
+@needs_node
+def test_first_visit_form_gives_way_when_someone_else_set_the_password_first(joiner: tuple[Any, Web], tmp_path: Path, open_page: Any) -> None:
+    from vault_web import store
+
+    _host, web = joiner
+    (tmp_path / "web-state" / "auth.json").unlink()
+    page = open_page(web, login=False)
+    page.wait("设置密码并进入")
+    store.set_password(PASSWORD)  # another browser finished first
+    page.must("type", id="login-password", value=NEW_PASSWORD)
+    page.must("type", id="login-password2", value=NEW_PASSWORD)
+    page.must("submit")
+    seen = page.wait("登录密码已经设置过了，请直接登录")
+    assert "设置密码并进入" not in seen["app"] and "添加电脑" not in seen["app"]
+    page.must("type", id="login-password", value=NEW_PASSWORD)
+    page.must("submit")
+    page.wait("密码不对")
+    page.must("type", id="login-password", value=PASSWORD)
+    page.must("submit")
+    page.wait("添加电脑")
+
+
+@needs_node
+def test_global_settings_and_password_change_from_the_page(chain: Chain, open_page: Any) -> None:
+    (chain.projects / "app.py").write_text("v0\n")
+    chain.round(0)
+    snap_json_before = chain.p["snap_cfg"].read_bytes()
+    saved_path = chain.web_dir / "settings" / "global.json"
+    page = open_page(chain.web)
+    page.wait("app.py")
+
+    def fields() -> dict[str, Any]:
+        out = {key: page.must("field", id=f"set-{key}")["value"] for key in ("every_minutes", "keep_all_days", "keep_daily_days", "quota")}
+        out.update({key: page.must("field", id=f"set-{key}")["checked"] for key in ("keep_env", "respect_gitignore")})
+        return out
+
+    # Opening it shows what the computers use now; nothing is written until it is saved.
+    page.click("全局配置")
+    seen = page.wait("自动备份间隔（分钟）")["layer"]
+    for text in ("全部保留（天）", "每天一份保留（天）", "保留 .env 密钥文件", "遵守各仓库的 .gitignore", "新加电脑的空间配额",
+                 "还没有保存过", "改短要等 7 天才生效", "不会低于 PVE 宿主机设定的下限", "登录密码", "修改密码"):
+        assert text in seen, text
+    assert fields() == {"every_minutes": "20", "keep_all_days": "7", "keep_daily_days": "30", "quota": "50G",
+                        "keep_env": True, "respect_gitignore": True}
+    assert page.must("field", id="set-keep_all_days")["attrs"]["min"] == "7"
+    assert not saved_path.exists()
+    page.shot("global-settings")
+
+    # A value the host would refuse is explained in the dialog, and nothing is saved.
+    page.must("type", id="set-keep_all_days", value="3")
+    page.click("保存")
+    page.wait("「全部保留」要填 7 到 3650 之间的整数（天）", **{"in": "layer"})
+    page.must("type", id="set-keep_all_days", value="90")
+    page.click("保存")
+    page.wait("「每天一份」的天数（30）不能比「全部保留」的天数（90）少", **{"in": "layer"})
+    assert not saved_path.exists()
+
+    # Longer retention, another interval, one switch off, another quota: saved and in force.
+    for key, value in (("every_minutes", "30"), ("keep_all_days", "14"), ("keep_daily_days", "60"), ("quota", "200g")):
+        page.must("type", id=f"set-{key}", value=value)
+    page.must("check", id="set-keep_env", on=False)
+    page.click("保存")
+    page.wait("已保存，下一轮备份开始生效", **{"in": "toast"})
+    assert page.must("snapshot")["layer"] == "", "the dialog closes after saving"
+    saved = read_json(saved_path)
+    assert {k: saved[k] for k in ("every_minutes", "keep_all_days", "keep_daily_days", "keep_env", "respect_gitignore", "quota")} == {
+        "every_minutes": 30, "keep_all_days": 14, "keep_daily_days": 60, "keep_env": False, "respect_gitignore": True, "quota": "200G"}
+    assert saved["pending_keep"] is None
+    page.click("全局配置")
+    seen = page.wait("对所有电脑生效。")["layer"]
+    assert "还没有保存过" not in seen
+    assert fields() == {"every_minutes": "30", "keep_all_days": "14", "keep_daily_days": "60", "quota": "200G",
+                        "keep_env": False, "respect_gitignore": True}
+
+    # Shorter retention: the page says it waits, and keeps saying so until it is taken back.
+    page.must("type", id="set-keep_all_days", value="7")
+    page.must("type", id="set-keep_daily_days", value="30")
+    page.click("保存")
+    page.wait("已保存。保留时间改短要等 7 天才生效，在这之前可以随时改回来", **{"in": "toast"})
+    saved = read_json(saved_path)
+    assert (saved["keep_all_days"], saved["keep_daily_days"]) == (14, 60) and saved["pending_keep"]["keep_all_days"] == 7
+    page.click("全局配置")
+    seen = page.wait("保留时间将在")["layer"]
+    assert "改为：全部保留 7 天，每天一份保留 30 天" in seen and "仍按全部保留 14 天、每天一份保留 60 天执行" in seen
+    assert (fields()["keep_all_days"], fields()["keep_daily_days"]) == ("7", "30")
+    page.shot("global-settings-pending")
+    page.must("type", id="set-keep_all_days", value="14")
+    page.must("type", id="set-keep_daily_days", value="60")
+    page.click("保存")
+    page.wait("已保存，下一轮备份开始生效", **{"in": "toast"})
+    assert read_json(saved_path)["pending_keep"] is None
+    assert chain.p["snap_cfg"].read_bytes() == snap_json_before
+
+    # The password is changed in the same place, with the current one.
+    page.click("全局配置")
+    page.wait("修改密码")
+    for cur, new, again, problem in ((PASSWORD, "short", "short", "密码至少 10 个字符"),
+                                     (PASSWORD, NEW_PASSWORD, NEW_PASSWORD + "x", "两次输入的密码不一样"),
+                                     ("not the password", NEW_PASSWORD, NEW_PASSWORD, "现在的密码不对")):
+        for field_id, value in (("pw-current", cur), ("pw-new", new), ("pw-again", again)):
+            page.must("type", id=field_id, value=value)
+        page.must("submit")
+        page.wait(problem, **{"in": "layer"})
+    page.must("type", id="pw-current", value=PASSWORD)
+    page.must("submit")
+    page.wait("密码已修改，其他设备上的登录已失效", **{"in": "toast"})
+    assert page.must("field", id="pw-new")["value"] == "", "the fields are cleared"
+    page.must("key", key="Escape")
+    page.wait("app.py")  # this browser stays logged in
+
+    other = open_page(chain.web, login=False)
+    other.must("type", id="login-password", value=PASSWORD)
+    other.must("submit")
+    other.wait("密码不对")
+    other.must("type", id="login-password", value=NEW_PASSWORD)
+    other.must("submit")
+    other.wait("添加电脑")
+    used = set(page.must("calls")["calls"])
+    assert {"GET /api/settings", "POST /api/settings", "POST /api/password"} <= used
 
 
 # ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ MAX_TICKETS = 200
 LOGIN_FAIL_LIMIT = 5
 LOGIN_LOCK_SECONDS = 60
 MIN_PASSWORD_LEN = 10
+MAX_PASSWORD_LEN = 1024
 _SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1}
 
 # 加入过程的状态。new：命令还没运行；hello：电脑已报到，等用户核对指纹；queued：已提交给宿主机；
@@ -59,21 +60,25 @@ def _read_json(path: str) -> Any:
 
 
 # ---------- 登录密码 ----------
-def set_password(password: str) -> None:
-    if len(password) < MIN_PASSWORD_LEN:
+def set_password(password: Any) -> None:
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LEN:
         raise ValueError(f"密码至少 {MIN_PASSWORD_LEN} 个字符")
+    if len(password) > MAX_PASSWORD_LEN:
+        raise ValueError(f"密码最长 {MAX_PASSWORD_LEN} 个字符")
     salt = secrets.token_bytes(16)
     digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, dklen=32, **_SCRYPT)
     _write_json(os.path.join(state_dir(), "auth.json"), {"salt": salt.hex(), "hash": digest.hex(), **_SCRYPT})
 
 
 def has_password() -> bool:
-    return isinstance(_read_json(os.path.join(state_dir(), "auth.json")), dict)
+    """有没有设置过登录密码。文件在就算设置过：万一文件坏了，也不会让下一个打开页面的人重新设置密码
+    （那时登录不了，用命令行的 set-password 重设）。"""
+    return os.path.lexists(os.path.join(state_dir(), "auth.json"))
 
 
 def check_password(password: str) -> bool:
     data = _read_json(os.path.join(state_dir(), "auth.json"))
-    if not isinstance(data, dict) or not isinstance(password, str) or len(password) > 1024:
+    if not isinstance(data, dict) or not isinstance(password, str) or len(password) > MAX_PASSWORD_LEN:
         return False
     try:
         digest = hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(data["salt"]), dklen=32,
@@ -108,11 +113,34 @@ class Store:
             with self._lock:
                 self._fails.append(now)
             return None
-        token = secrets.token_urlsafe(32)
         with self._lock:
-            self._sessions = {k: v for k, v in self._sessions.items() if v > now}
-            self._sessions[token] = now + SESSION_SECONDS
+            return self._new_session(now)
+
+    def _new_session(self, now: float) -> str:
+        token = secrets.token_urlsafe(32)
+        self._sessions = {k: v for k, v in self._sessions.items() if v > now}
+        self._sessions[token] = now + SESSION_SECONDS
         return token
+
+    def setup(self, password: Any) -> str | None:
+        """第一次打开页面时设置登录密码并登录。已经有密码时什么都不做，返回 None。"""
+        with self._lock:
+            if has_password():
+                return None
+            set_password(password)
+            return self._new_session(self.now())
+
+    def change_password(self, token: str | None, current: Any, new: Any) -> bool:
+        """改登录密码：要先给出现在的密码（输错计入登录的错误次数）。改完后其他会话全部失效。"""
+        now = self.now()
+        if not isinstance(current, str) or not check_password(current):
+            with self._lock:
+                self._fails.append(now)
+            return False
+        set_password(new)
+        with self._lock:
+            self._sessions = {k: v for k, v in self._sessions.items() if k == token}
+        return True
 
     def locked(self) -> bool:
         now = self.now()

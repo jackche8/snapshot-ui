@@ -1,4 +1,4 @@
-"""保险库页面的业务规则：状态结论、目录设置、浏览、找回、添加电脑。
+"""保险库页面的业务规则：状态结论、目录设置、全局配置、浏览、找回、添加电脑。
 
 结论用本机界面同一份规则（snapshot_ui.vault.judge），校验用 system/code_vault_common.py，这里不另写一份。
 凡是会改变宿主机的事，都只是把请求交给宿主机（gate.post_request），由宿主机自己校验后执行。
@@ -274,6 +274,39 @@ class Service:
             raise ServiceError(rules.empty_text())
         self._wait_result(self.gate.post_request({"kind": "backup_now", "source": src["name"]}))
         return {"ok": True, "note": "已请求。PVE 在下一轮开始备份，两次备份之间最少间隔由 PVE 决定，页面改不了"}
+
+    # ---------- 全局配置：对所有电脑生效 ----------
+    def settings(self) -> dict[str, Any]:
+        """现在生效的全局配置、还没到期的「改短保留时间」，以及各项的取值范围。
+        还没保存过时给出各台电脑现在在用的值（保留时间取最长的），原样保存不会让任何保留时间变短。"""
+        cvc = _cvc()
+        raw = self.gate.get("/v1/settings")["settings"]
+        values, pending, err = cvc.resolve_global_settings(raw, self.now()) if raw is not None else (None, None, None)
+        if values is None:
+            in_use = [(s.get("status") or {}).get("effective_config") for s in self._sources().values()]
+            values = cvc.suggest_global_settings(in_use)
+        bounds = cvc.VAULT_INT_BOUNDS
+        return {
+            "saved": raw is not None and err is None, "values": values, "pending": pending,
+            "error": "PVE 上保存的全局配置无法读取，备份已暂停；在这里重新保存一次即可恢复" if err else None,
+            "limits": {"every_minutes": list(bounds["every_minutes"]),
+                       "keep_all_days": [cvc.HOST_FLOOR_KEEP_ALL_DAYS, cvc.MAX_KEEP_DAYS],
+                       "keep_daily_days": [cvc.HOST_FLOOR_KEEP_DAILY_DAYS, cvc.MAX_KEEP_DAYS]},
+            "delay_days": cvc.RETENTION_SHORTEN_DELAY_DAYS,
+        }
+
+    def change_settings(self, body: dict[str, Any]) -> dict[str, Any]:
+        """保存全局配置。这里只做一遍校验好给出说明；是否生效、改短的保留时间何时生效，都由 PVE 宿主机决定。"""
+        cvc = _cvc()
+        clean, err = cvc.validate_global_settings(body.get("settings"))
+        if err or clean is None:
+            raise ServiceError(rules.zh(err))
+        self._wait_result(self.gate.post_request({"kind": "settings", "settings": clean}))
+        view = self.settings()
+        note = "已保存，下一轮备份开始生效"
+        if view["pending"]:
+            note = f"已保存。保留时间改短要等 {view['delay_days']} 天才生效，在这之前可以随时改回来"
+        return {**view, "ok": True, "note": note}
 
     # ---------- 找回 ----------
     def restore_ticket(self, body: dict[str, Any], base_url: str) -> dict[str, Any]:

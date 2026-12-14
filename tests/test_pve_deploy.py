@@ -68,8 +68,6 @@ elif verb == "exec":
     cmd = args[3:]
     if cmd[:2] == ["test", "-s"]:
         rc = 0 if cts[ctid].get("password") else 1
-    elif "set-password" in cmd:
-        cts[ctid]["password"] = sys.stdin.readline().strip()
     elif cmd[:2] == ["test", "-e"]:
         rc = 1
     elif cmd[:1] == ["find"]:
@@ -228,11 +226,10 @@ def pve():
     p.close()
 
 
-def _password(out: str) -> str | None:
-    for line in out.splitlines():
-        if line.startswith("登录密码："):
-            return line.split("：", 1)[1].split()[0]
-    return None
+def _password_line(out: str) -> str:
+    lines = [line for line in out.splitlines() if line.startswith("登录密码")]
+    assert len(lines) == 1, out
+    return lines[0]
 
 
 def test_install_on_an_existing_vault_changes_no_dataset_and_keeps_the_old_programs(pve: Pve) -> None:
@@ -276,13 +273,16 @@ def test_install_on_an_existing_vault_changes_no_dataset_and_keeps_the_old_progr
     assert (pve.root / "ct/121/etc/vault-web.env").read_text() == (
         "VAULT_WEB_LISTEN=0.0.0.0:8080\nVAULT_WEB_PUBLIC_URL=http://192.168.1.61:8080\n")
 
-    # Queue is the only directory the gate may write; the timer is back on; the password is shown once.
+    # Queue is the only directory the gate may write; the timer is back on; no password is made up here.
     assert stat.S_IMODE((pve.var / "web" / "queue").stat().st_mode) == 0o700
     assert state["active"]["code-vault-snap.timer"] and state["active"]["code-vault-gate.service"]
     assert state["active"]["code-vault-intake.path"]
     assert "cvgate" in state["users"]
-    password = _password(res.stdout)
-    assert password and len(password) >= 10 and web["password"] == password
+    assert stat.S_IMODE((pve.var / "web" / "settings").stat().st_mode) == 0o755
+    # There is no default password: the installer sets none and prints none; the first visit to the page sets it.
+    assert _password_line(res.stdout).startswith("登录密码：还没有。现在就打开页面设置")
+    assert "password" not in web
+    assert not [entry for entry in state["pct_log"] if "set-password" in entry]
     assert "http://192.168.1.61:8080" in res.stdout
 
 
@@ -291,16 +291,22 @@ def test_install_can_be_repeated_and_remembers_its_answers(pve: Pve) -> None:
     first = pve.install()
     assert first.returncode == 0, first.stdout + first.stderr
     record = read_json(pve.conf / "web.json")
-    password = pve.state["cts"]["121"]["password"]
+    assert "还没有" in _password_line(first.stdout)
 
     again = pve.run("install.sh")  # no parameters this time: they come from web.json
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "还没有" in _password_line(again.stdout), "still nobody has opened the page: say so again"
+    pve.edit(lambda state: state["cts"]["121"].update(password="set on the page by the user"))
+
+    again = pve.run("install.sh")
     assert again.returncode == 0, again.stdout + again.stderr
     state = pve.state
     assert sum(1 for entry in state["pct_log"] if entry[0] == "create") == 1
     assert sum(1 for entry in state["pct_log"] if entry[0] == "set") == 1
     assert state["users"].count("cvgate") == 1
-    assert _password(again.stdout) is None and "登录密码没有变" in again.stdout
-    assert state["cts"]["121"]["password"] == password
+    assert _password_line(again.stdout) == "登录密码没有变。"
+    assert state["cts"]["121"]["password"] == "set on the page by the user", "a password that exists is never replaced"
+    assert not [entry for entry in state["pct_log"] if "set-password" in entry]
     after = read_json(pve.conf / "web.json")
     assert after["first_backup"] == record["first_backup"] and after["last_backup"] != record["last_backup"]
     # The first backup still holds the programs from before the page existed, not the new ones.
@@ -387,10 +393,14 @@ def test_rollback_switches_the_page_off_and_touches_no_snapshot(pve: Pve) -> Non
     assert pve.install().returncode == 0
     (pve.var / "web" / "config" / "desktop.json").write_text('{"dirs": ["/data/projects"]}')
     (pve.var / "web" / "request" / "desktop.json").write_text('{"nonce": "web-1"}')
+    saved = pve.var / "web" / "settings" / "global.json"
+    saved.write_text('{"keep_all_days": 60}')
     pve.edit(lambda s: (s["zfs_log"].clear(), s["pct_log"].clear()))
 
     res = pve.run("rollback.sh")
     assert res.returncode == 0, res.stdout + res.stderr
+    # The retention saved on the page stays in force: switching the page off shortens nothing.
+    assert saved.read_text() == '{"keep_all_days": 60}' and "全局配置（备份间隔、保留时间）继续生效" in res.stdout
     state = pve.state
     assert state["active"]["code-vault-gate.service"] is False and state["active"]["code-vault-intake.path"] is False
     assert state["active"]["code-vault-snap.timer"] is True
@@ -401,6 +411,14 @@ def test_rollback_switches_the_page_off_and_touches_no_snapshot(pve: Pve) -> Non
     assert (kept / "config" / "desktop.json").read_text() == '{"dirs": ["/data/projects"]}'
     assert (pve.sbin / "code-vault-snap").read_bytes() == (SYSTEM_DIR / "code-vault-snap").read_bytes()
     assert "vault-managed.json" in res.stdout
+
+    # The older programs do not know the global settings and would go back to each computer's own, possibly
+    # shorter, retention: that is not done silently.
+    res = pve.run("rollback.sh", "--programs")
+    assert res.returncode != 0 and "保留时间可能比现在短" in res.stderr and "程序没有动" in res.stderr
+    assert (pve.sbin / "code-vault-snap").read_bytes() == (SYSTEM_DIR / "code-vault-snap").read_bytes()
+    assert saved.exists() and not pve.state["zfs_log"]
+    saved.rename(pve.var / "global.json.moved-away")
 
     res = pve.run("rollback.sh", "--programs")
     assert res.returncode == 0, res.stdout + res.stderr

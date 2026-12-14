@@ -4,7 +4,9 @@
 #   bash deploy/pve/rollback.sh             只停用网页这一层：小接口、请求处理和网页容器停掉；目录改回由每台电脑自己的设置决定
 #   bash deploy/pve/rollback.sh --programs  再把宿主机和同步容器里的程序换回第一次安装前的版本
 #
-# 两种都不删除任何数据集、快照和锁，不销毁容器，也不改保留期。每台电脑上还要运行一条命令，脚本最后会打印。
+# 两种都不删除任何数据集、快照和锁，不销毁容器，也不改保留期：页面上保存过的全局配置（备份间隔、保留时间）
+# 留在原处继续生效。旧程序不认识全局配置，所以保存过全局配置时 --programs 会先停下来说明后果。
+# 每台电脑上还要运行一条命令，脚本最后会打印。
 set -euo pipefail
 
 R="${CODE_VAULT_DEPLOY_ROOT:-}"
@@ -63,10 +65,13 @@ for d in config request queue; do
   fi
 done
 say 完成 "页面上保存的目录设置已挪到 ${STATE#"$R"}/rollback/$STAMP（要恢复就拷回 ${WEB#"$R"}/config）"
+GLOBAL="$WEB/settings/global.json"
+[[ ! -e "$GLOBAL" ]] || say 保留 "页面上保存的全局配置（备份间隔、保留时间）继续生效：${GLOBAL#"$R"}"
 
 # 4. 可选：程序换回第一次安装前的版本
 if [[ $PROGRAMS -eq 1 ]]; then
   [[ "$INSTALLED_AS" == upgrade ]] || die "这台宿主机是用 install.sh 全新部署的，没有更早的程序可以换回。网页这一层已经停用"
+  [[ ! -e "$GLOBAL" ]] || die "页面上保存过全局配置（${GLOBAL#"$R"}）。旧程序不认识它：换回旧程序以后，备份间隔和保留时间改回由每台电脑自己的设置决定，保留时间可能比现在短，超出的时间点会在之后的备份里被清理。确认要这样做，就先把这个文件挪到别处，再运行一次本命令。网页这一层已经停用，程序没有动"
   [[ -n "$FIRST" && -f "$R$FIRST/host/code-vault-snap" && -f "$R$FIRST/host/code_vault_common.py" \
      && -f "$R$FIRST/ct/code-vault-sync" && -f "$R$FIRST/ct/code_vault_common.py" ]] \
     || die "没有找到第一次安装前的程序备份（${FIRST:-没有记录}）。网页这一层已经停用，程序没有动"

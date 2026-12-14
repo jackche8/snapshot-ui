@@ -1,7 +1,9 @@
-"""启动保险库页面，或设置登录密码。
+"""启动保险库页面，或重设登录密码。
 
     python3 -m vault_web serve [--listen 0.0.0.0:8080] [--public-url http://192.168.1.5:8080]
-    python3 -m vault_web set-password        # 从标准输入读一行
+    python3 -m vault_web set-password        # 忘记密码时用：从标准输入读一行
+
+登录密码平时在页面上设置：第一次打开页面时设置，之后在「全局配置」里修改。
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     host, _, port = args.listen.rpartition(":")
     httpd = make_server((host or "0.0.0.0", int(port)), public_url=args.public_url)
     if not store.has_password():
-        print("还没有设置登录密码：先运行 python3 -m vault_web set-password", file=sys.stderr)
+        print("还没有设置登录密码：第一次打开页面时设置", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -5,16 +5,21 @@ The web container cannot change anything on the host.  It can only have the
 read-only gate drop a request file into `<web dir>/queue/`.  This program (run
 as root by a systemd path unit) validates each request and applies it.
 
-Three kinds of request exist, and that is the whole list:
+Four kinds of request exist, and that is the whole list:
 
   config      which directories of one computer are synced, and the excludes;
   backup_now  ask for a sync of one computer in the next round;
-  join        add a computer (dataset, container user, keys, registration).
+  join        add a computer (dataset, container user, keys, registration);
+  settings    the global settings: schedule and retention for all computers,
+              and the quota given to computers added later.
 
-None of them deletes a snapshot, releases a hold or changes retention: this
-program never calls `zfs destroy`, `zfs release` or `zfs set`, and never edits
-the retention keys of snap.json.  Removing a directory only stops future
-syncs; snapshots already taken are pruned by code-vault-snap's usual rules.
+None of them deletes a snapshot or releases a hold: this program never calls
+`zfs destroy`, `zfs release` or `zfs set`, and never edits snap.json's
+retention floors.  Removing a directory only stops future syncs; snapshots
+already taken are pruned by code-vault-snap's usual rules.  A "settings"
+request is planned by the shared rules in code_vault_common.py, which make a
+shorter retention wait before it takes effect; the result is written to one
+file of this program's own, which code-vault-snap reads each round.
 """
 
 from __future__ import annotations
@@ -39,7 +44,6 @@ import code_vault_common as cvc  # noqa: E402
 DEFAULT_SNAP_CONFIG = "/etc/code-vault/snap.json"
 DEFAULT_HOST_STATE_DIR = "/var/lib/code-vault/host/sources"
 DEFAULT_ENROLL_CONFIG = "/etc/code-vault/enroll.json"
-DEFAULT_QUOTA = "50G"
 MAX_ENROLLED_SOURCES = 32
 CT_UID_BASE = 100000
 FIRST_CT_UID = 1001
@@ -47,7 +51,6 @@ LOCK_WAIT_SECONDS = 1800
 RESULT_KEEP_SECONDS = 86400
 HOST_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) [A-Za-z0-9+/]{32,1024}={0,2}$")
 PUBKEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{40,120}={0,2}( [\w.:@-]{1,80})?$")
-QUOTA_RE = re.compile(r"^[1-9][0-9]{0,5}[MGT]$")
 JOIN_ID_RE = cvc.REQUEST_NONCE_RE
 
 # Runs inside the sync container.  Only the fixed verbs below; the only values
@@ -174,6 +177,21 @@ def apply_backup_now(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> N
         pass
 
 
+# ---------------------------------------------------------------- settings
+
+
+def apply_settings(req: dict[str, Any], snap: dict[str, Any]) -> None:
+    """Save the global settings.  What may change, and when a shorter retention takes effect, is
+    decided by cvc.plan_global_settings from the saved file and from what the computers use now."""
+    in_use = [(_read("status", name) or {}).get("effective_config") for name in snap["sources"]]
+    planned, err = cvc.plan_global_settings(
+        req.get("settings"), _read(*cvc.GLOBAL_SETTINGS_FILE), in_use, cvc.get_now()
+    )
+    if err or planned is None:
+        raise IntakeError(cvc.reason_zh(err or "invalid global settings"))
+    _write(*cvc.GLOBAL_SETTINGS_FILE, planned)
+
+
 # -------------------------------------------------------------------- join
 
 
@@ -227,11 +245,15 @@ def _trusted_keys_match(known_hosts: str, reported: list[str]) -> bool:
 
 
 def _quota() -> str:
-    data, _missing, _err = cvc.safe_read_bounded_json(
+    """Quota of a newly added computer: the page's global settings, else enroll.json, else the default."""
+    enroll, _missing, _err = cvc.safe_read_bounded_json(
         os.environ.get("CODE_VAULT_ENROLL_CONFIG", DEFAULT_ENROLL_CONFIG), max_bytes=4096
     )
-    quota = data.get("quota") if isinstance(data, dict) else None
-    return quota if isinstance(quota, str) and QUOTA_RE.fullmatch(quota) else DEFAULT_QUOTA
+    for data in (_read(*cvc.GLOBAL_SETTINGS_FILE), enroll):
+        quota = data.get("quota") if isinstance(data, dict) else None
+        if isinstance(quota, str) and cvc.QUOTA_RE.fullmatch(quota):
+            return quota
+    return cvc.DEFAULT_QUOTA
 
 
 def _pubkeys(text: str) -> tuple[str, str]:
@@ -382,6 +404,8 @@ def process_queue(bins: Bins | None = None) -> int:
                 apply_config(req, snap)
             elif kind == "backup_now":
                 apply_backup_now(req, snap, bins)
+            elif kind == "settings":
+                apply_settings(req, snap)
             elif kind == "join":
                 lock = _lock_snap(snap)
                 try:

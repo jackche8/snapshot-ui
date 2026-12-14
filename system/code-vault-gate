@@ -9,15 +9,18 @@ What it can do is the ROUTES table below and nothing more:
 
   * read: list computers, list snapshot directories, list a folder inside a
     snapshot, read a file, compare one path across snapshots, stream a folder
-    as tar, read the outcome of a request;
+    as tar, read the outcome of a request, read the global settings;
   * ask:  drop a request file into the queue (change synced directories and
-    excludes, "back up now", "add a computer").  root-side code-vault-intake
-    validates and applies those; the gate applies nothing itself.
+    excludes, "back up now", "add a computer", change the global settings).
+    root-side code-vault-intake validates and applies those; the gate applies
+    nothing itself.
 
 What it cannot do, by construction (tests/test_vault_gate.py checks all of it):
 
-  * no route deletes a snapshot, releases a hold, changes retention or the
-    host's retention floors;
+  * no route deletes a snapshot, releases a hold or changes the host's
+    retention floors; retention itself changes only through a "settings"
+    request, which intake applies under the delayed-shortening rule in
+    code_vault_common.py;
   * it never starts another program (no zfs, no pct, no shell);
   * every path is walked one component at a time with O_NOFOLLOW below the
     snapshot directory, so `..`, absolute paths and symlinks planted by a PC
@@ -56,7 +59,7 @@ MAX_REQUEST_BYTES = 64 * 1024
 MAX_QUEUE_FILES = 200
 MAX_PATH_BYTES = 4096
 READ_CHUNK = 256 * 1024
-REQUEST_KINDS = ("config", "backup_now", "join")
+REQUEST_KINDS = ("config", "backup_now", "join", "settings")
 JOIN_ID_RE = cvc.REQUEST_NONCE_RE
 REQUEST_ID_RE = re.compile(r"^[0-9]{1,12}-[0-9a-f]{16}$")
 
@@ -314,6 +317,11 @@ def r_join(q: dict[str, str]) -> dict[str, Any]:
     return {"join": _read_web_json("join", join_id)}
 
 
+def r_settings(_q: dict[str, str]) -> dict[str, Any]:
+    """The global settings as code-vault-intake last wrote them (None until they are saved once)."""
+    return {"settings": _read_web_json(*cvc.GLOBAL_SETTINGS_FILE)}
+
+
 def r_result(q: dict[str, str]) -> dict[str, Any]:
     request_id = q.get("id", "")
     if not REQUEST_ID_RE.fullmatch(request_id):
@@ -325,7 +333,7 @@ def r_request(body: dict[str, Any]) -> dict[str, Any]:
     """Queue a request for code-vault-intake.  Only the shape is checked here; intake validates the rest."""
     if not isinstance(body, dict) or body.get("kind") not in REQUEST_KINDS:
         raise GateError(400, f"kind must be one of {list(REQUEST_KINDS)}")
-    if body["kind"] != "join":
+    if body["kind"] in ("config", "backup_now"):  # these two are about one computer
         clean, err = cvc.validate_source_name(body.get("source"))
         if err or clean is None or clean not in load_sources():
             raise GateError(404, "unknown source")
@@ -394,7 +402,7 @@ def tar_stream(root_fd: int, parts: list[str], out: Any) -> None:
 
 
 # The complete interface.  There is deliberately no DELETE/PUT and no route that
-# touches snapshots, holds or retention.
+# touches snapshots, holds or the retention floors.
 ROUTES: dict[tuple[str, str], Callable[..., Any]] = {
     ("GET", "/v1/sources"): r_sources,
     ("GET", "/v1/snapshots"): r_snapshots,
@@ -402,6 +410,7 @@ ROUTES: dict[tuple[str, str], Callable[..., Any]] = {
     ("GET", "/v1/versions"): r_versions,
     ("GET", "/v1/join"): r_join,
     ("GET", "/v1/result"): r_result,
+    ("GET", "/v1/settings"): r_settings,
     ("GET", "/v1/file"): "stream",
     ("GET", "/v1/tar"): "stream",
     ("POST", "/v1/requests"): r_request,

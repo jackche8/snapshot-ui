@@ -95,6 +95,11 @@ pre.code span:before{content:counter(n);display:inline-block;width:34px;margin-r
 .field small{color:var(--mute)}
 .field input,.field textarea{padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);width:100%}
 .field textarea{min-height:96px;resize:vertical;font:12px/1.5 ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace}
+.field input[type=number]{width:140px}
+.check{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.dlg h3{font-size:13px;margin:16px 0 6px;padding-top:12px;border-top:1px solid var(--line)}
+.dlg h3:first-of-type{margin-top:0;padding-top:0;border-top:0}
+.warn{background:var(--amber-bg);color:var(--amber);padding:8px 10px;border-radius:8px}
 .two{display:grid;grid-template-columns:1fr 110px;gap:8px}
 .err{color:var(--red);min-height:1.5em}
 .steps{list-style:none;margin:0;padding:0}

@@ -75,4 +75,22 @@ assert.equal(steps({ state: 'failed', fingerprints: ['SHA256:x'], error: '主机
 // 图标
 assert.deepEqual([{ type: 'dir', name: 'a.png' }, { type: 'link', name: 'x' }, { type: 'file', name: 'A.PNG' }, { type: 'file', name: 'a.py' },
   { type: 'fifo', name: 'p' }].map(p.entryIcon), ['i-folder', 'i-link', 'i-image', 'i-file', 'i-file'])
+
+// 设置密码 / 改密码：先在页面上拦住太短和两次不一样的
+assert.equal(p.passwordProblem('short', 'short'), '密码至少 10 个字符')
+assert.equal(p.passwordProblem('long enough one', 'long enough two'), '两次输入的密码不一样')
+assert.equal(p.passwordProblem('long enough one', 'long enough one'), '')
+
+// 全局配置表单 → 请求体：整数变成数字，别的原样交给后端去说明；配额统一成大写
+assert.deepEqual(p.settingsBody({ every_minutes: ' 30 ', keep_all_days: '14', keep_daily_days: '60', keep_env: true, respect_gitignore: false, quota: ' 200g ' }),
+  { every_minutes: 30, keep_all_days: 14, keep_daily_days: 60, keep_env: true, respect_gitignore: false, quota: '200G' })
+const odd = p.settingsBody({ every_minutes: '', keep_all_days: '7.5', keep_daily_days: '-1', keep_env: false, respect_gitignore: true, quota: '' })
+assert.deepEqual([odd.every_minutes, odd.keep_all_days, odd.keep_daily_days, odd.quota], ['', '7.5', '-1', ''])
+assert.deepEqual(Object.keys(p.settingsBody({ every_minutes: 1, keep_all_days: 1, keep_daily_days: 1, quota: 'x', keep_all_days_floor: 1, min_interval_minutes: 1 })).sort(),
+  ['every_minutes', 'keep_all_days', 'keep_daily_days', 'keep_env', 'quota', 'respect_gitignore'])
+
+// 还没到期的「改短保留时间」：说清楚现在按什么执行、将来改成什么、怎么取消
+assert.equal(p.pendingNote(null, { keep_all_days: 14, keep_daily_days: 60 }, 0), '')
+const pend = p.pendingNote({ keep_all_days: 7, keep_daily_days: 30, effective_at: 1797242400 }, { keep_all_days: 14, keep_daily_days: 60 }, 1796637600)
+assert.ok(pend.includes('改为：全部保留 7 天，每天一份保留 30 天') && pend.includes('仍按全部保留 14 天、每天一份保留 60 天执行') && pend.includes('想取消'))
 console.log('ok')

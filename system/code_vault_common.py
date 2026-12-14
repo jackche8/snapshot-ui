@@ -869,8 +869,9 @@ def validate_vault_config(
 
 
 # ---- PVE-managed vault settings (part B) ----------------------------------
-# The web page on PVE may change only which directories are synced and what is
-# excluded.  Retention, schedule and identity never come from the web.
+# Per computer, the web page on PVE may change only which directories are synced and what is
+# excluded.  Schedule and retention are set for all computers at once in the page's global
+# settings (further down); identity and root never come from the web.
 HOST_VAULT_KEYS = ("dirs", "exclude", "dir_excludes")
 DEFAULT_WEB_DIR = "/var/lib/code-vault/web"
 MAX_HOST_INPUT_BYTES = 64 * 1024
@@ -903,12 +904,129 @@ def validate_host_vault(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, 
 def apply_host_vault(
     base: dict[str, Any], host_vault: dict[str, Any], *, expected_root: str
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Replace dirs / exclude / dir_excludes of a validated vault config with the PVE-managed ones."""
+    """Replace the PVE-managed keys of a validated vault config: the per-computer ones
+    (dirs / exclude / dir_excludes) and the global ones (schedule, retention, the two switches)."""
     merged = {key: val for key, val in base.items() if key in ALLOWED_VAULT_KEYS}
-    for key in HOST_VAULT_KEYS:
+    for key in HOST_VAULT_KEYS + GLOBAL_VAULT_KEYS:
         if key in host_vault:
             merged[key] = host_vault[key]
     return validate_vault_config(merged, expected_root=expected_root)
+
+
+# ---- Global settings set on the PVE page ----------------------------------
+# One file, <web dir>/settings/global.json, written only by code-vault-intake.  Once it exists its
+# schedule and retention apply to every computer instead of each computer's own values.
+#
+# Existing backups stay safe in two ways, both decided on the host and not settable from the page:
+#   * the hard floors above (HOST_FLOOR_*) still apply, and snap.json can only raise them;
+#   * a shorter retention does not take effect at once.  It is recorded as "pending" and replaces
+#     the current values only RETENTION_SHORTEN_DELAY_DAYS later, so a mistake (or someone who got
+#     hold of the page password) cannot make old snapshots prunable the same day.  A longer
+#     retention takes effect at once, and saving the current values again cancels a pending change.
+GLOBAL_VAULT_KEYS = ("every_minutes", "keep_all_days", "keep_daily_days", "keep_env", "respect_gitignore")
+GLOBAL_SETTINGS_KEYS = GLOBAL_VAULT_KEYS + ("quota",)
+GLOBAL_SETTINGS_FILE = ("settings", "global")  # <web dir>/settings/global.json
+RETENTION_KEYS = ("keep_all_days", "keep_daily_days")
+RETENTION_SHORTEN_DELAY_DAYS = 7
+QUOTA_RE = re.compile(r"^[1-9][0-9]{0,5}[MGT]$")
+DEFAULT_QUOTA = "50G"  # per newly added computer
+GLOBAL_SETTINGS_DEFAULT = {"every_minutes": 20, "keep_all_days": HOST_FLOOR_KEEP_ALL_DAYS,
+                           "keep_daily_days": HOST_FLOOR_KEEP_DAILY_DAYS, "keep_env": True,
+                           "respect_gitignore": True, "quota": DEFAULT_QUOTA}
+
+
+def _global_vault_values(cfg: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """The GLOBAL_VAULT_KEYS of a vault config, checked by the one canonical validator."""
+    if not isinstance(cfg, dict):
+        return None, "not a JSON object"
+    probe = {"root": DEFAULT_VAULT_ROOT, "dirs": [], "exclude": [], **{key: cfg.get(key) for key in GLOBAL_VAULT_KEYS}}
+    clean, err = validate_vault_config(probe)
+    if err or clean is None:
+        return None, err or "invalid global settings"
+    return {key: clean[key] for key in GLOBAL_VAULT_KEYS}, None
+
+
+def validate_global_settings(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate what the page asks for: exactly GLOBAL_SETTINGS_KEYS, within the usual bounds."""
+    if not isinstance(raw, dict) or set(raw.keys()) != set(GLOBAL_SETTINGS_KEYS):
+        return None, f"global settings must contain exactly {list(GLOBAL_SETTINGS_KEYS)}"
+    clean, err = _global_vault_values(raw)
+    if err or clean is None:
+        return None, err
+    if clean["keep_daily_days"] < HOST_FLOOR_KEEP_DAILY_DAYS:
+        return None, (f"vault.keep_daily_days must be an integer in "
+                      f"[{HOST_FLOOR_KEEP_DAILY_DAYS}, {MAX_KEEP_DAYS}]")
+    if not isinstance(raw["quota"], str) or not QUOTA_RE.fullmatch(raw["quota"]):
+        return None, "quota must look like 50G"
+    return {**clean, "quota": raw["quota"]}, None
+
+
+def suggest_global_settings(in_use: list[Any]) -> dict[str, Any]:
+    """What to show before the settings are saved for the first time: the longest retention and
+    the shortest interval the computers use now, so that saving it unchanged shortens nothing."""
+    out = dict(GLOBAL_SETTINGS_DEFAULT)
+    known = [vals for vals, _err in map(_global_vault_values, in_use) if vals is not None]
+    if known:
+        out["every_minutes"] = min(cfg["every_minutes"] for cfg in known)
+        for key in RETENTION_KEYS:
+            out[key] = max([out[key]] + [cfg[key] for cfg in known])
+        for key in VAULT_BOOL_KEYS:
+            out[key] = known[0][key]
+    return out
+
+
+def resolve_global_settings(
+    data: Any, now_ts: float
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """Read a saved settings file as of `now_ts`: (values in force, pending shortening or None, error).
+
+    A pending shortening whose time has come is folded into the values, so nothing has to rewrite
+    the file at that moment.  Anything unexpected in the file is an error, never a guess.
+    """
+    if not isinstance(data, dict):
+        return None, None, "global settings file is not a JSON object"
+    values, err = validate_global_settings({key: data.get(key) for key in GLOBAL_SETTINGS_KEYS})
+    if err or values is None:
+        return None, None, f"global settings file is invalid: {err}"
+    pending = data.get("pending_keep")
+    if pending is None:
+        return values, None, None
+    due = pending.get("effective_at") if isinstance(pending, dict) else None
+    target = {**values, **{key: pending.get(key) for key in RETENTION_KEYS}} if isinstance(pending, dict) else None
+    if target is None or isinstance(due, bool) or not isinstance(due, int) or validate_global_settings(target)[1]:
+        return None, None, "global settings file has an invalid pending change"
+    if now_ts >= due:
+        return target, None, None
+    return values, {**{key: target[key] for key in RETENTION_KEYS}, "effective_at": due}, None
+
+
+def plan_global_settings(
+    raw: Any, saved: Any, in_use: list[Any], now_ts: float
+) -> tuple[dict[str, Any] | None, str | None]:
+    """The settings file to write for a request from the page, or why it is refused.
+
+    `saved` is the current file (None when there is none or it is unusable) and `in_use` the
+    effective configs the computers ran with last.  Retention never drops below the larger of the
+    two at once: the shorter values wait RETENTION_SHORTEN_DELAY_DAYS as `pending_keep`.  Asking
+    again for a change that is already pending keeps its date.
+    """
+    want, err = validate_global_settings(raw)
+    if err or want is None:
+        return None, err
+    current, pending, saved_err = resolve_global_settings(saved, now_ts) if saved is not None else (None, None, None)
+    if saved_err:
+        current, pending = None, None
+    floor = {key: current[key] for key in RETENTION_KEYS} if current else {}
+    if current is None:  # first save: start from the longest retention the computers use now
+        floor = {key: suggest_global_settings(in_use)[key] for key in RETENTION_KEYS}
+    out: dict[str, Any] = {"schema": 1, **want, "pending_keep": None, "updated_at": iso_utc(now_ts)}
+    if any(want[key] < floor[key] for key in RETENTION_KEYS):
+        target = {key: want[key] for key in RETENTION_KEYS}
+        same = pending is not None and all(pending[key] == target[key] for key in RETENTION_KEYS)
+        due = pending["effective_at"] if same and pending else int(now_ts) + RETENTION_SHORTEN_DELAY_DAYS * 86400
+        out.update({key: max(want[key], floor[key]) for key in RETENTION_KEYS})
+        out["pending_keep"] = {**target, "effective_at": due}
+    return out, None
 
 
 def validate_request_nonce(raw: Any) -> str | None:
@@ -1634,6 +1752,8 @@ _ZH_EXACT: dict[str, str] = {
     "host backup state file is corrupt": "宿主机的备份状态文件损坏",
     "host container isolation check failed": "宿主机容器隔离检查未通过",
     "PVE-managed vault settings are unreadable": "PVE 上保存的目录设置无法读取",
+    "PVE-managed global settings are unreadable": "PVE 上保存的全局配置无法读取",
+    "quota must look like 50G": "配额要写成数字加单位，例如 50G、200G、1T",
     "host vault dataset mount check failed": "宿主机保险库数据集挂载检查未通过",
     "host vault pool capacity check failed": "宿主机读不到保险库存储池的容量",
     "vault pool capacity exceeded threshold": "保险库存储池用量超过上限，已停止备份（不会删除快照）",
@@ -1721,6 +1841,13 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         # 本机身份与配置
         (r"^cannot determine local source_name \((.+)\)$", r"无法确定本机的保险库电脑名（\1）"),
         (r"^config file not found: (.+)$", r"找不到配置文件 \1"),
+        (r"^vault\.every_minutes must be an integer in \[(\d+), (\d+)\]$", r"备份间隔要填 \1 到 \2 之间的整数（分钟）"),
+        (r"^vault\.keep_all_days must be an integer in \[(\d+), (\d+)\]$", r"「全部保留」要填 \1 到 \2 之间的整数（天）"),
+        (r"^vault\.keep_daily_days must be an integer in \[(\d+), (\d+)\]$", r"「每天一份」要填 \1 到 \2 之间的整数（天）"),
+        (r"^vault\.keep_daily_days \((\d+)\) must be >= vault\.keep_all_days \((\d+)\)$",
+         r"「每天一份」的天数（\1）不能比「全部保留」的天数（\2）少"),
+        (r"^vault\.(?:keep_env|respect_gitignore) must be a boolean$", "开关的值不对"),
+        (r"^global settings must contain exactly .+$", "全局配置的内容不完整"),
         (r"^vault\.dirs must be a list of at most (\d+) paths$", r"保险库目录最多 \1 个"),
         (r"^vault directories overlap: (.+) and (.+)$", r"保险库目录互相包含：\1 和 \2"),
         (r"^vault config invalid: (.+)$", r"保险库配置无效：\1"),

@@ -150,7 +150,10 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     return Host(tmp_path, monkeypatch)
 
 
-def test_intake_source_has_no_way_to_delete_snapshots_or_change_retention() -> None:
+def test_intake_source_has_no_way_to_delete_snapshots_or_touch_the_retention_floors() -> None:
+    """intake runs only `zfs list` and `zfs create`, and never names a retention key: the one way retention
+    changes is a "settings" request, decided by the shared rule (a shorter retention waits) and written to
+    intake's own settings file, never to snap.json."""
     text = INTAKE_PATH.read_text(encoding="utf-8")
     tree = ast.parse(text)
     zfs_verbs = set()
@@ -163,6 +166,95 @@ def test_intake_source_has_no_way_to_delete_snapshots_or_change_retention() -> N
     for word in ('"destroy"', '"release"', '"hold"', '"rollback"', '"inherit"', "keep_all_days", "keep_daily_days",
                  "min_interval_minutes", "shutil"):
         assert word not in text.split('"""', 2)[2], word
+    settings_fn = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "apply_settings"][0]
+    calls = {ast.unparse(n.func) for n in ast.walk(settings_fn) if isinstance(n, ast.Call)}
+    assert "cvc.plan_global_settings" in calls and "_write" in calls
+    assert not calls & {"save_snap", "_save_snap", "cvc.atomic_write_json", "open", "bins.run", "run"}, calls
+    writes = [ast.unparse(n) for n in ast.walk(settings_fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == "_write"]
+    assert writes == ["_write(*cvc.GLOBAL_SETTINGS_FILE, planned)"]
+
+
+SETTINGS = {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30, "keep_env": True,
+            "respect_gitignore": True, "quota": "50G"}
+DAY = 86400
+NOW = 1_800_000_000
+
+
+def test_settings_request_raises_at_once_and_delays_a_shorter_retention(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CODE_VAULT_NOW", str(NOW))
+    saved_path = host.web / "settings" / "global.json"
+    snap_before = read_json(host.snap_json)
+    # The computer keeps 14/60 days now; the first save cannot quietly cut that.
+    write_json(host.web / "status" / "desktop.json", {"source": "desktop", "effective_config": {
+        "root": "/data", "dirs": ["/data/projects"], "every_minutes": 20, "keep_all_days": 14, "keep_daily_days": 60,
+        "keep_env": True, "respect_gitignore": True, "using_fallback_config": False}})
+    assert host.send({"kind": "settings", "settings": SETTINGS})["ok"] is True
+    saved = read_json(saved_path)
+    assert (saved["keep_all_days"], saved["keep_daily_days"]) == (14, 60), "what is in use stays in force"
+    assert saved["pending_keep"] == {"keep_all_days": 7, "keep_daily_days": 30, "effective_at": NOW + 7 * DAY}
+    assert stat.S_IMODE(os.stat(saved_path).st_mode) == 0o644
+
+    # Asking for the same thing again a day later does not push the date back.
+    monkeypatch.setenv("CODE_VAULT_NOW", str(NOW + DAY))
+    assert host.send({"kind": "settings", "settings": {**SETTINGS, "every_minutes": 60, "quota": "200G"}})["ok"] is True
+    saved = read_json(saved_path)
+    assert saved["every_minutes"] == 60 and saved["quota"] == "200G", "everything but a shorter retention is immediate"
+    assert saved["pending_keep"]["effective_at"] == NOW + 7 * DAY and saved["keep_all_days"] == 14
+
+    # A different shorter target starts its own seven days.
+    assert host.send({"kind": "settings", "settings": {**SETTINGS, "keep_all_days": 10, "keep_daily_days": 40}})["ok"] is True
+    saved = read_json(saved_path)
+    assert saved["pending_keep"] == {"keep_all_days": 10, "keep_daily_days": 40, "effective_at": NOW + 8 * DAY}
+    assert (saved["keep_all_days"], saved["keep_daily_days"]) == (14, 60)
+
+    # Raising is immediate and cancels the pending change.
+    assert host.send({"kind": "settings", "settings": {**SETTINGS, "keep_all_days": 21, "keep_daily_days": 90}})["ok"] is True
+    saved = read_json(saved_path)
+    assert (saved["keep_all_days"], saved["keep_daily_days"], saved["pending_keep"]) == (21, 90, None)
+
+    # One value up, one down: the longer one applies now, the shorter one waits.
+    assert host.send({"kind": "settings", "settings": {**SETTINGS, "keep_all_days": 30, "keep_daily_days": 45}})["ok"] is True
+    saved = read_json(saved_path)
+    assert (saved["keep_all_days"], saved["keep_daily_days"]) == (30, 90)
+    assert saved["pending_keep"] == {"keep_all_days": 30, "keep_daily_days": 45, "effective_at": NOW + 8 * DAY}
+
+    # Once the date has passed the shorter values are what is in force, and shortening further waits again.
+    monkeypatch.setenv("CODE_VAULT_NOW", str(NOW + 9 * DAY))
+    assert host.send({"kind": "settings", "settings": {**SETTINGS, "keep_all_days": 30, "keep_daily_days": 40}})["ok"] is True
+    saved = read_json(saved_path)
+    assert (saved["keep_all_days"], saved["keep_daily_days"]) == (30, 45)
+    assert saved["pending_keep"] == {"keep_all_days": 30, "keep_daily_days": 40, "effective_at": NOW + 16 * DAY}
+
+    assert read_json(host.snap_json) == snap_before, "the host's own floors are never rewritten"
+    assert host.fake()["zfs_calls"] == [] and host.fake()["calls"] == []
+
+
+@pytest.mark.parametrize("bad", [
+    {**SETTINGS, "keep_all_days": 6}, {**SETTINGS, "keep_all_days": 0}, {**SETTINGS, "keep_daily_days": 29},
+    {**SETTINGS, "keep_all_days": 40, "keep_daily_days": 30}, {**SETTINGS, "keep_daily_days": 3651},
+    {**SETTINGS, "every_minutes": 9}, {**SETTINGS, "every_minutes": 1441}, {**SETTINGS, "every_minutes": "20"},
+    {**SETTINGS, "keep_all_days": True}, {**SETTINGS, "keep_env": "yes"}, {**SETTINGS, "quota": "0G"},
+    {**SETTINGS, "quota": "50G; zfs destroy -r tank"}, {**SETTINGS, "quota": 50},
+    {**SETTINGS, "keep_all_days_floor": 1}, {**SETTINGS, "min_interval_minutes": 1}, {**SETTINGS, "pending_keep": None},
+    {**SETTINGS, "dirs": ["/etc"]}, {k: v for k, v in SETTINGS.items() if k != "quota"}, None, "shorter", [],
+])
+def test_settings_request_refuses_anything_outside_the_fixed_list_and_bounds(host: Host, bad: Any) -> None:
+    snap_before = read_json(host.snap_json)
+    assert host.send({"kind": "settings", "settings": SETTINGS})["ok"] is True
+    saved = (host.web / "settings" / "global.json").read_bytes()
+    res = host.send({"kind": "settings", "settings": bad})
+    assert res["ok"] is False and res["error"], bad
+    assert (host.web / "settings" / "global.json").read_bytes() == saved
+    assert read_json(host.snap_json) == snap_before and host.fake()["zfs_calls"] == []
+
+
+def test_quota_of_a_new_computer_comes_from_the_global_settings(host: Host) -> None:
+    write_json(host.tmp / "enroll.json", {"quota": "80G"})
+    assert host.send({"kind": "settings", "settings": {**SETTINGS, "quota": "200G"}})["ok"] is True
+    assert host.join()["state"] == "ready"
+    creates = [c for c in host.fake()["zfs_calls"] if c[0] == "create"]
+    assert len(creates) == 1 and "quota=200G" in creates[0]
+    assert {c[0] for c in host.fake()["zfs_calls"]} == {"list", "create"}, "an existing computer's quota is never changed"
 
 
 def test_config_request_changes_only_dirs_and_excludes(host: Host) -> None:

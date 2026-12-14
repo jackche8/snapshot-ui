@@ -20,7 +20,7 @@ class Text extends Node {
 class Element extends Node {
   constructor(tag) {
     super()
-    this.tagName = tag.toLowerCase(); this.attrs = {}; this.listeners = {}; this.dataset = {}; this.value = ''
+    this.tagName = tag.toLowerCase(); this.attrs = {}; this.listeners = {}; this.dataset = {}; this.value = ''; this.checked = false
     const self = this
     this.classList = {
       add(c) { if (!self.classes().includes(c)) self.attrs.class = [...self.classes(), c].join(' ') },
@@ -36,6 +36,7 @@ class Element extends Node {
   setAttribute(k, v) {
     this.attrs[k] = String(v)
     if (k === 'value') this.value = String(v)
+    if (k === 'checked') this.checked = true
   }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null }
   appendChild(kid) { kid.remove(); kid.parent = this; this.children.push(kid); return kid }
@@ -144,6 +145,7 @@ function toHtml(node) {
   if (node instanceof Text) return escText(node.text)
   const attrs = { ...node.attrs }
   if (node.tagName === 'input' && node.value) attrs.value = node.attrs.type === 'password' ? '•'.repeat(node.value.length) : node.value
+  if (node.tagName === 'input' && node.attrs.type === 'checkbox') { if (node.checked) attrs.checked = ''; else delete attrs.checked }
   if (node.tagName === 'option' && node.parent && node.parent.value) {
     if (node.parent.value === attrs.value) attrs.selected = ''; else delete attrs.selected
   }
@@ -187,7 +189,14 @@ const commands = {
   },
   async field(cmd) {
     const el = all().find((e) => (cmd.id ? e.id === cmd.id : e.tagName === cmd.tag))
-    return { ok: !!el, value: el ? el.value : null, attrs: el ? el.attrs : null }
+    return { ok: !!el, value: el ? el.value : null, checked: el ? el.checked : null, attrs: el ? el.attrs : null }
+  },
+  async check(cmd) {
+    const el = all().find((e) => e.id === cmd.id && e.attrs.type === 'checkbox')
+    if (!el) return { ok: false, error: `no checkbox #${cmd.id}` }
+    el.checked = !!cmd.on
+    await el.fire('change')
+    return { ok: true }
   },
   async submit() {
     const form = all().find((e) => e.tagName === 'form')
