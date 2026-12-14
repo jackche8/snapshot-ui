@@ -54,15 +54,23 @@ TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
 STOPS=()                                  # --check：安装会在哪里停下
 stop_or_note() { if [[ $CHECK == 1 ]]; then say 检查 "安装会在这里停下：$*"; STOPS+=("$*"); else die "$*"; fi; }
-put() { # put 源 目标 权限 ：内容相同就跳过
+put() { # put 源 目标 权限 ：内容相同就跳过。先写同一目录下的临时文件再改名：不会有只写了一半的文件
   if same "$1" "$2"; then return 0; fi
-  install -D -m "$3" "$1" "$2"
+  local tmp; tmp="$(dirname "$2")/.$(basename "$2").install-new"
+  install -d -m 0755 "$(dirname "$2")"
+  install -T -m "$3" "$1" "$tmp" && mv -fT "$tmp" "$2" \
+    || { rm -f -- "${tmp:?}" 2>/dev/null || true; die "写不进 ${2#"$R"}（原因见上面）。已经装好的不退回：停在这里也照常备份，处理后重新运行"; }
   say 安装 "${2#"$R"}"
+}
+ct_put() { # ct_put 容器 源 目标 权限 ：同上，推到容器里同一目录下的临时文件，再在容器里改名
+  local tmp; tmp="$(dirname "$3")/.$(basename "$3").install-new"
+  pct push "$1" "$2" "$tmp" --perms "$4" && pct exec "$1" -- mv -fT "$tmp" "$3" \
+    || die "推不进容器 $1 的 $3（原因见上面）。已经装好的不退回：停在这里也照常备份，处理后重新运行"
 }
 
 # ---------- 0. 检查 ----------
 [[ -n "$R" || $EUID -eq 0 ]] || die "请用 root 运行"
-for c in pct zfs python3 systemctl pveam pvesm lvs sha256sum; do
+for c in pct zfs python3 systemctl pveam pvesm lvs sha256sum flock; do
   command -v "$c" >/dev/null || die "没有找到 $c。这个脚本要在 PVE 宿主机上运行"
 done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || die "宿主机的 Python 低于 3.11（需要 PVE 8 或更新）"
@@ -133,6 +141,11 @@ PY
 PROGRAMS=none
 MIG=(env CODE_VAULT_SNAP_CONFIG="$CONF/snap.json" CODE_VAULT_WEB_DIR="$WEB")
 [[ -z "$R" ]] || MIG+=(CODE_VAULT_SNAP_LOCK="$STATE/test-snap.lock")   # 仅测试：真实环境用 snap.json 里的目录
+snap_lock() { # code-vault-snap 自己的锁（f3d0b72 和 v2 是同一个文件；intake 加电脑、迁移时也拿它）
+  if [[ -n "$R" ]]; then printf '%s\n' "$STATE/test-snap.lock"; return; fi
+  local dir; dir="$(jget "$CONF/snap.json" host_state_dir)"
+  printf '%s\n' "${dir:-/var/lib/code-vault/sources}/.code-vault-snap.lock"
+}
 check_rsync() { # 同步容器里的 rsync 客户端（Q2）：低于 3.1.0 停；不是验证过的 3.5.2 只提示，以装好后的试列为准
   local line
   line="$(pct exec "$SYNC_CTID" -- rsync --version 2>/dev/null | head -n 1 || true)"
@@ -290,12 +303,21 @@ if [[ "$PROGRAMS" == f3d0b72 || "$PROGRAMS" == v2 ]]; then
   say 完成 "迁移：每台电脑的勾选、加入记录和浏览账号已就绪${allow[*]:+（表示不了的电脑保持修订 0）}"
 fi
 
+# 装程序（主管裁决）：先宿主机和容器的 common，再容器的 code-vault-sync，最后宿主机的 code-vault-snap 和其余程序。
+# v2 的 common 也能给 f3d0b72 的程序用：在任何一步停下、定时器恢复以后，每一轮都和 f3d0b72 一样备份，按电脑自己的
+# 配置（tests/test_install_order_rounds.py）；只换一边的程序，每一轮都会失败。装的时候拿着 code-vault-snap 的锁：
+# 不会有一轮正在跑（第 1 步停了定时器，页面的「立即备份」也会等这把锁）。
+LOCK="$(snap_lock)"
+install -d -m 0700 "$(dirname "$LOCK")"
+exec 9>>"$LOCK"
+flock -w "${CODE_VAULT_DEPLOY_LOCK_WAIT:-1800}" 9 || die "有一轮备份 30 分钟还没有结束（拿不到 ${LOCK#"$R"}）。新程序没有装，等它结束后再运行"
 put "$REPO/system/code_vault_common.py" "$SBIN/code_vault_common.py" 0644
-for f in code-vault-snap code-vault-gate code-vault-intake code-vault-live; do put "$REPO/system/$f" "$SBIN/$f" 0755; done
-pct push "$SYNC_CTID" "$REPO/system/code_vault_common.py" /usr/local/bin/code_vault_common.py --perms 0644
-pct push "$SYNC_CTID" "$REPO/system/code-vault-sync" /usr/local/bin/code-vault-sync --perms 0755
-pct exec "$SYNC_CTID" -- install -d -o root -g root -m 0755 /var/lib/code-vault-browse
+ct_put "$SYNC_CTID" "$REPO/system/code_vault_common.py" /usr/local/bin/code_vault_common.py 0644
+ct_put "$SYNC_CTID" "$REPO/system/code-vault-sync" /usr/local/bin/code-vault-sync 0755
 say 完成 "同步容器里的程序已更新"
+for f in code-vault-snap code-vault-gate code-vault-intake code-vault-live; do put "$REPO/system/$f" "$SBIN/$f" 0755; done
+exec 9>&-
+pct exec "$SYNC_CTID" -- install -d -o root -g root -m 0755 /var/lib/code-vault-browse
 
 # ---------- 4. 只读小接口和请求处理 ----------
 id cvgate >/dev/null 2>&1 || {
@@ -378,8 +400,8 @@ tar -C "$REPO" --exclude='__pycache__' --owner=0 --group=0 -cf "$TMP/app.tar" va
   system/zfs-autosnap-admin system/org.ppbox.zfs-autosnap.policy
 printf 'VAULT_WEB_LISTEN=0.0.0.0:%s\nVAULT_WEB_PUBLIC_URL=%s\n' "$WEB_PORT" "$WEB_URL" > "$TMP/vault-web.env"
 pct push "$WEB_CTID" "$TMP/app.tar" /opt/snapshot-ui.tar --perms 0600
-pct push "$WEB_CTID" "$TMP/vault-web.env" /etc/vault-web.env --perms 0644
-pct push "$WEB_CTID" "$REPO/deploy/pve/vault-web.service" /etc/systemd/system/vault-web.service --perms 0644
+ct_put "$WEB_CTID" "$TMP/vault-web.env" /etc/vault-web.env 0644
+ct_put "$WEB_CTID" "$REPO/deploy/pve/vault-web.service" /etc/systemd/system/vault-web.service 0644
 pct exec "$WEB_CTID" -- bash -euo pipefail -c '
   rm -rf /opt/snapshot-ui.new
   install -d -o root -g root -m 0755 /opt/snapshot-ui.new

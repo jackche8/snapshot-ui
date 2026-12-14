@@ -41,9 +41,29 @@ def known(user):
 if tool == "getent":
     table = db["passwd"] if args[0] == "passwd" else db["groups"]
     save(0, f"{args[1]}:x:{table[args[1]]}\n") if args[1] in table else save(2)
+def groups_of(user):
+    return {user} | set(db.get("member_of", {}).get(user, []))
+
 if tool == "id":
-    assert args[0] == "-u", args
-    save(0, f"{db['passwd'][args[1]]}\n") if args[1] in db["passwd"] else save(1)
+    assert args[0] in ("-u", "-Gn"), args
+    if args[1] not in db["passwd"]:
+        save(1)
+    save(0, f"{db['passwd'][args[1]]}\n") if args[0] == "-u" else save(0, " ".join(sorted(groups_of(args[1]))) + "\n")
+if tool == "runuser":                    # runuser -u <user> -- test -r <path>, by owners and mode bits
+    assert args[0] == "-u" and args[2:5] == ["--", "test", "-r"], args
+    user, path = args[1], args[5]
+    if user not in db["passwd"]:
+        save(1)
+    def allowed(p, bit):
+        owner, group = db["owners"].get(p, ["root", "root"])
+        mode = stat.S_IMODE(os.stat(p).st_mode)
+        return bool(mode & (bit << 6) if owner == user else mode & (bit << 3) if group in groups_of(user) else mode & bit)
+    parents, d = [], os.path.dirname(path)
+    while d.startswith(os.environ["FAKE_ROOT"]) and d != os.environ["FAKE_ROOT"]:
+        parents.append(d)
+        d = os.path.dirname(d)
+    ok = os.path.exists(path) and all(allowed(d, 1) for d in parents) and allowed(path, 4)
+    save(0 if ok else 1)
 if tool == "useradd":
     name = args[-1]
     assert "--system" in args and "-U" in args, args          # the browse account: a system user, own group
@@ -79,9 +99,9 @@ if tool == "mv":
 if tool == "stat":
     assert args[0] == "-c", args
     fmt, path = args[1], args[2]
-    owner = db["owners"].get(path, ["root", "root"])[0]
-    save(0, fmt.replace("%U", owner).replace("%a", format(stat.S_IMODE(os.stat(path).st_mode), "o")) + "\n") \
-        if os.path.exists(path) else save(1)
+    owner, group = db["owners"].get(path, ["root", "root"])
+    save(0, fmt.replace("%U", owner).replace("%G", group).replace("%a", format(stat.S_IMODE(os.stat(path).st_mode), "o"))
+         + "\n") if os.path.exists(path) else save(1)
 save(99)
 '''.replace("import json, os, shutil, sys", "import json, os, shutil, stat, sys")
 
@@ -105,7 +125,7 @@ class Container:
         tool = self.bin / "fake-tool"
         tool.write_text(FAKE_TOOLS)
         tool.chmod(0o755)
-        for name in ("getent", "id", "useradd", "install", "mv", "stat"):
+        for name in ("getent", "id", "useradd", "install", "mv", "stat", "runuser"):
             (self.bin / name).symlink_to(tool)
         self.browse = self.root / "var/lib/code-vault-browse/desktop"
 
@@ -114,7 +134,8 @@ class Container:
         argv = ["/bin/bash", "-c", INTAKE.CT_HELPER, "code-vault-enroll",
                 str(self.root) if prefix is None else prefix, verb, *args]
         return subprocess.run(argv, input=stdin, capture_output=True, text=True, check=False, timeout=30,
-                              env={"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_DB": str(self.db), "LANG": "C.UTF-8"})
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE_DB": str(self.db), "LANG": "C.UTF-8",
+                                   "FAKE_ROOT": str(self.root)})
 
     def state(self) -> dict[str, Any]:
         return json.loads(self.db.read_text())
@@ -200,3 +221,57 @@ def test_the_other_verbs_read_and_write_under_the_prefix(ct: Container) -> None:
     (ct.ssh.parent / "sync-state.json").write_text('{"last_valid_vault_config": null}\n')
     assert ct.run("read-state", "desktop").stdout == '{"last_valid_vault_config": null}\n'
     assert ct.run("read-known-hosts", "desktop").stdout == "192.0.2.10 ssh-ed25519 AAAA\n"
+
+
+OTHERS = ("vb-laptop", "vs-desktop", "vs-laptop")
+
+
+def _audit(ct: Container) -> list[list[str]]:
+    res = ct.run("browse-audit", "desktop", *OTHERS)
+    assert res.returncode == 0 and res.stdout.endswith("done\n"), res.stdout + res.stderr
+    return [line.split("\t") for line in res.stdout.splitlines()[:-1]]
+
+
+@pytest.mark.parametrize("damage, found", [
+    ("none", []),
+    ("key copy 0644", [["mode", "{b}/id_pull", "vb-desktop:vb-desktop 644", "vb-desktop:vb-desktop 600"]]),
+    ("directory and key copy open", [["mode", "{b}", "root:vb-desktop 755", "root:vb-desktop 750"],
+                                     ["mode", "{b}/id_pull", "vb-desktop:vb-desktop 644", "vb-desktop:vb-desktop 600"],
+                                     ["reads", "vb-laptop"], ["reads", "vs-desktop"], ["reads", "vs-laptop"]]),
+    ("sync account in the browse group", [["group", "vs-desktop"]]),
+    ("key copy group readable, laptop in the group", [["mode", "{b}/id_pull", "vb-desktop:vb-desktop 640", "vb-desktop:vb-desktop 600"],
+                                                     ["group", "vb-laptop"], ["reads", "vb-laptop"]]),
+    ("known_hosts owned by the browse account", [["mode", "{b}/known_hosts", "vb-desktop:root 644", "root:root 644"]]),
+    ("parent directory writable", [["mode", "{p}", "root:root 777", "root:root 755"]]),
+    ("no copies", [["mode", "{b}", "missing", "root:vb-desktop 750"], ["mode", "{b}/id_pull", "missing", "vb-desktop:vb-desktop 600"],
+                   ["mode", "{b}/known_hosts", "missing", "root:root 644"]]),
+])
+def test_the_audit_names_every_owner_mode_and_account_that_is_wrong(ct: Container, damage: str,
+                                                                    found: list[list[str]]) -> None:
+    """Coordinator's ruling for verify.sh: the owners and modes, `id -Gn` of every other browse and sync account, and
+    `runuser -u <account> -- test -r .../id_pull` for each (here by owners and mode bits, parent directories included):
+    the key copy is readable by its browse account only."""
+    for name, uid in (("vs-laptop", 1002), ("vb-laptop", 902)):
+        ct.put_db(passwd={**ct.state()["passwd"], name: uid}, groups={**ct.state()["groups"], name: uid})
+    assert ct.run("browse-user", "desktop").stdout == "ok\n"
+    st = ct.state()
+    if damage == "key copy 0644":
+        (ct.browse / "id_pull").chmod(0o644)
+    elif damage == "directory and key copy open":
+        ct.browse.chmod(0o755)
+        (ct.browse / "id_pull").chmod(0o644)
+    elif damage == "sync account in the browse group":
+        ct.put_db(member_of={"vs-desktop": ["vb-desktop"]})
+    elif damage == "key copy group readable, laptop in the group":
+        (ct.browse / "id_pull").chmod(0o640)
+        ct.put_db(member_of={"vb-laptop": ["vb-desktop"]})
+    elif damage == "known_hosts owned by the browse account":
+        ct.put_db(owners={**st["owners"], str(ct.browse / "known_hosts"): ["vb-desktop", "root"]})
+    elif damage == "parent directory writable":
+        ct.browse.parent.chmod(0o777)
+    elif damage == "no copies":
+        for f in ("id_pull", "known_hosts"):
+            (ct.browse / f).unlink()
+        ct.browse.rmdir()
+    want = [[f.format(b=ct.browse, p=ct.browse.parent) for f in line] for line in found]
+    assert _audit(ct) == want

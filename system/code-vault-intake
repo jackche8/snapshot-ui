@@ -109,6 +109,22 @@ case "$verb" in
     mv -f "$browse/known_hosts.new" "$browse/known_hosts"
     browse_state ;;
   browse-check) browse_state ;;
+  browse-audit)  # read only (verify.sh): owners and modes, and none of the accounts after the name reads the key
+    shift 3
+    want() {
+      local got; got="$(stat -c '%U:%G %a' "$1" 2>/dev/null || echo missing)"
+      [ "$got" = "$2" ] || printf 'mode\t%s\t%s\t%s\n' "$1" "$got" "$2"
+    }
+    want "$root/var/lib/code-vault-browse" "root:root 755"
+    want "$browse" "root:vb-${name} 750"
+    want "$browse/id_pull" "vb-${name}:vb-${name} 600"
+    want "$browse/known_hosts" "root:root 644"
+    for acct in "$@"; do
+      groups=" $(id -Gn "$acct" 2>/dev/null || true) "
+      case "$groups" in *" vb-${name} "*) printf 'group\t%s\n' "$acct" ;; esac
+      ! runuser -u "$acct" -- test -r "$browse/id_pull" 2>/dev/null || printf 'reads\t%s\n' "$acct"
+    done
+    echo done ;;
   read-state) cat "$home/sync-state.json" ;;
   read-sync) cat "$sync_json" ;;
   write-sync)
@@ -810,12 +826,100 @@ def migrate(argv: list[str]) -> int:
     return 0
 
 
+# ---- verify.sh: the live-browsing accounts (ruling a, decision Q4) ---------------------------------------------
+BROWSE_STATE_TEXT = {
+    "no-account": "没有浏览账号 vb-{n}",
+    "same-uid": "浏览账号 vb-{n} 和同步账号 vs-{n} 是同一个 uid",
+    "no-copy": "/var/lib/code-vault-browse/{n}/ 里没有拉取密钥或 known_hosts 的副本",
+    "differs": "/var/lib/code-vault-browse/{n}/ 里的副本和同步账号现在的拉取密钥或 known_hosts 不一样，或者 id_pull 的属主和权限不对",
+}
+BROWSE_FIX = "运行 bash deploy/pve/install.sh 重新建（或在页面上重新加入这台电脑）"
+
+
+def browse_report(snap: dict[str, Any], bins: Bins) -> list[tuple[str, str]]:
+    """What verify.sh says about live browsing, per computer: (ok | bad | note, text).  Its account (the helper's
+    browse-check: own uid, copies equal to the sync account's key and known_hosts), the owners and modes of the
+    copies, and that no other computer's browse account and no sync account is in its group or can read its key
+    (browse-audit runs `runuser -u <account> -- test -r` for each).  Only reads."""
+    ctid, names = int(snap["ctid"]), sorted(snap["sources"])
+    users = sorted({e["container_user"] for e in snap["sources"].values()
+                    if isinstance(e, dict) and isinstance(e.get("container_user"), str)})
+    out: list[tuple[str, str]] = []
+    for name in names:
+        if cvc.web_source_root(name) is None:
+            out.append(("note", f"{name}：还不知道根目录，没有浏览账号（在页面上重新加入这台电脑后就有）"))
+            continue
+        others = [f"vb-{m}" for m in names if m != name] + users
+        try:
+            state = _ct(bins, ctid, "browse-check", name).strip()
+            audit = _ct(bins, ctid, "browse-audit", name, *others).splitlines()
+        except RuntimeError as exc:
+            out.append(("bad", f"{name}：检查不了实时浏览的账号（{exc}）"))
+            continue
+        if state == "ok":
+            out.append(("ok", f"{name}：浏览账号 vb-{name} 有自己的 uid，拉取密钥和 known_hosts 的副本和同步账号的一致"))
+        else:
+            out.append(("bad", f"{name}：{BROWSE_STATE_TEXT.get(state, '浏览账号的检查没有回答（{s}）').format(n=name, s=state)}。{BROWSE_FIX}"))
+        found = []
+        for fields in (line.split("\t") for line in audit):
+            if fields[0] == "mode" and len(fields) == 4:
+                found.append(f"{fields[1]} 的属主和权限是 {fields[2]}，应该是 {fields[3]}")
+            elif fields[0] == "group" and len(fields) == 2:
+                found.append(f"{fields[1]} 在 vb-{name} 组里，能读到 {name} 的拉取密钥副本")
+            elif fields[0] == "reads" and len(fields) == 2:
+                found.append(f"{fields[1]} 能读到 /var/lib/code-vault-browse/{name}/id_pull")
+        if audit[-1:] != ["done"]:
+            found.append("检查没有做完")
+        out += [("bad", f"{name}：{text}。{BROWSE_FIX}") for text in found]
+        if not found:
+            out.append(("ok", f"{name}：副本的属主和权限正确，其他 {len(others)} 个浏览和同步账号都读不到它的拉取密钥"))
+    return out
+
+
+def unmigrated_report(record: Any) -> list[tuple[str, str]]:
+    """The computers install.sh's migration could not express as a selection (web.json `unmigrated`, ruling c):
+    still at revision 0 (their own folders) until a selection is saved on the page."""
+    out = []
+    names = record.get("unmigrated") if isinstance(record, dict) else None
+    for name in names if isinstance(names, list) else []:
+        if cvc.validate_source_name(name)[1]:
+            out.append(("bad", f"web.json 的 unmigrated 里有不是电脑名的内容：{name!r}"))
+            continue
+        doc, err = cvc.read_web_object("config", name)
+        revision = None if err else cvc.saved_selection_revision(doc)
+        if revision:
+            out.append(("ok", f"{name}：迁移时表示不了，之后已经在页面上保存了勾选（修订 {revision}）"))
+        else:
+            out.append(("note", f"{name}：迁移时表示不了，还是修订 0，备份电脑自己设置的目录。{UNMIGRATED_ADVICE}"))
+    return out
+
+
+def verify(argv: list[str]) -> int:
+    """`code-vault-intake verify` (run by verify.sh): unmigrated_report and browse_report as tab-separated
+    (ok | bad | note, text) lines; 1 when something is wrong.  Only reads."""
+    if argv:
+        print("usage: code-vault-intake verify", file=sys.stderr)
+        return 2
+    try:
+        record, _missing, err = cvc.safe_read_bounded_json(os.path.join(os.path.dirname(_snap_config_path()), "web.json"),
+                                                           max_bytes=256 * 1024)
+        report = ([] if err else unmigrated_report(record)) + browse_report(load_snap_json(), Bins())
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(f"bad\t检查不了实时浏览的账号（{exc}）")
+        return 1
+    for kind, text in report:
+        print(f"{kind}\t{text}")
+    return 1 if any(kind == "bad" for kind, _text in report) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if args[:1] == ["migrate"]:
         return migrate(args[1:])
+    if args[:1] == ["verify"]:
+        return verify(args[1:])
     if args:
-        print("usage: code-vault-intake [migrate ...]", file=sys.stderr)
+        print("usage: code-vault-intake [migrate ... | verify]", file=sys.stderr)
         return 2
     os.makedirs(cvc.web_dir(), mode=0o755, exist_ok=True)
     with open(_web(".intake.lock"), "a+", encoding="utf-8") as lock:

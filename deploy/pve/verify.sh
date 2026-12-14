@@ -8,6 +8,9 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CONF="$R/etc/code-vault"
 STATE="$R/var/lib/code-vault"
 SOCK="$STATE/gate-sock/gate.sock"
+WEB="$STATE/web"
+SBIN="$R/usr/local/sbin"
+UNITS="$R/etc/systemd/system"
 FAILS=0
 ok() { printf '[通过] %s\n' "$1"; }
 bad() { printf '[不对] %s\n' "$1"; FAILS=$((FAILS + 1)); }
@@ -151,6 +154,66 @@ PY
       printf '       %s\n' $gone
     fi
   done
+fi
+
+# 8. 程序：宿主机和同步容器里的是不是仓库里这一份（install.sh 中途停下时这里会列出来）；回退用的程序是不是 f3d0b72
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+VTMP="$(mktemp -d)"
+trap 'rm -rf -- "${VTMP:?}"' EXIT
+off=()
+for f in code-vault-snap code_vault_common.py code-vault-gate code-vault-intake code-vault-live; do
+  [[ "$(sha "$SBIN/$f")" == "$(sha "$REPO/system/$f")" ]] || off+=("宿主机的 /usr/local/sbin/$f")
+done
+for f in code-vault-sync code_vault_common.py; do
+  pct pull "$SYNC_CTID" "/usr/local/bin/$f" "$VTMP/$f" >/dev/null 2>&1 || true
+  [[ "$(sha "$VTMP/$f")" == "$(sha "$REPO/system/$f")" ]] || off+=("同步容器的 /usr/local/bin/$f")
+done
+if [[ ${#off[@]} -eq 0 ]]; then
+  ok "宿主机和同步容器里的程序都是仓库里这一份"
+else
+  bad "这些程序不是仓库里这一份：${off[*]}（安装没有做完，或者仓库换过版本）。重新运行 bash deploy/pve/install.sh"
+fi
+FIRST="$(jget "$CONF/web.json" first_backup)"
+if [[ "$(jget "$CONF/web.json" installed_as)" == fresh ]]; then
+  note "这台宿主机是全新部署的：没有更早的程序，rollback.sh --programs 不适用"
+else
+  base() { awk -v p="system/$1" '$2 == p {print $1}' "$REPO/deploy/pve/baseline-f3d0b72.sha256"; }
+  off=()
+  for f in host/code-vault-snap host/code_vault_common.py ct/code-vault-sync ct/code_vault_common.py; do
+    [[ -n "$FIRST" && "$(sha "$R$FIRST/$f")" == "$(base "${f#*/}")" ]] || off+=("$f")
+  done
+  if [[ ${#off[@]} -eq 0 ]]; then
+    ok "回退用的程序（$FIRST）是 f3d0b72：需要时 rollback.sh --programs 换回的就是它们"
+  else
+    bad "回退用的程序（${FIRST:-没有记录}）里这些不是 f3d0b72：${off[*]}。rollback.sh --programs 会停下，不换程序"
+  fi
+fi
+
+# 9. 实时浏览：入口、同步容器里的 rsync、每台电脑的浏览账号（主管裁决 a、Q2、Q4）；迁移时表示不了的电脑（裁决 c）
+if systemctl is-enabled --quiet code-vault-live.socket && systemctl is-active --quiet code-vault-live.socket; then
+  ok "实时浏览的入口 code-vault-live.socket 已启用，在监听"
+else
+  bad "code-vault-live.socket 没有启用或者没有在监听（systemctl enable --now code-vault-live.socket）"
+fi
+[[ -f "$UNITS/code-vault-live.service" && -x "$SBIN/code-vault-live" ]] && ok "实时浏览的程序和 code-vault-live.service 都在" \
+  || bad "缺少 /usr/local/sbin/code-vault-live 或者 code-vault-live.service。重新运行 bash deploy/pve/install.sh"
+if pct status "$SYNC_CTID" 2>/dev/null | grep -q running; then
+  line="$(pct exec "$SYNC_CTID" -- rsync --version 2>/dev/null | head -n 1 || true)"
+  version="$(sed -n 's/^rsync  *version  *v\{0,1\}\([0-9][0-9.]*\).*/\1/p' <<<"$line")"
+  if [[ -z "$version" ]]; then
+    bad "读不到同步容器 $SYNC_CTID 里 rsync 的版本"
+  elif [[ "$(printf '%s\n3.1.0\n' "$version" | sort -V | head -n 1)" != 3.1.0 ]]; then
+    bad "同步容器里的 rsync 是 $version，低于 3.1.0，实时浏览用不了"
+  elif [[ "$version" != 3.5.2 ]]; then
+    note "同步容器里的 rsync 是 $version：实时浏览只在 3.5.2 上验证过，以页面上实时列表的结果为准"
+  else
+    ok "同步容器里的 rsync 是 3.5.2（验证过的版本）"
+  fi
+  while IFS=$'\t' read -r kind text; do
+    case "$kind" in ok) ok "$text" ;; note) note "$text" ;; bad) bad "$text" ;; *) bad "$kind${text:+ $text}" ;; esac
+  done < <(env CODE_VAULT_SNAP_CONFIG="$CONF/snap.json" CODE_VAULT_WEB_DIR="$WEB" python3 -B "$SBIN/code-vault-intake" verify 2>&1 || true)
+else
+  bad "同步容器 $SYNC_CTID 没有在运行，查不了实时浏览的账号"
 fi
 
 echo

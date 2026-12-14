@@ -16,7 +16,8 @@
 #     B9 (seed-map unmounted child rejection + vault-preview complete=false),
 #     B11 (`env` override + rc=1 + reason/state/snapshot count assertions),
 #     v2 [16/19]–[19/19]: history browsing through the real gate (ZFS snapshot automount under the mirror root)
-#     followed by a synced round; unchecking; include-mode merge; rollback of the programs to BASELINE_REV.
+#     followed by a synced round; unchecking; include-mode merge; [18b] an install stopped before the host's
+#     code-vault-snap (BASELINE_REV code-vault-snap, v2 common, v2 container); rollback of the programs to BASELINE_REV.
 # Run as root by supervisor: `sudo bash tests/zfs_it.sh`
 set -euo pipefail
 
@@ -1324,12 +1325,43 @@ assert st["vault_usage"]["quota"] > 0 and st["vault_usage"]["used"] > 0, st["vau
 PY
 echo "PASS: v2 include-mode merge synced exactly the included items; sizes, applied selection and usage published"
 
-echo "[19/19] v2 rollback drill: only the programs go back to ${BASELINE_REV}; one more round; snapshots only grow, host_seq rises"
-# BASELINE_REV refuses every mount under the mirror root, ZFS's snapshot automounts included ([16/19] shows it).
-# After a rollback no gate opens snapshots and the automounts expire (zfs_expire_snapshot, 300 s by default);
-# the drill unmounts the ones this run left instead of waiting.
+echo "[18b/19] install stopped before the host's code-vault-snap: ${BASELINE_REV} code-vault-snap with the v2 common, the container on v2; one due round"
+# deploy/pve/install.sh puts the host's common, the container's common and sync, and only then the host's
+# code-vault-snap; an install that stops in between resumes the timer.  tests/test_install_order_rounds.py compares
+# each such state round for round with BASELINE_REV on both sides (fakes); this is the last of them on real ZFS.  The
+# host program does not read the page's settings: the computer's own config decides, the page's status is not touched.
+# BASELINE_REV refuses every mount under the mirror root, ZFS's snapshot automounts included ([16/19] shows it); before
+# a first upgrade (and after a rollback) no gate opens snapshots and the automounts expire (zfs_expire_snapshot, 300 s
+# by default); the drill unmounts the ones this run left instead of waiting.
 v2_automounts | while read -r _target _rest; do umount "$_target" || true; done  # one may expire meanwhile
-[[ -z "$(v2_automounts)" ]] || { echo "FAIL: v2 snapshot automounts still present before the rollback round" >&2; exit 1; }
+[[ -z "$(v2_automounts)" ]] || { echo "FAIL: v2 snapshot automounts still present before the BASELINE_REV rounds" >&2; exit 1; }
+P3_SYS="${WORK_DIR}/p3_sys"
+mkdir -p "$P3_SYS"
+cp -a "${SYS_DIR}/." "${P3_SYS}/"
+git -c safe.directory='*' -C "$PROJECT_DIR" show "${BASELINE_REV}:system/code-vault-snap" > "${P3_SYS}/code-vault-snap"
+chmod 0755 "${P3_SYS}/code-vault-snap"
+cmp -s "${P3_SYS}/code_vault_common.py" "${SYS_DIR}/code_vault_common.py" \
+  || { echo "FAIL: P3 the host's common is not the v2 one" >&2; exit 1; }
+P3_SEQ_BEFORE="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["host_seq"])' "$SRC_REPORT_DESK")"
+P3_BEFORE="${WORK_DIR}/p3_snaps_before"
+v2_snapshots > "$P3_BEFORE"
+P3_STATUS_SUM="$(sha256sum < "$V2_STATUS")"
+SYS_DIR="$P3_SYS" v2_round   # snap.json's container_sync_bin is still the v2 code-vault-sync
+v2_all_kept_and_held "$P3_BEFORE"
+[[ "$(v2_snapshots | wc -l)" -eq $(( $(wc -l < "$P3_BEFORE") + 1 )) ]] \
+  || { echo "FAIL: P3 round did not add exactly one snapshot" >&2; exit 1; }
+[[ "$(zfs list -H -t snapshot -o codevault:complete "$(v2_snapshots | tail -n 1)")" == "1" ]]
+[[ "$(sha256sum < "$V2_STATUS")" == "$P3_STATUS_SUM" ]] || { echo "FAIL: P3 the BASELINE_REV host wrote the page's status" >&2; exit 1; }
+python3 - "$SRC_REPORT_DESK" "$P3_SEQ_BEFORE" <<'PY'
+import json, sys
+rep = json.load(open(sys.argv[1]))
+assert rep["schema_version"] == 3 and rep["status"] == "backed_up" and rep["ok"] is True, rep
+assert rep["host_seq"] > int(sys.argv[2]), (rep["host_seq"], sys.argv[2])
+assert sorted(rep["effective_config"]["dirs"]) == ["/data/backup", "/data/projects"], rep["effective_config"]
+PY
+echo "PASS: P3 ${BASELINE_REV} code-vault-snap with the v2 common and a v2 container backed up by the computer's own config"
+
+echo "[19/19] v2 rollback drill: only the programs go back to ${BASELINE_REV}; one more round; snapshots only grow, host_seq rises"
 V2_SEQ_BEFORE="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["host_seq"])' "$SRC_REPORT_DESK")"
 V2_BEFORE_RB="${WORK_DIR}/v2_snaps_before_rollback"
 v2_snapshots > "$V2_BEFORE_RB"

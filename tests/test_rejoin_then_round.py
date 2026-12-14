@@ -198,10 +198,14 @@ class World:
         return self.p["mountpoint"] / "data" / rel
 
     # -- 宿主机一轮
-    def round(self, now: int, *, old: bool = False) -> subprocess.CompletedProcess[str]:
+    def round(self, now: int, *, old: bool = False, host: Path | None = None,
+              ct: Path | None = None) -> subprocess.CompletedProcess[str]:
+        """One timer round.  `old` picks f3d0b72 for both sides; `host` / `ct` give the host's and the sync
+        container's program directories apart (an install stopped half way)."""
         system = self.f3 if old else self.new_system
+        host, ct = host or system, ct or system
         cfg = read_json(self.p["snap_cfg"])
-        cfg["container_sync_bin"] = str(system / "code-vault-sync")
+        cfg["container_sync_bin"] = str(ct / "code-vault-sync")
         write_json(self.p["snap_cfg"], cfg)
         self.ssh_log.write_text("", encoding="utf-8")
         env = _build_snap_env(self.p, now, extra_env={
@@ -211,7 +215,7 @@ class World:
             "TEST_SSH_LOG": str(self.ssh_log),
             "CODE_VAULT_WEB_DIR": str(self.web),
         })
-        return subprocess.run([sys.executable, str(system / "code-vault-snap")], env=env, capture_output=True,
+        return subprocess.run([sys.executable, str(host / "code-vault-snap")], env=env, capture_output=True,
                               text=True, check=False, timeout=120)
 
     def ssh_calls(self) -> list[str]:

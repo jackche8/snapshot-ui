@@ -59,6 +59,9 @@ elif a[0] == "exec":
         out = st["browse"][rest[0]] + "\n"
     elif verb == "browse-check":
         out = st.get("browse", {}).get(rest[0], "no-account") + "\n"
+    elif verb == "browse-audit":
+        st.setdefault("audited", {})[rest[0]] = rest[1:]
+        out = "".join(line + "\n" for line in st.get("audit", {}).get(rest[0], []) + ["done"])
     elif verb == "read-state":
         if rest[0] not in st.get("sync_states", {}):
             sys.exit(1)
@@ -932,3 +935,39 @@ def test_what_is_backed_up_is_migrated_first_and_a_browse_account_that_fails_sto
     assert rc == 1 and "迁移没有做完" in err and "vb-desktop" in err
     assert read_json(host.web / "config" / "desktop.json")["revision"] == 1, "the selection is there already"
     assert host.intake.main(["migrate"]) == 2 and host.intake.main(["what"]) == 2
+
+
+def test_verify_tells_verify_sh_per_computer_what_is_right_and_what_is_wrong(
+        host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    """Ruling a and the coordinator's cross-account check, as verify.sh relays them: per computer with a root, its
+    browse account (the helper's browse-check) and the audit of its copies against every other browse account and every
+    sync account (the helper's browse-audit, which test_vault_ct_helper runs).  A computer with no root has none yet.
+    Ruling c: who the migration left at revision 0, until a selection is saved for it."""
+    snap = read_json(host.snap_json)
+    snap["sources"]["laptop"] = {**snap["sources"]["desktop"], "container_user": "vs-laptop", "host_uid": 101002}
+    write_json(host.snap_json, snap)
+    write_json(host.web / "sources" / "desktop.json", {"root": "/data", "host": "192.168.1.10", "port": 22})
+    write_json(host.tmp / "web.json", {"unmigrated": ["desktop", "laptop"]})
+    write_json(host.web / "config" / "laptop.json", cvc.selection_document(SELECTION, 2, "2026-12-14T00:00:00Z"))
+    _fake_set(host, browse={"desktop": "ok"})
+    assert host.intake.main(["verify"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"note\tdesktop：迁移时表示不了，还是修订 0，备份电脑自己设置的目录。{host.intake.UNMIGRATED_ADVICE}",
+        "ok\tlaptop：迁移时表示不了，之后已经在页面上保存了勾选（修订 2）",
+        "ok\tdesktop：浏览账号 vb-desktop 有自己的 uid，拉取密钥和 known_hosts 的副本和同步账号的一致",
+        "ok\tdesktop：副本的属主和权限正确，其他 3 个浏览和同步账号都读不到它的拉取密钥",
+        "note\tlaptop：还不知道根目录，没有浏览账号（在页面上重新加入这台电脑后就有）"]
+    assert host.fake()["audited"] == {"desktop": ["vb-laptop", "vs-desktop", "vs-laptop"]}
+
+    _fake_set(host, browse={"desktop": "differs"}, audit={"desktop": [
+        "mode\t/var/lib/code-vault-browse/desktop/id_pull\tvb-desktop:vb-desktop 644\tvb-desktop:vb-desktop 600",
+        "group\tvs-laptop", "reads\tvb-laptop"]})
+    assert host.intake.main(["verify"]) == 1
+    bad = [line.split("\t")[1] for line in capsys.readouterr().out.splitlines() if line.startswith("bad\t")]
+    fix = host.intake.BROWSE_FIX
+    assert bad == [
+        f"desktop：/var/lib/code-vault-browse/desktop/ 里的副本和同步账号现在的拉取密钥或 known_hosts 不一样，或者 id_pull 的属主和权限不对。{fix}",
+        f"desktop：/var/lib/code-vault-browse/desktop/id_pull 的属主和权限是 vb-desktop:vb-desktop 644，应该是 vb-desktop:vb-desktop 600。{fix}",
+        f"desktop：vs-laptop 在 vb-desktop 组里，能读到 desktop 的拉取密钥副本。{fix}",
+        f"desktop：vb-laptop 能读到 /var/lib/code-vault-browse/desktop/id_pull。{fix}"]
+    assert host.intake.main(["verify", "extra"]) == 2
