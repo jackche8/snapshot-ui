@@ -36,8 +36,6 @@ const ICONS = {
   list: SVG('<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>'),
   filter: SVG('<path d="M3 5h18"/><path d="M6 12h12"/><path d="M10 19h4"/>'),
   upload: SVG('<path d="M12 15V4"/><polyline points="7 9 12 4 17 9"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>'),
-  chevronDown: SVG('<polyline points="6 9 12 15 18 9"/>', 2),
-  folderPlus: SVG('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/>'),
   wifiOff: SVG('<line x1="2" y1="2" x2="22" y2="22"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M2 8.82a15 15 0 0 1 4.17-2.65"/><path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"/><path d="M16.85 11.25a10 10 0 0 1 2.22 1.68"/><path d="M5 13a10 10 0 0 1 5.24-2.76"/><line x1="12" y1="20" x2="12.01" y2="20"/>'),
 }
 const LOGO = '<svg viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#106c5a"/><path d="M7.6 14.5a6.6 6.6 0 1 0 2-4.9L7.6 11.4M7.6 7.6v3.8h3.8" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M14 10.6v3.9l2.6 1.5" stroke="#98e4c0" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>'
@@ -598,28 +596,24 @@ async function guideLoad() {
 }
 
 /* ======================= 备份目录（抽屉） ======================= */
-const D = { flash: null, edit: null } // edit: { scope: 'local' | 'vault', path, value }
-const EDIT_NOTE = {
-  local: '旧目录如果不再被任何目录覆盖，它的快照会按保留规则逐步过期，不会立即删除。',
-  vault: '旧目录在保险库里的历史会保留，并受保护。',
-}
-function editRow(scope, path) {
-  return `<form class="diredit" data-edit-form="${scope}">
+const D = { flash: null, edit: null } // edit: { path, value }（只有本机快照目录可以在这里改）
+function editRow(path) {
+  return `<form class="diredit" data-edit-form="local">
     <label class="lbl" for="editInput">把 <span class="mono">${esc(path)}</span> 改为</label>
     <div class="row-input"><input id="editInput" class="field mono" value="${esc(D.edit.value)}" autocomplete="off" spellcheck="false" />
       <button type="button" class="line" data-action="cancelEdit">取消</button><button type="submit" class="primary" data-icon="lock">保存</button></div>
-    <small>${esc(EDIT_NOTE[scope])}${scope === 'vault' ? esc(vaultDirRule()) : ''}保存时只需输入一次管理员密码，修改失败时配置保持不变。</small>
+    <small>旧目录如果不再被任何目录覆盖，它的快照会按保留规则逐步过期，不会立即删除。保存时只需输入一次管理员密码，修改失败时配置保持不变。</small>
   </form>`
 }
-function startEdit(scope, path) {
-  D.edit = { scope, path, value: path }
+function startEdit(path) {
+  D.edit = { path, value: path }
   renderDirs()
   const input = $('#editInput'); input.focus(); input.select()
   $('#dirsBody .diredit').scrollIntoView({ block: 'nearest' }) // 连同下方提示一起露出
 }
 function cancelEdit() {
   const ed = D.edit; D.edit = null; renderDirs()
-  if (ed) $(`#dirsBody button[data-action=editDir][data-scope="${ed.scope}"][data-path="${CSS.escape(ed.path)}"]`)?.focus()
+  if (ed) $(`#dirsBody button[data-action=editDir][data-path="${CSS.escape(ed.path)}"]`)?.focus()
 }
 async function saveEdit() {
   const ed = D.edit; if (!ed) return
@@ -627,19 +621,18 @@ async function saveEdit() {
   if (!nv.startsWith('/')) { toast('请输入以 / 开头的完整路径'); $('#editInput').focus(); return }
   if (nv === ed.path) { cancelEdit(); return }
   D.edit = null // 无论结果如何，之后都按配置重新显示：失败时恢复原值
-  if (ed.scope === 'vault') await adminDo('vault-replace-dir', [ed.path, nv], `保险库目录 ${ed.path} 改为 ${nv}`)
-  else await adminDo('replace-dir', [ed.path, nv], `备份目录 ${ed.path} 改为 ${nv}`, (r) => (r.retired_dataset ? `。${r.retired_dataset} 不再被任何目录覆盖，它的快照会按保留规则逐步过期，不会立即删除` : ''))
+  await adminDo('replace-dir', [ed.path, nv], `备份目录 ${ed.path} 改为 ${nv}`, (r) => (r.retired_dataset ? `。${r.retired_dataset} 不再被任何目录覆盖，它的快照会按保留规则逐步过期，不会立即删除` : ''))
 }
 const vaultLayer = () => ST?.protection.find((p) => p.key === 'vault')
 function renderDirs() {
   const cfg = ST.config, keep = cfg.keep, v = cfg.vault, lim = ST.limits
-  const rep = vaultLayer()?.report, nowSt = vaultLayer()?.now, de = v.dir_excludes || {}
+  const rep = vaultLayer()?.report, nowSt = vaultLayer()?.now
   const fk = D.flash?.kind
   const flash = D.flash ? `<div class="${fk === 'ok' ? 'safe' : fk === 'cancel' ? 'alert-box warnish' : 'alert-box'}" role="status">${icon(fk === 'ok' ? 'checkCircle' : 'alert')}<div class="grow">${esc(D.flash.text)}</div>${D.flash.now && canRequest(nowSt) ? '<button class="line flash-now" data-action="vaultNow" data-icon="upload">立即备份</button>' : ''}</div>` : ''
   const spans = PLANS.slice(0, 4).map((p) => `${p.label}快照约 ${KEEP_SPAN[p.key](keep[p.key])}`).join('、')
   const small = PLANS.slice(0, 4).some((p) => keep[p.key] < KEEP_SMALL[p.key])
   const localRows = ST.dirs.map((d) => {
-    if (D.edit?.scope === 'local' && D.edit.path === d.path) return editRow('local', d.path)
+    if (D.edit?.path === d.path) return editRow(d.path)
     const lt = d.latest ? sec(d.latest.creation) : null
     const sub = d.error ? d.error : lt ? ago(lt) : `${d.latest_manual ? `最近手动快照 ${mdhm(sec(d.latest_manual.creation))} · ` : ''}${ST.timers?.frequent ? `下次运行 ${hm(sec(ST.timers.frequent))}` : '等待首次运行'}`
     return `<div class="dirrow"><span class="p">${esc(d.path)}</span>
@@ -653,18 +646,9 @@ function renderDirs() {
     return `<div class="safe">${icon('info')}<div><b class="mono">${esc(r.dataset)}</b>：${ex.length ? `同一数据集里的 ${esc(ex.join('、'))}${r.also.more ? ` 等 ${ex.length + r.also.more} 个目录` : ''} 也会一并备份。` : ''}${exc.length ? `不包括单独的数据集 ${esc(exc.join('、'))}。` : ''}</div></div>`
   }).join('')
   const num = (scope, key, val, range, label, hint) => `<label class="numbox"><span>${label}</span><span class="row"><input class="field" type="number" inputmode="numeric" min="${range.min}" max="${range.max}" value="${val}" data-num="${scope}:${key}" data-orig="${val}" aria-label="${label}" /><button class="line" data-action="saveNum" data-num="${scope}:${key}" disabled>保存</button></span>${hint ? `<small>${hint}</small>` : ''}</label>`
-  const vrow = (p) => `<div class="dirrow simple"><span class="p">${esc(p)}</span><span class="acts"><button class="icon" data-action="vaultExclude" data-path="${esc(p)}" data-icon="filter" aria-label="排除设置 ${esc(p)}" title="设置不备份的子目录"></button><button class="icon" data-action="editDir" data-scope="vault" data-path="${esc(p)}" data-icon="edit" aria-label="修改 ${esc(p)}" title="修改目录"></button><button class="icon" data-action="rmVaultDir" data-path="${esc(p)}" data-icon="close" aria-label="不再拉取 ${esc(p)}" title="不再拉取（保险库里的历史按保留规则过期）"></button></span>
-        ${vaultDirResult(rep, p, (de[p] || []).length)}</div>`
-  const vEmpty = `<div class="vt-empty" role="status">${icon('inbox')}<span>保险库为空，拖入文件夹开始备份</span></div>`
-  const vaultEdit = `      ${v.dirs.map((p) => (D.edit?.scope === 'vault' && D.edit.path === p ? editRow('vault', p) : vrow(p))).join('') || vEmpty}
-      <div class="vt-drop" id="dropZone">${icon('folderPlus')}<b>把文件夹拖到这里加入备份</b><small>也可以拖到桌面的「备份与找回」图标上，或在文件管理器里右键 → 脚本 → 加入备份</small><button class="line" data-action="vaultManual" data-icon="plus">输入路径</button></div>
-      <h4>全局排除规则 <small>对所有目录生效</small></h4>
-      <div class="excl">${v.exclude.map((x) => `<span class="chip">${esc(x)}<button data-action="rmExclude" data-pattern="${esc(x)}" data-icon="close" aria-label="删除排除规则 ${esc(x)}" title="删除这条规则"></button></span>`).join('') || '<small>没有排除规则。</small>'}</div>
-      <form class="addrow" id="exclForm"><input class="field" id="exclInput" placeholder="例如 dist/ 或 *.log" autocomplete="off" spellcheck="false" aria-label="新的排除规则" /><button class="line" type="submit" data-icon="plus">添加规则</button></form>`
-  // PVE 管理时：目录以 PVE 最近一次实际同步的为准（报告里的），只显示、不在这里改
-  const vaultPart = ST.vault_managed
-    ? `${managedNote()}${(rep?.settings?.dirs || v.dirs).map((p) => `<div class="dirrow simple"><span class="p">${esc(p)}</span></div>`).join('') || vEmpty}`
-    : vaultEdit
+  // 保险库备份哪些内容只在 PVE 的保险库页面上选（v2）：这里只显示 PVE 最近一次实际同步的目录（报告里的），不在这里改
+  const vEmpty = `<div class="vt-empty" role="status">${icon('inbox')}<span>还没有选择要备份到保险库的内容</span></div>`
+  const vaultPart = `${managedNote()}${(rep?.settings?.dirs || v.dirs).map((p) => `<div class="dirrow simple"><span class="p">${esc(p)}</span></div>`).join('') || vEmpty}`
   $('#dirsBody').innerHTML = `${flash}
     ${cfg.error ? `<div class="alert-box">${icon('alert')}<div class="grow">${esc(cfg.error)}<small>${esc(cfg.path)}</small></div></div>` : ''}
     <section class="dsec" aria-labelledby="secLocal">
@@ -683,9 +667,9 @@ function renderDirs() {
       <p class="dnote">PVE 每 ${v.every_minutes} 分钟用 rsync 拉取下面的目录，按排除规则跳过依赖和缓存，拉完在 PVE 上拍快照并加锁。${esc(vaultDirRule())}</p>
       ${vaultPart}
       <h4>选项</h4>
-      <label class="toggle"><input type="checkbox" data-toggle="keep_env" ${v.keep_env ? 'checked' : ''} aria-describedby="keepEnvNote" />保留 .env 密钥文件</label>
-      <small class="tnote" id="keepEnvNote">开启时即使 .gitignore 忽略了 .env 也照样备份。关闭只是不再强制备份，并不会排除 .env；要排除请在上面添加规则，例如 .env</small>
-      <label class="toggle"><input type="checkbox" data-toggle="respect_gitignore" ${v.respect_gitignore ? 'checked' : ''} />遵守各仓库的 .gitignore</label>
+      <label class="toggle"><input type="checkbox" ${v.keep_env ? 'checked' : ''} disabled aria-describedby="keepEnvNote" />保留 .env 密钥文件</label>
+      <label class="toggle"><input type="checkbox" ${v.respect_gitignore ? 'checked' : ''} disabled aria-describedby="keepEnvNote" />遵守各仓库的 .gitignore</label>
+      <small class="tnote" id="keepEnvNote">这两项和排除规则一起在 PVE 的保险库页面上设置，这里只显示。</small>
       <div class="setgrid" style="margin-top:6px">
         ${num('vault', 'every_minutes', v.every_minutes, lim.vault.every_minutes, '频率（分钟）', `${lim.vault.every_minutes.min}–${lim.vault.every_minutes.max}`)}
         ${num('vault', 'keep_all_days', v.keep_all_days, lim.vault.keep_all_days, '全部保留（天）', '这些天内每次拉取都保留')}
@@ -699,12 +683,6 @@ function renderDirs() {
 function floorText(rep) {
   const s = rep?.settings || {}
   return `PVE 端保底：${s.keep_all_days_floor || 7} 天内全部保留，每天一份保留 ${s.keep_daily_days_floor || 30} 天，本机无法改短。`
-}
-function vaultDirResult(rep, path, nEx = 0) {
-  const ex = nEx ? `<span class="ex">单独排除 ${nEx} 项</span>` : ''
-  const eff = rep?.settings?.dirs || [], norm = (x) => x.replace(/\/+$/, '')
-  const note = !rep ? '等待 PVE 首次备份' : !eff.length ? '' : eff.some((d) => norm(d) === norm(path)) ? 'PVE 最近一次运行已包含' : 'PVE 最近一次运行还没有包含这个目录'
-  return ex || note ? `<span class="ds">${[ex, esc(note)].filter(Boolean).join(' · ')}</span>` : ''
 }
 function effectiveLine(rep) {
   const s = rep.settings, bits = []
@@ -779,29 +757,21 @@ async function vaultNow(fromDrawer) {
 
 /* ---------- 修改配置：都经 pkexec，由系统弹出密码框 ---------- */
 let authBusy = false
-// 保险库目录和排除规则改由 PVE 页面管理后（ST.vault_managed），本机不再改它们：不弹密码框，直接说明去哪里改。
-// 后端对同一组操作也会拒绝（snapshot_ui/admin.py 的 VAULT_DIR_ACTIONS）；频率、保留天数等 vault-set 不在其内。
-const pveManagedAction = (action) => !!ST?.vault_managed && action.startsWith('vault-') && action !== 'vault-set'
-const managedNote = () => (ST?.vault_managed
-  ? `<div class="safe" role="note">${icon('info')}<div class="grow">这台电脑的保险库目录和排除规则在 PVE 的保险库页面上管理，浏览和找回保险库里的文件也在那里。<a href="${esc(ST.vault_managed.url)}" target="_blank" rel="noopener noreferrer">打开保险库页面</a></div></div>`
-  : '')
-// 拖入文件夹、桌面图标和右键菜单的「加入备份」：PVE 管理时不打开加入窗口，打开目录抽屉，那里有保险库页面的链接
-function managedStop() {
-  if (!ST?.vault_managed) return false
-  toast('保险库目录现在在 PVE 的保险库页面上管理，请到那里加入文件夹', 6000)
+// 保险库备份哪些内容（目录、排除规则、.env 和 .gitignore 两个选项）只在 PVE 的保险库页面上勾选（v2），本机一律只显示，
+// 页面上没有修改它们的入口；频率、保留天数仍在本机设置（vault-set）。
+// 页面地址：先用加入时写下的标记（vault_managed.url），其次用本机设置的地址（pve_url，来自 SNAPSHOT_UI_PVE_URL）。
+const pveUrl = () => ST?.vault_managed?.url || ST?.pve_url || ''
+const managedNote = () => `<div class="safe" role="note">${icon('info')}<div class="grow">保险库备份哪些内容在 PVE 的保险库页面上勾选，浏览和找回保险库里的文件也在那里。${pveUrl()
+  ? `<a href="${esc(pveUrl())}" target="_blank" rel="noopener noreferrer">打开保险库页面</a>`
+  : '这台电脑上没有记录保险库页面的地址。'}</div></div>`
+// 拖入文件夹、桌面图标和右键菜单的「加入备份」：打开目录抽屉，那里有保险库页面的说明
+function pointToPve() {
+  toast('保险库备份哪些内容现在在 PVE 的保险库页面上勾选，请到那里加入文件夹', 6000)
   if ($('#dirs').hidden) openDrawer('dirs')
   renderDirs()
-  return true
 }
 async function adminDo(action, args, label, okExtra = null) {
   if (authBusy) return { ok: false, busy: true }
-  if (pveManagedAction(action)) {
-    const error = '保险库目录现在在 PVE 页面上管理，请到那里修改'
-    D.flash = { kind: 'err', text: `未保存：${error}` }
-    toast(D.flash.text)
-    if (!$('#dirs').hidden) renderDirs()
-    return { ok: false, managed: true, url: ST.vault_managed.url, error }
-  }
   authBusy = true
   $('#aAction').textContent = label
   $('#authDlg').showModal()
@@ -865,11 +835,6 @@ async function removeLocalDir(path) {
       : d.dataset ? `<p>以后不再为 <span class="mono">${esc(d.dataset)}</span> 新拍快照。${esc(d.mountpoint)} 会移到文件区的「已停止」位置，快照过期前仍可浏览和找回。</p>` : ''}`
   if (await confirmBox(`停止备份 ${path}？`, html, '停止备份')) await adminDo('remove-dir', [path], `移除备份目录 ${path}`)
 }
-async function removeVaultDir(path) {
-  const html = `<p>以后 PVE 不再拉取 <span class="mono">${esc(path)}</span>。</p>
-    <div class="safe">${icon('shield')}<div>保险库里已有的历史按保留规则过期，不会因为这次修改被立即删除。${esc(floorText(vaultLayer()?.report))}</div></div>`
-  if (await confirmBox(`保险库不再拉取 ${path}？`, html, '不再拉取')) await adminDo('vault-remove-dir', [path], `保险库移除目录 ${path}`)
-}
 const VAULT_NUM_LABEL = { every_minutes: '频率', keep_all_days: '全部保留天数', keep_daily_days: '每天一份保留天数' }
 async function saveNum(key) {
   const input = $(`#dirsBody input[data-num="${key}"]`); if (!input) return
@@ -880,258 +845,18 @@ async function saveNum(key) {
   else await adminDo('vault-set', [name, n], `保险库${VAULT_NUM_LABEL[name] || name}改为 ${n}`)
 }
 
-/* ======================= 加入保险库 / 排除设置（选定模板 A：对话框） =======================
- * 能否加入、包含关系、目录树里每个子目录会不会被备份、大小，都由 zfs-autosnap-admin 按真实 rsync 规则给出；
- * 这里只负责勾选：勾选子目录 sub 写成相对该保险库目录、锚定到根的规则 /sub/。 */
-const V = { step: 'closed' }
-let vSeq = 0
-const SRC_TEXT = { ext: '来自桌面图标', ctx: '来自文件管理器右键', drop: '来自拖入，已识别路径', pick: '来自拖入，已确认位置', manual: '手动输入' }
-const ADD_ERRORS = { not_dir: '只能加入文件夹，收到的不是文件夹', bad_path: '路径里有无法处理的字符', missing: '没有收到文件夹路径' }
-// 排除规则写成 /完整相对路径/。路径里任何一级（包括上级目录和定位到的子目录本身）含通配符、反斜杠、控制字符、
-// 首尾空白或 . / ..，rsync 都会按模式解释，可能连带排除同级的同名目录，所以这类路径不提供单独勾选。
-const SEG_UNSAFE = /[*?[\]\\\x00-\x1f\x7f]|^\s|\s$|^\.{1,2}$/
-const joinRel = (a, b) => (a && b ? `${a}/${b}` : a || b)
-const UNSAFE_TIP = '路径里有通配符或特殊字符（例如 * ? [ ] \\），写成排除规则会连带排除其他同名目录，不能单独排除'
-function relUnsafe(rel) {
-  const full = joinRel(V.base, rel)
-  const lim = ST?.limits?.vault_max_pattern_len || 200
-  return !full || full.split('/').some((x) => !x || SEG_UNSAFE.test(x)) || full.length + 2 > lim
-}
-const patOf = (rel) => (rel || V.base ? `/${joinRel(V.base, rel)}/` : null)
-function vReset(patch) {
-  vSeq++
-  Object.assign(V, { step: 'loading', mode: 'add', path: '', dir: '', base: '', src: '', name: '', cands: null, findErr: null, err: null, overlaps: [],
-    previewFailed: false, tree: null, complete: null, incomplete: null, pats: new Set(), orig: [], open: new Set(), saveErr: null, loadingText: '' }, patch)
-  return vSeq
-}
-function vShow(focusSel) { renderVaultDlg(focusSel); if (!$('#vaultDlg').open) $('#vaultDlg').showModal() }
-async function vaultOpenPath(path, src) {
-  const p = String(path || '').trim().replace(/(.)\/+$/, '$1')
-  const seq = vReset({ path: p, src, loadingText: '正在检查这个目录…' }); vShow()
-  let r
-  try { r = await api(`/api/vault/check?${qs({ path: p })}`) } catch (e) { r = { ok: false, error: e.message, overlaps: [] } }
-  if (seq !== vSeq) return
-  if (r.ok) return vaultLoadTree(seq, { mode: 'add', dir: p })
-  if (r.same) return vaultLoadTree(seq, { mode: 'exclude', dir: p })
-  if (r.contained_in) return vaultLoadTree(seq, { mode: 'exclude', dir: r.contained_in, base: p.slice(r.contained_in.length + 1) })
-  Object.assign(V, { step: 'error', err: r.error, overlaps: r.overlaps || [] }); renderVaultDlg()
-}
-function vaultOpenExclude(dir) { const seq = vReset({ path: dir }); vShow(); vaultLoadTree(seq, { mode: 'exclude', dir }) }
-async function vaultLoadTree(seq, patch) {
-  const orig = patch.mode === 'exclude' ? [...(ST?.config?.vault?.dir_excludes?.[patch.dir] || [])] : []
-  Object.assign(V, { base: '' }, patch, { step: 'loading', orig, pats: new Set(orig), previewFailed: false, loadingText: '正在按备份规则预演会备份哪些内容，最多约 10 秒…' }); renderVaultDlg()
-  let r
-  try { r = await api(`/api/vault/preview?${qs({ path: V.path, depth: 2 })}`) } catch (e) { r = { ok: false, error: e.message } }
-  if (seq !== vSeq) return
-  if (!r.ok) { Object.assign(V, { step: 'error', err: r.error, previewFailed: true }); renderVaultDlg('[data-vact=retry]'); return }
-  Object.assign(V, { tree: r.tree, complete: r.complete, incomplete: r.incomplete_reason, step: 'main' })
-  if (V.base) V.open.add('')
-  renderVaultDlg(V.base ? '[data-vex=""]' : null)
-  if (V.base) $('#vTree .vt-row')?.scrollIntoView({ block: 'nearest' })
-}
-async function vaultOpenName(name, children) {
-  const seq = vReset({ name, loadingText: `正在 ${vaultRoot()} 下查找「${name}」…` }); vShow()
-  let r
-  try { r = await api('/api/vault/candidates', { name, children }) } catch (e) { r = { ok: false, error: e.message } }
-  if (seq !== vSeq) return
-  V.cands = r.ok ? r.candidates : []
-  V.findErr = r.ok ? null : r.error
-  V.step = V.cands.length ? 'pick' : 'none'
-  renderVaultDlg(V.step === 'pick' ? 'input[name=vcand]' : '#vManual')
-}
-function vaultOpenManual(step = 'manual', name = '') { vReset({ step, name }); vShow('#vManual') }
-
-/* ---------- 勾选树 ---------- */
-function vEff(n, rel, off) { // [会备份的字节数, 是否为估算]
-  if (off) return [0, false]
-  const pat = patOf(rel), was = !!n.excluded_by && V.orig.includes(pat)
-  if ((n.excluded_by && !was) || V.pats.has(pat)) return [0, false]
-  if (was) return [n.total_bytes ?? 0, true] // 取消了已保存的排除：预演时它整体被排除，里面还会命中哪些规则要下次预演才知道
-  let b = n.included_bytes, ap = false
-  for (const c of n.children) { const [cb, ca] = vEff(c, joinRel(rel, c.name), false); b += cb - c.included_bytes; ap = ap || ca }
-  return [b, ap]
-}
-function vWalk(fn) {
-  const go = (n, rel, off) => { const pat = patOf(rel), mine = pat && V.pats.has(pat); fn(n, rel, off, pat, mine); n.children.forEach((c) => go(c, joinRel(rel, c.name), off || mine || (!!n.excluded_by && !V.orig.includes(pat)))) }
-  if (V.base) go(V.tree, '', false); else V.tree.children.forEach((c) => go(c, c.name, false))
-}
-function vRow(n, rel, depth, parentOff, idx) {
-  const pat = patOf(rel), was = !!n.excluded_by && V.orig.includes(pat)
-  const locked = !!n.excluded_by && !was, mine = V.pats.has(pat)
-  const off = parentOff || locked || mine
-  const kids = n.children.length, open = V.open.has(rel), id = `vx-${idx}`
-  const unsafe = !mine && !off && relUnsafe(rel)
-  const rule = n.excluded_by || ''
-  const tag = locked ? `<span class="vt-rule" title="已按规则自动排除：${esc(rule)}"><span class="full">${esc(rule)}</span><span class="short">${esc(rule.split(' ')[0])}</span></span>` : parentOff ? '<span class="vt-rule soft">随上级排除</span>' : ''
-  const tot = n.total_bytes
-  let size
-  if (off) size = `<span class="vt-sz">${tot == null ? '—' : fmtSize(tot)}</span>`
-  else {
-    const [e, ap] = vEff(n, rel, false), a = ap ? '约 ' : ''
-    size = tot != null && e < tot
-      ? `<span class="vt-sz part ${e >= GB ? 'big' : ''}" title="会备份 ${a}${fmtSize(e)}，共 ${fmtSize(tot)}">${a}${fmtSize(e)}<small>/ ${fmtSize(tot)}</small></span>`
-      : `<span class="vt-sz ${e >= GB ? 'big' : ''}">${a}${fmtSize(tot ?? e)}</span>`
-  }
-  const head = `<div class="vt-row ${off ? 'off' : ''} d${depth}" role="treeitem" aria-level="${depth + 1}" ${kids ? `aria-expanded="${open}"` : ''}>
-      ${kids ? `<button class="icon vt-tw" data-vtw="${esc(rel)}" data-icon="${open ? 'chevronDown' : 'chevronRight'}" aria-label="${open ? '收起' : '展开'} ${esc(n.name)}" title="${open ? '收起' : '展开'}"></button>` : '<span class="vt-tw"></span>'}
-      <input type="checkbox" id="${id}" data-vex="${esc(rel)}" ${off ? 'checked' : ''} ${locked || parentOff || unsafe ? 'disabled' : ''} aria-label="不备份 ${esc(joinRel(V.base, rel) || n.name)}" ${unsafe ? `title="${esc(UNSAFE_TIP)}"` : ''} />
-      <label for="${id}" class="vt-nm">${icon('folder')}<span class="mono" title="${esc(n.name)}">${esc(n.name)}</span>${tag}</label>
-      ${size}
-    </div>`
-  return head + (kids && open ? n.children.map((c, i) => vRow(c, joinRel(rel, c.name), depth + 1, off, `${idx}-${i}`)).join('') : '')
-}
-function vTreeHtml() {
-  const t = V.tree
-  const rows = V.base ? vRow(t, '', 0, false, '0') : t.children.map((c, i) => vRow(c, c.name, 0, false, String(i))).join('')
-  return `<div class="vt-tree" role="tree" aria-label="${esc(V.path)} 的子目录">
-    <div class="vt-head"><span></span><span>排除</span><span>子目录</span><span class="vt-sz-h">大小</span></div>
-    ${rows || '<div class="vt-row files"><span class="vt-tw"></span><span></span><span class="vt-nm">没有子目录</span><span></span></div>'}
-  </div>`
-}
-function vOthers() { // 树里显示不到的已有规则：保存时原样保留，也可以在这里删掉
-  const shown = new Set(); vWalk((n, rel, off, pat) => pat && shown.add(pat))
-  return [...V.pats].filter((p) => !shown.has(p))
-}
-function vEstimate() {
-  const t = V.tree, [keep] = vEff(t, '', false), tot = t.total_bytes
-  let mine = 0
-  vWalk((n, rel, off, pat, isMine) => { if (isMine && !off) mine += n.excluded_by && V.orig.includes(pat) ? n.total_bytes ?? 0 : n.included_bytes })
-  const rules = tot != null ? Math.max(0, tot - keep - mine) : null
-  return `<div class="vt-est" aria-live="polite"><span>${V.base ? '这个子目录' : ''}预计备份 <b>约 ${fmtSize(keep)}</b></span><small>${tot != null ? `共 ${fmtSize(tot)} · 按规则自动排除 ${fmtSize(rules)} · ` : ''}你选择排除 ${fmtSize(mine)}</small></div>`
-}
-const vChanged = () => V.mode === 'add' || V.pats.size !== V.orig.length || V.orig.some((p) => !V.pats.has(p))
-
-/* ---------- 对话框内容 ---------- */
-function vHead() {
-  return `<div class="vt-path">${icon('folder')}<span class="mono">${esc(V.path)}</span></div>${V.src && SRC_TEXT[V.src] ? `<small class="vt-src">${esc(SRC_TEXT[V.src])}</small>` : ''}`
-}
-const manualInput = (label) => `<label class="lbl" for="vManual">${label}</label><input class="field mono" id="vManual" placeholder="${esc(vaultRoot())}/…" autocomplete="off" spellcheck="false" />`
-function vBody() {
-  if (V.step === 'loading') return `${V.path ? vHead() : ''}<div class="waitbox"><span class="spin"></span><p>${esc(V.loadingText)}</p></div>`
-  if (V.step === 'pick') {
-    const why = (c) => (c.exact ? `名称和第一层 ${c.total} 项完全一致` : c.total ? `名称相同，第一层 ${c.matched}/${c.total} 项一致` : '名称相同')
-    return `<p>拖进来的是文件夹 <b class="mono">${esc(V.name)}</b>。浏览器不提供它的完整路径，按名称和第一层内容在 ${esc(vaultRoot())} 下找到：</p>
-      <div class="vt-cands" role="radiogroup" aria-label="候选位置">${V.cands.map((c, i) => `<label class="vt-cand"><input type="radio" name="vcand" value="${esc(c.path)}" ${i === 0 ? 'checked' : ''} /><span class="mono">${esc(c.path)}</span><small>${esc(why(c))}</small></label>`).join('')}</div>
-      <button class="text" data-vact="notThese" style="justify-self:start">都不是</button>`
-  }
-  if (V.step === 'none') {
-    return `<div class="alert-box warnish">${icon('alert')}<div class="grow">${V.name ? `没能确定 <b class="mono">${esc(V.name)}</b> 在哪里。` : '没能确定拖入的是哪个文件夹。'}浏览器出于安全限制不提供拖入文件夹的完整路径。${V.findErr ? `<small>${esc(V.findErr)}</small>` : ''}</div></div>
-      <ol class="vt-ways"><li>把文件夹拖到桌面上的「备份与找回」图标上</li><li>在文件管理器里右键文件夹 → 脚本 → 加入备份</li><li><span class="grow">或者直接输入完整路径</span></li></ol>
-      ${manualInput('文件夹完整路径')}`
-  }
-  if (V.step === 'manual') return `${manualInput('要加入的文件夹（完整路径）')}<small>${esc(vaultDirRule())}下一步会列出它的子目录，可以勾掉不需要备份的部分。</small>`
-  if (V.step === 'error') {
-    const kids = V.overlaps.filter((o) => o.startsWith(`${V.path}/`))
-    return `${V.path ? vHead() : ''}<div class="alert-box">${icon('alert')}<div class="grow">${V.previewFailed ? '没能列出会备份的内容' : '不能加入保险库'}<small class="mono">${esc(V.err)}</small></div></div>
-      ${kids.length ? `<div class="safe">${icon('info')}<div class="grow">它包含已在保险库里的 <b class="mono">${esc(kids.join('、'))}</b>，不能再整体加入。可以把列表里的目录改成它，或只加入其他子目录。</div></div>` : ''}`
-  }
-  const nDirs = ST?.config?.vault?.dirs?.length ?? 0
-  const lead = V.mode === 'add'
-    ? `<div class="vt-ok">${icon('checkCircle')}可以加入：在 ${esc(vaultRoot())} 下，与已有的 ${nDirs} 个目录不重叠</div>`
-    : V.base
-      ? `<div class="safe">${icon('info')}<div class="grow">它已经包含在 <b class="mono">${esc(V.dir)}</b> 里，会一起备份，不用再加入。只想少备份一些内容，在下面勾选不需要的部分，保存到 ${esc(V.dir)} 的排除设置。</div></div>`
-      : `<small>这里勾选的只对 ${esc(V.dir)} 生效；全局规则对所有目录生效。</small>`
-  const others = vOthers()
-  const partial = V.complete === false
-    ? `<div class="alert-box warnish vt-incomplete" role="status">${icon('alert')}<div class="grow"><b>预计不完整</b><small>${esc(V.incomplete || '预演时有内容没能读取，原因未知')}</small><small>仍可保存。实际备份时如果这些内容同样读不到，那一轮会标为「部分」。</small></div></div>` : ''
-  return `${vHead()}${lead}${partial}
-    <h4>勾选不需要备份的子目录</h4>
-    <small>带「全局」「.gitignore」等标记的已按规则自动排除，不用再勾。</small>
-    <div id="vTree">${vTreeHtml()}</div>
-    ${others.length ? `<div><small>${esc(V.dir)} 的其他单独排除规则（保存时保留）</small><div class="excl">${others.map((p) => `<span class="chip">${esc(p)}<button data-vunpat="${esc(p)}" data-icon="close" aria-label="删除排除规则 ${esc(p)}" title="删除这条规则"></button></span>`).join('')}</div></div>` : ''}
-    ${V.saveErr ? `<div class="alert-box" role="alert">${icon('alert')}<div class="grow">未保存<small class="mono">${esc(V.saveErr)}</small></div></div>` : ''}`
-}
-function vFoot() {
-  const cancel = '<button class="line" data-vact="close">取消</button>'
-  if (V.step === 'loading') return cancel
-  if (V.step === 'pick') return `${cancel}<button class="primary" data-vact="usePick">用这个目录</button>`
-  if (V.step === 'none' || V.step === 'manual') return `${cancel}<button class="primary" data-vact="useManual" id="vManualGo" disabled>继续</button>`
-  if (V.step === 'error') return `${V.previewFailed ? '<button class="line" data-vact="retry" data-icon="refresh">重试</button>' : ''}<button class="primary" data-vact="close">关闭</button>`
-  const label = V.mode === 'add' ? '加入保险库' : '保存排除设置'
-  return `${vEstimate()}${cancel}<button class="primary" data-vact="save" data-icon="lock" ${vChanged() ? '' : 'disabled title="没有改动"'}>${label}</button>`
-}
-function renderVaultDlg(focusSel) {
-  $('#vTitle').textContent = V.step === 'pick' ? '确认是哪个文件夹' : V.mode === 'exclude' && V.step !== 'error' ? '排除设置' : '加入保险库备份'
-  $('#vBody').innerHTML = vBody(); $('#vFoot').innerHTML = vFoot()
-  hydrate($('#vaultDlg'))
-  if (focusSel) setTimeout(() => $(focusSel, $('#vaultDlg'))?.focus(), 0)
-}
-function vRefreshTree(focusSel) {
-  const box = $('#vTree'); if (!box) return
-  box.innerHTML = vTreeHtml(); $('#vFoot').innerHTML = vFoot()
-  hydrate($('#vaultDlg'))
-  $(focusSel, $('#vaultDlg'))?.focus()
-}
-async function vaultSave() {
-  const pats = [...V.pats], n = pats.length
-  const label = V.mode === 'add' ? `保险库加入 ${V.dir}${n ? `，单独排除 ${n} 项` : ''}` : `${V.dir} 的排除设置（单独排除 ${n} 项）`
-  V.saveErr = null
-  const r = await adminDo(V.mode === 'add' ? 'vault-add-dir' : 'vault-set-dir-excludes', [V.dir, ...pats], label)
-  if (r.ok) {
-    $('#vaultDlg').close()
-    D.flash.now = true; D.edit = null
-    if ($('#dirs').hidden) openDrawer('dirs')
-    renderDirs()
-  } else if (!r.canceled && !r.busy) { V.saveErr = r.error; renderVaultDlg() }
-}
-function vAction(a) {
-  if (a === 'close') $('#vaultDlg').close()
-  else if (a === 'notThese') { V.step = 'none'; renderVaultDlg('#vManual') }
-  else if (a === 'usePick') { const c = $('input[name=vcand]:checked', $('#vaultDlg')); if (c) vaultOpenPath(c.value, 'pick') }
-  else if (a === 'useManual') { const v = $('#vManual').value.trim(); if (v.startsWith('/')) vaultOpenPath(v, 'manual') }
-  else if (a === 'retry') { const seq = ++vSeq; vaultLoadTree(seq, { mode: V.mode, dir: V.dir, base: V.base }) }
-  else if (a === 'save') vaultSave()
-}
-
-/* ---------- 拖入：整页都接收（实测：Chrome 只给名称和第一层子项；Firefox 拖 /data 下的文件夹给 file:// 路径） ---------- */
-function readDrop(dt) {
-  for (const t of ['text/uri-list', 'text/x-moz-url']) {
-    const line = (dt.getData(t) || '').split(/\r?\n/).find((l) => l && !l.startsWith('#'))
-    if (line?.startsWith('file:///')) {
-      try { return Promise.resolve({ kind: 'path', path: decodeURIComponent(new URL(line).pathname).replace(/(.)\/+$/, '$1') }) } catch { /* 不是合法的 file URL，按名称处理 */ }
-    }
-  }
-  const item = [...(dt.items || [])].find((i) => i.kind === 'file')
-  const en = item?.webkitGetAsEntry?.()
-  if (!en) return Promise.resolve({ kind: 'none' })
-  if (!en.isDirectory) return Promise.resolve({ kind: 'file', name: en.name })
-  return new Promise((res) => {
-    const names = [], reader = en.createReader()
-    const more = () => reader.readEntries((list) => {
-      list.forEach((c) => names.push(c.name))
-      if (list.length && names.length < 500) more(); else res({ kind: 'name', name: en.name, children: names })
-    }, () => res({ kind: 'name', name: en.name, children: names }))
-    more()
-  })
-}
+/* ---------- 加入保险库的入口：拖入、桌面图标、右键菜单 ----------
+ * 保险库备份哪些内容在 PVE 的保险库页面上勾选（v2）。这些入口不再加入目录，只打开目录抽屉，说明去哪里加。 */
 const DROP_TYPES = ['Files', 'text/uri-list', 'text/x-moz-url']
-const dropOk = (e) => [...(e.dataTransfer?.types || [])].some((t) => DROP_TYPES.includes(t)) && !document.querySelector('dialog[open]:not(#vaultDlg)') && !!ST
-let dragDepth = 0
-function dropMask(on) { $('#dropmask').hidden = !on; $('#dropZone')?.classList.toggle('over', on) }
-document.addEventListener('dragenter', (e) => { if (!dropOk(e)) return; e.preventDefault(); dragDepth++; dropMask(true) })
-document.addEventListener('dragover', (e) => { if (!dropOk(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy' })
-document.addEventListener('dragleave', (e) => { if (!dropOk(e)) return; if (--dragDepth <= 0) { dragDepth = 0; dropMask(false) } })
-document.addEventListener('drop', async (e) => {
-  if (!dropOk(e)) return
-  e.preventDefault(); dragDepth = 0; dropMask(false)
-  if (managedStop()) return
-  const r = await readDrop(e.dataTransfer)
-  if (r.kind === 'path') vaultOpenPath(r.path, 'drop')
-  else if (r.kind === 'name') vaultOpenName(r.name, r.children)
-  else if (r.kind === 'file') toast(`只能加入文件夹，「${r.name}」是文件`)
-  else vaultOpenManual('none')
-})
-/* 桌面图标、右键菜单：启动脚本以 ?add=<路径>&src=ext|ctx 打开页面；读取后从地址栏去掉，刷新不会重复打开 */
+const dropOk = (e) => [...(e.dataTransfer?.types || [])].some((t) => DROP_TYPES.includes(t)) && !document.querySelector('dialog[open]') && !!ST
+for (const t of ['dragenter', 'dragover']) document.addEventListener(t, (e) => { if (dropOk(e)) e.preventDefault() })
+document.addEventListener('drop', (e) => { if (!dropOk(e)) return; e.preventDefault(); pointToPve() })
+// 启动脚本以 ?add=<路径>&src=ext|ctx（或 ?add_error=…）打开页面；读取后从地址栏去掉，刷新不会重复提示
 function takeAddParams() {
   const q = new URLSearchParams(location.search)
-  if (!q.has('add') && !q.has('add_error')) return null
+  if (!q.has('add') && !q.has('add_error')) return false
   history.replaceState(null, '', location.pathname)
-  return { path: q.get('add') || '', src: ['ext', 'ctx'].includes(q.get('src')) ? q.get('src') : 'ext', error: q.get('add_error') }
-}
-function openFromParams(p) {
-  if (!p || managedStop()) return
-  if (p.error || !p.path) { vReset({ step: 'error', path: p.path, src: p.src, err: ADD_ERRORS[p.error] || ADD_ERRORS.missing }); vShow('[data-vact=close]') }
-  else vaultOpenPath(p.path, p.src)
+  return true
 }
 
 /* ======================= 保险库快照（抽屉） ======================= */
@@ -1289,15 +1014,11 @@ document.addEventListener('click', (e) => {
     case 'openVault': renderVault(); openDrawer('vault'); break
     case 'closeDrawer': closeDrawer(); break
     case 'addDir': openDirDlg(); break
-    case 'vaultExclude': vaultOpenExclude(el.dataset.path); break
-    case 'vaultManual': vaultOpenManual(); break
     case 'vaultNow': vaultNow(!!el.closest('#dirs')); break
     case 'closeDirDlg': $('#dirDlg').close(); break
     case 'rmDir': removeLocalDir(el.dataset.path); break
-    case 'rmVaultDir': removeVaultDir(el.dataset.path); break
-    case 'editDir': startEdit(el.dataset.scope, el.dataset.path); break
+    case 'editDir': startEdit(el.dataset.path); break
     case 'cancelEdit': cancelEdit(); break
-    case 'rmExclude': adminDo('vault-remove-exclude', [el.dataset.pattern], `删除排除规则 ${el.dataset.pattern}`); break
     case 'saveNum': saveNum(el.dataset.num); break
     case 'confirmYes': confirmDone(true); break
     case 'confirmNo': confirmDone(false); break
@@ -1346,39 +1067,10 @@ $('#dirs').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && e.target.dataset?.num) { e.preventDefault(); saveNum(e.target.dataset.num) }
   if (e.key === 'Escape' && e.target.id === 'editInput') { e.preventDefault(); e.stopPropagation(); cancelEdit() }
 })
-$('#dirs').addEventListener('change', async (e) => {
-  const el = e.target, key = el.dataset.toggle; if (!key) return
-  const label = { keep_env: '保留 .env 密钥文件', respect_gitignore: '遵守各仓库的 .gitignore' }[key]
-  const want = el.checked
-  el.checked = !want // 以保存结果为准
-  await adminDo('vault-set', [key, want], `${want ? '开启' : '关闭'}「${label}」`)
-})
 $('#dirs').addEventListener('submit', (e) => {
-  if (e.target.dataset.editForm) { e.preventDefault(); saveEdit(); return }
-  if (e.target.id !== 'exclForm') return
-  e.preventDefault()
-  const v = $('#exclInput').value.trim()
-  if (!v) { toast('请输入排除规则'); return }
-  adminDo('vault-add-exclude', [v], `添加排除规则 ${v}`)
+  if (e.target.dataset.editForm) { e.preventDefault(); saveEdit() }
 })
 $('#dirForm').addEventListener('submit', (e) => { e.preventDefault(); saveDir() })
-$('#vaultDlg').addEventListener('click', (e) => {
-  const tw = e.target.closest('[data-vtw]')
-  if (tw) { const r = tw.dataset.vtw; V.open.has(r) ? V.open.delete(r) : V.open.add(r); vRefreshTree(`[data-vtw="${CSS.escape(r)}"]`); return }
-  const un = e.target.closest('[data-vunpat]')
-  if (un) { V.pats.delete(un.dataset.vunpat); renderVaultDlg('[data-vact=save]'); return }
-  const b = e.target.closest('[data-vact]'); if (b && !b.disabled) vAction(b.dataset.vact)
-})
-$('#vaultDlg').addEventListener('change', (e) => {
-  const c = e.target.closest('[data-vex]'); if (!c || V.step !== 'main') return
-  const pat = patOf(c.dataset.vex); c.checked ? V.pats.add(pat) : V.pats.delete(pat)
-  V.saveErr = null
-  vRefreshTree(`[data-vex="${CSS.escape(c.dataset.vex)}"]`)
-})
-$('#vaultDlg').addEventListener('input', (e) => { if (e.target.id === 'vManual') $('#vManualGo').disabled = !e.target.value.trim().startsWith('/') })
-$('#vaultDlg').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'vManual') { e.preventDefault(); vAction('useManual') } })
-// close 事件是异步派发的：关掉后马上又打开（例如紧接着又拖入一次）时不能作废新的流程
-$('#vaultDlg').addEventListener('close', () => { if (!$('#vaultDlg').open) { vSeq++; V.step = 'closed' } })
 $('#dirPath').addEventListener('input', () => { clearTimeout(checkTimer); checkTimer = setTimeout(previewDir, 250) })
 $('#confirmDlg').addEventListener('cancel', (e) => { e.preventDefault(); confirmDone(false) })
 $('#authDlg').addEventListener('cancel', (e) => e.preventDefault())
@@ -1414,6 +1106,6 @@ hydrate()
 ;(async () => {
   const addParams = takeAddParams()
   await refresh()
-  openFromParams(addParams)
+  if (addParams) pointToPve()
   setInterval(() => { if (!document.hidden && !authBusy) refresh(false) }, 60e3)
 })()

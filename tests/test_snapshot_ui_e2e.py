@@ -344,19 +344,17 @@ def test_dirs_and_vault_settings(env: Env, open_page) -> None:
         pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('移除备份目录')")
         assert env.pk_calls()[-1] == {"action": "remove-dir", "args": [app_dir]}
         assert pg.locator("#rootSeg button:has-text('服务')").count() == 0
-        # 用户在系统密码框点了取消
-        env.set_pkexec("cancel")
-        pg.fill("#exclInput", "dist/")
-        pg.click("#exclForm button[type=submit]")
-        pg.wait_for_selector("#dirsBody [role=status]:has-text('已取消，配置未变')")
-        assert "dist/" not in text(pg, "#dirsBody .excl")
-        env.set_pkexec("ok")
-        pg.fill("#exclInput", "dist/")
-        pg.click("#exclForm button[type=submit]")
-        pg.wait_for_selector("#dirsBody .excl .chip:has-text('dist/')")
-        assert env.pk_calls()[-1] == {"action": "vault-add-exclude", "args": ["dist/"]}
-        pg.click("#dirsBody button[data-action=rmExclude][data-pattern='dist/']")
-        pg.wait_for_selector("#dirsBody .excl .chip:has-text('dist/')", state="detached")
+        # 保险库备份哪些内容只在 PVE 页面上勾选（v2）：本机只显示目录，没有排除规则、移除、修改、拖入的入口
+        vault = pg.locator("#dirsBody section[aria-labelledby=secVault]")
+        assert "保险库备份哪些内容在 PVE 的保险库页面上勾选" in vault.inner_text()
+        assert "这台电脑上没有记录保险库页面的地址。" in vault.inner_text(), "no marker: say so, no link"
+        assert vault.locator("a").count() == 0
+        for sel in ("#exclForm", "#dropZone", "button[data-action=rmVaultDir]", "button[data-action=vaultExclude]",
+                    "button[data-action=editDir][data-scope=vault]", "button[data-action=rmExclude]", "button[data-action=vaultManual]"):
+            assert vault.locator(sel).count() == 0, sel
+        assert [r.inner_text() for r in vault.locator(".dirrow").all()] == [str(env.data / "projects"), str(env.data / "desktop"), str(env.data / "backup")]
+        assert vault.locator("input[type=checkbox]").count() == 2 and all(b.is_disabled() for b in vault.locator("input[type=checkbox]").all())
+        assert "这两项和排除规则一起在 PVE 的保险库页面上设置，这里只显示" in text(pg, "#keepEnvNote")
         # 保留数量：下限 1，很小时提示
         box = "#dirsBody input[data-num='keep:frequent']"
         pg.fill(box, "2")
@@ -366,24 +364,13 @@ def test_dirs_and_vault_settings(env: Env, open_page) -> None:
         pg.click("#dirsBody button[data-action=saveNum][data-num='keep:frequent']")
         pg.wait_for_selector("#dirsBody [role=status]:has-text('15 分钟快照保留 2 个')")
         assert env.pk_calls()[-1] == {"action": "set-keep", "args": ["frequent", "2"]}
-        # 开关与保险库数值
-        pg.click("#dirsBody input[data-toggle=keep_env]")
-        pg.wait_for_selector("#dirsBody [role=status]:has-text('关闭「保留 .env 密钥文件」')")
-        assert env.pk_calls()[-1] == {"action": "vault-set", "args": ["keep_env", "false"]}
-        assert not pg.is_checked("#dirsBody input[data-toggle=keep_env]")
+        # 保险库数值（频率、保留天数）仍在本机设置
         pg.fill("#dirsBody input[data-num='vault:every_minutes']", "5")
         pg.click("#dirsBody button[data-action=saveNum][data-num='vault:every_minutes']")
         pg.wait_for_selector("#toast:has-text('10–1440')")
         pg.fill("#dirsBody input[data-num='vault:every_minutes']", "30")
         pg.click("#dirsBody button[data-action=saveNum][data-num='vault:every_minutes']")
         pg.wait_for_selector("#dirsBody [role=status]:has-text('频率改为 30')")
-        # 保险库移除目录
-        vdir = str(env.data / "backup")
-        pg.click(f"#dirsBody button[data-action=rmVaultDir][data-path='{vdir}']")
-        pg.wait_for_selector("#confirmDlg[open]")
-        pg.click("#cOk")
-        pg.wait_for_selector("#dirsBody [role=status]:has-text('保险库移除目录')")
-        assert env.pk_calls()[-1] == {"action": "vault-remove-dir", "args": [vdir]}
         # 保留规则：全部保留天数 + 每天一份保留天数，注明 PVE 端保底
         assert pg.locator("#dirsBody input[data-num='vault:keep_last']").count() == 0
         assert pg.get_attribute("#dirsBody input[data-num='vault:keep_all_days']", "min") == "7"
@@ -531,19 +518,8 @@ def test_edit_dirs(env: Env, open_page) -> None:
         env.set_pkexec("ok")
         assert pg.locator("#rootSeg button:has-text('服务')").count() == 1
         assert pg.locator("#rootSeg button:has-text('家目录')").count() == 0
-        # 保险库目录
-        vold = str(env.data / "backup")
-        vbtn = f"#dirsBody button[data-action=editDir][data-scope=vault][data-path='{vold}']"
-        pg.click(vbtn)
-        assert "旧目录在保险库里的历史会保留，并受保护" in text(pg, "#dirsBody .diredit small")
-        assert "必须在 /data 下" in text(pg, "#dirsBody .diredit small")
-        pg.wait_for_selector("#toast", state="hidden")  # 等上一次保存的提示消失，截图不被遮挡
-        p.shot("18-edit-vault-dir")
-        pg.fill("#editInput", str(env.data / "archive"))
-        pg.click("#dirsBody .diredit button[type=submit]")
-        pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('保险库目录')")
-        assert env.pk_calls()[-1] == {"action": "vault-replace-dir", "args": [vold, str(env.data / "archive")]}
-        assert pg.locator(f"#dirsBody button[data-action=editDir][data-scope=vault][data-path='{env.data / 'archive'}']").count() == 1
+        # 保险库目录不在这里改（v2：在 PVE 页面上勾选）
+        assert pg.locator("#dirsBody button[data-action=editDir][data-scope=vault]").count() == 0
     finally:
         env.write_config()
         env.set_pkexec("ok")
@@ -586,16 +562,7 @@ def test_vault_row_keeps_last_success_visible(env: Env, open_page) -> None:
         env.write_vault("backed_up")
 
 
-# ---------------- 加入保险库（选定模板 A：对话框）、排除、拖入候选、包含关系、立即备份 ----------------
-def vault_cfg(env: Env, **over) -> dict:
-    v = {
-        "dirs": [str(env.data / "projects"), str(env.data / "desktop"), str(env.data / "backup")],
-        "exclude": [".pp/tmp/", "node_modules/", ".venv*/", "__pycache__/"], "dir_excludes": {},
-        "keep_env": True, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30,
-    }
-    return {**v, **over}
-
-
+# ---------------- 保险库：加入入口改为指向 PVE 页面（v2）、立即备份 ----------------
 @pytest.fixture()
 def work(env: Env):
     """拖入用的项目目录与桌面子目录；测完恢复配置。"""
@@ -617,188 +584,6 @@ def q_add(path: Path | str, src: str = "ext") -> str:
     return f"?add={quote(str(path), safe='')}&src={src}"
 
 
-def tick(pg, rel: str, on: bool = True) -> None:
-    """点勾选框（勾选后整棵树会重绘，所以重新查询再断言）。"""
-    pg.click(f"[data-vex='{rel}']")
-    assert pg.is_checked(f"[data-vex='{rel}']") is on
-
-
-def dlg_ok(pg) -> bool:
-    return pg.evaluate("(() => { const d = document.querySelector('#vaultDlg'); return d.open && d.scrollWidth <= d.clientWidth + 1 })()")
-
-
-def test_vault_add_from_desktop_icon(env: Env, work: Path, open_page) -> None:
-    for width, shot in ((1280, "21-add-dialog"), (400, "22-narrow-add-dialog")):
-        p = open_page(width=width, height=860, query=q_add(work))
-        pg = p.page
-        pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-        assert pg.evaluate("location.search") == ""  # 参数读取后从地址栏去掉，刷新不会重复打开
-        assert text(pg, "#vTitle") == "加入保险库备份"
-        assert text(pg, "#vBody .vt-path") == str(work) and text(pg, "#vBody .vt-src") == "来自桌面图标"
-        assert "可以加入：在 /data 下，与已有的 3 个目录不重叠" in text(pg, "#vBody .vt-ok")
-        # 规则命中的子目录：锁定、标出规则原文
-        venv = pg.locator("#vTree .vt-row:has([data-vex='.venv-linux'])")
-        assert venv.locator("input").is_disabled() and venv.locator("input").is_checked()
-        assert "全局 .venv*/" in venv.locator(".vt-rule").get_attribute("title")
-        assert pg.locator("#vTree .vt-row:has([data-vex='logs']) .vt-rule").get_attribute("title") == "已按规则自动排除：.gitignore"
-        before = text(pg, "#vFoot .vt-est b")
-        assert before.startswith("约 ") and "3.9G" in before
-        pg.click("[data-vtw='frontend']")
-        nm = pg.locator("#vTree .vt-row:has([data-vex='frontend/node_modules'])")
-        assert nm.locator("input").is_disabled() and pg.evaluate("document.activeElement.dataset.vtw") == "frontend"
-        tick(pg, "data")
-        tick(pg, "generated_images")
-        # 键盘：Tab 到复选框，空格切换
-        pg.focus("[data-vex='docs']")
-        pg.keyboard.press("Space")
-        assert pg.is_checked("[data-vex='docs']") and pg.evaluate("document.activeElement.dataset.vex") == "docs"
-        pg.keyboard.press("Space")
-        assert not pg.is_checked("[data-vex='docs']")
-        after = text(pg, "#vFoot .vt-est")
-        assert "约 " in after and "你选择排除 3.9G" in after
-        assert dlg_ok(pg)
-        p.no_overflow()
-        pg.wait_for_selector("#toast", state="hidden")
-        p.shot(shot)
-        if width == 400:
-            box = pg.locator("#vFoot [data-vact=save]").bounding_box()
-            assert box and box["height"] >= 40
-            break
-        # 保存：一次 pkexec，排除随新目录一起提交
-        calls = len(env.pk_calls())
-        pg.click("#vFoot [data-vact=save]")
-        pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('保险库加入')")
-        assert env.pk_calls()[calls:] == [{"action": "vault-add-dir", "args": [str(work), "--exclude", "/data/", "--exclude", "/generated_images/"]}]
-        assert not pg.is_visible("#vaultDlg")
-        assert "单独排除 2 项" in text(pg, "#dirsBody .safe[role=status]")
-        assert pg.locator("#dirsBody .flash-now").is_visible()  # 保存后可以立即备份
-        row = pg.locator("#dirsBody .dirrow", has_text=str(work))
-        assert "单独排除 2 项" in row.inner_text()
-        p.close()
-        env.write_config()
-
-
-def test_vault_add_cancel_and_admin_error(env: Env, work: Path, open_page) -> None:
-    p = open_page(query=q_add(work, "ctx"))
-    pg = p.page
-    pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-    assert text(pg, "#vBody .vt-src") == "来自文件管理器右键"
-    env.set_pkexec("cancel")
-    pg.click("#vFoot [data-vact=save]")
-    pg.wait_for_selector("#toast:has-text('已取消，配置未变')")
-    assert pg.is_visible("#vaultDlg") and pg.locator("#vBody .alert-box").count() == 0
-    env.set_pkexec("error", "路径含符号链接，请使用真实路径: /data/x")
-    pg.click("#vFoot [data-vact=save]")
-    pg.wait_for_selector("#vBody .alert-box[role=alert]")
-    assert "路径含符号链接，请使用真实路径: /data/x" in text(pg, "#vBody .alert-box[role=alert]")
-    pg.keyboard.press("Escape")
-    assert not pg.is_visible("#vaultDlg")
-
-
-def test_vault_exclude_existing_dir(env: Env, work: Path, open_page) -> None:
-    desk = str(env.data / "desktop")
-    for width, shot in ((1280, "23-exclude-dialog"), (400, "24-narrow-exclude-dialog")):
-        env.write_config(vault=vault_cfg(env, dir_excludes={desk: ["/录屏/", "*.tmp"]}))
-        p = open_page(width=width, height=860)
-        pg = p.page
-        pg.click("button[data-action=openDirs]")
-        pg.wait_for_selector("#dirs:not([hidden])")
-        assert "单独排除 2 项" in pg.locator("#dirsBody .dirrow", has_text=desk).inner_text()
-        btn = f"#dirsBody button[data-action=vaultExclude][data-path='{desk}']"
-        assert pg.get_attribute(btn, "aria-label") == f"排除设置 {desk}" and pg.get_attribute(btn, "title") == "设置不备份的子目录"
-        pg.click(btn)
-        pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-        assert text(pg, "#vTitle") == "排除设置"
-        rec = "[data-vex='录屏']"
-        assert pg.is_checked(rec) and not pg.is_disabled(rec)  # 自己的规则可以取消
-        assert "*.tmp" in text(pg, "#vBody .excl")  # 树里显示不到的规则保存时保留
-        assert pg.is_disabled("#vFoot [data-vact=save]")  # 没有改动
-        tick(pg, "录屏", False)
-        tick(pg, "设计稿")
-        assert "约 " in text(pg, "#vFoot .vt-est b")
-        assert dlg_ok(pg)
-        p.no_overflow()
-        p.shot(shot)
-        if width == 400:
-            break
-        calls = len(env.pk_calls())
-        pg.click("#vFoot [data-vact=save]")
-        pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('排除设置')")
-        assert env.pk_calls()[calls:] == [{"action": "vault-set-dir-excludes", "args": [desk, "*.tmp", "/设计稿/"]}]
-        p.close()
-
-
-def test_vault_contained_dir_opens_parent_excludes(env: Env, work: Path, open_page) -> None:
-    proj = env.data / "projects"
-    sub = proj / "snapshot-ui"
-    made = [sub / "web" / "src", sub / ".pp" / "tmp", sub / "docs"]
-    for d in made:
-        d.mkdir(parents=True, exist_ok=True)
-    (sub / "web" / "src" / "a.ts").write_text("x\n" * 400, encoding="utf-8")
-    try:
-        for width, shot in ((1280, "27-contained-overlap"), (400, "28-narrow-contained-overlap")):
-            p = open_page(width=width, height=860, query=q_add(sub, "ctx"))
-            pg = p.page
-            pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-            assert text(pg, "#vTitle") == "排除设置"
-            assert f"它已经包含在 {proj} 里，会一起备份，不用再加入" in text(pg, "#vBody .safe")
-            # 定位到这个子目录：它是第一行、已展开、焦点在它的复选框上
-            first = pg.locator("#vTree .vt-row").first
-            assert first.get_attribute("aria-expanded") == "true" and "snapshot-ui" in first.inner_text()
-            pg.wait_for_timeout(100)
-            assert pg.evaluate("document.activeElement.dataset.vex") == ""
-            assert pg.get_attribute("[data-vex='']", "aria-label") == "不备份 snapshot-ui"
-            pg.click("[data-vtw='.pp']")
-            assert "全局 .pp/tmp/" in pg.get_attribute("#vTree .vt-row:has([data-vex='.pp/tmp']) .vt-rule", "title")
-            tick(pg, "web")
-            assert "这个子目录预计备份" in text(pg, "#vFoot .vt-est")
-            assert dlg_ok(pg)
-            p.no_overflow()
-            p.shot(shot)
-            if width == 400:
-                break
-            calls = len(env.pk_calls())
-            pg.click("#vFoot [data-vact=save]")
-            pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('排除设置')")
-            assert env.pk_calls()[calls:] == [{"action": "vault-set-dir-excludes", "args": [str(proj), "/snapshot-ui/web/"]}]
-            assert pg.locator(f"#dirsBody .dirrow:has-text('{work}')").count() == 0  # 没有新增目录
-            p.close()
-            env.write_config()
-    finally:
-        import shutil
-
-        for d in (sub / "web", sub / ".pp", sub / "docs"):
-            shutil.rmtree(d)
-
-
-def test_vault_add_rejected(env: Env, work: Path, open_page) -> None:
-    # 包含已有的保险库目录：admin 原文 + 说明
-    env.write_config(vault=vault_cfg(env, dirs=[str(work), str(env.data / "desktop")]))
-    p = open_page(query=q_add(work.parent))
-    pg = p.page
-    pg.wait_for_selector("#vaultDlg[open] #vBody .alert-box")
-    assert text(pg, "#vBody .alert-box").startswith("不能加入保险库")
-    assert f"vault directory overlaps with existing directory: {work.parent} vs {work}" in text(pg, "#vBody .alert-box small")
-    assert f"它包含已在保险库里的 {work}" in text(pg, "#vBody .safe")
-    assert pg.evaluate("document.activeElement === null || document.activeElement.closest('#vaultDlg') !== null")
-    p.shot("29-overlap-error")
-    pg.click("#vFoot [data-vact=close]")
-    # 不在 /data 下、不是文件夹：中文原文
-    for q, expect in ((q_add(env.home / "spp"), "保险库目录必须位于 /data/ 下"),
-                      (f"{q_add(env.data / 'projects' / 'notes.md')}&add_error=not_dir", "只能加入文件夹，收到的不是文件夹")):
-        pg.goto(pg.url.split("?")[0] + q)
-        pg.wait_for_selector("#vaultDlg[open] #vBody .alert-box")
-        assert expect in text(pg, "#vBody .alert-box")
-    # 预演失败：显示原因，可以重试
-    env.set_admin(preview_error="rsync preview timed out after 8.0s")
-    pg.goto(pg.url.split("?")[0] + q_add(env.data / "work" / "cc-relay" / "docs"))
-    pg.wait_for_selector("#vaultDlg[open] [data-vact=retry]")
-    assert "rsync preview timed out after 8.0s" in text(pg, "#vBody .alert-box")
-    env.set_admin()
-    pg.click("[data-vact=retry]")
-    pg.wait_for_selector("#vaultDlg[open] #vTree")
-
-
 def drop(pg, mime: str, value: str) -> None:
     """合成一次拖放（只能模拟浏览器给出的数据类型，真实拖拽由用户验证）。"""
     pg.evaluate("""([mime, value]) => {
@@ -808,61 +593,64 @@ def drop(pg, mime: str, value: str) -> None:
     }""", [mime, value])
 
 
-def test_vault_drop_paths_and_candidates(env: Env, work: Path, open_page) -> None:
-    other = env.data / "backup" / "old" / "cc-relay"
-    for n in ("README.md", "docs", "unrelated"):
-        (other / n).mkdir(parents=True, exist_ok=True)
-    for width, shot in ((1280, "25-drop-candidates"), (400, "26-narrow-drop-candidates")):
-        p = open_page(width=width, height=860)
+def test_vault_entry_points_point_to_the_pve_page(env: Env, work: Path, open_page) -> None:
+    """v2：保险库备份哪些内容只在 PVE 页面上勾选。桌面图标、右键菜单、拖入都不再打开加入窗口、不弹密码框，
+    而是打开目录抽屉，说明去哪里加；有 vault-managed 标记时给出链接。"""
+    calls = len(env.pk_calls())
+    for width, query in ((1280, q_add(work)), (400, q_add(work, "ctx")), (1280, f"{q_add(env.data / 'x.md')}&add_error=not_dir")):
+        p = open_page(width=width, height=860, query=query)
         pg = p.page
-        pg.click("button[data-action=openDirs]")
-        pg.wait_for_selector("#dirs:not([hidden]) #dropZone")
-        if width == 1280:
-            # 拖进窗口时整页显示遮罩
-            pg.evaluate("""() => { const dt = new DataTransfer(); dt.setData('text/x-moz-url', 'file:///x'); document.body.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true })) }""")
-            assert pg.is_visible("#dropmask") and "松开即可加入保险库备份" in text(pg, "#dropmask")
-            p.shot("32-drop-mask")
-            pg.evaluate("""() => { const dt = new DataTransfer(); dt.setData('text/x-moz-url', 'file:///x'); document.body.dispatchEvent(new DragEvent('dragleave', { dataTransfer: dt, bubbles: true })) }""")
-            assert not pg.is_visible("#dropmask")
-            # Firefox：x-moz-url 给出 file:// 路径，直接进入加入流程
-            drop(pg, "text/x-moz-url", f"file://{str(work).replace(' ', '%20')}\ncc-relay")
-            pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-            assert text(pg, "#vBody .vt-src") == "来自拖入，已识别路径" and text(pg, "#vBody .vt-path") == str(work)
-            pg.click("#vFoot [data-vact=close]")
-            # Chrome：只有文件，不是文件夹
-            drop(pg, "file", "报价单.pdf")
-            pg.wait_for_selector("#vaultDlg[open] #vManual")
-            assert "没能确定拖入的是哪个文件夹" in text(pg, "#vBody .alert-box")
-            assert "拖到桌面上的「备份与找回」图标上" in text(pg, "#vBody .vt-ways")
-            assert pg.is_disabled("#vManualGo")
-            p.shot("33-drop-none")
-            pg.click("#vFoot [data-vact=close]")
-        # 只拿到名称和第一层子项：在 /data 下找候选，让用户确认
-        kids = sorted(x.name for x in work.iterdir())
-        pg.evaluate("([n, k]) => vaultOpenName(n, k)", ["cc-relay", kids])
-        pg.wait_for_selector("#vaultDlg[open] .vt-cand")
-        assert text(pg, "#vTitle") == "确认是哪个文件夹"
-        cands = pg.locator(".vt-cand")
-        assert cands.count() == 2 and str(work) in cands.nth(0).inner_text()
-        assert f"名称和第一层 {len(kids)} 项完全一致" in cands.nth(0).inner_text()
-        assert "名称相同，第一层 2/" in cands.nth(1).inner_text()
-        pg.wait_for_timeout(100)
-        assert pg.evaluate("document.activeElement.name") == "vcand"
-        assert dlg_ok(pg)
+        pg.wait_for_selector("#dirs:not([hidden])")
+        assert pg.evaluate("location.search") == ""  # 参数读取后从地址栏去掉，刷新不会重复打开
+        assert not pg.is_visible("#authDlg")
+        assert "请到那里加入文件夹" in text(pg, "#toast")
+        assert "保险库备份哪些内容在 PVE 的保险库页面上勾选" in text(pg, "#dirsBody")
         p.no_overflow()
-        p.shot(shot)
         if width == 400:
-            # 都不是：改为手动输入，回车继续
-            pg.click("[data-vact=notThese]")
-            pg.fill("#vManual", str(work))
-            pg.keyboard.press("Enter")
-            pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-            assert text(pg, "#vBody .vt-src") == "手动输入"
-            break
-        pg.click("#vFoot [data-vact=usePick]")
-        pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-        assert text(pg, "#vBody .vt-src") == "来自拖入，已确认位置"
+            p.shot("21-narrow-add-points-to-pve")
         p.close()
+    # 拖入：松开后同样只提示；加入窗口和拖入遮罩都已不在页面上
+    p = open_page()
+    pg = p.page
+    assert pg.locator("#vaultDlg, #dropmask, #dropZone").count() == 0
+    drop(pg, "text/x-moz-url", f"file://{str(work).replace(' ', '%20')}\ncc-relay")
+    pg.wait_for_selector("#dirs:not([hidden])")
+    assert "请到那里加入文件夹" in text(pg, "#toast")
+    p.close()
+    assert len(env.pk_calls()) == calls, "nothing was changed on this computer"
+
+    # 页面地址：先用标记文件里的，其次用 status 里本机设置的 pve_url（SNAPSHOT_UI_PVE_URL），都没有时只写说明
+    def with_pve_url(route) -> None:
+        res = route.fetch()
+        route.fulfill(response=res, json={**res.json(), "pve_url": "http://pve-from-env.lan:8080"})
+
+    def vault_link(pg) -> str | None:
+        pg.click("button[data-action=openDirs]")
+        link = pg.locator("#dirsBody section[aria-labelledby=secVault] a", has_text="打开保险库页面")
+        if not link.count():
+            return None
+        assert link.get_attribute("target") == "_blank" and link.get_attribute("rel") == "noopener noreferrer"
+        return link.get_attribute("href")
+
+    def reload_status(pg) -> None:
+        pg.route("**/api/status", with_pve_url)
+        with pg.expect_response("**/api/status"):
+            pg.click("#top button[data-action=refresh]")
+        pg.wait_for_selector("#toast:has-text('已刷新')")
+
+    p = open_page()
+    reload_status(p.page)
+    assert vault_link(p.page) == "http://pve-from-env.lan:8080"
+    p.close()
+    marker = env.base / "etc" / "vault-managed.json"
+    marker.write_text('{"url": "http://pve.lan:8080", "source": "desktop"}\n')
+    try:
+        p = open_page()
+        reload_status(p.page)
+        assert vault_link(p.page) == "http://pve.lan:8080", "the marker written at join time comes first"
+        p.shot("22-vault-points-to-pve")
+    finally:
+        marker.unlink()
 
 
 def test_vault_backup_now(env: Env, open_page) -> None:
@@ -1058,37 +846,6 @@ def test_review_b5_status_counts_every_dir_and_unknown(env: Env, open_page) -> N
     pg.wait_for_selector("#ovStatus:not(.unknown) h1:text-is('备份正常')")
 
 
-def test_review_b7_ancestor_wildcard_cannot_be_excluded(env: Env, open_page) -> None:
-    root = env.data / "work" / "globs"
-    for d in ("x*/build", "xy/build", "xy/src"):
-        (root / d).mkdir(parents=True, exist_ok=True)
-        (root / d / "f.txt").write_text("f\n", encoding="utf-8")
-    env.set_pkexec("ok")
-    try:
-        p = open_page(query=q_add(root))
-        pg = p.page
-        pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-        assert pg.is_disabled("[data-vex='x*']")
-        pg.click("[data-vtw='x*']")
-        # 上级名称里有通配符：子目录也不能单独排除，否则 /x*/build/ 会连带排除 xy/build
-        child = "[data-vex='x*/build']"
-        assert pg.is_disabled(child), "含通配符的上级目录下，子目录仍可勾选"
-        assert "连带排除其他同名目录" in pg.get_attribute(child, "title")
-        # 反向：勾选同级的 xy/build 只生成它自己的规则
-        pg.click("[data-vtw='xy']")
-        tick(pg, "xy/build")
-        p.shot("44-exclude-unsafe-path")
-        calls = len(env.pk_calls())
-        pg.click("#vFoot [data-vact=save]")
-        pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('保险库加入')")
-        assert env.pk_calls()[calls:] == [{"action": "vault-add-dir", "args": [str(root), "--exclude", "/xy/build/"]}]
-    finally:
-        import shutil
-
-        shutil.rmtree(root)
-        env.write_config()
-
-
 def test_review_b8_stale_results_are_cleared(env: Env, open_page) -> None:
     p = open_page()
     pg = p.page
@@ -1226,7 +983,7 @@ def test_review_keep_span_updates_and_env_note(env: Env, open_page) -> None:
     assert text(pg, box) == "约 2 小时"
     pg.fill("#dirsBody input[data-num='keep:frequent']", "0")
     assert text(pg, box).startswith("请输入 1–")
-    assert "并不会排除 .env" in text(pg, "#keepEnvNote")
+    assert "在 PVE 的保险库页面上设置" in text(pg, "#keepEnvNote")
 
 
 def test_review_large_folder_renders_in_pages(env: Env, open_page) -> None:
@@ -1380,32 +1137,3 @@ def test_r14_vault_now_unknown_renders(env: Env, open_page) -> None:
         p.shot(shot)
         pg.unroute("**/api/status")
         p.close()
-
-
-def test_r9_preview_incomplete_still_saves(env: Env, open_page) -> None:
-    work = env.add_vault_fixture()
-    why = "部分文件或目录无法读取，预览结果不完整 (rsync rc=23): opendir \"logs/private\" failed: Permission denied (13)"
-    env.set_admin(preview_incomplete=why)
-    env.set_pkexec("ok")
-    try:
-        p = open_page(query=q_add(work))
-        pg = p.page
-        pg.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-        box = pg.locator("#vBody .vt-incomplete")
-        assert box.count() == 1 and "预计不完整" in box.inner_text() and why in box.inner_text()
-        # 在预览结果上方
-        assert box.bounding_box()["y"] < pg.locator("#vTree").bounding_box()["y"]
-        assert not pg.is_disabled("#vFoot [data-vact=save]")
-        p.shot("51-preview-incomplete")
-        calls = len(env.pk_calls())
-        pg.click("#vFoot [data-vact=save]")
-        pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('保险库加入')")
-        assert env.pk_calls()[calls:][0]["action"] == "vault-add-dir"
-        # 预演完整时不显示
-        env.set_admin()
-        p2 = open_page(query=q_add(work))
-        p2.page.wait_for_selector("#vaultDlg[open] #vTree .vt-row")
-        assert p2.page.locator("#vBody .vt-incomplete").count() == 0
-    finally:
-        env.set_admin()
-        env.write_config()
