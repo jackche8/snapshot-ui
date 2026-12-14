@@ -15,16 +15,8 @@ FAILS=0
 ok() { printf '[通过] %s\n' "$1"; }
 bad() { printf '[不对] %s\n' "$1"; FAILS=$((FAILS + 1)); }
 note() { printf '[注意] %s\n' "$1"; }
-jget() {
-  python3 -B - "$1" "$2" <<'PY'
-import json, sys
-try:
-    value = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2])
-except (OSError, ValueError, AttributeError):
-    value = None
-print("" if value is None else value)
-PY
-}
+# shellcheck source=lib.sh
+. "$REPO/deploy/pve/lib.sh"   # jget sha not_f3d0b72
 
 [[ -f "$CONF/web.json" ]] || { echo "[停止] 没有找到 $CONF/web.json：还没有运行过 deploy/pve/install.sh" >&2; exit 2; }
 WEB_CTID="$(jget "$CONF/web.json" web_ctid)"
@@ -157,7 +149,6 @@ PY
 fi
 
 # 8. 程序：宿主机和同步容器里的是不是仓库里这一份（install.sh 中途停下时这里会列出来）；回退用的程序是不是 f3d0b72
-sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 VTMP="$(mktemp -d)"
 trap 'rm -rf -- "${VTMP:?}"' EXIT
 off=()
@@ -177,11 +168,8 @@ FIRST="$(jget "$CONF/web.json" first_backup)"
 if [[ "$(jget "$CONF/web.json" installed_as)" == fresh ]]; then
   note "这台宿主机是全新部署的：没有更早的程序，rollback.sh --programs 不适用"
 else
-  base() { awk -v p="system/$1" '$2 == p {print $1}' "$REPO/deploy/pve/baseline-f3d0b72.sha256"; }
-  off=()
-  for f in host/code-vault-snap host/code_vault_common.py ct/code-vault-sync ct/code_vault_common.py; do
-    [[ -n "$FIRST" && "$(sha "$R$FIRST/$f")" == "$(base "${f#*/}")" ]] || off+=("$f")
-  done
+  off=(first_backup)
+  [[ -z "$FIRST" ]] || mapfile -t off < <(not_f3d0b72 "$R$FIRST")
   if [[ ${#off[@]} -eq 0 ]]; then
     ok "回退用的程序（$FIRST）是 f3d0b72：需要时 rollback.sh --programs 换回的就是它们"
   else

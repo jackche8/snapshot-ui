@@ -26,21 +26,9 @@ BACKUP="$STATE/backup/$STAMP"
 # 容器里看到的路径不带测试前缀
 HOST_SOCK="/var/lib/code-vault/gate-sock"
 
-say() { printf '[%s] %s\n' "$1" "$2"; }
-die() { printf '[停止] %s\n' "$*" >&2; exit 1; }
+# shellcheck source=lib.sh
+. "$REPO/deploy/pve/lib.sh"   # say die jget same sha sources put ct_put snap_lock timer_pause timer_restore
 own() { [[ -n "$R" ]] || chown "$@"; }
-jget() { # jget 文件 键 ：读 JSON 顶层的一个值，没有就输出空
-  python3 -B - "$1" "$2" <<'PY'
-import json, sys
-try:
-    value = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2])
-except (OSError, ValueError, AttributeError):
-    value = None
-print("" if value is None else value)
-PY
-}
-same() { [[ -f "$2" ]] && cmp -s "$1" "$2"; }
-sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 
 CHECK=0; ALLOW_UNMIGRATED=0
 for arg in "$@"; do
@@ -54,19 +42,6 @@ TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
 STOPS=()                                  # --check：安装会在哪里停下
 stop_or_note() { if [[ $CHECK == 1 ]]; then say 检查 "安装会在这里停下：$*"; STOPS+=("$*"); else die "$*"; fi; }
-put() { # put 源 目标 权限 ：内容相同就跳过。先写同一目录下的临时文件再改名：不会有只写了一半的文件
-  if same "$1" "$2"; then return 0; fi
-  local tmp; tmp="$(dirname "$2")/.$(basename "$2").install-new"
-  install -d -m 0755 "$(dirname "$2")"
-  install -T -m "$3" "$1" "$tmp" && mv -fT "$tmp" "$2" \
-    || { rm -f -- "${tmp:?}" 2>/dev/null || true; die "写不进 ${2#"$R"}（原因见上面）。已经装好的不退回：停在这里也照常备份，处理后重新运行"; }
-  say 安装 "${2#"$R"}"
-}
-ct_put() { # ct_put 容器 源 目标 权限 ：同上，推到容器里同一目录下的临时文件，再在容器里改名
-  local tmp; tmp="$(dirname "$3")/.$(basename "$3").install-new"
-  pct push "$1" "$2" "$tmp" --perms "$4" && pct exec "$1" -- mv -fT "$tmp" "$3" \
-    || die "推不进容器 $1 的 $3（原因见上面）。已经装好的不退回：停在这里也照常备份，处理后重新运行"
-}
 
 # ---------- 0. 检查 ----------
 [[ -n "$R" || $EUID -eq 0 ]] || die "请用 root 运行"
@@ -141,11 +116,6 @@ PY
 PROGRAMS=none
 MIG=(env CODE_VAULT_SNAP_CONFIG="$CONF/snap.json" CODE_VAULT_WEB_DIR="$WEB")
 [[ -z "$R" ]] || MIG+=(CODE_VAULT_SNAP_LOCK="$STATE/test-snap.lock")   # 仅测试：真实环境用 snap.json 里的目录
-snap_lock() { # code-vault-snap 自己的锁（f3d0b72 和 v2 是同一个文件；intake 加电脑、迁移时也拿它）
-  if [[ -n "$R" ]]; then printf '%s\n' "$STATE/test-snap.lock"; return; fi
-  local dir; dir="$(jget "$CONF/snap.json" host_state_dir)"
-  printf '%s\n' "${dir:-/var/lib/code-vault/sources}/.code-vault-snap.lock"
-}
 check_rsync() { # 同步容器里的 rsync 客户端（Q2）：低于 3.1.0 停；不是验证过的 3.5.2 只提示，以装好后的试列为准
   local line
   line="$(pct exec "$SYNC_CTID" -- rsync --version 2>/dev/null | head -n 1 || true)"
@@ -201,17 +171,10 @@ if [[ $CHECK == 1 ]]; then
 fi
 
 # ---------- 1. 停下定时备份，等正在跑的一轮结束 ----------
-if [[ -f "$UNITS/code-vault-snap.timer" ]]; then
-  systemctl stop code-vault-snap.timer
-  for _ in $(seq 1 540); do
-    systemctl is-active --quiet code-vault-snap.service || break
-    sleep 5
-  done
-  ! systemctl is-active --quiet code-vault-snap.service || die "有一轮备份 45 分钟还没有结束。等它结束后再运行"
-  say 完成 "定时备份已暂停（脚本结束前会重新启用）"
-fi
-resume_timer() { [[ ! -f "$UNITS/code-vault-snap.timer" ]] || systemctl enable --now code-vault-snap.timer || true; }
-trap 'rm -rf -- "$TMP"; resume_timer' EXIT
+# 没装完就退出时，定时备份恢复成开始前的样子（主管裁决）：原来启用并且在运行才重新启用；全新部署原来没有，就不启用
+trap 'rm -rf -- "$TMP"; timer_restore "新程序没有装完，定时器未启用，修好后重跑 install.sh"' EXIT
+timer_pause
+[[ $TIMER_WAS != on ]] || say 完成 "定时备份已暂停（装完会重新启用；没装完就退出时也恢复）"
 
 # ---------- 2. 全新部署：父数据集、宿主机配置、同步容器 ----------
 if [[ "$MODE" == fresh ]]; then
@@ -283,11 +246,7 @@ ct_start "$SYNC_CTID"
 for f in code-vault-sync code_vault_common.py; do
   pct pull "$SYNC_CTID" "/usr/local/bin/$f" "$BACKUP/ct/$f" 2>/dev/null || true
 done
-python3 -B - "$CONF/snap.json" <<'PY' | while read -r name dataset; do
-import json, sys
-for name, entry in sorted(json.load(open(sys.argv[1], encoding="utf-8")).get("sources", {}).items()):
-    print(name, entry["dataset"])
-PY
+sources | while read -r name dataset _mountpoint; do
   zfs list -H -t snapshot -o name -d 1 "$dataset" > "$BACKUP/snapshots-$name.txt" 2>/dev/null || true
 done
 [[ -n "$(jget "$RECORD" first_backup)" ]] || FIRST_BACKUP="${BACKUP#"$R"}"
@@ -461,7 +420,8 @@ os.chmod(path + ".new", 0o644)
 os.rename(path + ".new", path)
 PY
 systemctl daemon-reload
-resume_timer
+systemctl enable --now code-vault-snap.timer >/dev/null
+trap 'rm -rf -- "$TMP"' EXIT   # 装完了：退出时只清理临时目录
 say 完成 "定时备份已启用"
 
 echo

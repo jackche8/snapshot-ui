@@ -620,22 +620,23 @@ def _strs(value: Any) -> list[str]:
     return sorted({v for v in value if isinstance(v, str)}) if isinstance(value, list) else []
 
 
-def _vault_diff(old: dict[str, Any], pc: dict[str, Any]) -> list[str]:
-    """How the A page's directory settings (schema 1) differ from the computer's own config."""
+def _vault_diff(old: dict[str, Any], pc: dict[str, Any], label: str = "A 版文档") -> list[str]:
+    """How directory settings in the A page's form (schema 1: dirs, exclude, dir_excludes) differ from the
+    computer's own config; empty when they are the same.  `label` names where `old` comes from."""
     out = []
-    for label, a, b in (("目录", _strs(old.get("dirs")), pc["dirs"]), ("全局排除", _strs(old.get("exclude")), pc["exclude"])):
+    for what, a, b in (("目录", _strs(old.get("dirs")), pc["dirs"]), ("全局排除", _strs(old.get("exclude")), pc["exclude"])):
         only_old, only_pc = sorted(set(a) - set(b)), sorted(set(b) - set(a))
         if only_old:
-            out.append(f"{label}：只有 A 版文档里有 {'、'.join(only_old)}")
+            out.append(f"{what}：只有 {label}里有 {'、'.join(only_old)}")
         if only_pc:
-            out.append(f"{label}：只有电脑配置里有 {'、'.join(only_pc)}")
+            out.append(f"{what}：只有电脑配置里有 {'、'.join(only_pc)}")
     old_ex = old.get("dir_excludes") if isinstance(old.get("dir_excludes"), dict) else {}
     pc_ex = pc["dir_excludes"]
     for d in sorted({k for k in old_ex if isinstance(k, str)} | set(pc_ex)):
         a, b = _strs(old_ex.get(d)), sorted(pc_ex.get(d, []))
         if a != b:
-            out.append(f"{d} 的排除：A 版文档 {'、'.join(a) or '无'}；电脑配置 {'、'.join(b) or '无'}")
-    return out or ["和电脑配置完全相同"]
+            out.append(f"{d} 的排除：{label} {'、'.join(a) or '无'}；电脑配置 {'、'.join(b) or '无'}")
+    return out
 
 
 def _plan_one(item: dict[str, Any], programs: str, bins: Bins, ctid: int) -> None:
@@ -666,7 +667,8 @@ def _plan_one(item: dict[str, Any], programs: str, bins: Bins, ctid: int) -> Non
         return
     pc, pc_err = _pc_config(bins, ctid, name, root)
     if kind.startswith("schema1") and pc:
-        item["details"] += ["A 版文档和电脑配置的差异："] + ["  " + line for line in _vault_diff(data or {}, pc)]
+        item["details"] += ["A 版文档和电脑配置的差异："] + ["  " + line for line in
+                                                          _vault_diff(data or {}, pc) or ["和电脑配置完全相同"]]
     selection, sel_err = cvc.selection_from_vault_config(pc, root=root) if pc else (None, pc_err)
     if selection is None:
         item["reason"] = sel_err
@@ -826,6 +828,80 @@ def migrate(argv: list[str]) -> int:
     return 0
 
 
+# ---- rollback.sh: what the rounds back up once the page no longer decides (design §9) --------------------------
+NO_DIRS_TEXT = ("电脑自己的配置里没有目录（在页面上加入的电脑）：回退后这台电脑什么都不备份；换回 f3d0b72 的程序后，"
+                "它的每一轮都会失败（不删时间点）。要接着备份，先在这台电脑上设置要备份的目录")
+
+
+def _selection_diff(sel: dict[str, Any], pc: dict[str, Any]) -> list[str]:
+    """How a saved page selection differs from the computer's own config, in the terms each is set in: its units
+    and excludes in the computer's form (folders; /a/b/ for an excluded item, as the computer's page writes it, see
+    selection_from_vault_config), then what only a selection says: included items, keep_env, respect_gitignore."""
+    g = sel["globals"]
+    as_vault = {"dirs": [u["path"] for u in sel["units"]], "exclude": g["exclude"],
+                "dir_excludes": {u["path"]: ["/" + e for e in u["exclude"]] for u in sel["units"]}}
+    out = _vault_diff(as_vault, pc, "PVE 勾选")
+    out += [f"{u['path']}：PVE 勾选只备份其中的 {'、'.join(u['include'])}；电脑配置备份整个目录"
+            for u in sel["units"] if u["include"] is not None and u["path"] in pc["dirs"]]
+    for key, what in (("keep_env", "保留 .env"), ("respect_gitignore", "遵守 .gitignore")):
+        if g[key] != pc[key]:
+            out.append(f"{what}：PVE 勾选{'是' if g[key] else '否'}；电脑配置{'是' if pc[key] else '否'}")
+    return out
+
+
+def rollback_report(snap: dict[str, Any], bins: Bins) -> list[str]:
+    """rollback.sh prints this before it changes anything (design §9): per computer, how what the PVE page decides
+    differs from the computer's own config, which every round backs up once the page's documents are moved aside
+    (and which f3d0b72 only knows).  What only the page had stops being backed up without any error, so it is
+    listed; a computer whose own config has no folders (one added on the page) backs up nothing then."""
+    ctid = int(snap["ctid"])
+    try:
+        sync_cfg = json.loads(_ct(bins, ctid, "read-sync"))
+    except (RuntimeError, ValueError):
+        sync_cfg = None
+    out = []
+    for name in sorted(snap["sources"]):
+        _entry, root = _sync_entry(sync_cfg, name)
+        kind, doc = _doc(name)
+        pc, why = _pc_config(bins, ctid, name, root) if root else (None, "同步容器的 sync.json 里没有这台电脑可用的根目录")
+        out.append(f"[对照] {name}")
+        if pc is None:
+            out.append(f"       电脑自己的配置读不到（{why}），差异列不出来。回退后按电脑自己的配置备份")
+            continue
+        what, diff = f"PVE 上的 config/{name}.json（{DOC_TEXT[kind]}）", None
+        if kind == "selection":
+            sel = cvc.canonical_selection({"globals": doc.get("globals"), "units": doc.get("units")}, root=root)[0]
+            what, diff = f"PVE 上的勾选（修订 {doc['revision']}）", _selection_diff(sel, pc) if sel else None
+        elif kind == "schema1-dirs":
+            what, diff = "PVE 上 A 版页面的目录设置", _vault_diff(doc, pc)
+        if diff:
+            out.append(f"       {what}和电脑自己的配置不同。回退后按电脑的配置备份：只在 PVE 上的不再备份（已有的时间点都还在）")
+            out += ["         " + line for line in diff]
+        elif diff is not None:
+            out.append(f"       {what}和电脑自己的配置相同：回退后备份的内容不变")
+        elif kind in ("none", "schema1-empty"):
+            out.append("       PVE 上没有勾选：回退前后都按电脑自己的配置备份")
+        else:
+            out.append(f"       {what}用不了，这台电脑现在的轮次在失败：回退后按电脑自己的配置备份")
+        if not pc["dirs"]:
+            out.append("       " + NO_DIRS_TEXT)
+    return out
+
+
+def rollback(argv: list[str]) -> int:
+    """`code-vault-intake rollback-report` (rollback.sh): rollback_report; only reads.  1 when it cannot be made."""
+    if argv:
+        print("usage: code-vault-intake rollback-report", file=sys.stderr)
+        return 2
+    try:
+        lines = rollback_report(load_snap_json(), Bins())
+    except (RuntimeError, OSError, ValueError, KeyError) as exc:
+        print(f"[停止] 列不出 PVE 勾选和电脑配置的差异：{exc}", file=sys.stderr)
+        return 1
+    print("\n".join(lines))
+    return 0
+
+
 # ---- verify.sh: the live-browsing accounts (ruling a, decision Q4) ---------------------------------------------
 BROWSE_STATE_TEXT = {
     "no-account": "没有浏览账号 vb-{n}",
@@ -918,8 +994,10 @@ def main(argv: list[str] | None = None) -> int:
         return migrate(args[1:])
     if args[:1] == ["verify"]:
         return verify(args[1:])
+    if args[:1] == ["rollback-report"]:
+        return rollback(args[1:])
     if args:
-        print("usage: code-vault-intake [migrate ... | verify]", file=sys.stderr)
+        print("usage: code-vault-intake [migrate ... | verify | rollback-report]", file=sys.stderr)
         return 2
     os.makedirs(cvc.web_dir(), mode=0o755, exist_ok=True)
     with open(_web(".intake.lock"), "a+", encoding="utf-8") as lock:

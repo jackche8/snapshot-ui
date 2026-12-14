@@ -46,6 +46,12 @@ def snap_lock_held():
         return False
 def save():
     json.dump(state, open(state_path, "w"))
+def trace(*words):
+    """Into Pve.trace_writes' log too (when it is on): the host's and the containers' writes in one order."""
+    log = os.path.join(os.path.dirname(os.environ["FAKE_CT_ROOT"]), "writes.log")
+    if os.path.exists(log):
+        with open(log, "a") as fh:
+            fh.write(" ".join(["pct", "held" if snap_lock_held() else "free", *words]) + "\n")
 verb, ctid = args[0], (args[1] if len(args) > 1 else "")
 cts = state["cts"]
 rc = 0
@@ -79,6 +85,7 @@ elif verb == "push":
     if "--perms" in args:
         os.chmod(dest, int(args[args.index("--perms") + 1], 8))
     state.setdefault("writes", []).append(["push", ctid, args[3], snap_lock_held()])
+    trace("push", ctid, args[3])
 elif verb == "pull":
     src = os.path.join(os.environ["FAKE_CT_ROOT"], ctid, args[2].lstrip("/"))
     if os.path.isfile(src):
@@ -110,6 +117,11 @@ elif verb == "exec":
     elif cmd[:2] == ["mv", "-fT"]:
         os.replace(os.path.join(ct_root, cmd[2].lstrip("/")), os.path.join(ct_root, cmd[3].lstrip("/")))
         state.setdefault("writes", []).append(["mv", ctid, cmd[2], cmd[3], snap_lock_held()])
+        trace("mv", ctid, cmd[2], cmd[3])
+    elif cmd[:3] == ["rm", "-f", "--"]:
+        target = os.path.join(ct_root, cmd[3].lstrip("/"))
+        if os.path.lexists(target):
+            os.remove(target)
     elif cmd[:2] == ["rsync", "--version"]:
         print(cts[ctid].get("rsync", "rsync  version 3.5.2  protocol version 32"))
     elif cmd[:1] == ["install"]:
@@ -200,6 +212,15 @@ elif name == "useradd":
     state["users"].append(args[-1])
 elif name == "lvs":
     print("  41.20")
+elif name == "findmnt":
+    print("".join(" ".join(m) + "\n" for m in state.get("mounts", [])), end="")
+elif name == "umount":
+    target = args[-1]
+    if target in state.get("busy", []):
+        print("umount: %s: target is busy." % target, file=sys.stderr)
+        rc = 32
+    else:
+        state["mounts"] = [m for m in state.get("mounts", []) if m[0] != target]
 json.dump(state, open(state_path, "w"))
 sys.exit(rc)
 '''
@@ -224,13 +245,14 @@ class Pve:
         self.bin = self.root / "fakebin"
         self.bin.mkdir()
         for name, body in (("pct", FAKE_PCT), ("zfs", FAKE_ZFS), ("systemctl", FAKE_SYSTEMCTL), ("pveam", FAKE_SIMPLE),
-                           ("pvesm", FAKE_SIMPLE), ("lvs", FAKE_SIMPLE), ("id", FAKE_SIMPLE), ("useradd", FAKE_SIMPLE)):
+                           ("pvesm", FAKE_SIMPLE), ("lvs", FAKE_SIMPLE), ("id", FAKE_SIMPLE), ("useradd", FAKE_SIMPLE),
+                           ("findmnt", FAKE_SIMPLE), ("umount", FAKE_SIMPLE)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(0o755)
         self.state_path = self.root / "fake-state.json"
         write_json(self.state_path, {"pct_log": [], "zfs_log": [], "systemctl_log": [], "cts": {}, "users": [],
-                                     "datasets": {"vault": {}}, "snapshots": {}, "active": {}})
+                                     "datasets": {"vault": {}}, "snapshots": {}, "active": {}, "enabled": {}})
         for sub in ("etc/code-vault", "etc/systemd/system", "usr/local/sbin", "var/lib/code-vault", "etc/modprobe.d"):
             (self.root / sub).mkdir(parents=True)
         self.conf = self.root / "etc" / "code-vault"
@@ -240,8 +262,10 @@ class Pve:
         self.snap_lock = self.var / "test-snap.lock"       # install.sh's (and intake's) with a test prefix
 
     def trace_writes(self) -> Path:
-        """Log every install and mv on the host (with whether the snap lock is held), then run the real one."""
+        """Log every install and mv on the host (with whether the snap lock is held), then run the real one; the fake
+        pct logs its pushes and renames into the same file."""
         log = self.root / "writes.log"
+        log.write_text("")
         for name in ("install", "mv"):
             path = self.bin / name
             path.write_text('#!/bin/sh\nheld=free; flock -n "$FAKE_SNAP_LOCK" true 2>/dev/null || held=held\n'
@@ -260,7 +284,7 @@ class Pve:
         write_json(self.state_path, state)
 
     def existing_vault(self) -> None:
-        """A host as the hand-written README leaves it: one computer, sync container 120, timer running."""
+        """A host as the hand-written README leaves it: one computer, sync container 120, timer enabled and running."""
         write_json(self.conf / "snap.json", {
             "ctid": 120, "pct_config_path": "/etc/pve/lxc/120.conf", "parent_dataset": "vault/sources",
             "keep_all_days": 7, "keep_daily_days_floor": 30,
@@ -287,7 +311,7 @@ class Pve:
             state["datasets"].update({"vault/sources": {"quota": "193273528320"}, "vault/sources/desktop": {}})
             state["snapshots"]["vault/sources/desktop"] = [
                 "vault/sources/desktop@code-20261212T092000Z-abcdefgh", "vault/sources/desktop@code-20261213T184000Z-abcdefgh"]
-            state["active"]["code-vault-snap.timer"] = True
+            state["active"]["code-vault-snap.timer"] = state["enabled"]["code-vault-snap.timer"] = True
         self.edit(seed)
 
     def run(self, script: str, *args: str, **env: str) -> subprocess.CompletedProcess:
@@ -318,8 +342,8 @@ class Pve:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-@pytest.fixture
-def pve():
+@pytest.fixture(name="pve")
+def pve_fixture():
     p = Pve()
     yield p
     p.close()
@@ -481,46 +505,6 @@ def test_install_drops_the_mount_hardening_when_the_gate_cannot_browse_with_it(p
         assert line in unit
 
 
-def test_rollback_switches_the_page_off_and_touches_no_snapshot(pve: Pve) -> None:
-    pve.existing_vault()
-    assert pve.install().returncode == 0
-    (pve.var / "web" / "config" / "desktop.json").write_text('{"dirs": ["/data/projects"]}')
-    (pve.var / "web" / "request" / "desktop.json").write_text('{"nonce": "web-1"}')
-    pve.edit(lambda s: (s["zfs_log"].clear(), s["pct_log"].clear()))
-
-    res = pve.run("rollback.sh")
-    assert res.returncode == 0, res.stdout + res.stderr
-    state = pve.state
-    assert state["active"]["code-vault-gate.service"] is False and state["active"]["code-vault-intake.path"] is False
-    assert state["active"]["code-vault-snap.timer"] is True
-    assert state["cts"]["121"]["running"] is False and "121" in state["cts"]
-    assert not state["zfs_log"] and not {"destroy", "push"} & pve.verbs("pct")
-    assert not list((pve.var / "web" / "config").iterdir()) and not list((pve.var / "web" / "request").iterdir())
-    kept = next((pve.var / "rollback").iterdir())
-    assert (kept / "config" / "desktop.json").read_text() == '{"dirs": ["/data/projects"]}'
-    assert (pve.sbin / "code-vault-snap").read_bytes() == (SYSTEM_DIR / "code-vault-snap").read_bytes()
-    assert "vault-managed.json" in res.stdout
-
-    res = pve.run("rollback.sh", "--programs")
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert (pve.sbin / "code-vault-snap").read_bytes() == f3d("code-vault-snap")
-    assert (pve.root / "ct/120/usr/local/bin/code-vault-sync").read_bytes() == f3d("code-vault-sync")
-    assert not pve.state["zfs_log"] and "destroy" not in pve.verbs("pct")
-
-    # And forward again: install.sh brings the new programs and the page back.
-    res = pve.install()
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert (pve.sbin / "code-vault-snap").read_bytes() == (SYSTEM_DIR / "code-vault-snap").read_bytes()
-    assert pve.state["active"]["code-vault-gate.service"] and pve.state["cts"]["121"]["running"]
-
-
-def test_rollback_of_programs_is_refused_on_a_host_that_never_had_older_ones(pve: Pve) -> None:
-    assert pve.install(SYNC_CTID="120", SYNC_IP="192.168.1.60/24", VAULT_QUOTA="180G").returncode == 0
-    res = pve.run("rollback.sh", "--programs")
-    assert res.returncode != 0 and "全新部署" in res.stderr
-    assert (pve.sbin / "code-vault-snap").read_bytes() == (SYSTEM_DIR / "code-vault-snap").read_bytes()
-
-
 class _Gate:
     """The real gate on the socket path install.sh uses, reading the fake root's snap.json."""
 
@@ -609,14 +593,17 @@ def test_no_deploy_script_contains_a_destructive_command() -> None:
     """Static red line: the scripts that run as root on the PVE host cannot delete a snapshot, release a hold, shorten
     retention or destroy a container, whatever their input."""
     forbidden = ("zfs destroy", "zfs release", "zfs rollback", "zfs set", "zfs inherit", "zfs rename", "zpool ",
-                 "pct destroy", "keep_all_days\": 0", "lvremove", "rm -rf /vault", "rm -rf \"$STATE\"")
-    for script in ("install.sh", "verify.sh", "rollback.sh"):
+                 "pct destroy", "keep_all_days\": 0", "lvremove", "rm -rf /vault", "rm -rf \"$STATE\"",
+                 "zfs umount", "zfs unmount")
+    for script in ("lib.sh", "install.sh", "verify.sh", "rollback.sh"):
         text = (DEPLOY / script).read_text(encoding="utf-8")
         # Messages shown to the person (after say / die / note / echo / print) are not commands.
         code = "\n".join(re.sub(r"\b(say|die|note|ok|bad|echo|print)\b.*$", "", line)
                          for line in text.split("<<'TXT'")[0].splitlines() if not line.lstrip().startswith("#"))
         for word in forbidden:
             assert word not in code, f"{script}: {word}"
+        # umount only ever takes one exact path (rollback.sh's snapshot automounts): no -l, -a, -R, -f or other option
+        assert set(re.findall(r"\bumount\s+(-\S*)", code)) <= {"--"}, f"{script}: an umount with an option"
         subprocess.run(["bash", "-n", str(DEPLOY / script)], check=True)
     # gate-probe.py only talks to the gate's socket: it runs no command at all.
     probe = (DEPLOY / "gate-probe.py").read_text(encoding="utf-8")
@@ -785,17 +772,19 @@ def _next_round(pve: Pve, f3_dir: Path, tmp: Path) -> dict[str, Any]:
     """The timer's next round with exactly the programs the install left on the host and in the sync container, and the
     page document and enrolment record it left: real code-vault-snap and code-vault-sync (each with the common beside
     it), the computer, ssh and zfs as in test_rejoin_then_round (its computer, with the document the migration writes
-    for that computer at the revision this install reached)."""
+    for that computer at the revision this install reached; none when the host has none, as after a rollback)."""
     host, ct = tmp / "host", tmp / "ct"
     for d, where, names in ((host, pve.sbin, HOST_PROGRAMS), (ct, pve.root / "ct/120/usr/local/bin", CT_PROGRAMS)):
         d.mkdir(parents=True)
         for name in names:
             shutil.copy2(where / name, d / name)
     w = World(tmp / "world", f3_dir)
-    revision = read_json(pve.var / "web" / "config" / "desktop.json")["revision"]
-    selection, err = CVC.selection_from_vault_config(ROUND_PC, root="/data")
-    assert err is None, err
-    write_json(w.web / "config" / "desktop.json", CVC.selection_document(selection, revision, "2026-12-14T00:00:00Z"))
+    doc = pve.var / "web" / "config" / "desktop.json"
+    if doc.exists():
+        selection, err = CVC.selection_from_vault_config(ROUND_PC, root="/data")
+        assert err is None, err
+        write_json(w.web / "config" / "desktop.json", CVC.selection_document(selection, read_json(doc)["revision"],
+                                                                              "2026-12-14T00:00:00Z"))
     write_json(w.web / "sources" / "desktop.json", {"root": "/data", "host": "192.0.2.10", "port": 22})
     proc = w.round(T_SEED, host=host, ct=ct)
     status = w.web / "status" / "desktop.json"
