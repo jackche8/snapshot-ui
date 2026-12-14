@@ -9,8 +9,9 @@ Where the data comes from:
     fails the test; it is never passed on to a real service.  Injected answers are only for what no fixture can hold
     (see FakeApi.inject);
   - a test that needs the real chain (password login, the real join script, real time points) names the endpoints
-    it forwards to the real page service (FORWARD_*).  Those answers come from the real vault_web, which is not on
-    the new contract yet (sub-task 3), so they are not contract-checked: those tests assert what the user sees;
+    it forwards to the real page service (FORWARD_*).  What the page sends there is checked with
+    contract.validate_request, and the real vault_web's answer with the check the service's own tests use
+    (test_vault_web.contract_errors); a violation on either side fails the test like one in a fixture;
   - the page's own files (/, /app.js, /app.css) come from the real page service, with its headers.
 
 Screenshots go to .pp/gate/pve-page/, or to $PVE_PAGE_SHOTS (desktop 1440×900, phone 390×844).
@@ -34,9 +35,11 @@ from typing import Any
 
 import pytest
 
-from conftest import PROJECT_ROOT
+from conftest import PROJECT_ROOT, load_script_module
 from test_vault_intake import HOST_KEY
-from test_vault_web import PASSWORD, PNG, Chain, Web, _pc, _run_script, chain, joiner  # noqa: F401  (fixtures)
+from test_vault_web import PASSWORD, PNG, Chain, Web, _pc, _run_script, chain, contract_errors, joiner  # noqa: F401  (fixtures)
+from test_vault_live import SELECTION as LIVE_SELECTION, cvc, pc  # noqa: F401  (pc: the computer of the live chain)
+from test_vault_live_host import host  # noqa: F401  (fixture: the host side of the real live chain)
 
 PAGE = PROJECT_ROOT / "web" / "pve"
 APP_JS = PAGE / "app.js"
@@ -107,6 +110,7 @@ class FakeApi:
         self.bad: list[str] = []        # contract violations, in what the page sent or what went back
         self.misses: list[str] = []     # requests no fixture covers
         self.forwarded: list[str] = []  # requests that went to the real service (declared in `forward`)
+        self.real: list[tuple[str, str, Any, int, bytes]] = []  # their answers: method, path, query or body, status, body
         self.lock = threading.Lock()
         fake = self
 
@@ -193,12 +197,13 @@ class FakeApi:
             self.requests.append((method, url.path, data))
             if method == "POST":
                 self.posts.append((url.path, data))
+        errs = [f"{method} {url.path} {data}: {e}" for e in self.contract.validate_request(method, url.path, data)]
         if (method, url.path) in self.forward:
             with self.lock:
                 self.forwarded.append(f"{method} {url.path}")
-            self._forward(h, method, raw)
+                self.bad += errs
+            self._forward(h, method, raw, data)
             return
-        errs = [f"{method} {url.path} {data}: {e}" for e in self.contract.validate_request(method, url.path, data)]
         key = self._key(method, url.path, data)
         if key in self.held:  # before the answer is picked: a held request gets the scene of the moment it is let go
             if not self.held[key].wait(30):
@@ -234,20 +239,33 @@ class FakeApi:
         h.end_headers()
         h.wfile.write(out)
 
-    def _forward(self, h: BaseHTTPRequestHandler, method: str, raw: bytes) -> None:
+    def _forward(self, h: BaseHTTPRequestHandler, method: str, raw: bytes, data: Any = None) -> None:
+        """Pass the request to the real page service and its answer back.  For an endpoint of the contract (`data`:
+        the request's query or body) the real answer is checked like a fixture's (test_vault_web.contract_errors: the
+        same check the service's own tests use) and kept in `real`."""
         conn = http.client.HTTPConnection("127.0.0.1", self.upstream.port, timeout=60)
         headers = {k: v for k, v in h.headers.items() if k.lower() in ("cookie", "content-type", "x-requested-with", "origin", "host")}
         conn.request(method, h.path, body=raw if method == "POST" else None, headers=headers)
         resp = conn.getresponse()
         body = resp.read()
-        h.send_response(resp.status)
-        for k, v in resp.getheaders():
-            if k.lower() not in ("content-length", "connection", "transfer-encoding", "date", "server"):
-                h.send_header(k, v)
-        h.send_header("Content-Length", str(len(body)))
-        h.end_headers()
-        h.wfile.write(body)
+        if data is not None:
+            path = urllib.parse.urlsplit(h.path).path
+            errs = [f"real answer {resp.status} to {method} {path} {data}: {e}"
+                    for e in contract_errors(method, h.path, resp, body, data if method == "POST" else None)]
+            with self.lock:
+                self.bad += errs
+                self.real.append((method, path, data, resp.status, body))
         conn.close()
+        try:
+            h.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() not in ("content-length", "connection", "transfer-encoding", "date", "server"):
+                    h.send_header(k, v)
+            h.send_header("Content-Length", str(len(body)))
+            h.end_headers()
+            h.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the page let go of the request (a reload): its answer was still checked above
 
 
 # ---------------------------------------------------------------------------
@@ -839,6 +857,169 @@ def test_real_login_and_time_points(chain: Chain, fake: Any, ui: Any) -> None:
     pg.wait_for_selector(".rows input[type=checkbox]")
     assert pg.locator(".when select").input_value() == "live"
     assert {"GET /api/session", "POST /api/login", "GET /api/ls", "GET /api/preview", "GET /api/versions"} <= set(api.forwarded)
+    assert {f"{m} {p}" for m, p, *_ in api.real} == set(api.forwarded), "every real answer was checked (FakeApi.check)"
+
+
+# ---------------------------------------------------------------------------
+# The real live chain: every endpoint forwarded (see test_vault_live_host)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def live_web(host: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """test_vault_live_host's `page` (vault_web and the real gate on that code-vault-live), with the host's real
+    intake behind it as in test_vault_web's Chain, so that a selection can be saved too."""
+    from test_vault_known_issues import T0
+    from test_vault_web import INTAKE_PATH
+
+    monkeypatch.setenv("CODE_VAULT_LIVE_SOCKET", host.sock)
+    web = Web(host.root, monkeypatch, host.web, load_script_module(INTAKE_PATH, "code_vault_intake_pve_page"), T0)
+    yield web
+    web.close()
+
+
+def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> None:
+    """The page on the whole live chain of test_vault_live_host (vault_web -> real gate -> real code-vault-live ->
+    pct stand-in -> real browse with real rsync and rrsync), every endpoint forwarded: each request the page sends
+    is checked against the contract and so is each real answer (the real service also refuses a request with a key
+    too many or too few as `invalid`: none comes back).  What the user sees follows the real overview (online,
+    last_seen, next_round) and the real save (applies_at)."""
+    from vault_web import contract
+
+    applied = cvc.canonical_selection(LIVE_SELECTION, root="/data")[0]
+    status = {"source": "desktop", "applied_revision": 3, "applied_selection": applied, "effective_config": {"root": "/data"},
+              "last_seen": "2026-12-13T09:58:00Z",
+              "selected_sizes": {"/data/projects": {"bytes": 4096, "files": 9, "at": "2026-12-13T09:58:00Z"}}}
+    host.write("status", status)
+    # One time point in the mirror (as in test_vault_live_host): what the page falls back to when the computer is offline.
+    snap_dir = host.root / "mirror" / ".zfs" / "snapshot" / "code-20261213-095800" / "data" / "projects" / "app"
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "main.py").write_text("print('hello')\n")
+    snap = json.loads(host.snap.read_text())
+    snap["sources"]["desktop"]["mountpoint"] = str(host.root / "mirror")
+    host.snap.write_text(json.dumps(snap))
+    api = FakeApi(live_web, forward=frozenset(contract.ENDPOINTS))
+
+    def answers(method: str, path: str) -> list[Any]:
+        return [json.loads(body) for m, p, _d, _st, body in api.real if (m, p) == (method, path)]
+
+    def hm(iso: str) -> str:  # 「12:00」 as the page writes it (the browser is on UTC)
+        return iso[11:16]
+
+    try:
+        t = ui(api.base, now="2026-12-13T10:00:00Z")
+        t.login()
+        pg = t.pg
+        pg.locator(".rows .trow, .list .blank").first.wait_for()
+        # A request off the contract shows here first, with the contract's reason and what the real service said.
+        assert api.bad == [], (api.bad, [(p, st, json.loads(body)) for _m, p, _d, st, body in api.real if st != 200])
+        pg.wait_for_selector(".rows .trow >> text=projects")
+        pc = answers("GET", "/api/overview")[-1]["computers"][0]
+        assert (pc["online"], pc["state"], pc["last_seen"]) == (True, "waiting", "2026-12-13T09:58:00Z") and pc["next_round"]
+        # Online: 「在线」 (last_seen is for an offline computer); the next round from the overview, in the footer and
+        # next to PVE's reason for waiting.
+        assert t.text(".pcrow.on").split("\n")[-1].startswith("在线 · ")
+        assert f"下一轮 {hm(pc['next_round'])}" in t.text(".foot")
+        assert pc["reason"] in t.text(".notes") and hm(pc["next_round"]) in t.text(".notes")
+        assert t.row("projects").locator(".sz").inner_text() == "已选部分 约 4 KB", "the unit's size from the last round"
+
+        # Live folders and a preview, from the computer.
+        t.row("projects").locator(".nmb").click()
+        pg.wait_for_selector(".rows .trow >> text=app")
+        t.row("app").locator(".nmb").click()
+        t.row("main.py").locator(".nmb").click()
+        pg.wait_for_selector(".pv pre >> text=print('hello')")
+
+        # Tick restore and save: PVE's dry run (widened), the confirmation, the real save; the toast says when the
+        # new selection applies (the answer's applies_at, which is the computer's next round).
+        t.tree("/data").locator(".nmb").click()
+        t.row("restore").locator("input").check()
+        pg.locator(".foot .btn.pri").click()
+        dlg = pg.locator(".dlg", has_text="保存 1 处改动")
+        dlg.wait_for()
+        assert "新增\n/data/restore" in dlg.inner_text()
+        dlg.locator("footer .btn.pri").click()
+        until(lambda: len(answers("POST", "/api/selection")) == 2, "the dry run and the real save")
+        saved = answers("POST", "/api/selection")[-1]
+        assert saved["revision"] == 4 and saved["applies_at"] == pc["next_round"], saved
+        pg.wait_for_selector(f"#toast >> text=已保存。下一轮备份（{hm(saved['applies_at'])}）时生效")
+        assert [b.get("dry_run", False) for b in api.selection_posts()] == [True, False]
+
+        # Offline: the last round could not reach it.  「离线（最后在线 …）」 from last_seen, here and above the files.
+        host.write("status", {**status, "last_round": {"at": "2026-12-13T10:00:00Z", "outcome": "unreachable"}})
+        pg.reload()
+        pg.wait_for_selector(".pcrow.on >> text=离线（最后在线 今天 09:58）")
+        pc = answers("GET", "/api/overview")[-1]["computers"][0]
+        assert (pc["online"], pc["state"], pc["last_seen"]) == (False, "offline", "2026-12-13T09:58:00Z")
+        assert "最后在线 今天 09:58。" in t.text(".notes")
+        # No live files while offline: the page shows the newest time point from the real gate.
+        pg.wait_for_selector(".rows .trow >> text=projects")
+        assert pg.locator(".when select").input_value() == "code-20261213-095800"
+        assert "现在 · 电脑离线，不可用" in t.text(".when select")
+        # No request was refused as `invalid` (a key too many or too few): what the page sends is what the service takes.
+        refused = [(m, p, d) for m, p, d, st, body in api.real if st != 200 and json.loads(body)["error"]["code"] == "invalid"]
+        assert refused == [] and len(api.real) >= 10, refused
+    finally:
+        api.close()
+    api.check()
+
+
+def _root_unknown_page(t: Ui, name: str) -> None:
+    """A computer whose root PVE does not know (overview roots: []): the page says why and browses nothing — no tree,
+    no list, no ticks, no time points."""
+    pg = t.pg
+    pg.wait_for_selector(".list .blank >> text=没有可浏览的目录")
+    assert f"PVE 上没有登记 {name} 可以浏览的目录" in t.text(".list .blank")
+    assert pg.locator(".tree").count() == 0 and pg.locator(".rows").count() == 0 and pg.locator("input[type=checkbox]").count() == 0
+    t.no_overflow(f"{name}: root unknown")
+
+
+def test_a_computer_whose_root_is_not_known(fake: Any, ui: Any) -> None:
+    """overview__root_unknown: oldpc is failed with roots [] and PVE's reason.  The page shows the reason and does not
+    ask for its files, selection or time points (PVE would refuse them all: live_ls__root_unknown)."""
+    api = fake("overview__root_unknown")
+    reason = fixture("live_ls__root_unknown")["response"]["body"]["error"]["message"]
+    t = ui(api.base)
+    pg = t.pg
+    pg.wait_for_selector(".rows .trow >> text=docs")
+    pg.locator(".pcrow", has_text="oldpc").click()
+    _root_unknown_page(t, "oldpc")
+    assert f"失败：{reason}。" in t.text(".notes")
+    assert [d for _m, _p, d in api.requests if isinstance(d, dict) and d.get("source") == "oldpc"] == []
+    t.shot("desktop-root-unknown")
+    # Back to a computer with a root: its files again.
+    pg.locator(".pcrow", has_text="desktop").click()
+    pg.wait_for_selector(".rows .trow >> text=docs")
+
+
+def test_a_computer_whose_root_is_not_known_on_the_real_chain(host: Any, live_web: Any, ui: Any) -> None:
+    """The same on the real service, failed and offline: a sources record without a root and no round that told
+    one.  Offline goes first (the reason is the offline one); roots is [] either way and the page browses nothing."""
+    from vault_web import contract
+
+    host.write("sources", {"host": "192.0.2.10", "port": 22})
+    api = FakeApi(live_web, forward=frozenset(contract.ENDPOINTS))
+    try:
+        t = ui(api.base, now="2026-12-13T10:00:00Z")
+        t.login()
+        _root_unknown_page(t, "desktop")
+        pc = json.loads([b for m, p, _d, _st, b in api.real if p == "/api/overview"][-1])["computers"][0]
+        assert (pc["roots"], pc["online"], pc["state"]) == ([], True, "failed")
+        assert f"失败：{pc['reason']}" in t.text(".notes") and "根目录" in pc["reason"]
+        host.write("status", {"source": "desktop", "last_seen": "2026-12-13T09:58:00Z",
+                              "last_round": {"at": "2026-12-13T10:00:00Z", "outcome": "unreachable"}})
+        pg = t.pg
+        pg.reload()
+        pg.wait_for_selector(".pcrow.on >> text=离线（最后在线 今天 09:58）")
+        _root_unknown_page(t, "desktop")
+        pc = json.loads([b for m, p, _d, _st, b in api.real if p == "/api/overview"][-1])["computers"][0]
+        assert (pc["roots"], pc["online"], pc["state"]) == ([], False, "offline")
+        assert "电脑离线" in t.text(".notes")
+        t.shot("desktop-root-unknown-offline")
+        asked = sorted({p for _m, p, *_ in api.real})
+        assert asked == ["/api/login", "/api/overview", "/api/session"], asked
+    finally:
+        api.close()
+    api.check()
 
 
 # ---------------------------------------------------------------------------
@@ -960,3 +1141,4 @@ def _wizard(api: FakeApi, web: Web, t: Ui, tmp_path: Path) -> None:
     assert api.selection_posts() == [fixture("selection_post__dry_run_first")["request"]["body"],
                                      fixture("selection_post__saved_first")["request"]["body"]]
     assert {"POST /api/join", "GET /api/join", "POST /api/join/confirm"} <= set(api.forwarded)
+    assert {f"{m} {p}" for m, p, *_ in api.real} == set(api.forwarded), "every real answer was checked (FakeApi.check)"

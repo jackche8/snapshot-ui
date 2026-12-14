@@ -19,6 +19,8 @@
 | `desktop-history-sensitive.png` | 在时间点里重新打开 `.env`：同样只显示信息，没有下载，只有找回命令 |
 | `desktop-error-timeout.png` | 读取超时，可以重试 |
 | `desktop-quota-stopped.png` | 保险库空间达到停止阈值、已停止备份（已有时间点不会被删除） |
+| `desktop-root-unknown.png` | PVE 不知道这台电脑的根目录（总览 `roots` 为空、失败）：显示 PVE 给的原因，不浏览、不勾选、不看时间点，提示用「添加电脑」重新加入（样例 `overview__root_unknown`） |
+| `desktop-root-unknown-offline.png` | 同样不知道根目录，电脑又连不上：离线优先，原因是离线的；照样不浏览（真实服务，`test_vault_live_host` 那条链） |
 | `desktop-offline-history.png` | 离线的电脑：查看最近的时间点，只能取消勾选；部分勾选的项点一下取消整项 |
 | `desktop-offline-widens.png` | 离线时保存一份会扩大备份范围的草稿（include 变成整个文件夹、再取消一项）：按试算的 `widens` 拦下，并列出这次的全部改动：扩大的位置按 `widened`、不再同步的位置按 `narrowed` 逐条列出 |
 | `desktop-history-preview.png` | 某个时间点的文件、预览和这个文件在各个时间点的版本 |

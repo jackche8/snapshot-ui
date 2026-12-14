@@ -2,8 +2,9 @@
 """重新生成本目录里保险库页面（web/pve/）的截图。
 
 截图由 tests/test_pve_page.py 和 tests/test_pve_page_save.py 在无头 Chromium（Playwright）里拍下：页面是真实的 web/pve/，
-契约里的接口用 tests/fixtures/pve_api/ 的样例数据回答；只有真密码登录、真实时间点和「添加电脑」两个测试
-把声明过的接口转给真实的页面服务。本脚本只是把测试跑一遍，再把截图拷到这里。
+契约里的接口用 tests/fixtures/pve_api/ 的样例数据回答；真密码登录和真实时间点、「添加电脑」两个测试
+把声明过的接口转给真实的页面服务，实时浏览那条真实链路上的测试（tests/test_vault_live_host.py 的宿主机一侧）
+把全部接口都转过去；转过去的请求和回答同样按契约检查。本脚本只是把测试跑一遍，再把截图拷到这里。
 
 用法（在仓库根目录）：
     python3 docs/pve-page/render.py
