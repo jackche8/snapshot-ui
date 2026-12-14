@@ -14,10 +14,12 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
 import threading
+import types
 from pathlib import Path
 from typing import Any
 
@@ -445,6 +447,7 @@ def test_install_on_a_fresh_host_creates_only_the_parent_dataset_and_a_config_th
     assert state["cts"]["120"]["config"][:2] == ["hostname: code-vault-sync", "unprivileged: 1"]
     assert state["cts"]["121"]["config"][:2] == ["hostname: vault-web", "unprivileged: 1"]
     assert (pve.units / "code-vault-snap.timer").exists() and state["active"]["code-vault-snap.timer"]
+    assert "下一步：打开页面，点「添加电脑」，在电脑上运行生成的命令。" in res.stdout
 
     snap = load_script_module(SYSTEM_DIR / "code-vault-snap", "code_vault_snap_deploy_test")
     cfg, err = snap.load_snap_config(str(pve.conf / "snap.json"))
@@ -589,6 +592,45 @@ def test_verify_passes_on_a_clean_deployment_and_names_what_is_wrong_on_a_bad_on
         gate.close()
 
 
+def test_the_probe_sends_each_request_in_one_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gate answers a method it does not serve from the headers alone and closes. A body sent in a second
+    write can then meet a closed socket, and verify.sh would say it cannot reach a gate that is running."""
+    probe = load_script_module(DEPLOY / "gate-probe.py", "gate_probe_test")
+    writes: list[bytes] = []
+
+    class Recorded(socket.socket):
+        def sendall(self, data: Any, *args: Any) -> None:
+            writes.append(bytes(data))
+            super().sendall(data, *args)
+
+        def send(self, data: Any, *args: Any) -> int:
+            writes.append(bytes(data))
+            return super().send(data, *args)
+
+    monkeypatch.setattr(probe, "socket", types.SimpleNamespace(
+        socket=Recorded, AF_UNIX=socket.AF_UNIX, SOCK_STREAM=socket.SOCK_STREAM))
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(tmp_path / "gate.sock"))
+    server.listen(1)
+
+    def refuse_from_the_headers() -> None:
+        conn, _ = server.accept()
+        with conn:
+            seen = b""
+            while b"\r\n\r\n" not in seen:
+                seen += conn.recv(1)
+            conn.sendall(b"HTTP/1.0 501 Unsupported method\r\nContent-Length: 2\r\n\r\n{}")
+
+    thread = threading.Thread(target=refuse_from_the_headers, daemon=True)
+    thread.start()
+    try:
+        assert probe.call(str(tmp_path / "gate.sock"), "PUT", "/v1/sources", {"name": "desktop"}) == (501, {})
+    finally:
+        thread.join(5)
+        server.close()
+    assert len(writes) == 1 and writes[0].endswith(b'\r\n\r\n{"name": "desktop"}'), writes
+
+
 def test_no_deploy_script_contains_a_destructive_command() -> None:
     """Static red line: the scripts that run as root on the PVE host cannot delete a snapshot, release a hold, shorten
     retention or destroy a container, whatever their input."""
@@ -678,6 +720,9 @@ def test_install_on_f3d0b72_migrates_before_the_new_programs_and_sets_up_live_br
     ct = pve.state["cts"]["120"]
     assert ct["browse"] == {"desktop": "ok"} and "/var/lib/code-vault-browse" in ct["dirs"]
     assert ct["browsed"] == ["vb-desktop"] and "[试列] desktop：以 vb-desktop 的身份列出了根目录" in out
+    # Nothing to run on the computers: the next step is to look at the selections the migration wrote.
+    step = next(line for line in out.splitlines() if line.startswith("下一步："))
+    assert "核对每台电脑的勾选" in step and "已有的电脑上不用运行任何命令" in step and "运行生成的命令" not in step
     for unit in ("code-vault-live.socket", "code-vault-live.service"):
         assert (pve.units / unit).read_bytes() == (DEPLOY / unit).read_bytes()
     assert (pve.sbin / "code-vault-live").read_bytes() == (SYSTEM_DIR / "code-vault-live").read_bytes()

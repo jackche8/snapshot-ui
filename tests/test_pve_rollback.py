@@ -108,6 +108,28 @@ def test_a_run_that_stops_leaves_the_timer_as_it_found_it(pve: Pve, case: str) -
     assert (said in res.stderr, "[恢复] 定时备份照原来的样子重新启用" in res.stdout) == (before != "on", before == "on")
 
 
+@pytest.mark.parametrize("programs", [False, True], ids=["page_only", "programs"])
+@pytest.mark.parametrize("before", ["on", "off"])
+def test_a_rollback_that_finishes_leaves_the_timer_as_it_found_it(pve: Pve, programs: bool, before: str) -> None:
+    """The user's decision (2026-12-14): a finished rollback puts the timer back as it was before it ran, like one that
+    stops.  It was on: on again.  It was off (switched off by the administrator): it stays off and the script says how
+    to switch it on.  Either way the rollback runs no backup and writes nothing to ZFS."""
+    pve.existing_vault()
+    assert pve.install().returncode == 0
+    if before == "off":
+        pve.edit(lambda s: (s["enabled"].update({TIMER: False}), s["active"].update({TIMER: False})))
+    was = _timer(pve)
+    pve.edit(lambda s: (s["zfs_log"].clear(), s["systemctl_log"].clear()))
+    res = pve.run("rollback.sh", *(["--programs"] if programs else []))
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _timer(pve) == was == ((True, True) if before == "on" else (False, False))
+    off = "[注意] 定时备份在回退前就没有启用，现在保持不启用。要启用就运行 systemctl enable --now code-vault-snap.timer"
+    assert ("[完成] 定时备份已重新启用" in res.stdout, off in res.stdout) == (before == "on", before == "off"), res.stdout
+    assert "定时器未启用，修好后重跑" not in res.stderr, "that is for a rollback that stopped"
+    assert pve.verbs("zfs") <= {"list", "get"}, "no snapshot, hold or dataset is touched"
+    assert not [e for e in pve.state["systemctl_log"] if e[0] == "start" and "code-vault-snap.service" in e], "no round is started"
+
+
 PAGE_RAW = {"globals": {"exclude": ["node_modules", "*.tmp"], "keep_env": False, "respect_gitignore": True},
             "units": [{"path": "/data/projects", "include": ["app/"], "exclude": []},
                       {"path": "/data/notes", "include": None, "exclude": ["drafts/"]}]}

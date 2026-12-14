@@ -5,7 +5,8 @@
 #   bash deploy/pve/rollback.sh --programs  再把宿主机和同步容器里的程序换回 f3d0b72（第一次安装前备份的那一份，先核对确实是它）
 #
 # 改动之前先打印每台电脑 PVE 上的勾选和电脑自己配置的差异：回退后按电脑自己的配置备份。
-# 两种都不删除任何数据集、快照和锁，不销毁容器，也不改保留期。每台电脑上还要运行一条命令，脚本最后会打印。
+# 两种都不删除任何数据集、快照和锁，不销毁容器，也不改保留期，也不跑备份；定时备份恢复成回退前的样子（原来停着就还停着）。
+# 每台电脑上还要运行一条命令，脚本最后会打印。
 set -euo pipefail
 
 R="${CODE_VAULT_DEPLOY_ROOT:-}"   # 仅测试用：所有宿主机路径放到这个目录下
@@ -130,11 +131,17 @@ if [[ $PROGRAMS -eq 1 ]]; then
   say 注意 "旧程序读不了新程序写下的状态时会停下来并报失败，不会删任何时间点。那种情况运行 /usr/local/sbin/code-vault-snap 看它报什么，或者重新运行 deploy/pve/install.sh 回到新版本"
 fi
 
-# ---------- 5. 重新启用定时备份 ----------
+# ---------- 5. 定时备份恢复成回退前的样子 ----------
+# 回退前启用并且在运行才重新启用；原来就停着的（比如管理员自己停的）保持停着，只说一声。回退本身不跑备份，也不动任何快照
 systemctl daemon-reload
-systemctl enable --now code-vault-snap.timer >/dev/null
-trap - EXIT
-say 完成 "定时备份已重新启用"
+if [[ $TIMER_WAS == on ]]; then
+  systemctl enable --now code-vault-snap.timer >/dev/null
+  trap - EXIT
+  say 完成 "定时备份已重新启用"
+else
+  trap - EXIT
+  say 注意 "定时备份在回退前就没有启用，现在保持不启用。要启用就运行 systemctl enable --now code-vault-snap.timer"
+fi
 
 cat <<'TXT'
 

@@ -16,22 +16,27 @@ from typing import Any
 
 
 def call(sock_path: str, method: str, path: str, body: Any = None) -> tuple[int, Any]:
-    conn = http.client.HTTPConnection("gate", timeout=60)
-    conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    conn.sock.settimeout(60)
-    conn.sock.connect(sock_path)
-    try:
-        payload = None if body is None else json.dumps(body).encode("utf-8")
-        headers = {} if payload is None else {"Content-Type": "application/json"}
-        conn.request(method, path, body=payload, headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read()
+    payload = b"" if body is None else json.dumps(body).encode("utf-8")
+    head = [f"{method} {path} HTTP/1.1", "Host: gate", "Connection: close"]
+    if body is not None:
+        head += ["Content-Type: application/json", f"Content-Length: {len(payload)}"]
+    # The whole request goes out in one write. The gate answers a method it does not serve from the
+    # headers alone and closes; a body sent in a second write could then meet a closed socket.
+    request = "\r\n".join(head + ["", ""]).encode("ascii") + payload
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(60)
+        sock.connect(sock_path)
+        sock.sendall(request)
+        resp = http.client.HTTPResponse(sock, method=method)
         try:
-            return resp.status, json.loads(raw)
-        except ValueError:
-            return resp.status, None
-    finally:
-        conn.close()
+            resp.begin()
+            raw = resp.read()
+        finally:
+            resp.close()
+    try:
+        return resp.status, json.loads(raw)
+    except ValueError:
+        return resp.status, None
 
 
 def browse(sock_path: str) -> int:
@@ -105,7 +110,7 @@ def main() -> int:
         return 64
     try:
         return browse(sys.argv[1]) if sys.argv[2] == "browse" else redlines(sys.argv[1])
-    except (OSError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, http.client.HTTPException, KeyError, TypeError, AttributeError) as exc:
         print(f"连不上小接口：{exc}")
         return 1
 
