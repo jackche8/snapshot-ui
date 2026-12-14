@@ -1,7 +1,9 @@
-"""保险库页面的业务规则：状态结论、浏览、找回、立即备份、添加电脑。
+"""保险库页面的业务规则：总览、实时浏览、勾选、历史浏览、找回、立即备份、添加电脑。
 
 结论用本机界面同一份规则（snapshot_ui.vault.judge），校验用 system/code_vault_common.py，这里不另写一份。
+响应结构和错误码只按 vault_web/contract.py（v2 设计 §7.1）。
 凡是会改变宿主机的事，都只是把请求交给宿主机（gate.post_request），由宿主机自己校验后执行。
+实时浏览经 gate 交给宿主机上的 code-vault-live，这里只转交请求、转回回答。
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from typing import Any
 from snapshot_ui import vault as rules
 from snapshot_ui.contract import common
 
+from . import contract
 from .gate import Gate, GateError
 from .store import Store
 
@@ -26,18 +29,33 @@ PREVIEW_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp", ".bmp": "image/bmp", ".ico": "image/x-icon", ".svg": "image/svg+xml"}
 RESULT_WAIT_SECONDS = 20
-SENSITIVE_TEXT = "敏感文件不在浏览器里显示或下载。需要时请用「找回」生成命令，在电脑上恢复"
+OFFLINE_TEXT = "电脑现在连不上（关机、断网或休眠）"
+NO_ROOT_TEXT = "还没有这台电脑的根目录，请在页面上重新加入这台电脑"
+# 宿主机上读不了的文件（gate 的 unreadable）：页面照实说，不当成「还没有」（审查 N2）
+UNREADABLE_TEXT = {
+    "status": "PVE 上这台电脑的状态文件读不了，详情见 PVE 日志",
+    "config": "PVE 上保存的勾选读不了，详情见 PVE 日志；修好之前不能修改勾选",
+    "info": "PVE 上这台电脑的加入记录读不了，详情见 PVE 日志",
+}
+# 保存过、但按这台电脑现在的根目录用不了的勾选（例如重新加入时换了根目录）：保留修订号，页面可以重新勾选后保存（审查 N5）
+UNUSABLE_TEXT = "PVE 上保存的勾选在这台电脑上用不了（{}），请重新勾选后保存；在这之前不会备份"
+CJK_RE = re.compile(r"[一-鿿]")
 HOST_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) ([A-Za-z0-9+/]{32,1024}={0,2})$")
 ROOT_RE = re.compile(r"^[A-Za-z0-9._/@+-]{2,200}$")
-# 顶栏和左侧列表上的状态：正常 / 失败 / 超时，另有 空、等待
-STATE_OF_VERDICT = {"ok": "ok", "partial": "failed", "failed": "failed", "clock": "failed", "stale": "stale",
+# 总览上的状态（contract.COMPUTER_STATES）；离线和「什么都没选」另外判断
+STATE_OF_VERDICT = {"ok": "ok", "partial": "partial", "failed": "failed", "clock": "failed", "stale": "stale",
                     "empty": "empty", "waiting": "waiting", None: "waiting"}
 
 
 class ServiceError(Exception):
-    def __init__(self, message: str, status: int = 400) -> None:
-        super().__init__(message)
-        self.message, self.status = message, status
+    """拒绝一个请求：code 是契约里的错误码（contract.ERRORS），message 显示在页面上（不给时用错误码自己的说明）。
+    HTTP 状态码只由错误码决定；电脑上的命令用的 /j/、/r/ 地址沿用 A 版的错误格式，状态码同样取自错误码。"""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        if code not in contract.ERRORS:
+            raise ValueError(f"not an error code of the contract: {code}")
+        self.code, self.message, self.status = code, message or contract.ERRORS[code][1], contract.ERROR_STATUS[code]
+        super().__init__(self.message)
 
 
 def _cvc() -> Any:
@@ -47,21 +65,36 @@ def _cvc() -> Any:
 def _name(raw: Any) -> str:
     name, err = _cvc().validate_source_name(raw)
     if err or name is None:
-        raise ServiceError("电脑名只能用小写字母、数字和连字符，最长 32 个字符")
+        raise ServiceError("invalid", "电脑名只能用小写字母、数字和连字符，最长 32 个字符")
     return name
 
 
 def _abs_path(raw: Any) -> str:
     if not isinstance(raw, str) or not raw.startswith("/") or "\x00" in raw or len(raw.encode("utf-8", "replace")) > 4096:
-        raise ServiceError("路径不正确")
+        raise ServiceError("invalid", "路径不正确")
     parts = [p for p in raw.split("/") if p]
     if any(p in (".", "..") for p in parts):
-        raise ServiceError("路径不正确")
+        raise ServiceError("invalid", "路径不正确")
     return "/" + "/".join(parts)
 
 
 def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _iso(ts: float) -> str:
+    return _cvc().iso_utc(ts)
+
+
+def _int_or_none(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
+def _size_ok(v: Any) -> bool:
+    """status 里一项已选大小（宿主机按 §5 写入）：{bytes, files, at}。"""
+    return isinstance(v, dict) and all(isinstance(v.get(k), int) and not isinstance(v.get(k), bool) and v[k] >= 0
+                                       for k in ("bytes", "files")) \
+        and isinstance(v.get("at"), str) and bool(contract.ISO_RE.fullmatch(v["at"]))
 
 
 USAGE_WARN_PERCENT = 80.0  # 设计 §4.4：用量达到 80% 时提醒
@@ -92,80 +125,232 @@ class Service:
         name = _name(raw_name)
         src = self._sources().get(name)
         if src is None:
-            raise ServiceError("没有这台电脑", 404)
+            raise ServiceError("not_enrolled")
         return src
 
     @staticmethod
-    def _settings(src: dict[str, Any]) -> dict[str, Any]:
-        """这台电脑现在生效的目录设置：页面上设过就用页面的；没设过（刚迁移过来）就是电脑自己上报的那份。
-        总览和「立即备份」都只用这一个判断。v2 的勾选（schema 2）里，单元就是要备份的目录，单元的排除按目录列出。"""
-        status = src.get("status") or {}
-        eff = status.get("effective_config") if isinstance(status.get("effective_config"), dict) else {}
-        cfg = src.get("config") if isinstance(src.get("config"), dict) else None
-        info = src.get("info") if isinstance(src.get("info"), dict) else {}
-        base = cfg if cfg is not None else eff
-        if cfg is not None and cfg.get("schema") == _cvc().SELECTION_SCHEMA:
-            units = [u for u in cfg["units"] if isinstance(u, dict) and isinstance(u.get("path"), str)] \
-                if isinstance(cfg.get("units"), list) else []
-            glob = cfg.get("globals") if isinstance(cfg.get("globals"), dict) else {}
-            base = {"dirs": [u["path"] for u in units], "exclude": glob.get("exclude"),
-                    "dir_excludes": {u["path"]: u.get("exclude") for u in units}}
-        dirs = [d for d in base.get("dirs", []) if isinstance(d, str)] if isinstance(base.get("dirs"), list) else []
-        exclude = [x for x in base.get("exclude", []) if isinstance(x, str)] if isinstance(base.get("exclude"), list) else []
-        dir_ex = base.get("dir_excludes") if isinstance(base.get("dir_excludes"), dict) else {}
-        root = info.get("root") if isinstance(info.get("root"), str) else eff.get("root") if isinstance(eff.get("root"), str) else None
-        return {"root": root, "dirs": dirs, "exclude": exclude,
-                "dir_excludes": {k: v for k, v in dir_ex.items() if k in dirs and isinstance(v, list)},
-                "managed": cfg is not None, "known": cfg is not None or bool(eff)}
+    def _status(src: dict[str, Any]) -> dict[str, Any]:
+        return src["status"] if isinstance(src.get("status"), dict) else {}
 
-    def _one(self, src: dict[str, Any], now: float) -> dict[str, Any]:
-        name, status = src["name"], src.get("status") or {}
-        settings = self._settings(src)
-        raw_rep = status.get("report")
-        rep, err = None, None
-        if raw_rep is not None:
-            why = rules.invalid(raw_rep, name)
-            if why:
-                err = f"报告无法读取：{rules.zh(why)}"
-            else:
-                rep = rules.parse(raw_rep)
-        every = (status.get("effective_config") or {}).get("every_minutes") if isinstance(status.get("effective_config"), dict) else None
-        res = rules.judge(rep, err, now, dirs_empty=settings["known"] and not settings["dirs"], every_default=every)
-        state, reason = STATE_OF_VERDICT.get(res["verdict"], "failed"), res["reason"]
-        if res["verdict"] is None and res["state"] == "error":
-            state = "failed"
-        if isinstance(status.get("settings_error"), str) and status["settings_error"]:
-            state, reason = "failed", status["settings_error"]
-        synced = set(rep["settings"]["dirs"]) if rep else set()
-        bad = {a["dir"]: rules.zh(a["reason"]) for a in rep["anomalies"]} if rep else {}
-        dirs = []
-        for d in settings["dirs"]:
-            if d in bad:
-                d_state, d_reason = "failed", bad[d]
-            elif rep is not None and d not in synced:
-                d_state, d_reason = "waiting", "已加入，等待下一轮同步"
-            else:
-                d_state, d_reason = state, reason
-            dirs.append({"path": d, "state": d_state, "reason": d_reason, "exclude": settings["dir_excludes"].get(d, [])})
+    @staticmethod
+    def _effective(src: dict[str, Any]) -> dict[str, Any]:
+        """电脑上报的这一轮实际用的设置（宿主机随快照一起写进 status）。"""
+        eff = Service._status(src).get("effective_config")
+        return eff if isinstance(eff, dict) else {}
+
+    @staticmethod
+    def _root(src: dict[str, Any]) -> str | None:
+        """这台电脑的根目录：加入记录里的，没有时取上一轮实际用的（与宿主机 common.web_source_root 同一顺序）。"""
+        info = src.get("info") if isinstance(src.get("info"), dict) else {}
+        root = info.get("root") if isinstance(info.get("root"), str) else Service._effective(src).get("root")
+        return root if isinstance(root, str) else None
+
+    def _page_selection(self, src: dict[str, Any]) -> tuple[int, dict[str, Any], str | None]:
+        """页面显示、实时浏览据以判断的勾选（common.page_selection）：(修订号, 勾选, 用不了的原因或 None)。
+        读不了时报错，不当成「还没保存」。"""
+        root = self._root(src)
+        if root is None:
+            raise ServiceError("host_refused", NO_ROOT_TEXT)
+        unreadable = set(src.get("unreadable") or [])
+        doc = src.get("config")
+        if _cvc().page_selection_blocked(doc, config_unreadable="config" in unreadable,
+                                         status_unreadable="status" in unreadable):
+            bad_config = "config" in unreadable or _cvc().saved_selection_revision(doc) is None
+            raise ServiceError("host_refused", UNREADABLE_TEXT["config" if bad_config else "status"])
+        revision, selection, unusable = _cvc().page_selection(doc, self._effective(src), root=root)
+        if selection is None:
+            raise ServiceError("host_refused", NO_ROOT_TEXT)
+        return revision, selection, unusable and UNUSABLE_TEXT.format(_cvc().reason_zh(unusable))
+
+    def _report(self, src: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+        raw_rep = self._status(src).get("report")
+        if raw_rep is None:
+            return None, None
+        why = rules.invalid(raw_rep, src["name"])
+        return (None, f"报告无法读取：{rules.zh(why)}") if why else (rules.parse(raw_rep), None)
+
+    def _backup_requested(self, src: dict[str, Any], now: float) -> bool:
+        """页面请求的「立即备份」：宿主机真正处理过这一个请求（按编号对）之前一直算已请求；最多一小时。"""
         req = src.get("request") if isinstance(src.get("request"), dict) else None
-        # 页面请求的「立即备份」：宿主机真正处理过这一个请求（按编号对）之前，一直显示「已请求」；最多显示一小时
         asked = rules.ts(req.get("requested_at")) if req else None
         nonce = req.get("nonce") if req else None
-        pending = bool(asked and isinstance(nonce, str) and status.get("served_request") != nonce and now - asked < 3600)
+        return bool(asked and isinstance(nonce, str) and self._status(src).get("served_request") != nonce
+                    and now - asked < 3600)
+
+    def _next_round(self, src: dict[str, Any], rep: dict[str, Any] | None, now: float) -> float:
+        """下一轮真正同步的大约时间：宿主机每 HOST_ROUND_MINUTES 分钟一轮，容器在距上次成功满 every_minutes
+        之后才同步（「立即备份」不等）。取两者之后的第一轮。"""
+        every = (rep["settings"]["every_minutes"] if rep else None) or _int_or_none(self._effective(src).get("every_minutes")) or 20
+        last = rep["last_success"] if rep else None
+        due = now if last is None or self._backup_requested(src, now) else max(now, last + every * 60)
+        tick = _cvc().HOST_ROUND_MINUTES * 60
+        at = -(-int(due) // tick) * tick
+        return at + tick if at <= now else at
+
+    def _selection_view(self, src: dict[str, Any], revision: int, selection: dict[str, Any] | None) -> dict[str, Any]:
+        """底栏和左栏的「已选」：保存过的勾选的单元（还没保存过时是电脑自己在备份的目录），大小取上一轮统计
+        （status 的 selected_sizes，设计 §5）；还没量到的单元算「待统计」。"""
+        status = self._status(src)
+        applied = status.get("applied_revision") if _int_or_none(status.get("applied_revision")) else None
+        if revision and selection is not None:
+            units = [u["path"] for u in selection["units"]]
+        else:
+            dirs = self._effective(src).get("dirs")
+            units = [d for d in dirs if isinstance(d, str)] if isinstance(dirs, list) else []
+        sizes = status.get("selected_sizes") if isinstance(status.get("selected_sizes"), dict) else {}
+        measured = [sizes[u] for u in units if _size_ok(sizes.get(u))]
         return {
-            "name": name, "state": state, "reason": reason, "root": settings["root"], "dirs": dirs,
-            "exclude": settings["exclude"], "managed": settings["managed"],
-            "last_success": rep["last_success"] if rep else None, "host_time": rep["host_time"] if rep else None,
-            "snapshot_count": rep["snapshot_count"] if rep else 0,
-            "keep": {k: rep["settings"][k] for k in ("keep_all_days", "keep_daily_days", "every_minutes")} if rep else None,
-            "backup_requested": pending,
-            "vault_usage": usage_view(status.get("vault_usage")),
+            "revision": revision, "applied_revision": applied,
+            "pending_revision": revision if revision and revision != applied else None,
+            "items": len(units),
+            "bytes": sum(m["bytes"] for m in measured) if measured else None,
+            "files": sum(m["files"] for m in measured) if measured else None,
+            "stats_at": min(m["at"] for m in measured) if measured else None,   # 合计里最早的那一份的时间
+            "pending_items": len(units) - len(measured),
+        }
+
+    def _computer(self, src: dict[str, Any], now: float) -> dict[str, Any]:
+        name, status = src["name"], self._status(src)
+        unreadable = [k for k in ("status", "config", "info") if k in set(src.get("unreadable") or [])]
+        root = self._root(src)
+        try:
+            revision, selection, unusable = self._page_selection(src)
+        except ServiceError:
+            revision, selection, unusable = 0, None, None    # 读不了的原因由下面的 state 和 reason 说明
+        rep, rep_err = self._report(src)
+        last_round = status.get("last_round") if isinstance(status.get("last_round"), dict) else {}
+        online = last_round.get("outcome") != "unreachable"
+        view = self._selection_view(src, revision, selection)
+        nothing = not view["items"] and not view["pending_items"]
+        if not online:
+            state, reason = "offline", OFFLINE_TEXT
+        elif unreadable:
+            state, reason = "failed", UNREADABLE_TEXT[unreadable[0]]
+        elif root is None:
+            state, reason = "failed", NO_ROOT_TEXT
+        elif unusable:
+            state, reason = "failed", unusable
+        elif isinstance(status.get("settings_error"), str) and status["settings_error"]:
+            state, reason = "failed", status["settings_error"]
+        elif nothing:
+            state, reason = "empty", contract.ERRORS["nothing_selected"][1]
+        else:
+            every = _int_or_none(self._effective(src).get("every_minutes"))
+            res = rules.judge(rep, rep_err, now, dirs_empty=False, every_default=every)
+            state = "failed" if res["verdict"] is None and res["state"] == "error" else STATE_OF_VERDICT.get(res["verdict"], "failed")
+            reason = res["reason"]
+        seen = status.get("last_seen")
+        return {
+            "name": name, "online": online, "state": state, "reason": reason,
+            "last_backup": _iso(rep["last_success"]) if rep and rep["last_success"] is not None else None,
+            "next_round": None if state == "empty" else _iso(self._next_round(src, rep, now)),
+            "roots": [root or "/"],
+            "selection": view,
+            "vault_usage": usage_view(status.get("vault_usage"))
+            or {"used": None, "quota": None, "percent": None, "warn": False, "stopped": False},
+            "last_seen": seen if isinstance(seen, str) and contract.ISO_RE.fullmatch(seen) else None,
+            "keep": {k: rep["settings"][k] for k in ("every_minutes", "keep_all_days", "keep_daily_days")} if rep else None,
+            "backup_requested": self._backup_requested(src, now),
         }
 
     def overview(self) -> dict[str, Any]:
         now = self.now()
-        return {"now": int(now), "empty_text": rules.empty_text(),
-                "sources": [self._one(s, now) for s in self._sources().values()]}
+        return {"now": _iso(now), "computers": [self._computer(s, now) for s in self._sources().values()]}
+
+    # ---------- 勾选 ----------
+    def selection_get(self, q: dict[str, Any]) -> dict[str, Any]:
+        src = self._source(q.get("source"))
+        revision, selection, _unusable = self._page_selection(src)    # 用不了的：没有单元，总览里说原因
+        status, cfg = self._status(src), src.get("config")
+        updated = cfg.get("updated_at") if revision and isinstance(cfg, dict) else None
+        return {"revision": revision,
+                "applied_revision": status.get("applied_revision") if _int_or_none(status.get("applied_revision")) else None,
+                "selection": selection,
+                "updated_at": updated if isinstance(updated, str) and contract.ISO_RE.fullmatch(updated) else None}
+
+    def selection_post(self, body: dict[str, Any]) -> dict[str, Any]:
+        """保存或试算一份勾选：交给宿主机的 intake（与容器同一个 canonical_selection 判断），等它的回答。
+        正式保存时 applies_at 是这台电脑的下一轮；试算不落盘，revision 和 applies_at 都是 null。"""
+        src = self._source(body.get("source"))
+        dry = body.get("dry_run") is True
+        try:
+            request_id = self.gate.post_request({
+                "kind": "selection", "source": src["name"], "base_revision": body.get("base_revision"),
+                "selection": body.get("selection"), "dry_run": dry})
+        except GateError as exc:
+            if exc.status == 413:  # 只有勾选会大：与页面服务自己的上限（server.TOO_LARGE）、intake 的判断同一个错误码
+                raise ServiceError("selection_too_large") from None
+            raise
+        res = self._wait_result(request_id)
+        now = self.now()
+        return {"revision": None if dry else res.get("revision"),
+                "applies_at": None if dry else _iso(self._next_round(src, self._report(src)[0], now)),
+                **{k: res.get(k) for k in ("notices", "selection", "widened", "widens", "narrowed")}}
+
+    # ---------- 实时浏览 ----------
+    def _live(self, route: str, q: dict[str, Any], **extra: str) -> dict[str, Any]:
+        """经 gate 交给宿主机的 code-vault-live；回答原样转回（去掉 ok），错误码按契约给状态码。
+        容器给的说明是中文时（给用户看的）才用，否则用错误码自己的说明。"""
+        name = _name(q.get("source"))
+        if q.get("root") != "0":
+            raise ServiceError("invalid", "第一期每台电脑只有一个根目录")
+        rel, err = _cvc().validate_rel_path(q.get("path"), allow_root=route == "/v1/live/ls")
+        if err or rel is None:
+            raise ServiceError("invalid", "路径不正确")
+        answer = self.gate.get(route, source=name, root_index="0", rel=rel, **extra)
+        if answer.get("ok") is True:
+            return {k: v for k, v in answer.items() if k != "ok"}
+        code, message = answer.get("error"), answer.get("message")
+        raise ServiceError(code if code in contract.ERRORS else "host_unavailable",
+                           message if isinstance(message, str) and CJK_RE.search(message) else None)
+
+    def live_ls(self, q: dict[str, Any]) -> dict[str, Any]:
+        cursor = q.get("cursor", "0")
+        if not isinstance(cursor, str) or not cursor.isdigit() or int(cursor) > _cvc().LIVE_LIST_CAP:
+            raise ServiceError("invalid", "翻页位置不正确")
+        answer = self._live("/v1/live/ls", q, cursor=str(int(cursor)))
+        src = self._source(q.get("source"))
+        return {**answer, "entries": self._live_states(src, answer["path"], answer["entries"])}
+
+    def _live_states(self, src: dict[str, Any], rel: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """容器回答的每一项加上 sync_state 和 stats（设计 §4.4、§5；容器只知道勾选，不知道生效情况和快照）。
+
+        sync_state：生效中的勾选覆盖它（common.sync_state，与历史列表同一个判断），而且备份的规则没有挡住它
+        （check 不是 blocked：电脑的 .gitignore 或全局排除；被 include 放行的是 all），就是 active；否则最新的
+        时间点里还有它（保留最后版本）是 stopped，没有就是 none。stats：上一轮在这个路径量到的大小（单元和
+        include 的文件），只给勾选了的项。"""
+        cvc, root = _cvc(), self._root(src) or "/"
+        folder = posixpath.join(root, rel) if rel else root
+        units = self._applied_units(src) or []
+        in_latest = self._latest_names(src, folder)
+        sizes = self._status(src).get("selected_sizes")
+        sizes = sizes if isinstance(sizes, dict) else {}
+        out = []
+        for e in entries:
+            full = folder.rstrip("/") + "/" + e["name"]
+            covered = cvc.sync_state(full, units, is_dir=e["type"] == "dir") == "active"
+            state = "active" if covered and e["check"] != "blocked" else "stopped" if e["name"] in in_latest else "none"
+            stats = {"stats": sizes[full]} if e["check"] in ("all", "partial") and _size_ok(sizes.get(full)) else {}
+            out.append({**e, "sync_state": state, **stats})
+        return out
+
+    def _latest_names(self, src: dict[str, Any], folder: str) -> set[str]:
+        """最新的时间点里这个文件夹的项目名（报告按新到旧排列）。还没有时间点、那里没有这个文件夹、或者宿主机上
+        找不到这台电脑的镜像（gate 404；轮次和总览会报这个问题）时为空：这些只影响 stopped 的标注，不能让实时
+        列表变成「这个位置不存在」。已知限制：gate 的历史列表有条数上限，超出的项目按「没有」算（none）。"""
+        try:
+            snaps = self.snapshots(src["name"])["snapshots"]
+            if not snaps:
+                return set()
+            data = self.gate.get("/v1/ls", source=src["name"], snap=snaps[0]["name"], path=folder.lstrip("/"))
+        except GateError as exc:
+            if exc.status == 404:
+                return set()
+            raise
+        return {e["name"] for e in data["entries"]}
+
+    def live_preview(self, q: dict[str, Any]) -> dict[str, Any]:
+        return self._live("/v1/live/preview", q)
 
     # ---------- 浏览 ----------
     def snapshots(self, raw_name: Any) -> dict[str, Any]:
@@ -184,17 +369,17 @@ class Service:
         src = self._source(q.get("source"))
         snap, path = q.get("snap"), _abs_path(q.get("path"))
         if not isinstance(snap, str) or not (_cvc().SNAP_NAME_UTC_RE.fullmatch(snap) or _cvc().SNAP_NAME_LEGACY_RE.fullmatch(snap)):
-            raise ServiceError("时间点不正确")
-        root = self._settings(src)["root"]
+            raise ServiceError("invalid", "时间点不正确")
+        root = self._root(src)
         if root and not _under(path, root):
-            raise ServiceError("这个位置不在这台电脑的备份范围内", 404)
+            raise ServiceError("outside_root", "这个位置不在这台电脑的备份范围内")
         return src, snap, path
 
     def _applied_units(self, src: dict[str, Any]) -> list[dict[str, Any]] | None:
         """上一次生效的勾选的单元（宿主机随 applied_revision 一起写进 status）。还没有页面勾选生效过的，
         按电脑自己的目录列表算（不看它的排除规则）；什么都不知道时返回 None。"""
         status = src.get("status") or {}
-        root = self._settings(src)["root"]
+        root = self._root(src)
         applied = status.get("applied_selection")
         if isinstance(applied, dict) and root:
             clean = _cvc().canonical_selection(applied, root=root)[0]
@@ -222,9 +407,9 @@ class Service:
         """同一个文件在各个时间点的版本；和上一个（更早的）时间点相比大小或修改时间变了的标为 changed。"""
         src = self._source(q.get("source"))
         path = _abs_path(q.get("path"))
-        root = self._settings(src)["root"]
+        root = self._root(src)
         if root and not _under(path, root):
-            raise ServiceError("这个位置不在这台电脑的备份范围内", 404)
+            raise ServiceError("outside_root", "这个位置不在这台电脑的备份范围内")
         found = {v["snap"]: v for v in self.gate.get("/v1/versions", source=src["name"], path=path.lstrip("/"))["versions"]}
         out = []
         for snap in self.snapshots(src["name"])["snapshots"]:
@@ -244,7 +429,7 @@ class Service:
             listing = self.gate.get("/v1/ls", source=src["name"], snap=snap, path=parent.lstrip("/"))
             entry = next((e for e in listing["entries"] if e["name"] == name and e["type"] == "file"), None)
             if entry is None:
-                raise ServiceError("这个时间点里没有这个文件", 404)
+                raise ServiceError("not_found", "这个时间点里没有这个文件")
             return {"path": path, "size": entry["size"] or 0, "mtime": entry["mtime"], "kind": "sensitive"}
         ext = posixpath.splitext(path)[1].lower()
         conn, resp = self.gate.open("/v1/file", source=src["name"], snap=snap, path=path.lstrip("/"), limit=PREVIEW_TEXT_BYTES)
@@ -271,26 +456,32 @@ class Service:
         敏感文件不经浏览器下载，读取之前就拒绝；需要时用找回命令恢复到电脑上。"""
         src, snap, path = self._browse_args(q)
         if _cvc().is_sensitive_name(path):
-            raise ServiceError(SENSITIVE_TEXT, 403)
+            raise ServiceError("sensitive")
         conn, resp = self.gate.open("/v1/file", source=src["name"], snap=snap, path=path.lstrip("/"))
         return conn, resp, posixpath.basename(path) or "file", IMAGE_TYPES.get(posixpath.splitext(path)[1].lower())
 
     # ---------- 立即备份 ----------
-    def _wait_result(self, request_id: str) -> None:
+    def _wait_result(self, request_id: str) -> dict[str, Any]:
+        """宿主机（intake）对一个请求的回答。拒绝时带它的错误码（code-vault-intake IntakeError，都在契约里）。"""
         deadline = time.monotonic() + RESULT_WAIT_SECONDS
         while time.monotonic() < deadline:
             res = self.gate.get("/v1/result", id=request_id)["result"]
             if res is not None:
                 if not res.get("ok"):
-                    raise ServiceError(str(res.get("error") or "PVE 没有接受这个请求"))
-                return
+                    code, message = res.get("code"), res.get("error")
+                    raise ServiceError(code if code in contract.ERRORS else "host_refused",
+                                       message if isinstance(message, str) and message else None)
+                return res
             time.sleep(0.25)
-        raise ServiceError("已提交，PVE 还没有处理完，稍后刷新页面查看", 202)
+        raise ServiceError("accepted_pending")
 
     def backup_now(self, body: dict[str, Any]) -> dict[str, Any]:
         src = self._source(body.get("source"))
-        if not self._settings(src)["dirs"]:
-            raise ServiceError(rules.empty_text())
+        revision, selection, unusable = self._page_selection(src)
+        if unusable:
+            raise ServiceError("host_refused", unusable)
+        if not self._selection_view(src, revision, selection)["items"]:
+            raise ServiceError("nothing_selected")
         self._wait_result(self.gate.post_request({"kind": "backup_now", "source": src["name"]}))
         return {"ok": True, "note": "已请求。PVE 在下一轮开始备份，两次备份之间最少间隔由 PVE 决定，页面改不了"}
 
@@ -299,22 +490,22 @@ class Service:
         """生成一条在电脑上运行的找回命令（一次性，15 分钟内有效）。页面自己不往任何电脑上写文件。"""
         src, snap, path = self._browse_args(body)
         if path == "/":
-            raise ServiceError("请选择一个文件或文件夹")
+            raise ServiceError("invalid", "请选择一个文件或文件夹")
         parent, name = posixpath.split(path)
         listing = self.gate.get("/v1/ls", source=src["name"], snap=snap, path=parent.lstrip("/"))
         if not any(e["name"] == name and e["type"] in ("dir", "file") for e in listing["entries"]):
-            raise ServiceError("这个时间点里没有这个文件", 404)
+            raise ServiceError("not_found", "这个时间点里没有这个文件")
         try:
             ticket, expires = self.store.new_ticket(src["name"], snap, path)
         except ValueError as exc:
-            raise ServiceError(str(exc), 429) from None
+            raise ServiceError("too_many_requests", str(exc)) from None
         return {"command": f"code-vault-restore '{base_url}/r/{ticket}'", "expires": int(expires),
                 "note": "在要找回文件的那台电脑上运行。文件放到 /data/restore/ 下，不会覆盖任何已有文件。"}
 
     def open_ticket(self, ticket: str) -> tuple[Any, Any, dict[str, Any]]:
         item = self.store.take_ticket(ticket)
         if item is None:
-            raise ServiceError("这条找回命令已经用过或者过期了", 410)
+            raise ServiceError("expired", "这条找回命令已经用过或者过期了")
         conn, resp = self.gate.open("/v1/tar", source=item["source"], snap=item["snap"], path=item["path"].lstrip("/"))
         return conn, resp, item
 
@@ -324,11 +515,11 @@ class Service:
         """和 ssh-keygen -l 相同的 SHA256 指纹。"""
         m = HOST_KEY_RE.fullmatch(key_line)
         if not m:
-            raise ServiceError("主机公钥格式不对")
+            raise ServiceError("invalid", "主机公钥格式不对")
         try:
             blob = base64.b64decode(m.group(3), validate=True)
         except (binascii.Error, ValueError):
-            raise ServiceError("主机公钥格式不对") from None
+            raise ServiceError("invalid", "主机公钥格式不对") from None
         digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
         return f"SHA256:{digest} ({m.group(1)})"
 
@@ -337,20 +528,20 @@ class Service:
         root = body.get("root")
         clean_root, err = _cvc().validate_vault_root(root)
         if err or clean_root is None or not ROOT_RE.fullmatch(clean_root):
-            raise ServiceError("备份根目录要写成绝对路径，例如 /home/alice 或 /data（不能有空格和特殊字符）")
+            raise ServiceError("invalid", "备份根目录要写成绝对路径，例如 /home/alice 或 /data（不能有空格和特殊字符）")
         host = body.get("host") or None
         if host is not None:
             try:
                 host = str(ipaddress.ip_address(host))
             except ValueError:
-                raise ServiceError("电脑地址要写成 IP 地址；留空则自动识别") from None
+                raise ServiceError("invalid", "电脑地址要写成 IP 地址；留空则自动识别") from None
         port = body.get("port", 22)
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-            raise ServiceError("SSH 端口不正确")
+            raise ServiceError("invalid", "SSH 端口不正确")
         try:
             join = self.store.new_join(name, clean_root, host, port)
         except ValueError as exc:
-            raise ServiceError(str(exc), 429) from None
+            raise ServiceError("too_many_requests", str(exc)) from None
         return self.join_view(join)
 
     def join_view(self, join: dict[str, Any]) -> dict[str, Any]:
@@ -377,22 +568,22 @@ class Service:
     def join_status(self, code: Any) -> dict[str, Any]:
         join = self.store.join(code) if isinstance(code, str) else None
         if join is None:
-            raise ServiceError("没有这次添加", 404)
+            raise ServiceError("expired", "没有这次添加")
         return self.join_view(join)
 
     def join_hello(self, code: str, body: dict[str, Any], client_ip: str) -> dict[str, Any]:
         """电脑上的命令报到：带上它的 SSH 主机公钥。第一次报到后，这个加入码就绑定在这台电脑上。"""
         join = self.store.join(code)
         if join is None or (join["state"] not in ("done", "failed") and join["expires"] <= self.now()):
-            raise ServiceError("加入码不存在或已过期，请在页面上重新生成命令", 410)
+            raise ServiceError("expired", "加入码不存在或已过期，请在页面上重新生成命令")
         if join["state"] in ("done", "failed"):
             return {"state": "used"}
         keys = body.get("host_keys")
         if not isinstance(keys, list) or not 1 <= len(keys) <= 4 or not all(isinstance(k, str) and HOST_KEY_RE.fullmatch(k) for k in keys):
-            raise ServiceError("主机公钥格式不对")
+            raise ServiceError("invalid", "主机公钥格式不对")
         keys = sorted(set(keys))
         if join["host_keys"] is not None and join["host_keys"] != keys:
-            raise ServiceError("这个加入码已经在另一台电脑上用过，请在页面上重新生成命令", 409)
+            raise ServiceError("conflict", "这个加入码已经在另一台电脑上用过，请在页面上重新生成命令")
         if join["state"] == "new":
             hostname = body.get("hostname")
             self.store.update_join(code, state="hello", host_keys=keys, has_zfs=bool(body.get("has_zfs")),
@@ -405,14 +596,14 @@ class Service:
         code = body.get("code")
         join = self.store.join_usable(code) if isinstance(code, str) else None
         if join is None:
-            raise ServiceError("加入码不存在或已过期", 410)
+            raise ServiceError("expired", "加入码不存在或已过期")
         if join["state"] != "hello":
             return self.join_view(join)
         host = join["host"] or join["seen_host"]
         try:
             host = str(ipaddress.ip_address(host))
         except ValueError:
-            raise ServiceError("没能识别这台电脑的地址，请重新开始并手动填写 IP 地址") from None
+            raise ServiceError("invalid", "没能识别这台电脑的地址，请重新开始并手动填写 IP 地址") from None
         self.gate.post_request({"kind": "join", "join_id": join["join_id"], "name": join["name"], "host": host,
                                 "port": join["port"], "root": join["root"], "host_keys": join["host_keys"]})
         return self.join_view(self.store.update_join(code, state="queued", host=host) or join)
@@ -428,7 +619,7 @@ class Service:
         """电脑上的命令轮询：登记完成后拿到要写进授权文件的两把公钥（公钥，不是密钥）。"""
         join = self.store.join(code)
         if join is None:
-            raise ServiceError("加入码不存在", 410)
+            raise ServiceError("expired", "加入码不存在")
         view = self.join_view(join)
         if view["state"] == "ready":
             join = self.store.join(code) or join
@@ -442,7 +633,7 @@ class Service:
     def join_done(self, code: str, body: dict[str, Any]) -> dict[str, Any]:
         join = self.store.join_usable(code)
         if join is None or join["state"] != "ready":
-            raise ServiceError("加入码不存在或已过期", 410)
+            raise ServiceError("expired", "加入码不存在或已过期")
         steps = body.get("steps")
         clean = {str(k)[:32]: str(v)[:32] for k, v in steps.items()} if isinstance(steps, dict) and len(steps) <= 12 else None
         self.store.update_join(code, state="done", steps=clean)

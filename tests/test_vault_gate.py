@@ -10,6 +10,7 @@ import os
 import socket
 import tarfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -92,7 +93,7 @@ def test_gate_interface_is_read_plus_three_requests_and_nothing_else(rig: Rig) -
     assert set(rig.gate.ROUTES) == {
         ("GET", "/v1/sources"), ("GET", "/v1/snapshots"), ("GET", "/v1/ls"), ("GET", "/v1/versions"),
         ("GET", "/v1/join"), ("GET", "/v1/result"), ("GET", "/v1/file"), ("GET", "/v1/tar"),
-        ("POST", "/v1/requests"),
+        ("POST", "/v1/requests"), ("GET", "/v1/live/ls"), ("GET", "/v1/live/preview"),
     }
     assert rig.gate.REQUEST_KINDS == ("selection", "backup_now", "join")
     for method in ("DELETE", "PUT", "PATCH"):
@@ -203,6 +204,7 @@ def test_gate_queues_requests_and_shows_status_files(rig: Rig) -> None:
     by_name = {s["name"]: s for s in body["sources"]}
     assert by_name["desktop"]["status"]["report"]["status"] == "backed_up"
     assert by_name["desktop"]["config"]["dirs"] == ["/data/projects"] and by_name["laptop"]["status"] is None
+    assert by_name["desktop"]["unreadable"] == [] and by_name["laptop"]["unreadable"] == []
 
     status, payload, _ = rig.call("POST", "/v1/requests", {"kind": "backup_now", "source": "desktop"})
     assert status == 200
@@ -215,3 +217,93 @@ def test_gate_queues_requests_and_shows_status_files(rig: Rig) -> None:
     assert rig.get(f"/v1/result?id={request_id}")[1] == {"result": {"ok": True}}
     assert rig.get("/v1/result?id=../config/desktop")[0] == 400
     assert rig.get("/v1/join?id=../config/desktop")[0] == 400
+
+
+def test_a_file_that_cannot_be_read_is_never_taken_for_a_missing_one(rig: Rig, capfd: pytest.CaptureFixture[str]) -> None:
+    """Review N2: /v1/sources names the files that are there but cannot be read (the page says so), without their path;
+    a result or join file that cannot be read is an error, never "not done yet"."""
+    (rig.web / "status" / "desktop.json").write_bytes(b"{" + b" " * (1 << 19) + b"}")
+    (rig.web / "config" / "desktop.json").write_text("[1, 2]")
+    (rig.web / "request" / "desktop.json").mkdir()
+    by_name = {s["name"]: s for s in rig.get("/v1/sources")[1]["sources"]}
+    assert by_name["desktop"]["unreadable"] == ["status", "config", "request"]
+    assert by_name["desktop"]["status"] is None and by_name["desktop"]["config"] is None
+    assert by_name["laptop"]["unreadable"] == []
+    request_id = "1765650000-0123456789abcdef"
+    (rig.web / "result" / f"{request_id}.json").write_text("{")
+    status, body = rig.get(f"/v1/result?id={request_id}")
+    assert (status, body) == (502, {"error": "result file is unreadable"})
+    assert str(rig.web) not in json.dumps(body) and f"result/{request_id}.json is unreadable" in capfd.readouterr().err
+
+
+class FakeLive:
+    """code-vault-live's socket: records each request line and answers with `answer` (bytes), after `delay` seconds."""
+
+    def __init__(self, path: str) -> None:
+        import socketserver
+        self.path, self.lines, self.answer, self.delay = path, [], b'{"ok": true, "x": 1}\n', 0.0
+        fake = self
+
+        class H(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                fake.lines.append(json.loads(self.rfile.readline()))
+                time.sleep(fake.delay)
+                self.wfile.write(fake.answer)
+
+        self.server = socketserver.ThreadingUnixStreamServer(path, H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        os.unlink(self.path)
+
+
+@pytest.fixture
+def live(rig: Rig, monkeypatch: pytest.MonkeyPatch):
+    path = f"/tmp/cvlive-{os.getpid()}-{id(rig) % 100000}.sock"
+    monkeypatch.setenv("CODE_VAULT_LIVE_SOCKET", path)
+    fake = FakeLive(path)
+    yield fake
+    fake.close()
+
+
+def test_live_requests_go_to_code_vault_live_as_one_checked_line(rig: Rig, live: FakeLive) -> None:
+    """Design §7.3: the gate passes the verb, computer, root index, path and cursor on and the answer back as it is."""
+    assert rig.get("/v1/live/ls?source=desktop&root_index=0&rel=projects%2Fa%20b&cursor=200") == (200, {"ok": True, "x": 1})
+    assert rig.get("/v1/live/preview?source=desktop&root_index=0&rel=projects%2Fapp.py") == (200, {"ok": True, "x": 1})
+    assert rig.get("/v1/live/ls?source=desktop&root_index=0&rel=") == (200, {"ok": True, "x": 1})
+    assert live.lines == [
+        {"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "projects/a b", "cursor": "200"},
+        {"v": 1, "verb": "preview", "source": "desktop", "root_index": 0, "rel": "projects/app.py"},
+        {"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "", "cursor": "0"}]
+    live.answer = b'{"ok": false, "error": "not_found"}\n'
+    assert rig.get("/v1/live/ls?source=desktop&root_index=0&rel=gone") == (200, {"ok": False, "error": "not_found"})
+
+
+@pytest.mark.parametrize("query", [
+    "source=desktop&root_index=0&rel=..%2Fetc", "source=desktop&root_index=0&rel=%2Fdata", "source=desktop&root_index=0&rel=a%2F",
+    "source=desktop&root_index=1&rel=", "source=desktop&rel=", "source=Desk&root_index=0&rel=",
+    "source=desktop&root_index=0&rel=&cursor=-1", "source=desktop&root_index=0&rel=&cursor=20001"])
+def test_live_requests_outside_the_contract_are_refused_by_the_gate(rig: Rig, live: FakeLive, query: str) -> None:
+    assert rig.get(f"/v1/live/ls?{query}")[0] == 400
+    assert rig.get("/v1/live/preview?source=desktop&root_index=0&rel=")[0] == 400, "a preview names a file"
+    assert rig.get("/v1/live/preview?source=desktop&root_index=0&rel=a.txt&cursor=0")[0] == 400
+    assert rig.get("/v1/live/ls?source=nobody&root_index=0&rel=")[0] == 404
+    assert live.lines == []
+
+
+@pytest.mark.parametrize("answer, delay, code", [
+    (b"not json\n", 0.0, "host_unavailable"), (b'{"ok": false, "error": "rm_rf"}\n', 0.0, "host_unavailable"),
+    (b'{"ok": true}', 0.0, "host_unavailable"), (b'{"ok": true}\n', 1.5, "timeout")],
+    ids=["garbage", "unknown_code", "no_newline", "too_slow"])
+def test_what_code_vault_live_gets_wrong_is_host_unavailable_or_timeout(
+        rig: Rig, live: FakeLive, monkeypatch: pytest.MonkeyPatch, answer: bytes, delay: float, code: str) -> None:
+    monkeypatch.setattr(rig.gate.cvc, "LIVE_GATE_SECONDS", 0.5)
+    live.answer, live.delay = answer, delay
+    assert rig.get("/v1/live/ls?source=desktop&root_index=0&rel=") == (200, {"ok": False, "error": code})
+
+
+def test_live_browsing_while_code_vault_live_is_down(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CODE_VAULT_LIVE_SOCKET", str(rig.tmp / "no.sock"))
+    assert rig.get("/v1/live/ls?source=desktop&root_index=0&rel=") == (200, {"ok": False, "error": "host_unavailable"})

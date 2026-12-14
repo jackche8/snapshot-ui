@@ -2234,11 +2234,8 @@ def read_web_status(source_name: str) -> tuple[dict[str, Any] | None, str | None
     """The status published for the PVE page: (status, None); ({}, None) when none was published yet;
     (None, why) when the file is there but cannot be read as an object within the bound (review N2: never
     taken for a missing one, and the reason is kept)."""
-    data, missing, err = cvc.safe_read_bounded_json(
-        os.path.join(cvc.web_dir(), "status", f"{source_name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES)
-    if missing:
-        return {}, None
-    return (None, err) if err is not None or data is None else (data, None)
+    data, err = cvc.read_web_object("status", source_name)
+    return (None, err) if err is not None else (data or {}, None)
 
 
 def merge_selected_sizes(previous: Any, measured: dict[str, dict[str, int]], wanted: set[str],
@@ -3010,9 +3007,12 @@ def _process_one_source(
                 # What the round ran with (effective_config) and the sizes it measured are published only
                 # with its held snapshot, below (review S5): until then the page keeps the last applied ones.
                 served = json.loads(host_input).get("request_nonce") if host_input else None
+                # last_seen: the last round that reached the computer (every round asks it for its
+                # config first), shown while it is offline; an unreachable round leaves it as it was.
                 pub_err = publish_web_status(
                     source_name,
                     last_round={"at": cvc.iso_utc(run_start_ts), "outcome": sync_res["outcome"]},
+                    **({"last_seen": cvc.iso_utc(run_start_ts)} if sync_res["outcome"] in cvc.ROUND_REACHED else {}),
                     **({"served_request": served} if served and sync_res["outcome"] in ("synced", "partial", "empty") else {}),
                 )
                 if pub_err:

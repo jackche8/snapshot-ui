@@ -1,0 +1,20 @@
+[Unit]
+Description=Code vault live browsing: list and preview a computer's files through the sync container
+Documentation=file:///usr/local/sbin/code-vault-live
+Requires=code-vault-live.socket
+After=code-vault-live.socket
+
+[Service]
+Type=simple
+# root: the only thing it runs is `pct exec <ctid> -- env -i ... runuser -u vb-<name> -- code-vault-sync browse`
+# with the request's checked fields; the rsync to the computer runs in the container as vb-<name>.
+# No PrivateNetwork: pct reaches the container through LXC's abstract command socket (network namespace).
+ExecStart=/usr/bin/python3 -B /usr/local/sbin/code-vault-live
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+UMask=0077
+MemoryMax=256M
+TasksMax=64
+StandardOutput=journal
+StandardError=journal

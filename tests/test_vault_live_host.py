@@ -1,0 +1,426 @@
+"""code-vault-live, the host side of live browsing (design §7.3, §7.4), through its real Unix socket.
+
+The service runs in-process on a socket under the worktree's .pp/tmp/.  Its `pct` is a fake that checks the
+exact `pct exec <ctid> -- env -i ... runuser -u vb-<name> -- <sync_bin> browse ...` line and then runs the
+real `code-vault-sync browse` (tests/sync_test_shim.py) against the computer of tests/test_vault_live.py:
+real rsync and the real /usr/bin/rrsync -ro.  What pct and systemd do on a real PVE is in tests/zfs_it.sh
+and stays unverified here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conftest import load_script_module
+from test_vault_live import PC, SELECTION, cvc, pc  # noqa: F401  (pc is the computer fixture)
+from test_vault_sync import SYNC_TEST_SHIM_BIN
+
+LIVE_PATH = Path(__file__).resolve().parent.parent / "system" / "code-vault-live"
+SOCK_DIR = Path(__file__).resolve().parent.parent / ".pp" / "tmp" / "sk"
+SYNC_BIN = "/usr/local/bin/code-vault-sync"
+_SEQ = [0]
+
+FAKE_PCT = r'''#!/usr/bin/python3
+import json, os, sys, time
+args = sys.argv[1:]
+fixed = ["env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "runuser", "-u"]
+if len(args) < 14 or args[0] != "exec" or args[2] != "--" or args[3:9] != fixed or args[10] != "--" \
+        or args[12] != "browse":
+    print(f"fake-pct: invalid invocation: {args!r}", file=sys.stderr)
+    sys.exit(90)
+stdin = sys.stdin.buffer.read()
+with open(os.environ["TEST_PCT_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"argv": args, "stdin": json.loads(stdin)}) + "\n")
+fault = os.environ.get("TEST_LIVE_PCT_FAULT", "")
+if fault == "not_running":
+    print("CT 120 not running", file=sys.stderr); sys.exit(2)
+if fault == "no_account":
+    print(f"runuser: user {args[9]} does not exist", file=sys.stderr); sys.exit(1)
+if fault == "crash":
+    print("Traceback (most recent call last): ...", file=sys.stderr); sys.exit(1)
+if fault == "garbage":
+    sys.stdout.write("not json\n"); sys.exit(0)
+if fault == "two_lines":
+    sys.stdout.write('{"ok": true}\n{"ok": true}\n'); sys.exit(0)
+if fault == "odd_code":
+    sys.stdout.write('{"ok": false, "error": "rm_rf"}\n'); sys.exit(3)
+if fault == "huge":
+    sys.stdout.write("x" * (5 * 1024 * 1024)); sys.exit(0)
+if fault.startswith("sleep:"):
+    time.sleep(float(fault[6:]))
+r, w = os.pipe()
+os.write(w, stdin); os.close(w); os.dup2(r, 0)
+os.execv(os.environ["TEST_SHIM"], [os.environ["TEST_SHIM"], *args[12:]])
+'''
+
+
+class Host:
+    """The PVE host's files code-vault-live reads, its fake pct and the service on a socket."""
+
+    def __init__(self, pc: PC, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811  (pc: the fixture's value)
+        self.pc, self.root = pc, pc.tmp / "host"
+        self.web = self.root / "web"
+        for kind in ("sources", "config", "status"):
+            (self.web / kind).mkdir(parents=True)
+        self.snap = self.root / "snap.json"
+        self.snap.write_text(json.dumps({"ctid": 120, "container_sync_bin": SYNC_BIN, "sources": {
+            "desktop": {"dataset": "tank/vault/desktop", "mountpoint": "/tank/vault/desktop",
+                        "container_user": "vs-desktop", "host_uid": 101000, "container_mp": "mp0"}}}))
+        self.write("sources", {"root": "/data", "host": "192.0.2.10", "port": 22})
+        self.write("config", cvc.selection_document(SELECTION, 3, "2026-12-13T10:00:00Z"))
+        self.pct = self.root / "pct"
+        self.pct.write_text(FAKE_PCT)
+        self.pct.chmod(0o755)
+        self.log = self.root / "pct.log"
+        for key, value in {**pc.env(), "TEST_PCT_LOG": str(self.log), "TEST_SHIM": SYNC_TEST_SHIM_BIN,
+                           "CODE_VAULT_SNAP_CONFIG": str(self.snap), "CODE_VAULT_WEB_DIR": str(self.web)}.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.delenv("TEST_LIVE_PCT_FAULT", raising=False)
+        _SEQ[0] += 1
+        SOCK_DIR.mkdir(parents=True, exist_ok=True)
+        self.sock = str(SOCK_DIR / f"live-{os.getpid()}-{_SEQ[0]}.sock")
+        self.live = load_script_module(LIVE_PATH, f"code_vault_live_{_SEQ[0]}")
+        self.server = self.live.make_server(self.sock, str(self.pct))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def write(self, kind: str, data: dict[str, Any]) -> None:
+        (self.web / kind / "desktop.json").write_text(json.dumps(data))
+
+    def ask(self, req: Any, *, raw: bytes | None = None) -> dict[str, Any]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(60)
+            s.connect(self.sock)
+            s.sendall(raw if raw is not None else json.dumps(req).encode() + b"\n")
+            s.shutdown(socket.SHUT_WR)
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = s.recv(1 << 20)
+                if not chunk:
+                    break
+                data += chunk
+        assert data.count(b"\n") == 1, data[:200]
+        return json.loads(data)
+
+    def ls(self, rel: str, **kw: Any) -> dict[str, Any]:
+        return self.ask({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": rel, **kw})
+
+    def calls(self) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        if os.path.exists(self.sock):
+            os.unlink(self.sock)
+
+
+@pytest.fixture()
+def host(pc: PC, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: F811
+    h = Host(pc, monkeypatch)
+    yield h
+    h.close()
+
+
+def test_a_listing_runs_the_containers_browse_as_the_browse_account_with_the_saved_selection(host: Host) -> None:
+    out = host.ls("projects")
+    assert out["ok"] is True and out["path"] == "projects"
+    names = {e["name"]: e for e in out["entries"]}
+    assert names["old"]["check"] == "none" and names["old"]["excluded"] == {"by": "dir_rule", "rule": "old/"}
+    assert names["app"]["check"] == "partial"                       # app/.env is unchecked
+    [call] = host.calls()
+    assert call["argv"] == ["exec", "120", "--", "env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8",
+                            "runuser", "-u", "vb-desktop", "--", SYNC_BIN, "browse", "--source", "desktop",
+                            "--verb", "ls", "--root-index", "0", "--rel", "projects", "--cursor", "0"]
+    assert call["stdin"] == {"selection": cvc.canonical_selection(SELECTION, root="/data")[0]}   # the saved one
+    preview = host.ask({"v": 1, "verb": "preview", "source": "desktop", "root_index": 0, "rel": "projects/app/main.py"})
+    assert preview["ok"] is True and preview["kind"] == "text" and preview["text"] == "print('hello')\n"
+    assert host.calls()[-1]["argv"][-6:] == ["--verb", "preview", "--root-index", "0", "--rel", "projects/app/main.py"]
+
+
+def test_before_the_first_save_the_listing_is_judged_against_no_units_and_the_computers_globals(host: Host) -> None:
+    (host.web / "config" / "desktop.json").unlink()
+    host.write("status", {"effective_config": {"root": "/data", "exclude": ["old/"], "keep_env": True,
+                                               "respect_gitignore": True}})
+    out = host.ls("projects")
+    assert out["ok"] is True
+    names = {e["name"]: e for e in out["entries"]}
+    assert names["old"]["check"] == "blocked" and names["old"]["excluded"]["by"] == "builtin"
+    assert names["app"]["check"] == "none"
+    assert host.calls()[0]["stdin"]["selection"] == {
+        "globals": {"exclude": ["old/"], "keep_env": True, "respect_gitignore": True}, "units": []}
+
+
+def test_the_containers_refusals_pass_through_with_their_code(host: Host) -> None:
+    assert host.ls("projects/gone") == {"ok": False, "error": "not_found"}
+    assert host.ls("latest") == {"ok": False, "error": "is_link"}
+    host.pc.put("restore/b\\s/x")
+    assert host.ls("restore/b\\s") == {"ok": False, "error": "unsupported_name"}
+
+
+@pytest.mark.parametrize("raw", [
+    b"not json\n",
+    b'{"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "", "rel": "x"}\n',     # a key twice
+    json.dumps({"v": 2, "verb": "ls", "source": "desktop", "root_index": 0, "rel": ""}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "sync", "source": "desktop", "root_index": 0, "rel": ""}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "Desktop", "root_index": 0, "rel": ""}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 1, "rel": ""}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": True, "rel": ""}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "../etc"}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "/etc"}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "a\nb"}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "", "cursor": "-1"}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "", "cursor": 5}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "", "cursor": "20001"}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "preview", "source": "desktop", "root_index": 0, "rel": ""}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "preview", "source": "desktop", "root_index": 0, "rel": "a", "cursor": "0"}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "", "pct": "x"}).encode() + b"\n",
+    json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": "a" * 9000}).encode() + b"\n",
+    b'{"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": ""}',                       # no newline
+])
+def test_a_request_is_checked_before_anything_runs(host: Host, raw: bytes) -> None:
+    assert host.ask(None, raw=raw) == {"ok": False, "error": "invalid"}
+    assert host.calls() == []
+
+
+def test_an_unknown_computer_is_not_enrolled_and_nothing_runs(host: Host) -> None:
+    assert host.ask({"v": 1, "verb": "ls", "source": "laptop", "root_index": 0, "rel": ""}) == {
+        "ok": False, "error": "not_enrolled"}
+    assert host.calls() == []
+
+
+@pytest.mark.parametrize("fault", ["not_running", "no_account", "crash", "garbage", "two_lines", "odd_code", "huge"])
+def test_when_the_host_side_fails_the_answer_is_host_unavailable(host: Host, monkeypatch: pytest.MonkeyPatch,
+                                                                 fault: str, capfd: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("TEST_LIVE_PCT_FAULT", fault)
+    assert host.ls("projects") == {"ok": False, "error": "host_unavailable"}
+    assert "code-vault-live: host_unavailable:" in capfd.readouterr().err      # the reason goes to the journal
+
+
+@pytest.mark.parametrize("broken", ["snap_json", "ctid", "root"])
+def test_when_the_hosts_own_files_are_unusable_nothing_runs(host: Host, broken: str) -> None:
+    if broken == "snap_json":
+        host.snap.write_text("{")
+    elif broken == "ctid":
+        host.snap.write_text(json.dumps({"ctid": "120; reboot", "sources": {"desktop": {}}}))
+    else:
+        (host.web / "sources" / "desktop.json").unlink()
+    assert host.ls("projects") == {"ok": False, "error": "host_unavailable"}
+    assert host.calls() == []
+
+
+@pytest.mark.parametrize("unreadable, saved, refused", [
+    ("config", True, True), ("status", False, True), ("status", True, False)],
+    ids=["saved_selection", "status_with_nothing_saved", "status_with_a_saved_selection"])
+def test_a_selection_that_cannot_be_told_is_never_taken_for_nothing_saved(
+        host: Host, capfd: pytest.CaptureFixture[str], unreadable: str, saved: bool, refused: bool) -> None:
+    """Review N2: a saved selection that cannot be read is not "nothing saved" (the listing would be judged against
+    no units); with nothing saved, neither is a status that cannot be read (its globals are the computer's own).
+    With a saved selection the status is not needed."""
+    if not saved:
+        (host.web / "config" / "desktop.json").unlink()
+    (host.web / unreadable / "desktop.json").write_bytes(b"{" + b" " * cvc.MAX_WEB_FILE_BYTES + b"}")
+    out = host.ls("projects")
+    if refused:
+        assert out == {"ok": False, "error": "host_unavailable"} and host.calls() == []
+        assert "unreadable" in capfd.readouterr().err
+    else:
+        assert out["ok"] is True and host.calls()[0]["stdin"] == {"selection": cvc.canonical_selection(SELECTION, root="/data")[0]}
+
+
+def test_a_container_that_does_not_answer_in_time_is_a_timeout(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(host.live.cvc, "LIVE_HOST_SECONDS", 1)
+    monkeypatch.setenv("TEST_LIVE_PCT_FAULT", "sleep:5")
+    started = time.monotonic()
+    assert host.ls("projects") == {"ok": False, "error": "timeout"}
+    assert time.monotonic() - started < 4
+
+
+def test_two_at_a_time_per_computer_four_in_all_eight_waiting() -> None:
+    live = load_script_module(LIVE_PATH, "code_vault_live_limits")
+    lim = live.Limits()
+    assert lim.acquire("a") and lim.acquire("a")
+    assert not lim.acquire("a", wait=0.05)                 # a third for the same computer waits, then is busy
+    assert lim.acquire("b") and lim.acquire("b")
+    assert not lim.acquire("c", wait=0.05)                 # four in all
+    lim.release("a")
+    assert lim.acquire("c", wait=0.05)
+    got: list[bool] = []
+    waiters = [threading.Thread(target=lambda: got.append(lim.acquire("d", wait=2))) for _ in range(8)]
+    for t in waiters:
+        t.start()
+    deadline = time.monotonic() + 5
+    while lim.waiting < 8 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert lim.waiting == 8 and not lim.acquire("e", wait=2)   # a ninth waiter is turned away at once
+    for name in ("a", "b", "b", "c"):
+        lim.release(name)
+    for t in waiters:
+        t.join()
+    assert got.count(True) == 2 and got.count(False) == 6   # two get in (per computer), the rest time out
+
+
+def test_a_third_request_for_one_computer_is_busy_through_the_socket(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(host.live, "WAIT_SECONDS", 0.3)
+    monkeypatch.setenv("TEST_LIVE_PCT_FAULT", "sleep:1.5")
+    answers: list[dict[str, Any]] = []
+    threads = [threading.Thread(target=lambda: answers.append(host.ls("projects"))) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(a["ok"] for a in answers) == [False, True, True]
+    assert {"ok": False, "error": "busy"} in answers
+
+
+@pytest.fixture()
+def page(host: Host, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The page service (vault_web) and the real gate on top of this code-vault-live: the whole live chain."""
+    from test_vault_known_issues import T0
+    from test_vault_web import Web
+
+    monkeypatch.setenv("CODE_VAULT_LIVE_SOCKET", host.sock)
+    web = Web(host.root, monkeypatch, host.web, None, T0)
+    yield web
+    web.close()
+
+
+def _live(b: Any, verb: str, **q: str) -> tuple[int, dict[str, Any]]:
+    from urllib.parse import urlencode
+
+    return b.get(f"/api/live/{verb}?" + urlencode({"source": "desktop", "root": "0", **q}))
+
+
+def test_the_page_browses_live_through_the_gate_and_code_vault_live(host: Host, page: Any) -> None:
+    """vault_web -> code-vault-gate -> code-vault-live -> pct (fake) -> code-vault-sync browse (real rsync, rrsync):
+    what the container answers reaches the page as it is, every answer and every refusal in the form and with the
+    status of vault_web/contract.py (checked on each call by Browser.call)."""
+    # What the host knows: the saved selection applied by a round, the sizes it measured, and one snapshot in the
+    # mirror that still has projects/old (unchecked: its last version stays) but never had projects/dist (.gitignore).
+    applied = cvc.canonical_selection(SELECTION, root="/data")[0]
+    host.write("status", {"source": "desktop", "applied_revision": 3, "applied_selection": applied,
+                          "effective_config": {"root": "/data"},
+                          "selected_sizes": {"/data/projects": {"bytes": 4096, "files": 9, "at": "2026-12-13T10:00:00Z"}}})
+    snap_dir = host.root / "mirror" / ".zfs" / "snapshot" / "code-20261213-100000" / "data" / "projects"
+    for rel in ("old/v1.zip", "app/main.py"):
+        (snap_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (snap_dir / rel).write_text("x")
+    snap = json.loads(host.snap.read_text())
+    snap["sources"]["desktop"]["mountpoint"] = str(host.root / "mirror")
+    host.snap.write_text(json.dumps(snap))
+
+    b = page.browser().login()
+    status, got = _live(b, "ls", path="projects")
+    direct = host.ls("projects")
+    assert status == 200 and {k: v for k, v in got.items() if k != "entries"} == {
+        k: v for k, v in direct.items() if k not in ("ok", "entries")} and got["next_cursor"] is None
+    assert [{k: v for k, v in e.items() if k != "sync_state"} for e in got["entries"]] == direct["entries"], \
+        "the container's answer as it is, with what only the host knows added"
+    states = {e["name"]: e["sync_state"] for e in got["entries"]}
+    assert (states["app"], states["old"], states["dist"], states["a[1].log"]) == ("active", "stopped", "none", "none")
+    root = {e["name"]: e for e in _live(b, "ls", path="")[1]["entries"]}
+    assert root["projects"]["stats"] == {"bytes": 4096, "files": 9, "at": "2026-12-13T10:00:00Z"}
+    assert (root["projects"]["sync_state"], root["README.md"]["sync_state"]) == ("active", "none")
+    assert _live(b, "ls", path="")[0] == 200 and _live(b, "ls", path="projects", cursor="0")[1] == got
+    status, shown = _live(b, "preview", path="projects/app/main.py")
+    assert status == 200 and (shown["kind"], shown["text"]) == ("text", "print('hello')\n")
+    status, sel = b.get("/api/selection?source=desktop")
+    assert status == 200 and (sel["revision"], sel["selection"]) == (3, cvc.canonical_selection(SELECTION, root="/data")[0])
+    assert b.get("/api/overview")[0] == 200
+    calls = len(host.calls())
+
+    for (verb, q), (status, code) in {
+            ("ls", (("path", "projects/gone"),)): (404, "not_found"),
+            ("ls", (("path", "latest"),)): (400, "is_link"),
+            ("ls", (("path", "projects/../etc"),)): (422, "invalid"),
+            ("ls", (("path", "/etc"),)): (422, "invalid"),
+            ("ls", (("path", "projects"), ("root", "1"))): (422, "invalid"),
+            ("ls", (("path", "projects"), ("cursor", "x"))): (422, "invalid"),
+            ("preview", (("path", ""),)): (422, "invalid"),
+            ("ls", (("path", "projects"), ("source", "laptop"))): (404, "not_enrolled")}.items():
+        got_status, body = _live(b, verb, **dict(q))
+        assert (got_status, body["error"]["code"]) == (status, code), (verb, q, body)
+    assert len(host.calls()) == calls + 2, "only the two the container had to answer reached it"
+
+
+def test_when_live_browsing_fails_on_the_host_the_page_gets_the_contracts_code(
+        host: Host, page: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = page.browser().login()
+    monkeypatch.setenv("TEST_LIVE_PCT_FAULT", "not_running")
+    assert _live(b, "ls", path="projects") == (502, {"ok": False, "error": {
+        "code": "host_unavailable", "message": "宿主机暂时没有响应"}}), "the container's English reason stays in the journal"
+    monkeypatch.setattr(host.live.cvc, "LIVE_HOST_SECONDS", 1)
+    monkeypatch.setenv("TEST_LIVE_PCT_FAULT", "sleep:5")
+    status, body = _live(b, "ls", path="projects")
+    assert (status, body["error"]["code"]) == (504, "timeout")
+    monkeypatch.delenv("TEST_LIVE_PCT_FAULT")
+    host.close()                                       # code-vault-live is not running
+    status, body = _live(b, "preview", path="projects/app/main.py")
+    assert (status, body["error"]["code"]) == (502, "host_unavailable")
+
+
+def test_the_units_put_the_socket_where_the_gate_asks_for_the_gates_group_only() -> None:
+    deploy = Path(__file__).resolve().parent.parent / "deploy" / "pve"
+    sock = (deploy / "code-vault-live.socket").read_text()
+    lines = {line.split("=", 1)[0]: line.split("=", 1)[1] for line in sock.splitlines() if "=" in line and not line.startswith("#")}
+    assert (lines["ListenStream"], lines["SocketUser"], lines["SocketGroup"], lines["SocketMode"]) == (
+        cvc.LIVE_SOCKET, "root", "cvgate", "0660")
+    assert "Group=cvgate" in (deploy / "code-vault-gate.service").read_text(), "the gate runs in that group"
+    settings = {line.split("=", 1)[0] for line in (deploy / "code-vault-live.service").read_text().splitlines()
+                if "=" in line and not line.startswith("#")}
+    assert "ExecStart=/usr/bin/python3 -B /usr/local/sbin/code-vault-live\n" in (deploy / "code-vault-live.service").read_text()
+    assert not settings & {"User", "PrivateNetwork", "RestrictAddressFamilies"}, "root, and pct needs LXC's command socket"
+
+
+def test_systemd_passes_the_socket_and_a_hand_started_one_is_root_only(tmp_path: Path) -> None:
+    """code-vault-live.socket creates the socket (root:cvgate 0660) and passes it as fd 3; started by hand it
+    binds its own, 0600."""
+    SOCK_DIR.mkdir(parents=True, exist_ok=True)
+    path = str(SOCK_DIR / f"act-{os.getpid()}.sock")
+    launcher = ("import os, socket, sys\n"
+                "s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1], 0o660); s.listen()\n"
+                "os.dup2(s.fileno(), 3) if s.fileno() != 3 else os.set_inheritable(3, True)\n"
+                "os.environ.update(LISTEN_FDS='1', LISTEN_PID=str(os.getpid()))\n"
+                "os.execv(sys.executable, [sys.executable, '-B', sys.argv[2]])\n")
+    snap = tmp_path / "snap.json"
+    snap.write_text(json.dumps({"ctid": 120, "sources": {}}))
+    env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "CODE_VAULT_SNAP_CONFIG": str(snap),
+           "PCT_BIN": "/bin/false"}
+    proc = subprocess.Popen([sys.executable, "-c", launcher, path, str(LIVE_PATH)], env=env)
+    try:
+        deadline = time.monotonic() + 10
+        answer = None
+        while answer is None and time.monotonic() < deadline:
+            try:
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.settimeout(5)
+                    s.connect(path)
+                    s.sendall(json.dumps({"v": 1, "verb": "ls", "source": "desktop", "root_index": 0, "rel": ""}).encode()
+                              + b"\n")
+                    answer = json.loads(s.makefile("rb").readline())
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(0.05)
+        assert answer == {"ok": False, "error": "not_enrolled"}
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o660      # systemd's socket, untouched
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        os.unlink(path)
+    live = load_script_module(LIVE_PATH, "code_vault_live_by_hand")
+    path = str(SOCK_DIR / f"hand-{os.getpid()}.sock")
+    server = live.make_server(path, "/bin/false")
+    try:
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    finally:
+        server.server_close()
+        os.unlink(path)

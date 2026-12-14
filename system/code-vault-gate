@@ -10,6 +10,8 @@ What it can do is the ROUTES table below and nothing more:
   * read: list computers, list snapshot directories, list a folder inside a
     snapshot, read a file, compare one path across snapshots, stream a folder
     as tar, read the outcome of a request;
+  * browse live: pass one listing or one preview request of a computer to
+    code-vault-live (root's socket, group cvgate) and its one answer line back;
   * ask:  drop a request file into the queue (change synced directories and
     excludes, "back up now", "add a computer").  root-side code-vault-intake
     validates and applies those; the gate applies nothing itself.
@@ -18,7 +20,8 @@ What it cannot do, by construction (tests/test_vault_gate.py checks all of it):
 
   * no route deletes a snapshot, releases a hold, changes retention or the
     host's retention floors;
-  * it never starts another program (no zfs, no pct, no shell);
+  * it never starts another program (no zfs, no pct, no shell); live browsing
+    is code-vault-live's, which runs only the container's read-only browse;
   * every path is walked one component at a time with O_NOFOLLOW below the
     snapshot directory, so `..`, absolute paths and symlinks planted by a PC
     cannot lead anywhere else on the host; symlinks are listed, never followed;
@@ -32,6 +35,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import socketserver
 import stat
 import sys
@@ -97,11 +101,14 @@ def _mountpoint(source: str) -> str:
     return sources[clean]
 
 
-def _read_web_json(kind: str, name: str) -> dict[str, Any] | None:
-    data, _missing, err = cvc.safe_read_bounded_json(
-        os.path.join(cvc.web_dir(), kind, f"{name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES
-    )
-    return data if err is None and isinstance(data, dict) else None
+def _web_file(kind: str, name: str) -> dict[str, Any] | None:
+    """One file of the web dir; None when there is none.  One that cannot be read is an error, never "none"
+    (review N2); its path and reason stay in the host's log, the web container only learns that it failed."""
+    data, err = cvc.read_web_object(kind, name)
+    if err is not None:
+        sys.stderr.write(f"gate: {kind}/{name}.json is unreadable: {err}\n")
+        raise GateError(502, f"{kind} file is unreadable")
+    return data
 
 
 # ------------------------------------------------------------ safe paths
@@ -240,16 +247,23 @@ def list_dir(fd: int) -> tuple[list[dict[str, Any]], bool]:
 # ---------------------------------------------------------------- routes
 
 
+SOURCE_FILES = (("status", "status"), ("config", "config"), ("request", "request"), ("info", "sources"))
+
+
 def r_sources(_q: dict[str, str]) -> dict[str, Any]:
+    """Every computer with its files of the web dir.  A file that is there but cannot be read is null and named
+    in `unreadable` (review N2: the page says so instead of taking it for a computer with nothing yet).  The
+    reason is not logged here, where every page refresh would repeat it: the round (status), intake (config,
+    request) and the join (sources) that read the same file log it."""
     out = []
     for name in sorted(load_sources()):
-        out.append({
-            "name": name,
-            "status": _read_web_json("status", name),
-            "config": _read_web_json("config", name),
-            "request": _read_web_json("request", name),
-            "info": _read_web_json("sources", name),
-        })
+        entry: dict[str, Any] = {"name": name}
+        unreadable = []
+        for key, kind in SOURCE_FILES:
+            entry[key], err = cvc.read_web_object(kind, name)
+            if err is not None:
+                unreadable.append(key)
+        out.append({**entry, "unreadable": unreadable})
     return {"sources": out}
 
 
@@ -311,14 +325,14 @@ def r_join(q: dict[str, str]) -> dict[str, Any]:
     join_id = q.get("id", "")
     if not JOIN_ID_RE.fullmatch(join_id):
         raise GateError(400, "invalid id")
-    return {"join": _read_web_json("join", join_id)}
+    return {"join": _web_file("join", join_id)}
 
 
 def r_result(q: dict[str, str]) -> dict[str, Any]:
     request_id = q.get("id", "")
     if not REQUEST_ID_RE.fullmatch(request_id):
         raise GateError(400, "invalid id")
-    return {"result": _read_web_json("result", request_id)}
+    return {"result": _web_file("result", request_id)}
 
 
 def r_request(body: dict[str, Any]) -> dict[str, Any]:
@@ -345,6 +359,71 @@ def r_request(body: dict[str, Any]) -> dict[str, Any]:
     except OSError:
         raise GateError(503, "request queue is not writable") from None
     return {"queued": True, "id": request_id}
+
+
+# ---------------------------------------------------------------- live browsing (design §7.3)
+
+LIVE_CODES = frozenset(cvc.LIVE_ERRORS) | {"invalid", "not_enrolled", "host_unavailable"}
+
+
+def _live_socket() -> str:
+    return os.environ.get("CODE_VAULT_LIVE_SOCKET", cvc.LIVE_SOCKET)
+
+
+def _live(verb: str, q: dict[str, str]) -> dict[str, Any]:
+    """One request to code-vault-live, checked here as it is checked there, and its one answer line: the
+    container's answer ({"ok": true, ...}) or {"ok": false, "error": <code>} (also when code-vault-live is
+    down or too slow).  Answered with 200 either way; the page service gives the codes their HTTP status."""
+    name, name_err = cvc.validate_source_name(q.get("source"))
+    rel, rel_err = cvc.validate_rel_path(q.get("rel"), allow_root=verb == "ls")
+    cursor = q.get("cursor", "0")
+    if name_err or name is None or rel_err or rel is None or q.get("root_index") != "0" \
+            or not cursor.isdigit() or int(cursor) > cvc.LIVE_LIST_CAP or (verb == "preview" and "cursor" in q):
+        raise GateError(400, "invalid live request")
+    if name not in load_sources():
+        raise GateError(404, "unknown source")
+    line = json.dumps({"v": 1, "verb": verb, "source": name, "root_index": 0, "rel": rel,
+                       **({"cursor": str(int(cursor))} if verb == "ls" else {})}, ensure_ascii=False).encode("utf-8")
+    limit = cvc.LIVE_STDOUT_LIMITS[verb] + 4096
+    deadline = time.monotonic() + cvc.LIVE_GATE_SECONDS     # for the whole exchange, not each read
+    raw = b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(cvc.LIVE_GATE_SECONDS)
+            sock.connect(_live_socket())
+            sock.sendall(line + b"\n")
+            sock.shutdown(socket.SHUT_WR)
+            while not raw.endswith(b"\n") and len(raw) <= limit:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                sock.settimeout(left)
+                chunk = sock.recv(256 * 1024)
+                if not chunk:
+                    break
+                raw += chunk
+    except TimeoutError:
+        return {"ok": False, "error": "timeout"}
+    except OSError as exc:
+        sys.stderr.write(f"gate: code-vault-live is not reachable: {exc}\n")
+        return {"ok": False, "error": "host_unavailable"}
+    try:
+        answer = json.loads(raw.decode("utf-8")) if raw.endswith(b"\n") and len(raw) <= limit else None
+    except (ValueError, UnicodeDecodeError):
+        answer = None
+    if isinstance(answer, dict) and (answer.get("ok") is True
+                                     or (answer.get("ok") is False and answer.get("error") in LIVE_CODES)):
+        return answer
+    sys.stderr.write(f"gate: code-vault-live gave no usable answer ({len(raw)} bytes)\n")
+    return {"ok": False, "error": "host_unavailable"}
+
+
+def r_live_ls(q: dict[str, str]) -> dict[str, Any]:
+    return _live("ls", q)
+
+
+def r_live_preview(q: dict[str, str]) -> dict[str, Any]:
+    return _live("preview", q)
 
 
 def tar_stream(root_fd: int, parts: list[str], out: Any) -> None:
@@ -404,6 +483,8 @@ ROUTES: dict[tuple[str, str], Callable[..., Any]] = {
     ("GET", "/v1/versions"): r_versions,
     ("GET", "/v1/join"): r_join,
     ("GET", "/v1/result"): r_result,
+    ("GET", "/v1/live/ls"): r_live_ls,
+    ("GET", "/v1/live/preview"): r_live_preview,
     ("GET", "/v1/file"): "stream",
     ("GET", "/v1/tar"): "stream",
     ("POST", "/v1/requests"): r_request,

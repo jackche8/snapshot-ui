@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""code-vault-live: the host side of live browsing (design §7.3, §7.4).
+
+Runs as root on the PVE host (only root can `pct exec`) and listens on a Unix socket that only root
+and the gate's group reach (deploy/pve/code-vault-live.socket: root:cvgate 0660; it is not mounted
+into the web container).  It does one thing: run the sync container's `code-vault-sync browse` as
+vb-<name> for one listing or one preview, and hand back the one JSON line it prints.
+
+  request  one JSON line  {"v": 1, "verb": "ls" | "preview", "source": <name>, "root_index": 0,
+                           "rel": <path below the root>, "cursor": <digits>?}
+  answer   one JSON line  the container's answer ({"ok": true, ...}), or {"ok": false, "error": <code>}
+                          with a code of common.LIVE_ERRORS, `invalid`, `not_enrolled` or `host_unavailable`
+
+The caller chooses only the verb, the computer, the root index, the path and the cursor.  The container,
+the program in it and the computer's root come from the host's own files (snap.json, the enrolment
+record); the selection a listing is judged against is the PVE page's saved one (common.page_selection),
+passed on stdin.  It changes no state and starts no program other than pct.  At most 2 requests per
+computer and 4 in all run at once, 8 more wait; beyond that, or after waiting too long, `busy`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import socketserver
+import stat
+import sys
+import threading
+from typing import Any
+
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+sys.dont_write_bytecode = True
+
+import code_vault_common as cvc  # noqa: E402
+
+DEFAULT_SNAP_CONFIG = "/etc/code-vault/snap.json"
+DEFAULT_CONTAINER_SYNC_BIN = "/usr/local/bin/code-vault-sync"   # the same default as code-vault-snap
+MAX_REQUEST_BYTES = 8 * 1024
+REQUEST_READ_SECONDS = 5
+PER_SOURCE = 2
+IN_ALL = 4
+WAITING = 8
+WAIT_SECONDS = 10
+MAX_STDERR_BYTES = 64 * 1024
+CONTAINER_CODES = frozenset(cvc.LIVE_ERRORS) | {"invalid"}
+BROWSE_EXIT_REFUSED = 3          # the container's business errors (code-vault-sync browse)
+
+
+class Refused(Exception):
+    def __init__(self, code: str, log: str | None = None) -> None:
+        super().__init__(code)
+        self.code, self.log = code, log
+
+
+def _log(message: str) -> None:
+    sys.stderr.write(f"code-vault-live: {message}\n")
+    sys.stderr.flush()
+
+
+# ------------------------------------------------------------------- request
+
+
+def parse_request(raw: bytes) -> dict[str, Any]:
+    """The request line, checked field by field; anything else is `invalid`."""
+    try:
+        req = cvc.load_json_no_dup_keys(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise Refused("invalid") from None
+    if not isinstance(req, dict) or not set(req) <= {"v", "verb", "source", "root_index", "rel", "cursor"} \
+            or req.get("v") != 1 or req.get("verb") not in ("ls", "preview"):
+        raise Refused("invalid")
+    name, name_err = cvc.validate_source_name(req.get("source"))
+    rel, rel_err = cvc.validate_rel_path(req.get("rel"), allow_root=req["verb"] == "ls")
+    cursor = req.get("cursor", "0")
+    root_index = req.get("root_index")
+    if name_err or name is None or rel_err or rel is None or isinstance(root_index, bool) or root_index != 0 \
+            or not isinstance(cursor, str) or not cursor.isdigit() or int(cursor) > cvc.LIVE_LIST_CAP \
+            or (req["verb"] == "preview" and "cursor" in req):
+        raise Refused("invalid")
+    return {"verb": req["verb"], "source": name, "rel": rel, "cursor": str(int(cursor))}
+
+
+# ----------------------------------------------------------- the host's files
+
+
+def container_of(name: str) -> tuple[int, str]:
+    """(ctid, path of code-vault-sync in the container) for an enrolled computer, from snap.json."""
+    path = os.environ.get("CODE_VAULT_SNAP_CONFIG", DEFAULT_SNAP_CONFIG)
+    data, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=256 * 1024)
+    if err or not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
+        raise Refused("host_unavailable", f"snap.json is unreadable: {err}")
+    if name not in data["sources"]:
+        raise Refused("not_enrolled")
+    ctid, sync_bin = data.get("ctid"), data.get("container_sync_bin", DEFAULT_CONTAINER_SYNC_BIN)
+    if isinstance(ctid, bool) or not isinstance(ctid, int) or not 1 <= ctid <= 999_999_999 \
+            or not isinstance(sync_bin, str) or not sync_bin.startswith("/") or os.path.normpath(sync_bin) != sync_bin:
+        raise Refused("host_unavailable", "snap.json has no valid ctid or container_sync_bin")
+    return ctid, sync_bin
+
+
+def judged_against(name: str) -> dict[str, Any]:
+    """The selection the page shows for this computer (the saved one, or none yet with its globals).
+    When it cannot be told (common.page_selection_blocked), nothing is listed: `host_unavailable`."""
+    root = cvc.web_source_root(name)
+    if root is None:
+        raise Refused("host_unavailable", f"no root is known for {name} (no enrolment record, no report)")
+    doc, doc_err = cvc.read_web_object("config", name)
+    status, status_err = cvc.read_web_object("status", name)
+    blocked = cvc.page_selection_blocked(doc, config_unreadable=doc_err is not None,
+                                         status_unreadable=status_err is not None)
+    if blocked:
+        raise Refused("host_unavailable", f"{name}: {blocked} ({doc_err or status_err or 'not a selection document'})")
+    # A saved selection that no longer fits this computer is shown with no units (the page says why): judged alike.
+    _revision, selection, _unusable = cvc.page_selection(doc, (status or {}).get("effective_config"), root=root)
+    if selection is None:
+        raise Refused("host_unavailable", f"the root of {name} is not valid: {root!r}")
+    return selection
+
+
+def browse_command(pct_bin: str, ctid: int, sync_bin: str, req: dict[str, Any]) -> list[str]:
+    """Design §7.4: every value a separate argv entry, nothing goes through a shell."""
+    cmd = [pct_bin, "exec", str(ctid), "--", "env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8",
+           "runuser", "-u", f"vb-{req['source']}", "--", sync_bin, "browse", "--source", req["source"],
+           "--verb", req["verb"], "--root-index", "0", "--rel", req["rel"]]
+    return cmd + (["--cursor", req["cursor"]] if req["verb"] == "ls" else [])
+
+
+def run_browse(pct_bin: str, req: dict[str, Any]) -> dict[str, Any]:
+    ctid, sync_bin = container_of(req["source"])
+    stdin = json.dumps({"selection": judged_against(req["source"])}, ensure_ascii=False).encode("utf-8")
+    limit = cvc.LIVE_STDOUT_LIMITS[req["verb"]]
+    rc, out, err, bound_err = cvc.run_bounded(browse_command(pct_bin, ctid, sync_bin, req), stdin_data=stdin,
+                                              max_bytes=limit + MAX_STDERR_BYTES, max_stdout_bytes=limit,
+                                              timeout=cvc.LIVE_HOST_SECONDS)
+    tail = err.decode("utf-8", "replace").strip()[-300:]
+    if bound_err:
+        raise Refused("timeout" if "timed out" in bound_err else "host_unavailable", f"{bound_err}; {tail}")
+    try:
+        answer = json.loads(out.decode("utf-8")) if out.count(b"\n") == 1 and out.endswith(b"\n") else None
+    except (ValueError, UnicodeDecodeError):
+        answer = None
+    if rc == 0 and isinstance(answer, dict) and answer.get("ok") is True:
+        return answer
+    if rc == BROWSE_EXIT_REFUSED and isinstance(answer, dict) and answer.get("ok") is False \
+            and answer.get("error") in CONTAINER_CODES:
+        message = answer.get("message")
+        return {"ok": False, "error": answer["error"],
+                **({"message": message[:300]} if isinstance(message, str) and message else {})}
+    # pct could not run it (container stopped, no vb-<name> account) or the program failed: the host's
+    # side is broken, not the request (design §7.4 said `invalid`; this keeps the page from blaming the user)
+    raise Refused("host_unavailable", f"pct exec exited {rc}: {tail}")
+
+
+# -------------------------------------------------------------------- limits
+
+
+class Limits:
+    """2 at a time per computer, 4 in all, 8 waiting; a request that cannot start in time is `busy`."""
+
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.running: dict[str, int] = {}
+        self.total = self.waiting = 0
+
+    def _free(self, name: str) -> bool:
+        return self.total < IN_ALL and self.running.get(name, 0) < PER_SOURCE
+
+    def acquire(self, name: str, wait: float | None = None) -> bool:
+        wait = WAIT_SECONDS if wait is None else wait
+        with self.cond:
+            if not self._free(name):
+                if self.waiting >= WAITING:
+                    return False
+                self.waiting += 1
+                try:
+                    if not self.cond.wait_for(lambda: self._free(name), timeout=wait):
+                        return False
+                finally:
+                    self.waiting -= 1
+            self.total += 1
+            self.running[name] = self.running.get(name, 0) + 1
+            return True
+
+    def release(self, name: str) -> None:
+        with self.cond:
+            self.total -= 1
+            self.running[name] -= 1
+            self.cond.notify_all()
+
+
+def handle(raw: bytes, pct_bin: str, limits: Limits) -> dict[str, Any]:
+    try:
+        req = parse_request(raw)
+        if not limits.acquire(req["source"]):
+            raise Refused("busy")
+        try:
+            return run_browse(pct_bin, req)
+        finally:
+            limits.release(req["source"])
+    except Refused as exc:
+        if exc.log:
+            _log(f"{exc.code}: {exc.log}")
+        return {"ok": False, "error": exc.code}
+    except Exception as exc:  # noqa: BLE001  never a traceback to the caller
+        _log(f"internal error: {exc!r}")
+        return {"ok": False, "error": "host_unavailable"}
+
+
+# -------------------------------------------------------------------- server
+
+
+class Handler(socketserver.StreamRequestHandler):
+    server: LiveServer
+
+    def handle(self) -> None:
+        self.connection.settimeout(REQUEST_READ_SECONDS)
+        try:
+            raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
+        except OSError:          # too slow to send one line: answered like any other bad request
+            raw = b""
+        if len(raw) > MAX_REQUEST_BYTES or not raw.endswith(b"\n"):
+            answer: dict[str, Any] = {"ok": False, "error": "invalid"}
+        else:
+            answer = handle(raw, self.server.pct_bin, self.server.limits)
+        try:
+            self.connection.settimeout(cvc.LIVE_GATE_SECONDS)
+            self.wfile.write(json.dumps(answer, ensure_ascii=False).encode("utf-8") + b"\n")
+        except OSError:
+            pass
+
+
+class LiveServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    pct_bin: str
+    limits: Limits
+
+
+def make_server(socket_path: str | None, pct_bin: str) -> LiveServer:
+    """Listen on the socket systemd passes (code-vault-live.socket), else bind `socket_path` (tests)."""
+    if os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1":
+        server = LiveServer(socket_path or cvc.LIVE_SOCKET, Handler, bind_and_activate=False)
+        server.socket.close()
+        server.socket = socket.socket(fileno=3)
+    else:
+        path = socket_path or cvc.LIVE_SOCKET
+        try:
+            if stat.S_ISSOCK(os.lstat(path).st_mode):
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+        old = os.umask(0o177)        # 0600 when started by hand: only root (systemd sets root:cvgate 0660)
+        try:
+            server = LiveServer(path, Handler)
+        finally:
+            os.umask(old)
+    server.pct_bin, server.limits = pct_bin, Limits()
+    return server
+
+
+def main() -> int:
+    pct_bin = cvc.find_bin("PCT_BIN", "pct", ("/usr/sbin/pct", "/sbin/pct", "/usr/bin/pct"))
+    server = make_server(os.environ.get("CODE_VAULT_LIVE_SOCKET"), pct_bin)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

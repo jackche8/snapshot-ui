@@ -142,21 +142,6 @@ def _write(kind: str, name: str, data: dict[str, Any]) -> None:
     cvc.atomic_write_json(_web(kind, f"{name}.json"), data, 0o644)
 
 
-def _read(kind: str, name: str) -> dict[str, Any] | None:
-    data, _missing, err = cvc.safe_read_bounded_json(_web(kind, f"{name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES)
-    return data if err is None and isinstance(data, dict) else None
-
-
-def source_root(name: str) -> str | None:
-    """rrsync root of a computer: from its enrolment record, else from the last sync result."""
-    info = _read("sources", name)
-    if info and isinstance(info.get("root"), str):
-        return info["root"]
-    status = _read("status", name)
-    eff = status.get("effective_config") if status else None
-    return eff["root"] if isinstance(eff, dict) and isinstance(eff.get("root"), str) else None
-
-
 # ------------------------------------------------------------------ config
 
 
@@ -168,18 +153,13 @@ def read_page_config(name: str) -> dict[str, Any] | None:
 
     A file that is there but cannot be read, or has an unknown schema or no usable revision, is an
     error and never "nothing saved": that would restart the revision at 0 and let any old page
-    overwrite it.  Schema 1 is the empty start written when a computer joins (revision 0).
+    overwrite it.  Schema 1 is the empty start written when a computer joins (revision 0).  The page
+    reads the revision the same way (common.saved_selection_revision).
     """
     data, missing, err = cvc.safe_read_bounded_json(_web("config", f"{name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES)
     if missing:
         return None
-    if err or not isinstance(data, dict):
-        raise IntakeError(UNREADABLE_SELECTION, "host_refused")
-    if data.get("schema") == 1:
-        return data
-    revision = data.get("revision")
-    if data.get("schema") != cvc.SELECTION_SCHEMA or isinstance(revision, bool) or not isinstance(revision, int) \
-            or revision < 1:
+    if err or cvc.saved_selection_revision(data) is None:
         raise IntakeError(UNREADABLE_SELECTION, "host_refused")
     return data
 
@@ -200,11 +180,12 @@ def apply_selection(req: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]
     name = req.get("source")
     if name not in snap["sources"]:
         raise IntakeError("没有这台电脑", "not_enrolled")
-    root = source_root(name)
+    root = cvc.web_source_root(name)
     if root is None:
         raise IntakeError("还没有这台电脑的根目录，请在页面上重新加入这台电脑", "host_refused")
-    current = read_page_config(name) or {}
-    revision = current["revision"] if current.get("schema") == cvc.SELECTION_SCHEMA else 0
+    current = read_page_config(name)
+    revision = cvc.saved_selection_revision(current)
+    current = current or {}
     base = req.get("base_revision")
     if isinstance(base, bool) or not isinstance(base, int) or base != revision:
         raise IntakeError("勾选已经在别处改过，请刷新后再保存", "conflict")
@@ -354,7 +335,7 @@ def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, A
         if not _trusted_keys_match(_ct(bins, ctid, "read-known-hosts", name), j["host_keys"]):
             raise IntakeError("这个名字已经登记给另一台电脑（主机指纹不一致）")
         pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "pubkeys", name))
-        info = _read("sources", name)
+        info = cvc.read_web_object("sources", name)[0]
         root = info["root"] if info and isinstance(info.get("root"), str) else _adopt_record(bins, ctid, j)
         return {"state": "ready", "adopted": True, "name": name, "pull_pub": pull_pub, "report_pub": report_pub,
                 "ct_ip": _ct_ip(bins, ctid), "root": root}

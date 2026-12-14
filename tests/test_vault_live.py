@@ -265,6 +265,21 @@ def test_a_listing_whose_reasons_cannot_all_be_read_is_refused(pc: PC) -> None:
     assert env == {k: v for k, v in pc.env().items() if k != "TEST_BROWSE_RSYNC_OUTPUT_BYTES"}
 
 
+def test_items_of_another_included_folder_never_weigh_on_a_listing(pc: PC) -> None:
+    """Review N6: inside an included folder (notes/plan) the classifying call had the include of every other one
+    (notes/build) too, so rsync walked it as well: 400 items there took 70 KB of its output for a folder of one file,
+    and with the cap made small (32 KiB) that listing was refused as too_complex.  Only the include that leads to
+    the folder goes into the call; the items are judged as before."""
+    pc.put("notes/plan/a.md")
+    for i in range(400):
+        pc.put(f"notes/build/unrelated-{i:03d}" + "x" * 110)
+    rc, full = pc.run("ls", "notes/plan")
+    assert rc == 0 and [(e["name"], e["check"]) for e in full["entries"]] == [("a.md", "all")], full
+    assert cvc.classify_filter_rules(SELECTION["units"][0], "plan") == ["+ /plan/", "- /*"]
+    pc.overrides_env = {"TEST_BROWSE_RSYNC_OUTPUT_BYTES": str(32 * 1024)}
+    assert pc.run("ls", "notes/plan") == (rc, full), "the other folder's items are not in the call"
+
+
 def test_links_and_paths_that_leave_the_root(pc: PC) -> None:
     assert pc.run("ls", "latest") == (3, {"ok": False, "error": "is_link"}), "a link inside the root"
     assert pc.run("ls", "projects/link_out") == (3, {"ok": False, "error": "is_link"})
@@ -327,9 +342,9 @@ def test_the_backup_names_its_unit_path_literally_too(pc: PC) -> None:
 def test_a_new_computer_is_browsed_before_anything_is_selected(pc: PC) -> None:
     """Review B1: before the first save (revision 0) the page judges against no units and the computer's
     globals (common.page_selection).  Browsing must work then: it is how the first selection is made."""
-    assert cvc.page_selection(None, None, root="/data") == (0, {"globals": cvc.DEFAULT_SELECTION_GLOBALS, "units": []})
+    assert cvc.page_selection(None, None, root="/data") == (0, {"globals": cvc.DEFAULT_SELECTION_GLOBALS, "units": []}, None)
     eff = {"root": "/data", "dirs": ["/data/projects"], "exclude": ["*.tmp"], "keep_env": True, "respect_gitignore": True}
-    rev, start = cvc.page_selection(None, eff, root="/data")
+    rev, start, _unusable = cvc.page_selection(None, eff, root="/data")
     assert (rev, start) == (0, {"globals": {"exclude": ["*.tmp"], "keep_env": True, "respect_gitignore": True}, "units": []})
     root = pc.ls("", selection=start)
     assert {n: e["check"] for n, e in root.items() if e["type"] == "dir"} == {

@@ -1,7 +1,9 @@
 """保险库页面的 HTTP 接口。
 
 登录后才能用 /api/ 下的接口；/j/<加入码>/ 和 /r/<找回票据> 凭一次性的码访问，供电脑上运行的命令使用。
-ROUTES 是全部接口，其中没有删除快照、释放锁、修改保留期的接口，也没有任何接口能做到这些事。
+ROUTES 是全部接口（与 vault_web/contract.py 的 ENDPOINTS 相同），其中没有删除快照、释放锁、修改保留期的接口，
+也没有任何接口能做到这些事。/api/ 的请求先按契约检查结构，错误一律是契约的格式 {ok:false, error:{code, message}}；
+/j/ 和 /r/ 由电脑上的命令读取（join.py、各电脑上已装的 code-vault-restore），沿用 A 版的 {error: 文字}。
 """
 
 from __future__ import annotations
@@ -9,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import re
 import tarfile
 import traceback
@@ -19,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from . import contract
 from .gate import Gate, GateError
 from .service import Service, ServiceError
 from .store import Store, has_password
@@ -31,6 +33,9 @@ STATIC = {
     "/favicon.svg": "image/svg+xml",
 }
 MAX_BODY = 64 * 1024
+# 太大的请求体报哪个错误码：勾选请求只有勾选本身会大，试算比保存多一个 dry_run，所以在上限附近两者都报
+# selection_too_large，不会一个报请求太大、一个报勾选太大（主管裁决，审查 2rr 之后）
+TOO_LARGE = {"/api/selection": "selection_too_large"}
 COOKIE = "vault_session"
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
@@ -55,6 +60,10 @@ ROUTES: dict[tuple[str, str], tuple[str, bool]] = {
     ("POST", "/api/login"): ("login", False),
     ("POST", "/api/logout"): ("logout", True),
     ("GET", "/api/overview"): ("overview", True),
+    ("GET", "/api/live/ls"): ("live_ls", True),
+    ("GET", "/api/live/preview"): ("live_preview", True),
+    ("GET", "/api/selection"): ("selection_get", True),
+    ("POST", "/api/selection"): ("selection_post", True),
     ("GET", "/api/snapshots"): ("snapshots", True),
     ("GET", "/api/ls"): ("ls", True),
     ("GET", "/api/preview"): ("preview", True),
@@ -96,7 +105,7 @@ class App:
         if self.public_url:
             return self.public_url
         if not host_header or not HOST_RE.fullmatch(host_header):
-            raise ServiceError("无法确定页面地址，请在部署配置里设置 public_url")
+            raise ServiceError("internal", "无法确定页面地址，请在部署配置里设置 public_url")
         return f"http://{host_header}"
 
     def install_script(self, join: dict[str, Any], base_url: str) -> bytes:
@@ -104,7 +113,7 @@ class App:
                   "bundle_sha256": self.bundle_sha256}
         line = "PARAMS = json.loads(" + repr(json.dumps(params, ensure_ascii=True)) + ")"
         if "PARAMS = None  # @PARAMS@" not in self.join_template:
-            raise ServiceError("加入脚本模板损坏", 500)
+            raise ServiceError("internal", "加入脚本模板损坏")
         return self.join_template.replace("PARAMS = None  # @PARAMS@", line, 1).encode("utf-8")
 
     def join_command(self, join: dict[str, Any], base_url: str) -> dict[str, str]:
@@ -148,7 +157,19 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _fail(self, status: int, message: str) -> None:
+        """/j/、/r/ 和页面文件的错误（A 版格式，电脑上的命令读它）。"""
         self._json(status, {"ok": False, "error": message})
+
+    def _error(self, code: str, message: str | None = None) -> None:
+        """/api/ 的错误：只经 contract.error_body，状态码由错误码决定。"""
+        self._json(*contract.error_body(code, message))
+
+    def _refuse(self, api: bool, code: str, message: str | None) -> None:
+        if api:
+            self._error(code, message)
+        else:
+            status, body = contract.error_body(code, message)
+            self._fail(status, body["error"]["message"])
 
     def _pipe(self, conn: Any, resp: Any) -> None:
         try:
@@ -168,20 +189,20 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return jar[COOKIE].value if COOKIE in jar else None
 
-    def _body(self) -> dict[str, Any]:
+    def _body(self, path: str) -> dict[str, Any]:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
         if length < 0 or length > MAX_BODY:
             self.close_connection = True  # 没读的请求体不能留在连接里被当成下一个请求
-            raise ServiceError("请求太大", 413)
+            raise ServiceError(TOO_LARGE.get(path, "request_too_large"))
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
-            raise ServiceError("请求格式不正确") from None
+            raise ServiceError("invalid", "请求格式不正确") from None
         if not isinstance(data, dict):
-            raise ServiceError("请求格式不正确")
+            raise ServiceError("invalid", "请求格式不正确")
         return data
 
     def _same_origin(self) -> bool:
@@ -195,26 +216,31 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         url = urllib.parse.urlsplit(self.path)
         q = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
+        api = url.path.startswith("/api/")
         try:
             # 请求体先整个读完（有上限），再做任何判断：这样被拒绝的请求也不会在连接里留下没读的数据
-            self._posted = self._body() if method == "POST" else {}
+            self._posted = self._body(url.path) if method == "POST" else {}
             if url.path.startswith("/j/"):
                 self._join_route(method, url.path)
             elif url.path.startswith("/r/") and method == "GET":
                 self._restore(url.path[3:])
-            elif url.path.startswith("/api/"):
+            elif api:
                 route = ROUTES.get((method, url.path))
                 if route is None:
-                    self._fail(404, "没有这个接口")
+                    self._error("no_route")
                     return
                 name, need_login = route
                 if need_login and not self.app.store.session_ok(self._session()):
-                    self._fail(401, "请先登录")
+                    self._error("unauthorized")
                     return
                 if method == "POST" and not self._same_origin():
-                    self._fail(403, "请求来源不对")
+                    self._error("forbidden_origin")
                     return
-                getattr(self, "r_" + name)(q if method == "GET" else self._posted)
+                data = q if method == "GET" else self._posted
+                if contract.validate_request(method, url.path, data):
+                    self._error("invalid")
+                    return
+                getattr(self, "r_" + name)(data)
             elif method == "GET" and url.path in ("/", "/index.html"):
                 body = (WEB_DIR / "index.html").read_bytes()
                 self._head(200, "text/html; charset=utf-8", len(body), {"Content-Security-Policy": CSP})
@@ -226,16 +252,19 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._fail(404, "没有这个页面")
         except ServiceError as exc:
-            self._fail(exc.status, exc.message)
+            self._refuse(api, exc.code, exc.message)
         except GateError as exc:
-            self._fail(exc.status if exc.status in (400, 403, 404, 413, 429, 503) else 502, _gate_zh(exc))
+            self._refuse(api, _gate_code(exc), _gate_zh(exc))
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except FileNotFoundError:
-            self._fail(404, "页面文件缺失")
+            if api:
+                self._error("internal", "页面文件缺失")
+            else:
+                self._fail(404, "页面文件缺失")
         except Exception:  # noqa: BLE001  细节只写进服务日志（journalctl -u vault-web），不给到页面
             traceback.print_exc()
-            self._fail(500, "页面服务内部出错")
+            self._refuse(api, "internal", None)
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
@@ -249,11 +278,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_login(self, body: dict[str, Any]) -> None:
         if self.app.store.locked():
-            self._fail(429, "密码输错次数太多，请一分钟后再试")
+            self._error("too_many_requests", "密码输错次数太多，请一分钟后再试")
             return
         token = self.app.store.login(body.get("password"))
         if token is None:
-            self._fail(401, "密码不对")
+            self._error("wrong_password")
             return
         self._json(200, {"ok": True}, {"Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"})
 
@@ -264,6 +293,18 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- 只读 ----------
     def r_overview(self, _q: dict[str, Any]) -> None:
         self._json(200, self.app.service.overview())
+
+    def r_live_ls(self, q: dict[str, Any]) -> None:
+        self._json(200, self.app.service.live_ls(q))
+
+    def r_live_preview(self, q: dict[str, Any]) -> None:
+        self._json(200, self.app.service.live_preview(q))
+
+    def r_selection_get(self, q: dict[str, Any]) -> None:
+        self._json(200, self.app.service.selection_get(q))
+
+    def r_selection_post(self, body: dict[str, Any]) -> None:
+        self._json(200, self.app.service.selection_post(body))
 
     def r_snapshots(self, q: dict[str, Any]) -> None:
         self._json(200, self.app.service.snapshots(q.get("source")))
@@ -349,6 +390,14 @@ _GATE_ZH = {
     "only folders and regular files can be opened": "只能打开文件夹和普通文件（链接不会被跟随）",
     "too many pending requests": "待处理的请求太多，请稍后再试", "request queue is not writable": "PVE 暂时无法接收请求",
 }
+
+
+def _gate_code(exc: GateError) -> str:
+    """gate 的拒绝对应的契约错误码（按 HTTP 状态；404 里分出「没有这台电脑」）。"""
+    if exc.status == 404:
+        return "not_enrolled" if exc.message in ("unknown source", "invalid source name") else "not_found"
+    return {400: "invalid", 403: "unreadable", 413: "request_too_large", 429: "too_many_requests"}.get(
+        exc.status, "host_unavailable")
 
 
 def _gate_zh(exc: GateError) -> str:

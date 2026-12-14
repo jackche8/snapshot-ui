@@ -1,0 +1,13 @@
+[Unit]
+Description=Code vault live browsing: the socket code-vault-gate asks (root:cvgate 0660)
+
+[Socket]
+# common.LIVE_SOCKET; only the gate's group may connect.  The directory stays 0755 so cvgate can reach it.
+ListenStream=/run/code-vault-live/live.sock
+SocketUser=root
+SocketGroup=cvgate
+SocketMode=0660
+Accept=no
+
+[Install]
+WantedBy=sockets.target

@@ -1220,6 +1220,16 @@ LIVE_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/j
 # What a preview says a file is (browse preview): its text or image, or why there is none
 LIVE_PREVIEW_KINDS = ("text", "image", "binary", "link", "special", "sensitive", "too_large")
 LIVE_REL_MAX_BYTES = 4096
+# One live request crosses vault_web -> gate -> code-vault-live -> pct exec -> the container; each layer
+# waits a little longer than the one below it, so the lowest one that gives up says why (`timeout`).
+LIVE_CONTAINER_SECONDS = 15                # the container's rsync calls for one request
+LIVE_HOST_SECONDS = 22                     # code-vault-live waits for pct exec (container start-up on top)
+LIVE_GATE_SECONDS = 26                     # the gate waits for code-vault-live
+LIVE_WEB_SECONDS = 30                      # vault_web waits for the gate
+LIVE_STDOUT_LIMITS = {"ls": 4 * 1024 * 1024, "preview": 3 * 1024 * 1024}   # one answer line at most
+LIVE_SOCKET = "/run/code-vault-live/live.sock"
+HOST_ROUND_MINUTES = 5                     # code-vault-snap.timer OnCalendar=*:0/5 (kept equal by a test)
+ROUND_REACHED = ("synced", "partial", "empty", "skipped_not_due")   # sync outcomes after the computer answered
 # What a new computer's own config excludes (deploy/pc/join.py DEFAULT_EXCLUDES, which runs on the computer before
 # this module is there; kept equal by test_vault_selection.py):
 # the globals of a computer that has no selection saved on the PVE page yet and no report either.
@@ -1250,22 +1260,62 @@ def validate_rel_path(raw: Any, *, allow_root: bool) -> tuple[str | None, str | 
     return raw, None
 
 
-def page_selection(doc: Any, effective_config: Any, *, root: str) -> tuple[int, dict[str, Any]]:
-    """The selection the PVE page shows and live listings are judged against: (revision, canonical form).
+def saved_selection_revision(doc: Any) -> int | None:
+    """The revision of the page's saved selection (intake's <web dir>/config/<name>.json), the one a save must
+    start from; or None when the document is none of what intake writes, so nothing may be shown in its place or
+    saved over it (review N5).  No document, and the empty start written before any save (schema 1: enrolment's,
+    or the A page's), are revision 0; a selection document (SELECTION_SCHEMA) carries a positive revision."""
+    if doc is None:
+        return 0
+    if not isinstance(doc, dict):
+        return None
+    if doc.get("schema") == 1:
+        return 0
+    revision = doc.get("revision")
+    return revision if doc.get("schema") == SELECTION_SCHEMA and _is_strict_int(revision) and revision >= 1 else None
 
-    A saved selection (intake's config document) as it is.  Nothing saved yet (revision 0): no units,
+
+def page_selection(doc: Any, effective_config: Any, *, root: str) -> tuple[int, dict[str, Any], str | None]:
+    """The selection the PVE page shows and live listings are judged against: (revision, canonical form, why the
+    saved one cannot be used, or None).  Callers check page_selection_blocked first.
+
+    A saved selection (intake's config document) as it is.  One saved that does not pass canonical_selection with
+    the computer's root (the root changed on a rejoin, or the file was changed by hand) keeps its revision, so the
+    page can save over it, and no units, with the reason (review N5): never taken for nothing saved, where every
+    save would conflict.  The round refuses it alike (settings_error).  Nothing saved yet (revision 0): no units,
     and the globals the computer reports using (its effective config), else DEFAULT_SELECTION_GLOBALS.
     """
-    if isinstance(doc, dict) and doc.get("schema") == SELECTION_SCHEMA and _is_strict_int(doc.get("revision")):
-        clean = canonical_selection({"globals": doc.get("globals"), "units": doc.get("units")}, root=root)[0]
-        if clean is not None:
-            return doc["revision"], clean
+    revision = saved_selection_revision(doc)
+    if revision is None:
+        return 0, _start_selection(effective_config, root), "the saved selection is unreadable"
+    if revision == 0:
+        return 0, _start_selection(effective_config, root), None
+    clean, _code, err = canonical_selection({"globals": doc.get("globals"), "units": doc.get("units")}, root=root)
+    if clean is not None:
+        return revision, clean, None
+    own = canonical_selection({"globals": doc.get("globals"), "units": []}, root=root, allow_empty=True)[0]
+    return revision, own or _start_selection(effective_config, root), err or "invalid selection"
+
+
+def _start_selection(effective_config: Any, root: str) -> dict[str, Any]:
     glob = dict(DEFAULT_SELECTION_GLOBALS)
     if isinstance(effective_config, dict):
         glob.update({k: effective_config[k] for k in ("exclude", "keep_env", "respect_gitignore") if k in effective_config})
     clean = canonical_selection({"globals": glob, "units": []}, root=root, allow_empty=True)[0]
-    return 0, clean if clean is not None else canonical_selection(
+    return clean if clean is not None else canonical_selection(
         {"globals": DEFAULT_SELECTION_GLOBALS, "units": []}, root=root, allow_empty=True)[0]
+
+
+def page_selection_blocked(doc: Any, *, config_unreadable: bool, status_unreadable: bool) -> str | None:
+    """Why the page's selection cannot be told (review N2, N5), or None.  The saved one cannot be read, or is none
+    of what intake writes (saved_selection_revision); or nothing is saved and the status that gives the computer's
+    own globals cannot be read.  It is then neither shown nor used to judge a listing: never "nothing saved" in
+    its place (intake refuses to overwrite it alike)."""
+    if config_unreadable or saved_selection_revision(doc) is None:
+        return "the saved selection is unreadable"
+    if status_unreadable and saved_selection_revision(doc) == 0:
+        return "nothing is saved and the status that gives the computer's own globals is unreadable"
+    return None
 
 
 def classify_filter_rules(unit: dict[str, Any] | None, under: str = "") -> list[str]:
@@ -1274,7 +1324,10 @@ def classify_filter_rules(unit: dict[str, Any] | None, under: str = "") -> list[
 
     Inside a top-level folder the unit includes, these are the backup's own rules (unit_filter_rules):
     the `+ /name/` that overrides .gitignore and the global excludes for that folder is there, and
-    everything below it is judged in the backup's order (review B3).  Anywhere else only the unit's own
+    everything below it is judged in the backup's order (review B3).  Only the include of that folder
+    (and of a file of the same name) is kept: another included folder would be walked as well, its items
+    filling the call's output for nothing (review N6); rules anchored at other top-level names never
+    decide anything below this one, so its items are judged the same.  Anywhere else only the unit's own
     excludes: an include-mode unit's `+ /name` and `- /*` are left out, so that .gitignore and the
     global excludes show as themselves and not as `pattern /*`; whether a top-level item is included is
     decided from the include list (live_entry_check)."""
@@ -1282,7 +1335,7 @@ def classify_filter_rules(unit: dict[str, Any] | None, under: str = "") -> list[
         return []
     top = under.split("/", 1)[0]
     if under and unit["include"] is not None and f"{top}/" in unit["include"]:
-        return unit_filter_rules(unit)
+        return unit_filter_rules({**unit, "include": [name for name in unit["include"] if name.rstrip("/") == top]})
     return [f"- {_anchored(name)}" for name in unit["exclude"]]
 
 
@@ -1538,8 +1591,27 @@ MAX_HOST_INPUT_BYTES = 64 * 1024
 
 
 def web_dir() -> str:
-    """Directory shared between code-vault-snap, code-vault-intake and code-vault-gate on the PVE host."""
+    """Directory shared between code-vault-snap, -intake, -gate and -live on the PVE host."""
     return os.environ.get("CODE_VAULT_WEB_DIR", DEFAULT_WEB_DIR)
+
+
+def read_web_object(kind: str, name: str) -> tuple[dict[str, Any] | None, str | None]:
+    """<web dir>/<kind>/<name>.json: (object, None); (None, None) when there is none; (None, why) when it
+    is there but cannot be read as an object within MAX_WEB_FILE_BYTES (review N2: an unreadable file is
+    never taken for a missing one; `why` names the file, for the host's own log only)."""
+    data, _missing, err = safe_read_bounded_json(os.path.join(web_dir(), kind, f"{name}.json"),
+                                                 max_bytes=MAX_WEB_FILE_BYTES)
+    return (None, err) if err is not None else (data, None)
+
+
+def web_source_root(name: str) -> str | None:
+    """rrsync root of a computer: from its enrolment record, else from the last sync result."""
+    info = read_web_object("sources", name)[0]
+    if info and isinstance(info.get("root"), str):
+        return info["root"]
+    status = read_web_object("status", name)[0]
+    eff = status.get("effective_config") if status else None
+    return eff["root"] if isinstance(eff, dict) and isinstance(eff.get("root"), str) else None
 
 
 def validate_host_vault(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, str | None]:

@@ -211,9 +211,9 @@ def test_the_first_save_starts_from_the_empty_selection_the_page_browsed_with(ho
     """Review B1: a new computer has nothing saved (revision 0); the page starts from common.page_selection (no units,
     the computer's globals), checks a folder and saves revision 1.  Saving the empty start as it is stays last_unit."""
     cvc = host.intake.cvc
-    rev, start = cvc.page_selection(None, {"root": "/data", "exclude": ["*.tmp"], "keep_env": True,
-                                          "respect_gitignore": True}, root="/data")
-    assert rev == 0 and start["units"] == []
+    rev, start, unusable = cvc.page_selection(None, {"root": "/data", "exclude": ["*.tmp"], "keep_env": True,
+                                                    "respect_gitignore": True}, root="/data")
+    assert rev == 0 and start["units"] == [] and unusable is None
     assert _save(host, 0, start).get("code") == "last_unit"
     first, err = cvc.toggle_selection(start, "/data/projects", is_dir=True, on=True, root="/data")
     assert err is None and first is not None
@@ -294,6 +294,33 @@ def test_a_dry_run_tells_what_the_saved_selection_would_change(host: Host) -> No
     assert (dry["narrowed"], first["narrowed"]) == ([], []), "re-checking only adds; nothing saved: nothing narrows"
 
 
+@pytest.mark.parametrize("case", ["no_units", "backslash", "root_changed"])
+def test_a_saved_selection_that_no_longer_fits_keeps_its_revision_and_can_be_saved_over(host: Host, case: str) -> None:
+    """Review N5: a saved selection that canonical_selection refuses with the computer's root (no units or a
+    backslash, written by hand; or the root changed when the computer joined again) was shown as nothing saved
+    (revision 0): every save from the page then conflicted, refresh or not.  It keeps its revision, is shown with no
+    units and its own globals, says why, and a save from that revision replaces it."""
+    cvc = host.intake.cvc
+    cfg_path = host.web / "config" / "desktop.json"
+    assert _save(host, 0)["revision"] == 1
+    doc, root = read_json(cfg_path), "/data"
+    if case == "root_changed":
+        write_json(host.web / "sources" / "desktop.json", {"root": "/home/alice", "host": "192.0.2.10", "port": 22})
+        root = "/home/alice"
+    else:
+        doc = {**doc, "revision": 2, "units": [] if case == "no_units" else
+               [{"path": "/data/bad\\folder", "include": None, "exclude": []}]}
+        write_json(cfg_path, doc)
+    assert cvc.page_selection_blocked(doc, config_unreadable=False, status_unreadable=True) is None
+    rev, shown, why = cvc.page_selection(doc, {"root": root}, root=root)
+    assert (rev, shown, bool(why)) == (doc["revision"], {"globals": doc["globals"], "units": []}, True), why
+    fresh = cvc.toggle_selection(shown, f"{root}/projects", is_dir=True, on=True, root=root)[0]
+    assert _save(host, 0, fresh)["code"] == "conflict", "what the page did when it took it for nothing saved"
+    assert read_json(cfg_path) == doc
+    res = _save(host, rev, fresh)
+    assert (res["ok"], res["revision"]) == (True, rev + 1) and read_json(cfg_path)["units"] == fresh["units"]
+
+
 @pytest.mark.parametrize("content", [b"{not json", b"[]", b'{"schema": 9, "revision": 4}', b'{"schema": 2}'])
 def test_a_saved_selection_that_cannot_be_read_is_never_overwritten(host: Host, content: bytes) -> None:
     cfg_path = host.web / "config" / "desktop.json"
@@ -303,6 +330,12 @@ def test_a_saved_selection_that_cannot_be_read_is_never_overwritten(host: Host, 
         res = _save(host, 0, dry_run=dry_run)
         assert cfg_path.read_bytes() == content, res
         assert (res["ok"], res.get("code")) == (False, "host_refused") and "无法读取" in res["error"], res
+    # The page reads it the same way (common.saved_selection_revision): neither shown nor browsed against.
+    try:
+        doc, unparsable = json.loads(content), False
+    except ValueError:
+        doc, unparsable = None, True
+    assert host.intake.cvc.page_selection_blocked(doc, config_unreadable=unparsable, status_unreadable=False)
 
 
 def _wide_selection(units: int, name_len: int) -> dict[str, Any]:
@@ -399,7 +432,7 @@ def test_an_answer_too_large_to_reach_the_page_is_refused_before_anything_is_wri
     assert read_json(cfg_path)["units"][0]["exclude"] == []
 
 
-def _padded(excludes: int, pad: int) -> dict[str, Any]:
+def _padded(excludes: int, pad: int, unit: str = LONG_UNIT) -> dict[str, Any]:
     """_long(excludes) with `pad` more characters spread over its names (each one appears twice in the answer)."""
     names = [f"item{i:03d}" for i in range(excludes)]
     for i in range(len(names)):
@@ -407,43 +440,66 @@ def _padded(excludes: int, pad: int) -> dict[str, Any]:
         names[i], pad = names[i] + "k" * take, pad - take
     assert pad == 0
     return {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True},
-            "units": [{"path": LONG_UNIT, "include": None, "exclude": names}]}
+            "units": [{"path": unit, "include": None, "exclude": names}]}
 
 
-def test_a_dry_run_and_a_save_decide_alike_to_the_byte(host: Host) -> None:
+@pytest.mark.parametrize("saved", [1, 9999, 99999], ids=["next_2", "next_10000", "next_100000"])
+def test_a_dry_run_and_a_save_decide_alike_to_the_byte(host: Host, saved: int) -> None:
     """Review batch 2rr B5a: a dry run answers with revision null, longer than a revision of up to three digits, so
     measuring only the save's answer let a dry run through whose answer was one or two bytes over what the gate reads
-    (7,186 bytes of selection: 524,289 bytes of answer, read by the gate as nothing).  Both answers are measured and
-    the larger decides: up to the last byte that fits both are accepted and read whole, from the next both refused."""
-    gate = load_script_module(SYSTEM_DIR / "code-vault-gate", "code_vault_gate_b5a")
-    limit = host.intake.cvc.MAX_WEB_FILE_BYTES
+    (7,186 bytes of selection: 524,289 bytes of answer, read by the gate as nothing).  Review 2rrr N7: from five
+    digits on it is the other way round, the save's answer is the larger.  Both answers are measured and the larger
+    decides: up to the last byte that fits both are accepted and read whole, from the next both are refused, also
+    where the smaller one alone would still fit (measuring only one of them fails here, whichever it is)."""
+    gate = load_script_module(SYSTEM_DIR / "code-vault-gate", f"code_vault_gate_b5a_{saved}")
+    cvc = host.intake.cvc
+    limit = cvc.MAX_WEB_FILE_BYTES
     cfg_path = host.web / "config" / "desktop.json"
+    gap = len(str(saved + 1)) - len("null")           # the save's answer minus the dry run's
+    _save(host, 0, _long(0))
+
+    def saved_as(unit: str) -> bytes:
+        doc = cvc.selection_document(_padded(0, 0, unit), saved, "2026-12-13T00:00:00Z")
+        cvc.atomic_write_json(str(cfg_path), doc, 0o644)
+        return cfg_path.read_bytes()
+
+    before = saved_as(LONG_UNIT)
 
     def send(selection: dict[str, Any], dry_run: bool) -> tuple[dict[str, Any], int, dict[str, Any] | None]:
-        res = _save(host, 1, selection, dry_run=dry_run)
+        res = _save(host, saved, selection, dry_run=dry_run)
         request_id = f"{1000 + host.seq}-{host.seq:016x}"
         return res, (host.web / "result" / f"{request_id}.json").stat().st_size, gate.r_result({"id": request_id})["result"]
 
-    assert _save(host, 0, _long(0))["revision"] == 1
-    before = cfg_path.read_bytes()
     lo, hi = 0, 200                                   # the most places whose dry-run answer fits
     while hi - lo > 1:
         mid = (lo + hi) // 2
-        lo, hi = (mid, hi) if _save(host, 1, _long(mid), dry_run=True)["ok"] else (lo, mid)
-    z0, z1 = send(_padded(lo, 0), True)[1], send(_padded(lo, 1), True)[1]
-    step = z1 - z0
-    last = (limit - z0) // step                       # the most padding whose dry-run answer fits
-    over = z0 + step * (last + 1)
-    # The narrow window of the review: one more character puts the dry run's answer over, not the save's.
-    assert step == 2 and limit < over <= limit + step and over - len("null") + len("2") <= limit, (z0, step, over)
+        lo, hi = (mid, hi) if _save(host, saved, _long(mid), dry_run=True)["ok"] else (lo, mid)
+    # Each character of padding adds two bytes (the name is in the selection and in `narrowed`).  Pick the unit path
+    # (one character longer flips the parity, as in the review's experiment) and the number of places whose last
+    # padding that fits leaves the smaller answer within the limit one character later: the window.
+    for unit in (LONG_UNIT, LONG_UNIT + "x"):
+        before = saved_as(unit)
+        for n in (lo - 1, lo - 2):
+            res, z0, _read = send(_padded(n, 0, unit), True)
+            last = (limit - z0 - max(0, gap)) // 2   # the most padding whose larger answer fits
+            if res["ok"] and z0 + 2 * (last + 1) + min(0, gap) <= limit:
+                break
+        else:
+            continue
+        break
+    else:
+        pytest.fail("no unit path and number of places give the window")
+    assert send(_padded(n, 1, unit), True)[1] == z0 + 2
 
-    res, size, read = send(_padded(lo, last), True)
-    assert res["ok"] and res["revision"] is None and size == z0 + step * last <= limit and read == res
-    res, size, read = send(_padded(lo, last), False)
-    assert res["ok"] and res["revision"] == 2 and size == z0 + step * last - 3 and read == res
-    cfg_path.write_bytes(before)                      # back to revision 1 for the next try
     for dry_run in (True, False):
-        res, size, read = send(_padded(lo, last + 1), dry_run)
+        res, size, read = send(_padded(n, last, unit), dry_run)
+        assert res["ok"] and res["revision"] == (None if dry_run else saved + 1) and read == res, (dry_run, res)
+        assert size == z0 + 2 * last + (0 if dry_run else gap) <= limit
+        cfg_path.write_bytes(before)                  # back to the saved revision for the next try
+    over = z0 + 2 * (last + 1) + max(0, gap)
+    assert limit < over <= limit + 2
+    for dry_run in (True, False):
+        res, size, read = send(_padded(n, last + 1, unit), dry_run)
         assert (res["ok"], res["code"]) == (False, "selection_too_large") and str(over) in res["error"], res
         assert read == res and cfg_path.read_bytes() == before
 

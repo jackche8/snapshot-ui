@@ -1,5 +1,8 @@
 """Part B: the PVE web service (vault_web) on top of the real gate, the real intake and the real sync chain.
 
+Every answer of /api/ these tests get is checked against vault_web/contract.py (Browser.call): the contract the
+page is built on holds for the real service, not only for the fixtures.
+
 Red lines checked here:
   - the page's whole interface is a closed list with no way to delete snapshots, release locks or change retention;
   - every /api route needs a login, and changes need the page's own header and origin;
@@ -32,6 +35,10 @@ from test_vault_known_issues import T0
 from test_vault_report_order import _run_routed_snap, _setup_routed_env
 
 GATE_PATH = SYSTEM_DIR / "code-vault-gate"
+
+
+def _iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 INTAKE_PATH = SYSTEM_DIR / "code-vault-intake"
 PASSWORD = "correct horse battery"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -59,6 +66,9 @@ class Browser:
         cookie = resp.getheader("Set-Cookie")
         if cookie:
             self.cookie = cookie.split(";")[0]
+        if path.startswith("/api/") and method in ("GET", "POST"):
+            errs = contract_errors(method, path, resp, payload, body)
+            assert errs == [], (method, path, resp.status, errs, payload[:300])
         return resp.status, (payload if raw else json.loads(payload)), resp
 
     def get(self, path: str, **kw: Any) -> tuple[int, Any]:
@@ -70,6 +80,22 @@ class Browser:
     def login(self) -> "Browser":
         assert self.post("/api/login", {"password": PASSWORD})[0] == 200
         return self
+
+
+def contract_errors(method: str, path: str, resp: http.client.HTTPResponse, payload: bytes, request: Any) -> list[str]:
+    """What is wrong with one real answer of /api/ by vault_web/contract.py.  A downloaded file (/api/file, 200) is
+    the file itself; a route the contract does not have must be the contract's `no_route` error."""
+    from vault_web import contract
+
+    route = path.split("?", 1)[0]
+    if (method, route) == ("GET", "/api/file") and resp.status == 200:
+        return []
+    if not (resp.getheader("Content-Type") or "").startswith("application/json"):
+        return [f"not JSON: {resp.getheader('Content-Type')}"]
+    body = json.loads(payload)
+    if (method, route) not in contract.ENDPOINTS:
+        return [] if resp.status == 404 and body == contract.error_body("no_route")[1] else ["unknown route answered"]
+    return contract.validate_response(method, route, resp.status, body, request if method == "POST" else None)
 
 
 class Web:
@@ -118,10 +144,11 @@ class Web:
 # ---------------------------------------------------------------------------
 
 def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
-    from vault_web import gate as gate_client, server
+    from vault_web import contract, gate as gate_client, server
 
-    assert set(server.ROUTES) == {
+    assert set(server.ROUTES) == set(contract.ENDPOINTS) == {
         ("GET", "/api/session"), ("POST", "/api/login"), ("POST", "/api/logout"), ("GET", "/api/overview"),
+        ("GET", "/api/live/ls"), ("GET", "/api/live/preview"), ("GET", "/api/selection"), ("POST", "/api/selection"),
         ("GET", "/api/snapshots"), ("GET", "/api/ls"), ("GET", "/api/preview"), ("GET", "/api/file"),
         ("GET", "/api/versions"), ("POST", "/api/backup-now"),
         ("POST", "/api/restore-command"), ("POST", "/api/join"), ("GET", "/api/join"),
@@ -167,10 +194,10 @@ class Chain:
         self.mount = Path(self.p["mountpoint"])
         self.web = Web(tmp_path, monkeypatch, self.web_dir, load_script_module(INTAKE_PATH, f"code_vault_intake_web_{_SEQ[0]}"), T0)
 
-    def round(self, at: int) -> list[str]:
+    def round(self, at: int, env: dict[str, str] | None = None) -> list[str]:
         """One real host round; then expose what fakezfs snapshotted the way ZFS would under .zfs/snapshot."""
         res = _run_routed_snap(self.p, now_ts=T0 + at, extra_env={
-            "CODE_VAULT_BOOTTIME": str(32_100 + at), "CODE_VAULT_WEB_DIR": str(self.web_dir)})
+            "CODE_VAULT_BOOTTIME": str(32_100 + at), "CODE_VAULT_WEB_DIR": str(self.web_dir), **(env or {})})
         assert res.returncode == 0, res.stderr
         names = [s["name"] for s in _zfs_snaps(self.p)]
         for name in names:
@@ -197,12 +224,13 @@ def test_login_is_required_and_changes_must_come_from_the_page(chain: Chain) -> 
     for (method, path), (_name, need_login) in server.ROUTES.items():
         if need_login:
             status, body = anon.call(method, path, {} if method == "POST" else None)[:2]
-            assert status == 401 and body["error"] == "请先登录", (method, path)
+            assert status == 401 and body["error"] == {"code": "unauthorized", "message": "请先登录"}, (method, path)
     for method in ("DELETE", "PUT", "PATCH"):
         assert anon.call(method, "/api/overview", raw=True)[0] == 501
     assert anon.get("/api/nothing")[0] == 404 and anon.get("/../etc/passwd")[0] == 404
 
-    assert anon.post("/api/login", {"password": "wrong"})[0] == 401
+    assert anon.post("/api/login", {"password": "wrong"}) == (401, {"ok": False, "error": {"code": "wrong_password", "message": "密码不对"}})
+    assert anon.post("/api/login", {"password": 7})[1]["error"]["code"] == "invalid", "the contract's request shape"
     b = chain.web.browser().login()
     assert "HttpOnly" in b.call("POST", "/api/login", {"password": PASSWORD})[2].getheader("Set-Cookie")
     assert b.get("/api/overview")[0] == 200
@@ -239,11 +267,15 @@ def test_browse_preview_download_versions_and_restore(chain: Chain, tmp_path: Pa
     b = chain.web.browser().login()
 
     status, ov = b.get("/api/overview")
-    assert status == 200 and [s["name"] for s in ov["sources"]] == ["desktop"]
-    src = ov["sources"][0]
-    assert src["state"] == "ok" and src["root"] == "/data" and src["managed"] is False and src["snapshot_count"] == 2
-    assert src["dirs"] == [{"path": "/data/projects", "state": "ok", "reason": src["reason"], "exclude": []}]
-    assert src["keep"] == {"keep_all_days": 7, "keep_daily_days": 30, "every_minutes": 20}
+    assert status == 200 and [c["name"] for c in ov["computers"]] == ["desktop"]
+    c = ov["computers"][0]
+    assert (c["state"], c["online"], c["roots"], c["backup_requested"]) == ("ok", True, ["/data"], False)
+    assert c["keep"] == {"keep_all_days": 7, "keep_daily_days": 30, "every_minutes": 20}
+    assert c["last_seen"] == _iso(T0 + 1320) and c["last_backup"] is not None and c["next_round"] > ov["now"]
+    # nothing saved on the page yet: the computer's own folder is what is selected, with last round's size
+    sel = c["selection"]
+    assert (sel["revision"], sel["applied_revision"], sel["pending_revision"], sel["items"], sel["pending_items"]) == (0, None, None, 1, 0)
+    assert sel["files"] == 3 and sel["bytes"] == len("print('v1')\n") + len(PNG) + 300
 
     listed = b.get("/api/snapshots?source=desktop")[1]["snapshots"]
     report_order = [s["name"] for s in read_json(chain.web_dir / "status" / "desktop.json")["report"]["snapshots"]]
@@ -275,14 +307,15 @@ def test_browse_preview_download_versions_and_restore(chain: Chain, tmp_path: Pa
     for path in ("/data/projects/passwd-link", "/etc/passwd", "/data/../etc/passwd", "/data/projects/../../etc/passwd", "data"):
         for route in ("preview", "file"):
             status, payload, _ = b.call("GET", f"/api/{route}?source=desktop&snap={new}&path={path}", raw=True)
-            assert status in (400, 403, 404) and b"root:" not in payload, (route, path, status)
-    assert b.get("/api/ls?source=desktop&snap=code-20261213-000000/../..&path=/data")[0] == 400
-    assert b.get("/api/ls?source=nobody&snap=" + new + "&path=/data")[0] == 404
+            assert status in (400, 403, 404, 422) and b"root:" not in payload, (route, path, status)
+    assert b.get("/api/ls?source=desktop&snap=code-20261213-000000/../..&path=/data")[1]["error"]["code"] == "invalid"
+    assert b.get("/api/ls?source=nobody&snap=" + new + "&path=/data") == (404, {"ok": False, "error": {
+        "code": "not_enrolled", "message": "没有这台电脑"}})
 
     # Restore: the page only hands out a one-time command; the computer runs it and nothing is overwritten.
     status, res = b.post("/api/restore-command", {"source": "desktop", "snap": old, "path": "/data/projects"})
     assert status == 200 and res["command"].startswith(f"code-vault-restore '{chain.web.base}/r/") and "/data/restore/" in res["note"]
-    assert b.post("/api/restore-command", {"source": "desktop", "snap": old, "path": "/data/projects/gone.txt"})[0] == 404
+    assert b.post("/api/restore-command", {"source": "desktop", "snap": old, "path": "/data/projects/gone.txt"})[1]["error"]["code"] == "not_found"
     assert b.post("/api/restore-command", {"source": "desktop", "snap": old, "path": "/data/projects/passwd-link"})[0] == 404
     url = res["command"].split("'")[1]
     dest = tmp_path / "restore"
@@ -355,19 +388,13 @@ def test_sensitive_files_are_never_shown_or_downloaded_from_history_but_can_be_r
     assert status == 200 and res["command"].startswith("code-vault-restore '"), res
 
 
-def _select(chain: Chain, units: list[tuple[str, list[str]]], base: int, exclude: list[str] | None = None) -> dict[str, Any]:
-    """Save a selection the way the page does: a `selection` request through the gate, answered by the real intake."""
-    from vault_web import gate as gate_client
-
-    gate = gate_client.Gate(chain.web.sock)
+def _select(b: Browser, units: list[tuple[str, list[str]]], base: int, exclude: list[str] | None = None,
+            dry_run: bool | None = None) -> tuple[int, dict[str, Any]]:
+    """Save (or try) a selection the way the page does: POST /api/selection, answered by the real intake."""
     selection = {"globals": {"exclude": exclude or [], "keep_env": True, "respect_gitignore": True},
                  "units": [{"path": path, "include": None, "exclude": ex} for path, ex in units]}
-    request_id = gate.post_request({"kind": "selection", "source": "desktop", "base_revision": base, "selection": selection})
-    deadline = time.monotonic() + 20
-    while (res := gate.get("/v1/result", id=request_id)["result"]) is None:
-        assert time.monotonic() < deadline, "intake did not answer"
-        time.sleep(0.03)
-    return res
+    body = {"source": "desktop", "base_revision": base, "selection": selection}
+    return b.post("/api/selection", {**body, "dry_run": dry_run} if dry_run is not None else body)
 
 
 def test_selection_backup_now_and_states(chain: Chain) -> None:
@@ -381,38 +408,48 @@ def test_selection_backup_now_and_states(chain: Chain) -> None:
     assert not cfg_path.exists(), "until the first change on the page the computer's own list keeps driving"
     assert b.post("/api/dirs", {"source": "desktop", "action": "remove", "dir": "/data/projects"})[0] == 404, \
         "the A page's directory list entry is gone: it bypassed the revision"
+    start = b.get("/api/selection?source=desktop")[1]
+    assert start == {"revision": 0, "applied_revision": None, "updated_at": None,
+                     "selection": {"globals": start["selection"]["globals"], "units": []}}
 
-    # Check a second folder on PVE; the computer's own list stays what it is.
-    assert _select(chain, [("/data/notes", []), ("/data/projects", [])], 0)["revision"] == 1
-    src = b.get("/api/overview")[1]["sources"][0]
-    assert src["managed"] is True and [d["path"] for d in src["dirs"]] == ["/data/notes", "/data/projects"]
-    assert [d["state"] for d in src["dirs"]] == ["waiting", "ok"], "a new folder waits for its first sync"
+    # A dry run saves nothing; then check a second folder on PVE; the computer's own list stays what it is.
+    status, dry = _select(b, [("/data/notes", []), ("/data/projects", [])], 0, dry_run=True)
+    assert status == 200 and (dry["revision"], dry["applies_at"], dry["widens"]) == (None, None, True) and not cfg_path.exists()
+    status, saved = _select(b, [("/data/notes", []), ("/data/projects", [])], 0)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert status == 200 and saved["revision"] == 1 and saved["applies_at"] == c["next_round"] > b.get("/api/overview")[1]["now"]
+    assert {k: c["selection"][k] for k in ("revision", "applied_revision", "pending_revision", "items", "pending_items")} == \
+        {"revision": 1, "applied_revision": None, "pending_revision": 1, "items": 2, "pending_items": 1}, \
+        "notes waits for its first size; projects keeps the one of the last round"
 
     # Exclude rules: global and per folder.
-    saved = _select(chain, [("/data/notes", ["drafts/"]), ("/data/projects", [])], 1, exclude=["*.log", "node_modules/"])
-    assert saved["revision"] == 2
+    status, saved = _select(b, [("/data/notes", ["drafts/"]), ("/data/projects", [])], 1, exclude=["*.log", "node_modules/"])
+    assert (status, saved["revision"]) == (200, 2)
     cfg = read_json(cfg_path)
     assert cfg["globals"]["exclude"] == ["*.log", "node_modules/"] and cfg["units"][0]["exclude"] == ["drafts/"]
-    src = b.get("/api/overview")[1]["sources"][0]
-    assert src["exclude"] == ["*.log", "node_modules/"] and [d["exclude"] for d in src["dirs"]] == [["drafts/"], []]
-    assert _select(chain, [("/data/notes", ["../x"])], 2)["code"] == "invalid"
-    assert _select(chain, [("/data/notes", [])], 1)["code"] == "conflict"
+    got = b.get("/api/selection?source=desktop")[1]
+    assert (got["revision"], got["selection"], got["updated_at"]) == (2, saved["selection"], cfg["updated_at"])
+    assert _select(b, [("/data/notes", ["../x"])], 2)[1]["error"]["code"] == "invalid"
+    assert _select(b, [("/data/notes", [])], 1)[0:2] == (409, {"ok": False, "error": {
+        "code": "conflict", "message": "勾选已经在别处改过，请刷新后再保存"}})
 
     # Back up now: a request for the host, which keeps its own minimum interval.
     status, res = b.post("/api/backup-now", {"source": "desktop"})
     assert status == 200 and "PVE" in res["note"], res
     assert read_json(chain.web_dir / "request" / "desktop.json")["nonce"].startswith("web-")
-    assert b.get("/api/overview")[1]["sources"][0]["backup_requested"] is True
+    assert b.get("/api/overview")[1]["computers"][0]["backup_requested"] is True
     names = chain.round(1320)
     mirror = chain.mount / "data"
     assert (mirror / "notes" / "todo.md").read_text() == "n0\n" and len(names) == 2
-    src = b.get("/api/overview")[1]["sources"][0]
-    assert src["state"] == "ok" and [d["state"] for d in src["dirs"]] == ["ok", "ok"] and src["backup_requested"] is False
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["backup_requested"]) == ("ok", False)
+    assert {k: c["selection"][k] for k in ("applied_revision", "pending_revision", "items", "pending_items")} == \
+        {"applied_revision": 2, "pending_revision": None, "items": 2, "pending_items": 0}
 
     # Uncheck a folder: future syncs stop; what is already in the vault stays, snapshots included.  The last one stays.
-    assert _select(chain, [("/data/projects", [])], 2)["revision"] == 3
-    assert _select(chain, [], 3)["code"] == "last_unit"
-    assert [d["path"] for d in b.get("/api/overview")[1]["sources"][0]["dirs"]] == ["/data/projects"]
+    assert _select(b, [("/data/projects", [])], 2)[1]["revision"] == 3
+    assert _select(b, [], 3)[1]["error"]["code"] == "last_unit"
+    assert [u["path"] for u in b.get("/api/selection?source=desktop")[1]["selection"]["units"]] == ["/data/projects"]
 
     def history_states(snap: str, path: str) -> dict[str, str]:
         status, body = b.get(f"/api/ls?source=desktop&snap={snap}&path={path}")
@@ -426,8 +463,8 @@ def test_selection_backup_now_and_states(chain: Chain) -> None:
     assert {k: v for k, v in history_states(after[-1], "/data").items() if k in ("notes", "projects")} == \
         {"notes": "stopped", "projects": "active"}
     assert history_states(after[-1], "/data/notes")["todo.md"] == "stopped"
-    usage = b.get("/api/overview")[1]["sources"][0]["vault_usage"]
-    assert usage is not None and usage["quota"] > 0 and 0 <= usage["percent"] < 80 and usage["stopped"] is False, usage
+    usage = b.get("/api/overview")[1]["computers"][0]["vault_usage"]
+    assert usage["quota"] > 0 and 0 <= usage["percent"] < 80 and usage["stopped"] is False, usage
     assert set(names) <= set(after), "no snapshot was deleted by unchecking a folder"
     assert (mirror / "notes" / "todo.md").read_text() == "n0\n"
     assert all(s["name"] in after for s in b.get("/api/snapshots?source=desktop")[1]["snapshots"])
@@ -436,19 +473,150 @@ def test_selection_backup_now_and_states(chain: Chain) -> None:
 
     # Failed and overdue.
     chain.round(3960)
-    assert b.get("/api/overview")[1]["sources"][0]["state"] == "ok"
+    assert b.get("/api/overview")[1]["computers"][0]["state"] == "ok"
     chain.web.clock[0] += 3 * 86400
     b.login()
-    src = b.get("/api/overview")[1]["sources"][0]
-    assert src["state"] == "stale" and "超过" in src["reason"]
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert c["state"] == "stale" and "超过" in c["reason"]
     status_path = chain.web_dir / "status" / "desktop.json"
     write_json(status_path, {**read_json(status_path), "settings_error": "PVE 上保存的目录设置无法读取"})
-    src = b.get("/api/overview")[1]["sources"][0]
-    assert (src["state"], src["reason"]) == ("failed", "PVE 上保存的目录设置无法读取")
-    write_json(status_path, {"source": "desktop", "report": {"schema_version": 3, "status": "backed_up"}})
-    src = b.get("/api/overview")[1]["sources"][0]
-    assert src["state"] == "failed" and src["reason"].startswith("报告无法读取"), "a broken report never shows as fine"
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["reason"]) == ("failed", "PVE 上保存的目录设置无法读取")
+    good = read_json(status_path)
+    write_json(status_path, {**good, "settings_error": None, "report": {"schema_version": 3, "status": "backed_up"}})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert c["state"] == "failed" and c["reason"].startswith("报告无法读取"), "a broken report never shows as fine"
+    # Offline: the last round could not reach it; last_seen stays the last round that did.
+    write_json(status_path, {**good, "settings_error": None, "last_round": {"at": _iso(T0 + 5280), "outcome": "unreachable"}})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["state"], c["last_seen"]) == (False, "offline", good["last_seen"]) and good["last_seen"] == _iso(T0 + 3960)
+    # Review N5: a saved selection that no longer fits (here no units, written by hand) keeps its revision: the page
+    # says why, starts from no units, and a save from that revision replaces it.
+    write_json(status_path, good)
+    saved_doc = read_json(cfg_path)
+    write_json(cfg_path, {**saved_doc, "units": []})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert c["state"] == "failed" and c["reason"].startswith("PVE 上保存的勾选在这台电脑上用不了"), c["reason"]
+    got = b.get("/api/selection?source=desktop")[1]
+    assert (got["revision"], got["selection"]["units"]) == (saved_doc["revision"], [])
+    assert b.post("/api/backup-now", {"source": "desktop"})[1]["error"] == {"code": "host_refused", "message": c["reason"]}
+    assert _select(b, [("/data/projects", [])], got["revision"])[1]["revision"] == got["revision"] + 1
+    assert not b.get("/api/overview")[1]["computers"][0]["reason"].startswith("PVE 上保存的勾选在这台电脑上用不了")
+    # Review N2: a status or a saved selection the host cannot read is said, never taken for "nothing yet".
+    status_path.write_text("{")
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["reason"]) == ("failed", "PVE 上这台电脑的状态文件读不了，详情见 PVE 日志")
+    write_json(status_path, good)
+    cfg_path.write_text("[]")
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert c["state"] == "failed" and "保存的勾选读不了" in c["reason"]
+    assert b.get("/api/selection?source=desktop")[1]["error"] == {"code": "host_refused", "message": c["reason"]}
+    assert _select(b, [("/data/projects", [])], 4)[1]["error"]["code"] == "host_refused", "and never overwritten"
+    assert cfg_path.read_text() == "[]"
     assert chain.p["snap_cfg"].read_bytes() == snap_json_before, "nothing the page did touched the host's retention settings"
+
+
+def _big(pad: int) -> dict[str, Any]:
+    """Six units of 200 rules (about 60 KB to send, well over the host's 64 KiB once saved with indentation), and
+    `pad` more ASCII characters on the rules: each one makes every form of the request one byte longer."""
+    units = []
+    for u in range(6):
+        rules = [f"{i:03d}" + "x" * 43 for i in range(200)]
+        for i in range(200):
+            take = min(100, pad)
+            rules[i], pad = rules[i] + "k" * take, pad - take
+        units.append({"path": f"/data/u{u}", "include": None, "exclude": rules})
+    assert pad == 0
+    return {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True}, "units": units}
+
+
+def test_a_selection_too_large_to_send_is_selection_too_large_for_a_dry_run_and_a_save_alike(chain: Chain) -> None:
+    """Coordinator ruling after review 2rr: a dry run is longer than its save by `"dry_run": true` on the page's request
+    (and one byte shorter on the gate's, `true` against `false`).  Where either crosses the page service's limit or
+    the gate's, one of the two used to be refused as request_too_large and the other judged by intake as
+    selection_too_large.  Every too-large selection request is selection_too_large (413), wherever it is stopped."""
+    from vault_web import server
+
+    (chain.projects / "app.py").write_text("v0\n")
+    chain.round(0)
+    b = chain.web.browser().login()
+    cfg_path = chain.web_dir / "config" / "desktop.json"
+    gate = chain.web.httpd.app.service.gate
+    sent: list[int] = []
+    real_json = gate._json
+    gate._json = lambda method, path, params=None, body=None: (
+        sent.append(len(body)) if path == "/v1/requests" else None, real_json(method, path, params, body))[1]
+    gate_limit = load_script_module(GATE_PATH, "code_vault_gate_limit").MAX_REQUEST_BYTES
+
+    def body(pad: int, dry: bool) -> dict[str, Any]:
+        return {"source": "desktop", "base_revision": 0, "selection": _big(pad), **({"dry_run": True} if dry else {})}
+
+    def page_size(pad: int, dry: bool) -> int:
+        return len(json.dumps(body(pad, dry)).encode())          # what Browser.call sends
+
+    def gate_size(pad: int, dry: bool) -> int:
+        sent.clear()
+        b.post("/api/selection", body(pad, dry))
+        assert len(sent) == 1, "it was sent to the gate"
+        return sent[0]
+
+    # Small enough for both limits: intake judges both, by the saved form.
+    assert page_size(0, True) < server.MAX_BODY and gate_size(0, False) < gate_limit
+    to_gate = {dry: gate_size(0, dry) - page_size(0, dry) for dry in (True, False)}
+    page_pad = server.MAX_BODY - page_size(0, False)               # the save just fits the page service, the dry run not
+    gate_pad = gate_limit - (page_size(0, True) + to_gate[True])   # the dry run just fits the gate, the save not
+    assert page_size(page_pad, False) == server.MAX_BODY < page_size(page_pad, True)
+    assert page_size(gate_pad, True) + to_gate[True] == gate_limit < page_size(gate_pad, False) + to_gate[False]
+    for pad in (0, gate_pad, page_pad):
+        answers = []
+        for dry in (True, False):
+            status, res = b.post("/api/selection", body(pad, dry))
+            answers.append((status, res["error"]["code"]))
+            assert not cfg_path.exists(), (pad, dry)
+        assert answers == [(413, "selection_too_large")] * 2, (pad, answers)
+
+
+def test_a_computer_a_round_cannot_reach_is_offline_since_the_last_round_that_did(chain: Chain) -> None:
+    """Overview online and last_seen from real rounds: every round asks the computer first, so a round that reached
+    it (synced, partial, empty, or not due) is when it was last seen; one that could not leaves that as it was."""
+    from vault_web import service
+
+    (chain.projects / "app.py").write_text("v0\n")
+    chain.round(0)
+    b = chain.web.browser().login()
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["state"], c["last_seen"]) == (True, "ok", _iso(T0))
+    chain.round(1320, env={"TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": {"unreachable": "Connection timed out"}})})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["state"], c["reason"], c["last_seen"]) == (False, "offline", service.OFFLINE_TEXT, _iso(T0))
+    chain.round(2640)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["online"], c["state"], c["last_seen"]) == (True, "ok", _iso(T0 + 2640))
+
+
+def test_the_next_round_is_the_first_host_tick_once_the_computer_is_due() -> None:
+    """Overview next_round and a save's applies_at: the host starts a round every HOST_ROUND_MINUTES (its timer), and
+    the container syncs once every_minutes have passed since the last success; "back up now" does not wait."""
+    from vault_web import service
+
+    cvc = load_script_module(SYSTEM_DIR / "code_vault_common.py", "cvc_next_round")
+    timer = (SYSTEM_DIR / "code-vault-snap.timer").read_text()
+    assert f"OnCalendar=*:0/{cvc.HOST_ROUND_MINUTES}\n" in timer, "the interval is the timer's"
+    tick = cvc.HOST_ROUND_MINUTES * 60
+    now = 1_765_599_900 + 7                       # 7 s after a tick
+    assert (now - 7) % tick == 0
+    svc = service.Service(None, None, now=lambda: now)  # type: ignore[arg-type]
+    rep = {"settings": {"every_minutes": 20}, "last_success": now - 100}
+    src: dict[str, Any] = {"name": "desktop", "status": {}}
+    assert svc._next_round(src, rep, now) == -(-(now - 100 + 1200) // tick) * tick, "the first tick once due"
+    for due_already in ({**rep, "last_success": now - 3600}, None):
+        assert svc._next_round(src, due_already, now) == now - 7 + tick, "due now: the next tick, never now"
+    on_tick = now - 7
+    assert svc._next_round(src, None, on_tick) == on_tick + tick, "due exactly on a tick that is now: the next one"
+    asked = {**src, "request": {"nonce": "web-1", "requested_at": cvc.iso_utc(now - 60)}}
+    assert svc._next_round(asked, rep, now) == now - 7 + tick, "back up now: the next tick"
+    served = {**asked, "status": {"served_request": "web-1"}}
+    assert svc._next_round(served, rep, now) > now - 7 + tick, "once served, the interval counts again"
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +629,11 @@ def joiner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     web = Web(tmp_path, monkeypatch, host.web, host.intake, T0)
     yield host, web
     web.close()
+
+
+def JOIN_PAGE_BODY(name: str, root: str, host: str | None = None, port: int = 22) -> dict[str, Any]:  # noqa: N802
+    """What the page posts to start adding a computer (web/pve/app.js; contract.JOIN_START_BODY)."""
+    return {"name": name, "root": root, "host": host, "port": port}
 
 
 def _pc(web: Web, code: str, action: str, body: Any = None, raw: bool = False) -> tuple[int, Any]:
@@ -476,8 +649,11 @@ def test_join_code_is_single_use_bound_to_one_computer_and_confirmed_first(joine
     for bad in ({"name": "Lap Top", "root": "/home/alice"}, {"name": "laptop", "root": "home"}, {"name": "laptop", "root": "/"},
                 {"name": "laptop", "root": "/home/a b"}, {"name": "laptop", "root": "/home/alice", "host": "evil.example"},
                 {"name": "laptop", "root": "/home/alice", "port": 0}):
-        assert b.post("/api/join", bad)[0] == 400, bad
-    status, join = b.post("/api/join", {"name": "laptop", "root": "/home/alice"})
+        status, body = b.post("/api/join", {"host": None, "port": 22, **bad})
+        assert (status, body["error"]["code"]) == (422, "invalid"), bad
+    for partial in ({"name": "laptop", "root": "/home/alice"}, {**JOIN_PAGE_BODY("laptop", "/home/alice"), "extra": 1}):
+        assert b.post("/api/join", partial)[1]["error"]["code"] == "invalid", "only what the page sends (the contract)"
+    status, join = b.post("/api/join", JOIN_PAGE_BODY("laptop", "/home/alice"))
     assert status == 200 and join["state"] == "new" and join["expires"] == int(T0 + 24 * 3600)
     code = join["code"]
     assert join["uninstall"] == "sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py"
@@ -494,7 +670,8 @@ def test_join_code_is_single_use_bound_to_one_computer_and_confirmed_first(joine
     assert _pc(web, "x" * 32, "install.py", raw=True)[0] == 410 and _pc(web, code, "secrets", raw=True)[0] == 404
 
     # The computer reports in with its host keys; the page shows the fingerprints for the user to compare.
-    assert _pc(web, code, "hello", {"host_keys": ["ssh-ed25519 not base64!"]})[0] == 400
+    # /j/ keeps A's error body (join.py on the computer reads only its text); the status is the error code's.
+    assert _pc(web, code, "hello", {"host_keys": ["ssh-ed25519 not base64!"]}) == (422, {"ok": False, "error": "主机公钥格式不对"})
     status, hello = _pc(web, code, "hello", {"host_keys": [HOST_KEY], "has_zfs": True, "hostname": "laptop"})
     assert status == 200 and hello["state"] == "confirm" and hello["fingerprints"][0].startswith("SHA256:")
     view = b.get(f"/api/join?code={code}")[1]
@@ -527,20 +704,23 @@ def test_join_code_is_single_use_bound_to_one_computer_and_confirmed_first(joine
     # Used up: running the command again only checks the computer; the code cannot enrol anything else.
     assert _pc(web, code, "hello", {"host_keys": [OTHER_KEY]})[1] == {"state": "used"}
     assert _pc(web, code, "wait")[1] == {"state": "done"} and _pc(web, code, "done", {})[0] == 410
-    names = [s["name"] for s in b.get("/api/overview")[1]["sources"]]
-    assert sorted(names) == ["desktop", "laptop"]
-    laptop = [s for s in b.get("/api/overview")[1]["sources"] if s["name"] == "laptop"][0]
-    assert laptop["state"] == "empty" and laptop["root"] == "/home/alice" and laptop["managed"] is True
+    computers = b.get("/api/overview")[1]["computers"]
+    assert sorted(c["name"] for c in computers) == ["desktop", "laptop"]
+    laptop = [c for c in computers if c["name"] == "laptop"][0]
+    assert (laptop["state"], laptop["roots"], laptop["online"], laptop["last_seen"], laptop["next_round"]) == \
+        ("empty", ["/home/alice"], True, None, None)
+    got = b.get("/api/selection?source=laptop")[1]
+    assert (got["revision"], got["selection"]["units"], got["updated_at"]) == (0, [], None), "nothing picked yet"
 
     # 24 hours, and cancel.
-    code2 = b.post("/api/join", {"name": "tablet", "root": "/home/bob", "host": "192.168.1.77"})[1]["code"]
+    code2 = b.post("/api/join", JOIN_PAGE_BODY("tablet", "/home/bob", "192.168.1.77"))[1]["code"]
     web.clock[0] += 24 * 3600 + 1
     b.login()
     assert _pc(web, code2, "hello", {"host_keys": [HOST_KEY]})[0] == 410
     assert _pc(web, code2, "install.py", raw=True)[0] == 410
     assert b.post("/api/join/confirm", {"code": code2})[0] == 410
     assert b.get(f"/api/join?code={code2}")[1]["state"] == "expired"
-    code3 = b.post("/api/join", {"name": "tablet", "root": "/home/bob"})[1]["code"]
+    code3 = b.post("/api/join", JOIN_PAGE_BODY("tablet", "/home/bob"))[1]["code"]
     assert b.post("/api/join/cancel", {"code": code3})[1] == {"ok": True}
     assert _pc(web, code3, "hello", {"host_keys": [HOST_KEY]})[1] == {"state": "used"}
     assert "tablet" not in read_json(host.snap_json)["sources"]
@@ -549,7 +729,7 @@ def test_join_code_is_single_use_bound_to_one_computer_and_confirmed_first(joine
 def test_join_never_replaces_a_registered_computer_with_other_keys(joiner: tuple[Host, Web]) -> None:
     host, web = joiner
     b = web.browser().login()
-    join = b.post("/api/join", {"name": "desktop", "root": "/data", "host": "192.168.1.10"})[1]
+    join = b.post("/api/join", JOIN_PAGE_BODY("desktop", "/data", "192.168.1.10"))[1]
     assert _pc(web, join["code"], "hello", {"host_keys": [OTHER_KEY]})[0] == 200
     assert b.get(f"/api/join?code={join['code']}")[1]["already_registered"] is True
     b.post("/api/join/confirm", {"code": join["code"]})
@@ -584,7 +764,7 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
     (pc / "root" / ".ssh" / "authorized_keys").write_text(mine)
     (pc / "usr" / "local" / "sbin").mkdir(parents=True)
     (pc / "usr" / "local" / "sbin" / "zfs-vault-agent").write_text("#!/bin/sh\n# an older agent\n")
-    code = b.post("/api/join", {"name": "laptop", "root": "/home/alice"})[1]["code"]
+    code = b.post("/api/join", JOIN_PAGE_BODY("laptop", "/home/alice"))[1]["code"]
     script = tmp_path / "vault-join.py"
     script.write_bytes(_pc(web, code, "install.py", raw=True)[1])
 
@@ -630,7 +810,7 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
     assert before == {str(p): p.read_bytes() for p in pc.rglob("*") if p.is_file() and p.name != "commands.log"}
 
     # A fresh command for the same computer: installed parts are skipped, the same keys are adopted.
-    code2 = b.post("/api/join", {"name": "laptop", "root": "/home/alice"})[1]["code"]
+    code2 = b.post("/api/join", JOIN_PAGE_BODY("laptop", "/home/alice"))[1]["code"]
     script2 = tmp_path / "vault-join-2.py"
     script2.write_bytes(_pc(web, code2, "install.py", raw=True)[1])
     code = code2
@@ -643,7 +823,7 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
         ["create", "-o", f"mountpoint=/{host.parent}/laptop", "-o", "quota=50G", "-o", "snapdir=hidden", f"{host.parent}/laptop"]]
 
     # A different name on a computer that already belongs to the vault is refused before anything is written.
-    code4 = b.post("/api/join", {"name": "other", "root": "/home/alice"})[1]["code"]
+    code4 = b.post("/api/join", JOIN_PAGE_BODY("other", "/home/alice"))[1]["code"]
     script4 = tmp_path / "vault-join-4.py"
     script4.write_bytes(_pc(web, code4, "install.py", raw=True)[1])
     fourth = _run_script(script4, pc, zfs)
@@ -672,7 +852,7 @@ def test_join_script_stops_before_installing_when_the_download_was_tampered_with
     (pc / "etc" / "ssh").mkdir(parents=True)
     (pc / "etc" / "ssh" / "ssh_host_ed25519_key.pub").write_text(HOST_KEY + "\n")
     (pc / "home" / "alice").mkdir(parents=True)
-    code = b.post("/api/join", {"name": "laptop", "root": "/home/alice"})[1]["code"]
+    code = b.post("/api/join", JOIN_PAGE_BODY("laptop", "/home/alice"))[1]["code"]
     script = _pc(web, code, "install.py", raw=True)[1].decode()
     real = web.httpd.app.bundle_sha256
     bad = tmp_path / "bad.py"
