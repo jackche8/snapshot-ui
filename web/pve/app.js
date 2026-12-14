@@ -315,12 +315,13 @@ function selectionError(s) {
 // ------------------------------------------------------------------------ 显示（设计 §5 的调整）
 // 文件夹的大小（决策 #23）：第一期只有单元（unit）有总量，显示上一轮统计，还没算出来时「下一轮统计」；
 // 单元里面的文件夹（包括 include 的文件夹）一律「—」，不承诺以后统计；未勾选「—」。文件显示自己的大小。
+// 是不是单元按草稿算（unit）：合并进别的单元的旧单元，列表里还带着上一轮的统计，也不再显示
 const NO_TOTAL = '不单独统计：第一期只统计备份单元的总量'
 function sizeCell(e, chk, unit) {
   if (e.type === 'file') return { text: fmtSize(e.size) }
   if (e.type === 'link') return { text: '链接' }
   if (e.type !== 'dir') return { text: '' }
-  const st = e.stats
+  const st = unit ? e.stats : null
   const when = st ? `上一轮备份（${fmtHm(st.at)}）时统计` : ''
   const next = unit ? { text: '下一轮统计', title: '保存后，下一轮备份时统计', faint: true } : { text: '—', title: NO_TOTAL }
   if (chk === 'partial') return st ? { text: `已选部分 约 ${fmtSize(st.bytes)}`, short: `约 ${fmtSize(st.bytes)}`, title: `已选部分：${when}，只算已备份的部分` } : next

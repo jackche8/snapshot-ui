@@ -11,7 +11,7 @@
 | `desktop-unsaved.png` | 重新勾选之前取消的文件夹后，底栏显示「未保存」 |
 | `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示 |
 | `desktop-save-widened.png` | 草稿里已经有一条新增（勾选 restore），notes 又从 include 变成整个文件夹：按试算的 `widened` 逐处列出「备份范围有扩大」、按 `narrowed` 逐处列出「不再同步」，页面已经列出的同类行不重复；只要有扩大，保存前一定确认 |
-| `desktop-save-operations.png` | 改动的条数只按 PVE 给出的变化位置（`widened`、`narrowed`）计；页面自己算出的操作（这里是勾选 README.md）另外列在「页面上的操作」里，不另计数 |
+| `desktop-save-operations.png` | 改动的条数只按 PVE 给出的变化位置（`widened`、`narrowed`）计；页面自己算出的操作（这里是勾选 README.md）另外列在「页面上的操作」里，不另计数。背景里 api、site 在草稿里已经合并进 work，不再是单元，大小显示「—」（不显示上一轮的统计）；work 成了单元，还没统计，显示「下一轮统计」 |
 | `desktop-save-tidied.png` | PVE 整理后的勾选和页面上的草稿不同：先说明，列出整理后的改动，保存的是整理后的勾选 |
 | `desktop-switch-guard.png` | 有没保存的改动时切换电脑，先问一句 |
 | `desktop-loading.png` | 打开文件夹时从电脑读取（1 到 3 秒） |

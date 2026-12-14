@@ -507,6 +507,11 @@ def test_every_place_the_backup_shrinks_is_listed(fake: Any, ui: Any) -> None:
     pg.wait_for_selector(".rows .trow >> text=app")
     t.row("app").locator("input").check()
     assert "未保存：勾选有调整" in t.text(".foot.dirty"), "the page's own list has nothing to count"
+    # Sizes (decision #23, S7): in the draft projects is no longer a unit, so the details pane does not show the total
+    # the root listing still carries for it; app, a unit now and not counted yet, waits for the next round.
+    pane_size = pg.locator(".pv .meta").locator("xpath=span[.='大小']/following-sibling::b[1]")
+    assert (pane_size.inner_text(), pane_size.get_attribute("title")) == ("—", "不单独统计：第一期只统计备份单元的总量")
+    assert t.row("app").locator(".sz").inner_text() == "下一轮统计"
     pg.locator(".foot .btn.pri").click()
     pg.wait_for_selector(".dlg >> text=保存 2 处改动")
     rows = [r.inner_text() for r in pg.locator(".dlg .chg li").all()]
@@ -530,7 +535,20 @@ def test_operations_are_listed_apart_from_the_places(fake: Any, ui: Any) -> None
     pg.wait_for_selector(".rows .trow >> text=work")
     t.row("work").locator(".nmb").click()
     pg.wait_for_selector(".rows .trow >> text=README.md")
+    # Sizes (decision #23, S7): api and site are units, with their totals; work is not one yet.
+    def sizes() -> dict[str, tuple[str, str | None]]:
+        return {n: (t.row(n).locator(".sz").inner_text(), t.row(n).locator(".sz").get_attribute("title")) for n in ("api", "site")}
+
+    pane_size = pg.locator(".pv .meta").locator("xpath=span[.='大小']/following-sibling::b[1]")
+    no_total = "不单独统计：第一期只统计备份单元的总量"
+    assert sizes() == {"api": ("约 11.4 MB · 900 个文件", "上一轮备份（11:20）时统计"),
+                       "site": ("已选部分 约 665 KB", "已选部分：上一轮备份（11:20）时统计，只算已备份的部分")}, sizes()
+    assert (pane_size.inner_text(), pane_size.get_attribute("title")) == ("—", no_total)
     t.row("README.md").locator("input").check()
+    # After the tick, the draft has work as one include unit taking in api and site: their old totals are not
+    # shown any more (the listing still carries them), and work, a unit not counted yet, waits for the next round.
+    assert sizes() == {"api": ("—", no_total), "site": ("—", no_total)}, sizes()
+    assert (pane_size.inner_text(), pane_size.get_attribute("title")) == ("下一轮统计", "保存后，下一轮备份时统计")
     pg.locator(".foot .btn.pri").click()
     pg.wait_for_selector(".dlg >> text=保存 1 处改动")
     places = [r.inner_text() for r in pg.locator(".dlg ul.chg:not(.ops) li").all()]
@@ -542,6 +560,8 @@ def test_operations_are_listed_apart_from_the_places(fake: Any, ui: Any) -> None
     pg.locator(".dlg footer .btn.pri").click()
     pg.wait_for_selector("#toast >> text=已保存")
     assert api.selection_posts() == [dry, saved]
+    pg.wait_for_selector(".foot:not(.dirty)")
+    assert sizes() == {"api": ("—", no_total), "site": ("—", no_total)}, ("saved: still not units", sizes())
 
 
 # ---------------------------------------------------------------------------

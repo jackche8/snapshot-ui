@@ -207,6 +207,19 @@ eq([planChk, planUnit], ['all', false])
 eq(P.sizeCell({ type: 'dir', stats: null }, planChk, planUnit), { text: '—', title: '不单独统计：第一期只统计备份单元的总量' })
 eq(P.sizeCell({ type: 'dir', stats: null }, 'partial', false).text, '—', 'partly ticked, not a unit: no total either')
 eq(P.sizeCell({ type: 'dir', stats: null }, 'partial', true).text, '下一轮统计', 'a unit with rules, not counted yet')
+// S7 (review rr4): ticking README.md on studio merges the units api and site into work's include (the dry run of
+// selection_post__*_merge).  The listing still carries their totals from the last round; in the draft they are no
+// longer units, so neither total is shown.  Still units (the saved selection): their totals.
+const studioWork = FX('live_ls__studio_work').entries, merged = FXALL('selection_post__dry_run_merge').request.body.selection
+const studioSaved = FX('selection_get__studio').selection
+for (const [name, chk] of [['api', 'all'], ['site', 'partial']]) {
+  const p = '/data/work/' + name
+  eq([P.draftCheck(merged.units, p, true), P.isUnitDir(merged.units, p, true), !!byName(studioWork, name).stats], [chk, false, true], name)
+  eq(P.sizeCell(byName(studioWork, name), chk, false), { text: '—', title: '不单独统计：第一期只统计备份单元的总量' }, `${name} merged into work: no old total`)
+  eq(P.isUnitDir(studioSaved.units, p, true), true, name)
+}
+eq(P.sizeCell(byName(studioWork, 'api'), 'all', true).text, '约 11.4 MB · 900 个文件', 'api still a unit')
+eq(P.sizeCell(byName(studioWork, 'site'), 'partial', true).text, '已选部分 约 665 KB', 'site still a unit')
 eq(P.sizeCell(byName(rootLs, 'README.md'), 'blocked', false).text, '2 KB')
 eq(P.sizeCell(byName(rootLs, 'latest'), 'none', false).text, '链接')
 
