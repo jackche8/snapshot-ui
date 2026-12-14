@@ -1,0 +1,65 @@
+{
+ "name": "selection_post__error_conflict",
+ "states": [
+  "conflict"
+ ],
+ "note": "保存被拒：conflict",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".pp/tmp/",
+      "node_modules/",
+      ".venv*/",
+      "venv/",
+      "__pycache__/",
+      ".pytest_cache/",
+      ".cache/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "old/",
+       "a[1].log"
+      ]
+     },
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "todo.md",
+       "plan/",
+       "build/"
+      ],
+      "exclude": []
+     }
+    ]
+   }
+  }
+ },
+ "response": {
+  "status": 409,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "conflict",
+    "message": "勾选已经在别处改过，请刷新后再保存"
+   }
+  }
+ }
+}

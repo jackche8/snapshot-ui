@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__error_outside_root",
+ "states": [
+  "outside_root"
+ ],
+ "note": "列目录失败：outside_root",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/link_out"
+  }
+ },
+ "response": {
+  "status": 400,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "outside_root",
+    "message": "这个位置不在可以浏览的根目录里"
+   }
+  }
+ }
+}

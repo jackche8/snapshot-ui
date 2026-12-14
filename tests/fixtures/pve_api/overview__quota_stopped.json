@@ -1,0 +1,48 @@
+{
+ "name": "overview__quota_stopped",
+ "states": [
+  "quota_stopped"
+ ],
+ "note": "数据集用量达到上限，已停止备份（不会删除快照）",
+ "request": {
+  "method": "GET",
+  "path": "/api/overview",
+  "query": {}
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "computers": [
+    {
+     "name": "desktop",
+     "online": true,
+     "state": "failed",
+     "reason": "保险库数据集用量超过配额上限，已停止备份（不会删除快照）",
+     "last_backup": "2026-12-13T11:20:00Z",
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 7,
+      "applied_revision": 7,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-13T11:20:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 51539607552,
+      "quota": 53687091200,
+      "percent": 96.0,
+      "warn": true,
+      "stopped": true
+     }
+    }
+   ]
+  }
+ }
+}

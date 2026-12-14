@@ -868,6 +868,22 @@ def validate_vault_config(
     return result, None
 
 
+# ---- v2 live browsing: error codes shared by container, host and web page --------
+# The single list of codes a live browse/preview request can end with.  The sync
+# container emits them, code-vault-live and the gate pass them through, and
+# vault_web/contract.py maps them to HTTP statuses for the page.  Text is what the
+# page shows; it never contains file names or contents.
+LIVE_ERRORS: dict[str, str] = {
+    "offline": "电脑现在连不上（关机、断网或休眠）",
+    "timeout": "读取超时，请稍后再试",
+    "unreadable": "没有读取这个位置的权限",
+    "not_found": "这个位置不存在了（可能已被删除或改名）",
+    "outside_root": "这个位置不在可以浏览的根目录里",
+    "is_link": "这是一个符号链接，不能展开或预览",
+    "busy": "这台电脑同时读取的请求太多，请稍后再试",
+}
+
+
 # ---- PVE-managed vault settings (part B) ----------------------------------
 # The web page on PVE may change only which directories are synced and what is
 # excluded.  Retention, schedule and identity never come from the web.

@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__error_not_found",
+ "states": [
+  "not_found"
+ ],
+ "note": "列目录失败：not_found",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/gone"
+  }
+ },
+ "response": {
+  "status": 404,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "not_found",
+    "message": "这个位置不存在了（可能已被删除或改名）"
+   }
+  }
+ }
+}

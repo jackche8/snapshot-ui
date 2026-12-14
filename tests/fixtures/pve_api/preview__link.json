@@ -1,0 +1,25 @@
+{
+ "name": "preview__link",
+ "states": [
+  "link"
+ ],
+ "note": "符号链接：只显示指向，不预览",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "latest"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "link",
+   "size": 12,
+   "mtime": "2026-12-13T11:20:00Z"
+  }
+ }
+}

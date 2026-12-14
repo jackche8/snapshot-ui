@@ -1,0 +1,63 @@
+{
+ "name": "selection_get__normal",
+ "states": [
+  "normal",
+  "pending"
+ ],
+ "note": "当前勾选（规范形只存原名，不转义）；revision 8 尚未生效（applied 7）",
+ "request": {
+  "method": "GET",
+  "path": "/api/selection",
+  "query": {
+   "source": "desktop"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": 8,
+   "applied_revision": 7,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".pp/tmp/",
+      "node_modules/",
+      ".venv*/",
+      "venv/",
+      "__pycache__/",
+      ".pytest_cache/",
+      ".cache/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "old/",
+       "a[1].log"
+      ]
+     },
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "todo.md",
+       "plan/",
+       "build/"
+      ],
+      "exclude": []
+     }
+    ]
+   },
+   "updated_at": "2026-12-13T11:40:00Z"
+  }
+ }
+}

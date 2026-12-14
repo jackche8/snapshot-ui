@@ -1,0 +1,68 @@
+{
+ "name": "selection_post__dry_run",
+ "states": [
+  "dry_run",
+  "notices"
+ ],
+ "note": "保存前先试算：返回需要提示的事项，不落盘",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".pp/tmp/",
+      "node_modules/",
+      ".venv*/",
+      "venv/",
+      "__pycache__/",
+      ".pytest_cache/",
+      ".cache/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "old/",
+       "a[1].log"
+      ]
+     },
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "todo.md",
+       "plan/",
+       "build/"
+      ],
+      "exclude": []
+     }
+    ]
+   },
+   "dry_run": true
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": null,
+   "applies_at": null,
+   "notices": [
+    "restore_deletes",
+    "adds_whole"
+   ]
+  }
+ }
+}

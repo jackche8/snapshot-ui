@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__error_is_link",
+ "states": [
+  "link"
+ ],
+ "note": "列目录失败：is_link",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "latest"
+  }
+ },
+ "response": {
+  "status": 400,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "is_link",
+    "message": "这是一个符号链接，不能展开或预览"
+   }
+  }
+ }
+}

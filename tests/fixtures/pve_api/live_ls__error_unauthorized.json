@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__error_unauthorized",
+ "states": [
+  "login"
+ ],
+ "note": "登录过期",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": ""
+  }
+ },
+ "response": {
+  "status": 401,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "unauthorized",
+    "message": "请先登录"
+   }
+  }
+ }
+}

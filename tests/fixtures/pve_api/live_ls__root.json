@@ -1,0 +1,142 @@
+{
+ "name": "live_ls__root",
+ "states": [
+  "normal",
+  "partial",
+  "all",
+  "include_mode",
+  "root_level_file",
+  "sensitive",
+  "link",
+  "stopped",
+  "unreadable_entry"
+ ],
+ "note": "/data 根目录：projects 部分勾选（单元带排除）、docs 全选、notes 是 include 模式（部分）、根目录下的文件不能单独勾选、链接、无权读取的目录",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": ""
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "",
+   "entries": [
+    {
+     "name": "docs",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 1204332544,
+      "files": 3120,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "notes",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "partial",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 52431,
+      "files": 14,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "projects",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "partial",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 7207946033,
+      "files": 209306,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "restore",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    },
+    {
+     "name": "secret-vault",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": true,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    },
+    {
+     "name": "latest",
+     "type": "link",
+     "size": 12,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none",
+     "link_target": "projects/app"
+    },
+    {
+     "name": ".env",
+     "type": "file",
+     "size": 1024,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": true,
+     "excluded": null,
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "root_level_file"
+    },
+    {
+     "name": "README.md",
+     "type": "file",
+     "size": 2048,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "root_level_file"
+    }
+   ],
+   "next_cursor": null,
+   "total": 8,
+   "too_many": false
+  }
+ }
+}

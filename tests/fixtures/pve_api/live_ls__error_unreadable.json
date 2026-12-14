@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__error_unreadable",
+ "states": [
+  "unreadable"
+ ],
+ "note": "列目录失败：unreadable",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "secret-vault"
+  }
+ },
+ "response": {
+  "status": 403,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "unreadable",
+    "message": "没有读取这个位置的权限"
+   }
+  }
+ }
+}

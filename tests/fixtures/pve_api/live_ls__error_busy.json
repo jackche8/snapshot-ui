@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__error_busy",
+ "states": [
+  "busy"
+ ],
+ "note": "列目录失败：busy",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects"
+  }
+ },
+ "response": {
+  "status": 429,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "busy",
+    "message": "这台电脑同时读取的请求太多，请稍后再试"
+   }
+  }
+ }
+}

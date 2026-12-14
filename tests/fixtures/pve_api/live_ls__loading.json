@@ -1,0 +1,50 @@
+{
+ "name": "live_ls__loading",
+ "states": [
+  "loading"
+ ],
+ "note": "同 live_ls__root，假服务延迟 1.6 秒返回，用来演示「读取中」",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "docs"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 1600,
+  "body": {
+   "path": "docs",
+   "entries": [
+    {
+     "name": "manual.pdf",
+     "type": "file",
+     "size": 4812331,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    },
+    {
+     "name": "drafts",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    }
+   ],
+   "next_cursor": null,
+   "total": 2,
+   "too_many": false
+  }
+ }
+}

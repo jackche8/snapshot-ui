@@ -1,0 +1,25 @@
+{
+ "name": "preview__too_large",
+ "states": [
+  "too_large"
+ ],
+ "note": "超过预览上限",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "docs/manual.pdf"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "too_large",
+   "size": 4812331,
+   "mtime": "2026-12-13T11:20:00Z"
+  }
+ }
+}

@@ -1,0 +1,27 @@
+{
+ "name": "preview__error_offline",
+ "states": [
+  "offline"
+ ],
+ "note": "预览时电脑离线",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/package.json"
+  }
+ },
+ "response": {
+  "status": 503,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "offline",
+    "message": "电脑现在连不上（关机、断网或休眠）"
+   }
+  }
+ }
+}

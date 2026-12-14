@@ -1,0 +1,25 @@
+{
+ "name": "preview__binary",
+ "states": [
+  "binary"
+ ],
+ "note": "无法预览的二进制文件",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/app/bin.dat"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "binary",
+   "size": 9000,
+   "mtime": "2026-12-13T11:20:00Z"
+  }
+ }
+}

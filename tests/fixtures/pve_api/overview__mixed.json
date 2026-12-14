@@ -1,0 +1,137 @@
+{
+ "name": "overview__mixed",
+ "states": [
+  "normal",
+  "offline",
+  "failed",
+  "waiting",
+  "quota_warn",
+  "pending"
+ ],
+ "note": "四台电脑：正常（有未生效的新勾选）、离线、失败、刚加入等待第一轮；laptop 用量接近配额",
+ "request": {
+  "method": "GET",
+  "path": "/api/overview",
+  "query": {}
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "computers": [
+    {
+     "name": "desktop",
+     "online": true,
+     "state": "ok",
+     "reason": null,
+     "last_backup": "2026-12-13T11:20:00Z",
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 8,
+      "applied_revision": 7,
+      "pending_revision": 8,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-13T11:20:00Z",
+      "pending_items": 1
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     }
+    },
+    {
+     "name": "laptop",
+     "online": false,
+     "state": "offline",
+     "reason": "电脑现在连不上（关机、断网或休眠）",
+     "last_backup": "2026-12-13T11:20:00Z",
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/home/alice"
+     ],
+     "selection": {
+      "revision": 7,
+      "applied_revision": 7,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-13T11:20:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 47244640256,
+      "quota": 53687091200,
+      "percent": 88.0,
+      "warn": true,
+      "stopped": false
+     }
+    },
+    {
+     "name": "studio",
+     "online": true,
+     "state": "failed",
+     "reason": "同步容器执行失败（退出码 1）：PVE 上保存的目录设置无效",
+     "last_backup": "2026-12-13T11:20:00Z",
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 7,
+      "applied_revision": 7,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-13T11:20:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     }
+    },
+    {
+     "name": "newpc",
+     "online": true,
+     "state": "waiting",
+     "reason": "已加入，等待第一轮备份",
+     "last_backup": null,
+     "next_round": "2026-12-13T12:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 1,
+      "applied_revision": null,
+      "pending_revision": 1,
+      "items": 1,
+      "bytes": null,
+      "files": null,
+      "stats_at": null,
+      "pending_items": 1
+     },
+     "vault_usage": {
+      "used": 0,
+      "quota": 53687091200,
+      "percent": 0.0,
+      "warn": false,
+      "stopped": false
+     }
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,125 @@
+{
+ "name": "live_ls__include_mode",
+ "states": [
+  "include_mode",
+  "all",
+  "none",
+  "builtin",
+  "gitignore",
+  "override"
+ ],
+ "note": "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；other.txt 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "notes"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "notes",
+   "entries": [
+    {
+     "name": "todo.md",
+     "type": "file",
+     "size": 812,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 812,
+      "files": 1,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "plan",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 51619,
+      "files": 12,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "build",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "gitignore",
+      "rule": "build/"
+     },
+     "check": "all",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 0,
+      "files": 0,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "other.txt",
+     "type": "file",
+     "size": 77,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    },
+    {
+     "name": "node_modules",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "builtin",
+      "rule": "node_modules/"
+     },
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "builtin"
+    },
+    {
+     "name": "sub.log",
+     "type": "file",
+     "size": 900,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "gitignore",
+      "rule": "*.log"
+     },
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "gitignore"
+    }
+   ],
+   "next_cursor": null,
+   "total": 6,
+   "too_many": false
+  }
+ }
+}

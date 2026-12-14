@@ -1,0 +1,124 @@
+{
+ "name": "live_ls__unit_excludes",
+ "states": [
+  "partial",
+  "dir_rule",
+  "stopped",
+  "builtin",
+  "gitignore",
+  "sensitive"
+ ],
+ "note": "/data/projects 单元内部：old/ 和 a[1].log 是用户自己取消的（可以重新勾选，镜像里保留最后版本），node_modules 内置排除，dist 被 .gitignore 排除",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "projects",
+   "entries": [
+    {
+     "name": "app",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    },
+    {
+     "name": "old",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "dir_rule",
+      "rule": "old/"
+     },
+     "check": "none",
+     "sync_state": "stopped"
+    },
+    {
+     "name": "a[1].log",
+     "type": "file",
+     "size": 5120,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "dir_rule",
+      "rule": "a[1].log"
+     },
+     "check": "none",
+     "sync_state": "stopped"
+    },
+    {
+     "name": "node_modules",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "builtin",
+      "rule": "node_modules/"
+     },
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "builtin"
+    },
+    {
+     "name": "dist",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "gitignore",
+      "rule": "dist/"
+     },
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "gitignore"
+    },
+    {
+     "name": ".env",
+     "type": "file",
+     "size": 310,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": true,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    },
+    {
+     "name": "package.json",
+     "type": "file",
+     "size": 1733,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    }
+   ],
+   "next_cursor": null,
+   "total": 7,
+   "too_many": false
+  }
+ }
+}

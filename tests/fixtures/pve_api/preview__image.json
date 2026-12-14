@@ -1,0 +1,27 @@
+{
+ "name": "preview__image",
+ "states": [
+  "preview_image"
+ ],
+ "note": "图片预览（≤ 2 MiB）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "docs/photos/IMG_00000.jpg"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "image",
+   "size": 70,
+   "mtime": "2026-12-13T11:20:00Z",
+   "mime": "image/png",
+   "data_b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+A8AAAEBAQBdCi20AAAAAElFTkSuQmCC"
+  }
+ }
+}

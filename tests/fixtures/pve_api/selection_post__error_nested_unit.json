@@ -1,0 +1,50 @@
+{
+ "name": "selection_post__error_nested_unit",
+ "states": [
+  "nested_unit"
+ ],
+ "note": "保存被拒：nested_unit",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".pp/tmp/",
+      "node_modules/",
+      ".venv*/",
+      "venv/",
+      "__pycache__/",
+      ".pytest_cache/",
+      ".cache/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/projects",
+      "include": [
+       "README.md"
+      ],
+      "exclude": []
+     }
+    ]
+   }
+  }
+ },
+ "response": {
+  "status": 422,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "nested_unit",
+    "message": "请勾选上层文件夹"
+   }
+  }
+ }
+}

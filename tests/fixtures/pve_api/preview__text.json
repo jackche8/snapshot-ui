@@ -1,0 +1,26 @@
+{
+ "name": "preview__text",
+ "states": [
+  "preview_text"
+ ],
+ "note": "文本预览（≤ 256 KiB 取全文）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/package.json"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "text",
+   "size": 1733,
+   "mtime": "2026-12-13T11:20:00Z",
+   "text": "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\"\n}\n"
+  }
+ }
+}

@@ -1,0 +1,63 @@
+{
+ "name": "selection_post__saved",
+ "states": [
+  "saved"
+ ],
+ "note": "正式保存：revision = base_revision + 1，下一轮生效",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".pp/tmp/",
+      "node_modules/",
+      ".venv*/",
+      "venv/",
+      "__pycache__/",
+      ".pytest_cache/",
+      ".cache/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "old/",
+       "a[1].log"
+      ]
+     },
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "todo.md",
+       "plan/",
+       "build/"
+      ],
+      "exclude": []
+     }
+    ]
+   }
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": 9,
+   "applies_at": "2026-12-13T12:00:00Z",
+   "notices": []
+  }
+ }
+}

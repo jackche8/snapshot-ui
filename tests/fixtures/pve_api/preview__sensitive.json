@@ -1,0 +1,25 @@
+{
+ "name": "preview__sensitive",
+ "states": [
+  "sensitive"
+ ],
+ "note": ".env 一类只显示信息、不预览内容（内容不离开电脑）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/.env"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "sensitive",
+   "size": 310,
+   "mtime": "2026-12-13T11:20:00Z"
+  }
+ }
+}

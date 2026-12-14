@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__error_timeout",
+ "states": [
+  "timeout"
+ ],
+ "note": "列目录失败：timeout",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects"
+  }
+ },
+ "response": {
+  "status": 504,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "timeout",
+    "message": "读取超时，请稍后再试"
+   }
+  }
+ }
+}
