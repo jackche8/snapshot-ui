@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import shutil
 import socket
 import subprocess
 import time
@@ -783,6 +784,37 @@ def test_review_b2_restore_result_is_honest(env: Env, open_page) -> None:
             p.close()
     finally:
         os.chmod(bad, 0o644)
+        env.clear_restore()
+
+
+def test_review_long_paths_wrap_in_the_restore_result(env: Env, open_page) -> None:
+    """找回结果框里的路径再长也换行，不横向溢出：路径的长短来自用户的文件名，和测试的临时目录无关。
+    这里的名字是一长串没有空格、连字符的英文（中文和连字符处本来就能换行），一个文件读不了，结果框里有已复制的列表和失败的条目。"""
+    env.clear_restore()
+    name = "a_folder_name_with_no_spaces_that_goes_on_and_on_" * 3 + "end"
+    folder = latest_snap_dir(env, "rpool/USERDATA/home") / "spp" / name
+    folder.mkdir()
+    (folder / ("a_file_name_with_no_spaces_that_goes_on_" * 3 + "ok.txt")).write_text("ok\n")
+    bad = folder / ("a_file_name_with_no_spaces_that_goes_on_" * 3 + "bad.txt")
+    bad.write_text("bad\n")
+    os.chmod(bad, 0)
+    try:
+        for width in (1280, 400):
+            p = open_page(width=width, height=860)
+            pg = p.page
+            pg.click("#rootSeg button:has-text('家目录')")
+            pg.wait_for_selector(f"#table .tr[data-rel='spp/{name}']")
+            pg.click(f"#table .tr[data-rel='spp/{name}'] button[data-action=restoreOne]")
+            pg.click("button[data-action=doRestore]")
+            pg.wait_for_selector("#rTitle:text-is('部分找回')")
+            assert "1 项未能复制" in text(pg, "#rBody") and bad.name in text(pg, "#rBody .errlist")
+            p.no_overflow()
+            pg.click("#rFoot button[data-action=closeRestore]")
+            p.close()
+            env.clear_restore()
+    finally:
+        os.chmod(bad, 0o644)
+        shutil.rmtree(folder)
         env.clear_restore()
 
 

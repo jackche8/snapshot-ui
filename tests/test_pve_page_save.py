@@ -677,6 +677,82 @@ def test_a_real_save_refused_as_too_large_keeps_the_draft(fake: Any, ui: Any) ->
     assert pg.locator(".dlg").count() == 0 and "已保存" not in t.text("#toast")
 
 
+def test_a_save_accepted_but_not_confirmed_is_not_called_unsaved(fake: Any, ui: Any) -> None:
+    """N5: PVE took the real save but did not answer in time (202 accepted_pending).  That is not a refusal: the page
+    shows PVE's sentence as a notice (not 「未保存」), keeps the draft and marks it submitted, and 「刷新」 asks PVE
+    whether it has saved it.  The answers are PVE's own (contract.error_body), injected for the requests the page
+    really sends: the real service answers them only when the host is slow, so no fixture holds the pair."""
+    from vault_web import contract
+
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    dry, saved = (fixture(f"selection_post__{k}_notes_uncheck_todo")["request"]["body"] for k in ("dry_run", "saved"))
+    status, body = contract.error_body("accepted_pending")
+    api.inject("POST", "/api/selection", saved, status, body)
+    pg.wait_for_selector(".rows .trow >> text=notes")
+    t.tree("notes").locator(".nmb").click()
+    pg.wait_for_selector(".rows .trow >> text=todo.md")
+    t.row("todo.md").locator("input").uncheck()
+    pg.locator(".foot .btn.pri").click()
+    toast = pg.locator("#toast > div", has_text=body["error"]["message"])
+    toast.wait_for()
+    assert "bad" not in (toast.get_attribute("class") or "") and "未保存" not in t.text("#toast"), "a notice, not a refusal"
+    assert api.selection_posts() == [dry, saved]
+    pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
+    foot = t.text(".foot")
+    assert "未保存" not in foot and pg.locator(".foot.dirty").count() == 0 and pg.locator(".foot .btn.pri").count() == 0, foot
+    assert not t.row("todo.md").locator("input").is_checked() and pg.locator(".dlg").count() == 0, "the draft is kept, as sent"
+    t.no_overflow("submitted, not confirmed")
+    t.shot("desktop-save-submitted")
+    # Changed again it is a new, unsaved draft; back to what was sent, it is the submitted one again.
+    t.row("other.txt").locator("input").check()
+    assert "未保存：新增 1 项，取消 1 项" in t.text(".foot.dirty")
+    t.row("other.txt").locator("input").uncheck()
+    pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
+    # 「刷新」: PVE still has revision 8 (the fixture), so it has not got there yet; the draft stays submitted.
+    pg.locator(".foot .btn", has_text="刷新").click()
+    pg.wait_for_selector("#toast >> text=PVE 还没有处理完，请稍后再刷新")
+    assert "已提交，正在等待 PVE 确认" in t.text(".foot")
+    # Later PVE has it (revision 9, what it saved): the page takes PVE's selection and the footer is back to normal.
+    after = fixture("selection_get__normal")["response"]["body"]
+    after = {**after, "revision": 9, "selection": fixture("selection_post__saved_notes_uncheck_todo")["response"]["body"]["selection"]}
+    api.inject("GET", "/api/selection", {"source": "desktop"}, 200, after)
+    pg.locator(".foot .btn", has_text="刷新").click()
+    pg.wait_for_selector("#toast >> text=已保存")
+    pg.wait_for_selector(".foot:not(.dirty) >> text=已选")
+    assert "已提交" not in t.text(".foot") and "未保存" not in t.text(".foot")
+
+
+def test_a_dry_run_or_a_backup_pve_did_not_finish(fake: Any, ui: Any) -> None:
+    """N5, the other two 202s.  A dry run PVE did not finish saved nothing: 「未保存」, the draft is kept.  「立即备份」
+    accepted but not yet handled (backup_now__pending): PVE's sentence as a notice, not as an error."""
+    from vault_web import contract
+
+    api = fake("backup_now__pending")
+    t = ui(api.base)
+    pg = t.pg
+    pg.wait_for_selector(".rows .trow >> text=restore")
+    pending = fixture("backup_now__pending")
+    assert pending["request"]["body"] == {"source": "studio"}
+    pg.locator(".pcrow", has_text="studio").click()
+    pg.wait_for_selector(".rows .trow >> text=work")
+    pg.locator(".foot .btn", has_text="立即备份").click()
+    toast = pg.locator("#toast > div", has_text=pending["response"]["body"]["error"]["message"])
+    toast.wait_for()
+    assert "bad" not in (toast.get_attribute("class") or "")
+    pg.locator(".pcrow", has_text="desktop").click()
+    pg.wait_for_selector(".rows .trow >> text=restore")
+    dry = fixture("selection_post__dry_run_restore")["request"]["body"]
+    api.inject("POST", "/api/selection", dry, *contract.error_body("accepted_pending"))
+    t.row("restore").locator("input").check()
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector("#toast .bad >> text=未保存：PVE 没有及时完成试算，请稍后再保存")
+    pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
+    assert "未保存：新增 1 项" in t.text(".foot.dirty") and t.row("restore").locator("input").is_checked()
+    assert api.selection_posts() == [dry] and pg.locator(".dlg").count() == 0
+
+
 def test_the_server_selection_is_what_is_saved(fake: Any, ui: Any) -> None:
     """The answer's selection (canonical_selection) is what counts.  If it differs from the draft, the page says so,
     lists the changes PVE's version makes, tries that version again and saves exactly that.

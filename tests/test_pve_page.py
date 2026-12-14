@@ -687,6 +687,7 @@ def test_time_points_error_offers_a_retry(fake: Any, ui: Any) -> None:
     pg.locator(".pcrow", has_text="laptop").click()
     pg.wait_for_selector(".blank >> text=读不到时间点")
     assert "宿主机暂时没有响应" in t.text(".blank") and "还没有时间点" not in t.text(".list")
+    assert t.text(".foot").startswith("读不到时间点") and "还没有时间点" not in t.text(".foot"), "the footer says the same"
     api.use()
     pg.locator(".blank .btn", has_text="重试").click()
     pg.wait_for_selector(".rows .trow >> text=music")
@@ -728,7 +729,8 @@ def test_server_time_and_settings_come_from_the_overview(fake: Any, ui: Any) -> 
     pg.wait_for_selector(".rows .trow >> text=games")
     foot, notes = t.text(".foot"), t.text(".notes")
     assert "按这台电脑的设置自动备份 · 下一轮 12:00" in foot and "分钟" not in foot
-    assert "已加入，等待第一轮备份（12:00）" in notes
+    # Only PVE's reason: no time after it (the first phase predicts no time)
+    assert "已加入，等待第一轮备份。完成前还没有可以找回的时间点。" in notes and "12:00" not in notes
     assert pg.locator(".notes .btn", has_text="已请求立即备份").is_disabled(), "backup_requested: asked already"
     assert t.row("projects").locator(".sz").inner_text() == "下一轮统计"
     pg.locator(".pcrow", has_text="spare").click()
@@ -919,7 +921,8 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
         # next to PVE's reason for waiting.
         assert t.text(".pcrow.on").split("\n")[-1].startswith("在线 · ")
         assert f"下一轮 {hm(pc['next_round'])}" in t.text(".foot")
-        assert pc["reason"] in t.text(".notes") and hm(pc["next_round"]) in t.text(".notes")
+        notes = t.text(".notes")
+        assert f"{pc['reason']}。完成前还没有可以找回的时间点。" in notes and hm(pc["next_round"]) not in notes, "only PVE's reason"
         assert t.row("projects").locator(".sz").inner_text() == "已选部分 约 4 KB", "the unit's size from the last round"
 
         # Live folders and a preview, from the computer.
@@ -970,6 +973,10 @@ def _root_unknown_page(t: Ui, name: str) -> None:
     pg.wait_for_selector(".list .blank >> text=没有可浏览的目录")
     assert f"PVE 上没有登记 {name} 可以浏览的目录" in t.text(".list .blank")
     assert pg.locator(".tree").count() == 0 and pg.locator(".rows").count() == 0 and pg.locator("input[type=checkbox]").count() == 0
+    # Only the reason: nothing about time points or ticking, and no 「立即重试」/「立即备份」 (PVE would refuse them).
+    notes, foot = t.text(".notes"), t.text(".foot")
+    assert "时间点" not in notes and "勾选" not in notes + foot and foot == "还没有选择任何内容。", (notes, foot)
+    assert pg.locator(".notes .btn, .foot .btn").count() == 0, (notes, foot)
     t.no_overflow(f"{name}: root unknown")
 
 
@@ -1013,7 +1020,7 @@ def test_a_computer_whose_root_is_not_known_on_the_real_chain(host: Any, live_we
         _root_unknown_page(t, "desktop")
         pc = json.loads([b for m, p, _d, _st, b in api.real if p == "/api/overview"][-1])["computers"][0]
         assert (pc["roots"], pc["online"], pc["state"]) == ([], False, "offline")
-        assert "电脑离线" in t.text(".notes")
+        assert t.text(".notes") == f"电脑离线（{pc['reason']}）。最后在线 今天 09:58。", "the reason, and nothing about browsing"
         t.shot("desktop-root-unknown-offline")
         asked = sorted({p for _m, p, *_ in api.real})
         assert asked == ["/api/login", "/api/overview", "/api/session"], asked
