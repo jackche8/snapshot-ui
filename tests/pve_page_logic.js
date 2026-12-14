@@ -242,6 +242,14 @@ eq(OV.computers.map((c) => c.name), ['desktop', 'laptop', 'studio', 'newpc', 'sp
 eq(P.footSummary(desk.selection), '已选 3 项 · 约 7.8 GB · 212,440 个文件（上一轮统计） + 1 项待统计')
 eq(P.footSummary(newpc.selection), '已选 1 项 + 1 项待统计')
 eq(P.footSummary(spare.selection), '还没有选择任何内容')
+// Whether the saved selection applies yet, from its revisions only (the first phase predicts no time)
+const studioPc = OV.computers[2]
+eq(P.appliedText(desk.selection), '勾选在下一次成功备份时生效', 'revision 8 pending, 7 applied')
+eq(P.appliedText(studioPc.selection), '勾选已生效', 'revision 3 applied')
+eq(P.appliedText(newpc.selection), '勾选在下一次成功备份时生效', 'revision 1 pending, none applied yet')
+eq(P.appliedText(spare.selection), '', 'never saved: nothing to apply')
+eq(P.appliedText({ ...desk.selection, pending_revision: null }), '', 'saved but unusable (B5): neither pending nor applied')
+eq(P.appliedText(undefined), '')
 eq(P.usageInfo(desk.vault_usage), { text: '保险库已用 39 GB / 50 GB（78%）', tone: '', alert: '', short: '' })
 eq(P.usageInfo(laptopPc.vault_usage).alert, '保险库空间已用 88%，接近上限')
 const stopped = FX('overview__quota_stopped').computers[0]

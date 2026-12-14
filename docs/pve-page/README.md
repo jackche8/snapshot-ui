@@ -7,15 +7,16 @@
 
 | 截图 | 内容 |
 | --- | --- |
-| `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量 |
+| `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量。第一期不预测时间：上方「已保存，下一次成功备份时生效」（修订 8 已保存、7 已生效），底栏只说上次成功备份的时间和这份勾选是否已经生效（按 `pending_revision`、`applied_revision`），备份频率在悬停提示里 |
 | `desktop-unsaved.png` | 重新勾选之前取消的文件夹后，底栏显示「未保存」 |
-| `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示 |
+| `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示；保存后在下一次成功备份时生效，不写时间 |
 | `desktop-save-widened.png` | 草稿里已经有一条新增（勾选 restore），notes 又从 include 变成整个文件夹：按试算的 `widened` 逐处列出「备份范围有扩大」、按 `narrowed` 逐处列出「不再同步」，页面已经列出的同类行不重复；只要有扩大，保存前一定确认 |
 | `desktop-save-operations.png` | 改动的条数只按 PVE 给出的变化位置（`widened`、`narrowed`）计；页面自己算出的操作（这里是勾选 README.md）另外列在「页面上的操作」里，不另计数。背景里 api、site 在草稿里已经合并进 work，不再是单元，大小显示「—」（不显示上一轮的统计）；work 成了单元，还没统计，显示「下一轮统计」 |
 | `desktop-save-submitted.png` | 正式保存已经交给 PVE、但没等到结果（202 `accepted_pending`）：提示 PVE 的原话，不说「未保存」；草稿留着，底栏标成「已提交，正在等待 PVE 确认」，「刷新」看 PVE 是否已经保存 |
 | `desktop-save-tidied.png` | PVE 整理后的勾选和页面上的草稿不同：先说明，列出整理后的改动，保存的是整理后的勾选 |
 | `desktop-switch-guard.png` | 有没保存的改动时切换电脑，先问一句 |
 | `desktop-loading.png` | 打开文件夹时从电脑读取（1 到 3 秒） |
+| `desktop-live-marks-incomplete.png`、`phone-live-marks-incomplete.png` | 最新的时间点里这个文件夹读不了（实时列表的 `history_complete` 为 false）：列表照常，上方提示「已停止同步」的标注不完整，r.txt 没有标注；能读时没有这条提示，r.txt 标「已停止同步」（真实服务，`test_vault_live_host` 那条链） |
 | `desktop-preview-text.png`、`desktop-preview-sensitive.png` | 文本预览；`.env` 一类只显示信息，不显示内容 |
 | `desktop-history-sensitive.png` | 在时间点里重新打开 `.env`：同样只显示信息，没有下载，只有找回命令 |
 | `desktop-error-timeout.png` | 读取超时，可以重试 |
@@ -41,8 +42,9 @@ python3 docs/pve-page/render.py
 - 契约（`vault_web/contract.py`）里的接口一律用 `tests/fixtures/pve_api/*.json` 的样例数据回答：GET 按查询参数、
   POST 按整个请求体逐字匹配，没有样例的请求让测试失败。页面发出的每个请求都用 `contract.validate_request` 检查，
   每个回答都用 `contract.validate_response` 检查。
-- 只有两个测试把声明过的几个接口转给真实的页面服务：真密码登录加真实时间点（历史浏览、版本、找回命令），
-  和「添加电脑」（真的运行加入脚本）。这些回答来自真实服务，不做契约检查，测试只看用户看到的结果。
+- 有几个测试把接口转给真实的页面服务：真密码登录加真实时间点（历史浏览、版本、找回命令）、「添加电脑」（真的运行
+  加入脚本），以及实时浏览那条真实链路（`test_vault_live_host` 的宿主机一侧，全部接口）。转过去的请求和真实服务的
+  回答同样按契约检查。
 - 浏览器的时钟固定在 2026-12-13 11:45 UTC，和样例数据的服务器时间（总览的 `now`）一致；页面的「今天」按服务器时间算。
   真实时间点里的文件是测试当时写下的，所以它们的修改时间会比这个时钟晚。
 

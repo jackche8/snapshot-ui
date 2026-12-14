@@ -718,19 +718,28 @@ def test_versions_error_offers_a_retry(fake: Any, ui: Any) -> None:
 
 def test_server_time_and_settings_come_from_the_overview(fake: Any, ui: Any) -> None:
     """N5: 「今天」 follows the server's now, not the browser clock; frequency and retention come from the computer's
-    report and nothing is promised without one."""
+    report and nothing is promised without one.  The first phase predicts no time: the footer says when the last
+    backup succeeded and whether the saved selection applies yet (pending_revision, applied_revision), never a next
+    round; the frequency is in its tooltip."""
     api = fake()
     t = ui(api.base, now="2026-12-15T08:00:00Z")  # the browser clock is two days ahead of the server
     pg = t.pg
     pg.wait_for_selector(".rows .trow >> text=docs")
     assert "上次 今天 11:20" in t.text(".pcrow.on")
-    assert "每 20 分钟自动备份" in t.text(".foot")
+    status = pg.locator(".foot > .mute.sp")
+    # desktop: revision 8 saved, 7 applied.
+    assert status.inner_text() == "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效"
+    assert status.get_attribute("title") == "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效。每 20 分钟自动备份"
+    pg.locator(".pcrow", has_text="studio").click()
+    pg.wait_for_selector(".rows .trow >> text=music")
+    assert status.inner_text() == "上次成功备份 今天 11:20 · 勾选已生效", "studio: revision 3 saved and applied"
     pg.locator(".pcrow", has_text="newpc").click()
     pg.wait_for_selector(".rows .trow >> text=games")
     foot, notes = t.text(".foot"), t.text(".notes")
-    assert "按这台电脑的设置自动备份 · 下一轮 12:00" in foot and "分钟" not in foot
-    # Only PVE's reason: no time after it (the first phase predicts no time)
-    assert "已加入，等待第一轮备份。完成前还没有可以找回的时间点。" in notes and "12:00" not in notes
+    assert status.inner_text() == "还没有成功备份 · 勾选在下一次成功备份时生效" and "分钟" not in foot
+    assert status.get_attribute("title").endswith("。按这台电脑的设置自动备份")
+    # Only PVE's reason: no time after it
+    assert "已加入，等待第一轮备份。完成前还没有可以找回的时间点。" in notes and "12:00" not in notes + foot and "下一轮" not in notes + foot
     assert pg.locator(".notes .btn", has_text="已请求立即备份").is_disabled(), "backup_requested: asked already"
     assert t.row("projects").locator(".sz").inner_text() == "下一轮统计"
     pg.locator(".pcrow", has_text="spare").click()
@@ -884,7 +893,7 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
     pct stand-in -> real browse with real rsync and rrsync), every endpoint forwarded: each request the page sends
     is checked against the contract and so is each real answer (the real service also refuses a request with a key
     too many or too few as `invalid`: none comes back).  What the user sees follows the real overview (online,
-    last_seen, next_round) and the real save (applies_at)."""
+    last_seen, last_backup and the selection's revisions) and the real save; no time is predicted (no next round)."""
     from vault_web import contract
 
     applied = cvc.canonical_selection(LIVE_SELECTION, root="/data")[0]
@@ -904,9 +913,6 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
     def answers(method: str, path: str) -> list[Any]:
         return [json.loads(body) for m, p, _d, _st, body in api.real if (m, p) == (method, path)]
 
-    def hm(iso: str) -> str:  # 「12:00」 as the page writes it (the browser is on UTC)
-        return iso[11:16]
-
     try:
         t = ui(api.base, now="2026-12-13T10:00:00Z")
         t.login()
@@ -916,13 +922,15 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
         assert api.bad == [], (api.bad, [(p, st, json.loads(body)) for _m, p, _d, st, body in api.real if st != 200])
         pg.wait_for_selector(".rows .trow >> text=projects")
         pc = answers("GET", "/api/overview")[-1]["computers"][0]
-        assert (pc["online"], pc["state"], pc["last_seen"]) == (True, "waiting", "2026-12-13T09:58:00Z") and pc["next_round"]
-        # Online: 「在线」 (last_seen is for an offline computer); the next round from the overview, in the footer and
-        # next to PVE's reason for waiting.
+        assert (pc["online"], pc["state"], pc["last_seen"], pc["last_backup"]) == (True, "waiting", "2026-12-13T09:58:00Z", None)
+        sel = pc["selection"]
+        assert (sel["revision"], sel["applied_revision"], sel["pending_revision"]) == (3, 3, None), sel
+        # Online: 「在线」 (last_seen is for an offline computer).  The footer: no successful backup yet, the saved
+        # selection is the one in use (revision 3 applied); only PVE's reason for waiting, no time.
         assert t.text(".pcrow.on").split("\n")[-1].startswith("在线 · ")
-        assert f"下一轮 {hm(pc['next_round'])}" in t.text(".foot")
+        assert t.text(".foot > .mute.sp") == "还没有成功备份 · 勾选已生效"
         notes = t.text(".notes")
-        assert f"{pc['reason']}。完成前还没有可以找回的时间点。" in notes and hm(pc["next_round"]) not in notes, "only PVE's reason"
+        assert f"{pc['reason']}。完成前还没有可以找回的时间点。" in notes and "下一轮" not in notes + t.text(".foot"), "only PVE's reason"
         assert t.row("projects").locator(".sz").inner_text() == "已选部分 约 4 KB", "the unit's size from the last round"
 
         # Live folders and a preview, from the computer.
@@ -932,8 +940,8 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
         t.row("main.py").locator(".nmb").click()
         pg.wait_for_selector(".pv pre >> text=print('hello')")
 
-        # Tick restore and save: PVE's dry run (widened), the confirmation, the real save; the toast says when the
-        # new selection applies (the answer's applies_at, which is the computer's next round).
+        # Tick restore and save: PVE's dry run (widened), the confirmation, the real save; the toast and then the
+        # footer (the next overview: revision 4 pending) say it applies at the next successful backup, with no time.
         t.tree("/data").locator(".nmb").click()
         t.row("restore").locator("input").check()
         pg.locator(".foot .btn.pri").click()
@@ -943,9 +951,12 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
         dlg.locator("footer .btn.pri").click()
         until(lambda: len(answers("POST", "/api/selection")) == 2, "the dry run and the real save")
         saved = answers("POST", "/api/selection")[-1]
-        assert saved["revision"] == 4 and saved["applies_at"] == pc["next_round"], saved
-        pg.wait_for_selector(f"#toast >> text=已保存。下一轮备份（{hm(saved['applies_at'])}）时生效")
+        assert saved["revision"] == 4 and "applies_at" not in saved, saved
+        pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
         assert [b.get("dry_run", False) for b in api.selection_posts()] == [True, False]
+        pg.wait_for_selector(".foot > .mute.sp >> text=还没有成功备份 · 勾选在下一次成功备份时生效")
+        sel = answers("GET", "/api/overview")[-1]["computers"][0]["selection"]
+        assert (sel["revision"], sel["applied_revision"], sel["pending_revision"]) == (4, 3, 4), sel
 
         # Offline: the last round could not reach it.  「离线（最后在线 …）」 from last_seen, here and above the files.
         host.write("status", {**status, "last_round": {"at": "2026-12-13T10:00:00Z", "outcome": "unreachable"}})
@@ -961,6 +972,69 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
         # No request was refused as `invalid` (a key too many or too few): what the page sends is what the service takes.
         refused = [(m, p, d) for m, p, d, st, body in api.real if st != 200 and json.loads(body)["error"]["code"] == "invalid"]
         assert refused == [] and len(api.real) >= 10, refused
+    finally:
+        api.close()
+    api.check()
+
+
+HISTORY_PARTIAL = "这一层的「已停止同步」标注不完整，有些项可能没有标出来。"
+
+
+def test_stopped_marks_that_could_not_be_checked_on_the_real_chain(host: Any, live_web: Any, ui: Any) -> None:
+    """history_complete on the real chain (review st3 B1; as in test_vault_live_host): /data/restore is not ticked and
+    its r.txt is in the newest time point, so r.txt is 「已停止同步」.  When that time point's restore cannot be read,
+    the live list is the same but the mark could not be checked: the real answer has history_complete false, the page
+    says so above the list (desktop and phone, no sideways scrolling) and r.txt has no mark.  Readable again, the
+    note goes and the mark is back."""
+    from vault_web import contract
+
+    applied = cvc.canonical_selection(LIVE_SELECTION, root="/data")[0]
+    host.write("status", {"source": "desktop", "applied_revision": 3, "applied_selection": applied,
+                          "effective_config": {"root": "/data"}, "last_seen": "2026-12-13T09:58:00Z"})
+    hist = host.root / "mirror" / ".zfs" / "snapshot" / "code-20261213-095800" / "data"
+    (hist / "restore").mkdir(parents=True)
+    (hist / "restore" / "r.txt").write_text("then")
+    then = 1797152400  # 2026-12-13T09:00:00Z: the page's 「今天 09:00」, not the real clock
+    os.utime(host.pc.put("restore/r.txt", "now"), (then, then))
+    snap = json.loads(host.snap.read_text())
+    snap["sources"]["desktop"]["mountpoint"] = str(host.root / "mirror")
+    host.snap.write_text(json.dumps(snap))
+    api = FakeApi(live_web, forward=frozenset(contract.ENDPOINTS))
+
+    def restore_page(size: dict[str, int]) -> tuple[Ui, Any]:
+        t = ui(api.base, size=size, now="2026-12-13T10:00:00Z")
+        t.login()
+        if size is PHONE:  # the computer list is the first screen on a phone
+            t.pg.locator(".pcrow", has_text="desktop").click()
+        t.row("restore").wait_for()
+        assert t.pg.locator(".histnote").count() == 0, "the root's marks were checked"
+        t.row("restore").locator(".nmb").click()
+        t.row("r.txt").wait_for()
+        return t, t.row("r.txt")
+
+    def last_restore_answer() -> Any:
+        got = [json.loads(body) for m, p, d, _st, body in api.real if p == "/api/live/ls" and d.get("path") == "restore"]
+        return got[-1]
+
+    try:
+        (hist / "restore").chmod(0)
+        try:
+            for size, shot in ((DESKTOP, "desktop-live-marks-incomplete"), (PHONE, "phone-live-marks-incomplete")):
+                t, row = restore_page(size)
+                answer = last_restore_answer()
+                assert answer["history_complete"] is False and [e["sync_state"] for e in answer["entries"]] == ["none"], answer
+                note = t.pg.locator(".list .histnote")
+                assert note.inner_text() == HISTORY_PARTIAL
+                assert note.bounding_box()["y"] < t.pg.locator(".list .rows").bounding_box()["y"], "above the list"
+                assert "已停止同步" not in row.inner_text() and (size is PHONE or "今天 09:00" in row.inner_text())
+                t.no_overflow(f"marks incomplete {size['width']}")
+                t.shot(shot)
+        finally:
+            (hist / "restore").chmod(0o755)
+        t, row = restore_page(DESKTOP)
+        assert last_restore_answer()["history_complete"] is True
+        assert "已停止同步，保留最后版本" in row.inner_text() and t.pg.locator(".histnote").count() == 0
+        assert api.bad == []
     finally:
         api.close()
     api.check()

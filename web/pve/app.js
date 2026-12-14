@@ -399,9 +399,18 @@ function keepText(keep, short) {
 }
 const historyKeep = (keep) => (keep ? `最近 ${keep.keep_all_days} 天的时间点全部保留，之后每天一份保留到 ${keep.keep_daily_days} 天` : '时间点按这台电脑的保留规则保留')
 const everyText = (keep) => (keep ? `每 ${keep.every_minutes} 分钟自动备份` : '按这台电脑的设置自动备份')
+// 保存过的勾选是否已经生效（pending_revision、applied_revision；第一期不预测时间）。没有保存过、或者 PVE 用不了
+// 这份勾选（pending_revision 为空但还没生效，原因在提示条里）时不说
+function appliedText(sel) {
+  if (!sel || !sel.revision) return ''
+  if (sel.pending_revision !== null && sel.pending_revision !== undefined) return '勾选在下一次成功备份时生效'
+  return sel.applied_revision === sel.revision ? '勾选已生效' : ''
+}
 // 添加电脑完成时按 PVE 上的真实勾选说明（已经登记过的电脑重新接入时保留原来的勾选）
 // 这台电脑可浏览的根目录：契约要求恰好一个；没有（或不止一个）时返回 null，页面显式报错，不退回到 /
 const pcRoot = (c) => (c && Array.isArray(c.roots) && c.roots.length === 1 ? c.roots[0] : null)
+// 实时列表里「已停止同步」的标注要问最新的时间点；问不全时（history_complete 为 false）列表照常，标注可能缺
+const HISTORY_PARTIAL = '这一层的「已停止同步」标注不完整，有些项可能没有标出来。'
 // 文件夹太大、只列出了一部分：数量取自回答本身（实时浏览上限 20,000，历史列表上限 5,000，各自不同）
 const truncatedText = (live, listed) => (live
   ? `这个文件夹超过 ${fmtCount(listed)} 项，只列出按名称排序的前 ${fmtCount(listed)} 项。`
@@ -419,7 +428,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = { stateInfo, fmtSize, fmtCount, toSec, fmtHm, fmtDay, fmtWhen, snapSeconds, snapLabel, joinPath, parentPath,
     baseName, isUnder, relOf, absOf, crumbs, apiUrl, wizardSteps, entryIcon, cloneSel, canonSel, sameSel, cpCmp, covered, draftCheck,
     isUnitDir, shownCheck, toggleSel, selDiff, changeLists, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
-    keepText, historyKeep, everyText, joinedInfo, sameView, expiryText, pcRoot, truncatedText }
+    keepText, historyKeep, everyText, appliedText, joinedInfo, sameView, expiryText, pcRoot, truncatedText, HISTORY_PARTIAL }
 }
 
 // ======================================================================== 页面
@@ -622,7 +631,8 @@ if (typeof document !== 'undefined') (() => {
       if (live) {
         const data = await get('/api/live/ls', { source: c.name, root: '0', path: relOf(rootOf(c), path), cursor: more && old ? old.next : undefined })
         for (const e of data.entries) if (e.sensitive) S.sensitive.add(sensKey(c.name, joinPath(path, e.name)))
-        next = { live: true, entries: (more && old && old.entries ? old.entries : []).concat(data.entries), next: data.next_cursor, total: data.total, tooMany: data.too_many }
+        next = { live: true, entries: (more && old && old.entries ? old.entries : []).concat(data.entries), next: data.next_cursor, total: data.total, tooMany: data.too_many,
+          histPartial: !!(more && old && old.histPartial) || data.history_complete !== true }
       } else {
         const data = await get('/api/ls', { source: c.name, snap: S.snap, path })
         for (const e of data.entries) if (e.sensitive) S.sensitive.add(sensKey(c.name, joinPath(path, e.name)))
@@ -783,8 +793,9 @@ if (typeof document !== 'undefined') (() => {
         S.draft = cloneSel(sel)
         staleLive(c.name)
       }
-      toast(sameSel(sel, freeze.body.selection) ? `已保存。下一轮备份（${fmtHm(res.applies_at)}）时生效`
-        : `已保存。PVE 整理后的勾选和提交的不完全一样，页面按 PVE 保存的显示。下一轮备份（${fmtHm(res.applies_at)}）时生效`)
+      // 第一期不预测生效时间：只说下一次成功的备份按它来
+      toast(sameSel(sel, freeze.body.selection) ? '已保存，下一次成功备份时生效'
+        : '已保存，下一次成功备份时生效。PVE 整理后的勾选和提交的不完全一样，页面按 PVE 保存的显示')
       loadOverview()
       if (S.pc === c.name && S.live) refresh(true)
     } catch (e) {
@@ -854,7 +865,7 @@ if (typeof document !== 'undefined') (() => {
       ...changeBlock(L),
       h('ul', { class: 'notes-list' }, notices.map((n) => h('li', null, icon('i-info', 's c-teal'), h('span', null, noticeText(n) || n.code)))),
       removes ? h('div', { class: 'keep' }, icon('i-shield', 's c-teal'), h('span', null, keepText(c.keep))) : null,
-      h('p', { class: 'mute' }, c.next_round ? `保存后，下一轮备份（${fmtHm(c.next_round)}）时生效。` : '保存后，下一轮备份时生效。')),
+      h('p', { class: 'mute' }, '保存后，下一次成功备份时生效。')),
     [btn('', null, '返回修改', () => close(), { key: 'dlg:back' }), btn('pri', 'i-check', '保存', () => { confirmed = true; close(); doSave(c, freeze) }, { key: 'dlg:save' })],
     () => { if (!confirmed) { S.freeze = null; render() } }, 'foot:save')
   }
@@ -1052,10 +1063,10 @@ if (typeof document !== 'undefined') (() => {
       out.push(h('div', { class: 'banner', role: 'status' }, icon('i-wait'), h('span', { class: 'txt' },
         `${why}${/[。！？]$/.test(why) ? '' : '。'}完成前还没有可以找回的时间点。`), nowBtn('立即备份', 'note:backup')))
     }
-    // 「已保存，下一轮生效」只在没有新的未保存改动时显示，免得和底栏的「未保存」同时出现
+    // 「已保存，下一次成功备份时生效」只在没有新的未保存改动时显示，免得和底栏的「未保存」同时出现
     if (!dirty() && c.online && c.state !== 'waiting' && sel.pending_revision !== null && sel.pending_revision !== undefined && sel.pending_revision !== sel.applied_revision) {
       out.push(h('div', { class: 'banner ok', role: 'status' }, icon('i-ok'), h('span', { class: 'txt' },
-        h('b', null, '已保存。'), `下一轮备份${c.next_round ? `（${fmtHm(c.next_round)}）` : ''}时生效。`), nowBtn('立即备份', 'note:backup')))
+        h('b', null, '已保存，'), '下一次成功备份时生效。'), nowBtn('立即备份', 'note:backup')))
     }
     const use = usageInfo(c.vault_usage)
     if (use && use.alert) {
@@ -1110,6 +1121,7 @@ if (typeof document !== 'undefined') (() => {
     else {
       const rows = L.entries.map((e) => fileRow(e, joinPath(S.cwd, e.name)))
       body = [L.tooMany ? h('div', { class: 'banner stale slim' }, icon('i-info'), h('span', { class: 'txt' }, truncatedText(S.live, L.live ? L.total : L.entries.length))) : null,
+        L.histPartial ? h('div', { class: 'banner stale slim histnote', role: 'status' }, icon('i-info'), h('span', { class: 'txt' }, HISTORY_PARTIAL)) : null,
         h('div', { class: 'rows', 'data-keep': 'rows', role: 'list' }, rows),
         L.next || L.more ? h('div', { class: 'more' }, `已显示 ${fmtCount(L.entries.length)} / ${fmtCount(L.total)} 项`,
           btn('sm', L.more ? 'i-wait' : 'i-down', L.more ? '正在加载…' : '再加载 200 项', () => load(S.cwd, true), { disabled: L.more, key: 'list:more' })) : null]
@@ -1264,8 +1276,10 @@ if (typeof document !== 'undefined') (() => {
       return h('div', { class: 'foot' }, icon('i-info', 'c-mute'), h('span', { class: 'sum sp' }, `还没有选择任何内容。勾选文件夹或文件并保存后，${everyText(c.keep)}。`),
         btn('pri', 'i-save', '保存勾选', save, { disabled: true, key: 'foot:save' }))
     }
+    // 不预测下一轮的时间：只说上次成功的备份和这份勾选是否已经生效；备份频率放在悬停提示里
+    const status = [c.last_backup ? `上次成功备份 ${when(c.last_backup)}` : '还没有成功备份', appliedText(c.selection)].filter(Boolean).join(' · ')
     return h('div', { class: 'foot' }, h('span', { class: 'sum' }, footSummary(c.selection)),
-      h('span', { class: 'mute sp ell' }, c.next_round ? `${everyText(c.keep)} · 下一轮 ${fmtHm(c.next_round)}` : everyText(c.keep)), useEl,
+      h('span', { class: 'mute sp ell', title: `${status}。${everyText(c.keep)}` }, status), useEl,
       c.backup_requested
         ? btn('', 'i-wait', '已请求立即备份', null, { disabled: true, title: '已请求立即备份，等 PVE 下一轮处理', key: 'foot:backup' })
         : btn('', 'i-play', '立即备份', backupNow, { key: 'foot:backup' }))

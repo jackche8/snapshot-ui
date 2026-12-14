@@ -50,9 +50,9 @@ def test_live_browse_sizes_and_save(fake: Any, ui: Any) -> None:
     assert t.row("latest").locator(".sz").inner_text() == "链接" and "链接 → projects/app" in t.row("latest").inner_text()
     foot = t.text(".foot")
     assert "已选 3 项 · 约 7.8 GB · 212,440 个文件（上一轮统计） + 1 项待统计" in foot
-    assert "保险库已用 39 GB / 50 GB（78%）" in foot and "每 20 分钟自动备份 · 下一轮 12:00" in foot
+    assert "保险库已用 39 GB / 50 GB（78%）" in foot and "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效" in foot
     assert "计算大小" not in pg.content() and "统计中" not in pg.content()
-    assert "已保存。下一轮备份（12:00）时生效。" in t.text(".notes"), "revision 8 is saved but not applied yet"
+    assert "已保存，下一次成功备份时生效。" in t.text(".notes"), "revision 8 is saved but not applied yet"
     t.no_overflow("desktop live root")
     assert t.unnamed_buttons() == [] and t.duplicate_keys() == []
     t.shot("desktop-live-root")
@@ -80,11 +80,12 @@ def test_live_browse_sizes_and_save(fake: Any, ui: Any) -> None:
     dlg.wait_for()
     seen = dlg.inner_text()
     assert "保存 1 处改动" in seen and "恢复同步" in seen and "/data/projects/old" in seen
-    assert "重新勾选 /data/projects/old 会恢复整个文件夹" in seen and "保存后，下一轮备份（12:00）时生效。" in seen
+    assert "重新勾选 /data/projects/old 会恢复整个文件夹" in seen and "保存后，下一次成功备份时生效。" in seen
     t.no_overflow("save confirmation")
     t.shot("desktop-save-confirm")
     dlg.locator("footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存。下一轮备份（12:00）时生效")
+    pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
+    assert "PVE 整理后" not in t.text("#toast"), "the saved selection is the one sent"
     assert api.selection_posts() == [fixture("selection_post__dry_run")["request"]["body"], fixture("selection_post__saved")["request"]["body"]]
     pg.wait_for_selector(".foot:not(.dirty)")
 
@@ -470,7 +471,7 @@ def test_offline_tidied_selection_with_additions_is_not_saved(fake: Any, ui: Any
     assert widened == ["/home/alice/code/build"] and narrowed == ["/home/alice/music"]
     dry2 = {**dry, "selection": tidy}
     for body in (dry, dry2):
-        api.inject("POST", "/api/selection", body, 200, {"revision": None, "applies_at": None, "notices": [], "selection": tidy,
+        api.inject("POST", "/api/selection", body, 200, {"revision": None, "notices": [], "selection": tidy,
                                                          "widened": widened, "widens": True, "narrowed": narrowed})
     pg.wait_for_selector(".rows .trow >> text=docs")
     pg.locator(".pcrow", has_text="laptop").click()
@@ -771,10 +772,10 @@ def test_the_server_selection_is_what_is_saved(fake: Any, ui: Any) -> None:
     saved2 = {k: v for k, v in dry2.items() if k != "dry_run"}
     grows = {"widened": widened_over("selection_get__normal", tidy), "widens": True, "narrowed": narrowed_over("selection_get__normal", tidy)}
     assert grows["widened"] == ["/data/restore"] and grows["narrowed"] == []
-    api.inject("POST", "/api/selection", dry, 200, {"revision": None, "applies_at": None, "notices": [], "selection": tidy, **grows})
-    api.inject("POST", "/api/selection", dry2, 200, {"revision": None, "applies_at": None, "notices": [], "selection": tidy, **grows})
+    api.inject("POST", "/api/selection", dry, 200, {"revision": None, "notices": [], "selection": tidy, **grows})
+    api.inject("POST", "/api/selection", dry2, 200, {"revision": None, "notices": [], "selection": tidy, **grows})
     api.inject("POST", "/api/selection", saved2, 200,
-               {"revision": 9, "applies_at": "2026-12-13T12:00:00Z", "notices": [], "selection": tidy, **grows})
+               {"revision": 9, "notices": [], "selection": tidy, **grows})
     t.row("restore").locator("input").check()
     assert "未保存：新增 1 项" in t.text(".foot.dirty")
     pg.locator(".foot .btn.pri").click()
@@ -786,6 +787,7 @@ def test_the_server_selection_is_what_is_saved(fake: Any, ui: Any) -> None:
     t.no_overflow("tidied selection")
     t.shot("desktop-save-tidied")
     dlg.locator("footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
+    pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
+    assert "PVE 整理后" not in t.text("#toast"), "what was saved is PVE's version, sent as it is"
     assert api.selection_posts() == [dry, dry2, saved2], "PVE's version is tried, then saved exactly"
     pg.wait_for_selector(".foot:not(.dirty)")
