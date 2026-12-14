@@ -11,6 +11,8 @@ import copy
 import json
 from typing import Any
 
+import pytest
+
 from conftest import PROJECT_ROOT
 from test_pve_page import LAPTOP_LATEST, LATEST, FakeApi, Ui, fixture, narrowed_over, until, widened_over
 from test_pve_page import browser, fake, ui  # noqa: F401  (fixtures)
@@ -726,6 +728,103 @@ def test_a_save_accepted_but_not_confirmed_is_not_called_unsaved(fake: Any, ui: 
     pg.wait_for_selector("#toast >> text=已保存")
     pg.wait_for_selector(".foot:not(.dirty) >> text=已选")
     assert "已提交" not in t.text(".foot") and "未保存" not in t.text(".foot")
+
+
+def _submitted_untick_todo(api: FakeApi, t: Ui) -> dict[str, Any]:
+    """desktop: untick notes/todo.md and save; PVE takes it and answers 202 (as in the test above).  Returns the
+    answer PVE gives for the selection once it has saved it (revision 9, exactly what was sent)."""
+    from vault_web import contract
+
+    pg = t.pg
+    status, body = contract.error_body("accepted_pending")
+    api.inject("POST", "/api/selection", fixture("selection_post__saved_notes_uncheck_todo")["request"]["body"], status, body)
+    pg.wait_for_selector(".rows .trow >> text=notes")
+    t.tree("notes").locator(".nmb").click()
+    t.row("todo.md").locator("input").uncheck()
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
+    after = fixture("selection_get__normal")["response"]["body"]
+    return {**after, "revision": 9, "selection": fixture("selection_post__saved_notes_uncheck_todo")["response"]["body"]["selection"]}
+
+
+@pytest.mark.parametrize("pve_has", ["what was sent", "another selection"])
+def test_a_refresh_answered_after_a_new_edit_keeps_the_edit(fake: Any, ui: Any, pve_has: str) -> None:
+    """Review st3r T5: 「刷新」 is on its way when the user ticks something else.  PVE's answer must not wipe the new
+    edit.  If PVE has saved what was sent (revision 9), that becomes the saved selection and the edit stays as an
+    unsaved change on top of it; if PVE has something else (revision 10, as before the submission), nothing is taken
+    over and the whole draft stays unsaved on revision 8 (saving checks the revision).  The answer is held back until
+    after the edit."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    after = _submitted_untick_todo(api, t)
+    if pve_has == "another selection":
+        after = {**fixture("selection_get__normal")["response"]["body"], "revision": 10}
+    api.inject("GET", "/api/selection", {"source": "desktop"}, 200, after)
+    gate = api.hold("GET", "/api/selection", {"source": "desktop"})
+    pg.locator(".foot .btn", has_text="刷新").click()
+    until(lambda: len(api.asked("GET", "/api/selection")) == 2, "the refresh is on its way (after the first read on opening)")
+    t.row("other.txt").locator("input").check()  # a new edit while the answer is held
+    assert "未保存：新增 1 项，取消 1 项" in t.text(".foot.dirty")
+    gate.set()
+    if pve_has == "what was sent":
+        pg.wait_for_selector("#toast >> text=提交的勾选已保存；之后的改动还没保存")
+        pg.wait_for_selector(".foot.dirty >> text=未保存：新增 1 项")
+        assert "取消" not in t.text(".foot .dirtytxt"), "only the new edit is unsaved, on revision 9"
+    else:
+        pg.wait_for_selector("#toast >> text=PVE 上的勾选和提交的不一样；之后的改动还没保存")
+        assert "未保存：新增 1 项，取消 1 项" in t.text(".foot.dirty"), "the whole draft, still on revision 8"
+    assert "已提交" not in t.text(".foot") and pg.locator(".foot .btn.pri", has_text="保存勾选").is_enabled()
+    # (The fixture listings stay at revision 8, so only the new edit's own box is checked here; the footer says the rest.)
+    assert t.row("other.txt").locator("input").is_checked()
+
+
+def test_a_submission_is_not_waited_for_after_a_newer_revision(fake: Any, ui: Any) -> None:
+    """Review st3r T5: the record of a 202 belongs to its base revision.  Back on desktop, PVE has revision 10 (the
+    selection as it was before the submission); unticking todo.md again gives the same draft as the old submission,
+    but it is a new change on revision 10: 「未保存」 with 「保存勾选」, not 「已提交，正在等待 PVE 确认」."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    _submitted_untick_todo(api, t)
+    pg.locator(".pcrow", has_text="studio").click()  # no question: the draft was submitted
+    pg.wait_for_selector(".rows .trow >> text=music")
+    newer = fixture("selection_get__normal")["response"]["body"]
+    api.inject("GET", "/api/selection", {"source": "desktop"}, 200, {**newer, "revision": 10})
+    pg.locator(".pcrow", has_text="desktop").click()
+    t.tree("notes").locator(".nmb").click()
+    t.row("todo.md").locator("input").uncheck()
+    pg.wait_for_selector(".foot.dirty >> text=未保存：取消 1 项")
+    assert "已提交" not in t.text(".foot") and pg.locator(".foot .btn.pri", has_text="保存勾选").is_enabled()
+
+
+def test_a_tidied_save_pve_did_not_finish_is_submitted(fake: Any, ui: Any) -> None:
+    """Review st3r T5: PVE tidied the dry run, the page sent PVE's version and got 202.  What waits for PVE is what was
+    sent: the draft becomes that version and the footer says submitted, not 「未保存」.  Injected answers as in
+    test_the_server_selection_is_what_is_saved (only an injected answer can show a tidied version)."""
+    from vault_web import contract
+
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    pg.wait_for_selector(".rows .trow >> text=restore")
+    dry = fixture("selection_post__dry_run_restore")["request"]["body"]
+    tidy = copy.deepcopy(dry["selection"])
+    for u in tidy["units"]:
+        if u["path"] == "/data/restore":
+            u["exclude"] = ["tmp/"]
+    dry2 = {**dry, "selection": tidy}
+    grows = {"widened": widened_over("selection_get__normal", tidy), "widens": True, "narrowed": narrowed_over("selection_get__normal", tidy)}
+    for body in (dry, dry2):
+        api.inject("POST", "/api/selection", body, 200, {"revision": None, "notices": [], "selection": tidy, **grows})
+    status, pending = contract.error_body("accepted_pending")
+    api.inject("POST", "/api/selection", {k: v for k, v in dry2.items() if k != "dry_run"}, status, pending)
+    t.row("restore").locator("input").check()
+    pg.locator(".foot .btn.pri").click()
+    pg.locator(".dlg footer .btn.pri").click()
+    pg.wait_for_selector(f"#toast >> text={pending['error']['message']}")
+    pg.wait_for_selector(".foot >> text=已提交，正在等待 PVE 确认")
+    assert "未保存" not in t.text(".foot") and pg.locator(".foot .btn.pri").count() == 0
 
 
 def test_a_dry_run_or_a_backup_pve_did_not_finish(fake: Any, ui: Any) -> None:

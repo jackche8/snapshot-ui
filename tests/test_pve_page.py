@@ -740,6 +740,41 @@ def test_backup_now_from_a_time_point(fake: Any, ui: Any) -> None:
     assert [body for path, body in api.posts if path == "/api/backup-now"] == [{"source": "desktop"}] * 2
 
 
+def test_phone_names_next_to_a_tag_and_the_history_footer(fake: Any, ui: Any) -> None:
+    """Phone: a row with the 「已停止同步」 tag still shows its name, live and at a time point (the whole sentence
+    「已停止同步，保留最后版本」 did not fit next to it and left the name no room; on a phone the tag is shortened, and
+    a name too long for what is left is cut with an ellipsis);
+    the time point's footer keeps its icon on the line of its text, the two buttons on the next line."""
+    api = fake()
+    t = ui(api.base, PHONE)
+    pg = t.pg
+
+    def name_shown(name: str) -> None:
+        row = t.row(name)
+        row.wait_for()
+        got = row.locator(".nm1 .ell").evaluate("""el => { const r = el.getBoundingClientRect(), row = el.closest('.trow'),
+          sz = row.querySelector('.sz').getBoundingClientRect(), tag = row.querySelector('.tag').getBoundingClientRect()
+          const t = row.querySelector('.tag')
+          return { w: r.width, whole: el.scrollWidth <= el.clientWidth + 1, text: el.textContent,
+                   apart: r.right <= sz.left + 1 && tag.right <= sz.left + 1 && tag.width > 0,
+                   tag: t.innerText, tagWhole: t.scrollWidth <= t.clientWidth + 1 } }""")
+        assert got["w"] > 0 and got["whole"] and got["text"] == name and got["apart"], (name, got)
+        assert got["tag"] == "已停止同步" and got["tagWhole"], ("the tag is shortened on a phone, not cut", name, got)
+
+    pg.locator(".pcrow", has_text="desktop").click()
+    t.row("projects").locator(".nmb").click()
+    name_shown("a[1].log")  # live
+    pg.locator(".crumbs button", has_text="/data").click()
+    pg.locator(".when select").select_option(LATEST)
+    name_shown("oldstuff")  # a time point
+    t.no_overflow("phone history rows")
+    boxes = pg.evaluate("""() => { const f = document.querySelector('.foot'), b = (el) => { const r = el.getBoundingClientRect()
+        return { top: Math.round(r.top), mid: Math.round(r.top + r.height / 2) } }
+      return { icon: b(f.querySelector(':scope > .i')), sum: b(f.querySelector('.sum')), btns: [...f.querySelectorAll('.btn')].map(b) } }""")
+    assert abs(boxes["icon"]["mid"] - boxes["sum"]["mid"]) <= 2, ("the icon is on the line of its text", boxes)
+    assert len(boxes["btns"]) == 2 and boxes["btns"][0]["top"] == boxes["btns"][1]["top"] > boxes["sum"]["mid"], boxes
+
+
 def test_server_time_and_settings_come_from_the_overview(fake: Any, ui: Any) -> None:
     """N5: 「今天」 follows the server's now, not the browser clock; frequency and retention come from the computer's
     report and nothing is promised without one.  The first phase predicts no time: the footer says when the last
@@ -753,7 +788,8 @@ def test_server_time_and_settings_come_from_the_overview(fake: Any, ui: Any) -> 
     status = pg.locator(".foot > .mute.sp")
     # desktop: revision 8 saved, 7 applied.
     assert status.inner_text() == "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效"
-    assert status.get_attribute("title") == "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效。每 20 分钟自动备份"
+    # N7: the frequency is the one the computer last reported (it may have been changed since)
+    assert status.get_attribute("title") == "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效。上次报告的备份频率：每 20 分钟"
     pg.locator(".pcrow", has_text="studio").click()
     pg.wait_for_selector(".rows .trow >> text=music")
     assert status.inner_text() == "上次成功备份 今天 11:20 · 勾选已生效", "studio: revision 3 saved and applied"
@@ -761,9 +797,10 @@ def test_server_time_and_settings_come_from_the_overview(fake: Any, ui: Any) -> 
     pg.wait_for_selector(".rows .trow >> text=games")
     foot, notes = t.text(".foot"), t.text(".notes")
     assert status.inner_text() == "还没有成功备份 · 勾选在下一次成功备份时生效" and "分钟" not in foot
-    assert status.get_attribute("title").endswith("。按这台电脑的设置自动备份")
+    assert status.get_attribute("title") == "还没有成功备份 · 勾选在下一次成功备份时生效", "no report: no frequency"
     # Only PVE's reason: no time after it
-    assert "已加入，等待第一轮备份。完成前还没有可以找回的时间点。" in notes and "12:00" not in notes + foot and "下一轮" not in notes + foot
+    # N6: only PVE's reason — nothing about time points (a waiting computer can have some already)
+    assert notes == "已加入，等待第一轮备份。\n已请求立即备份" and "12:00" not in foot and "下一轮" not in foot, notes
     assert pg.locator(".notes .btn", has_text="已请求立即备份").is_disabled(), "backup_requested: asked already"
     assert t.row("projects").locator(".sz").inner_text() == "下一轮统计"
     pg.locator(".pcrow", has_text="spare").click()
@@ -954,7 +991,7 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
         assert t.text(".pcrow.on").split("\n")[-1].startswith("在线 · ")
         assert t.text(".foot > .mute.sp") == "还没有成功备份 · 勾选已生效"
         notes = t.text(".notes")
-        assert f"{pc['reason']}。完成前还没有可以找回的时间点。" in notes and "下一轮" not in notes + t.text(".foot"), "only PVE's reason"
+        assert notes == f"{pc['reason']}。\n立即备份" and "下一轮" not in t.text(".foot"), ("only PVE's reason (N6)", notes)
         assert t.row("projects").locator(".sz").inner_text() == "已选部分 约 4 KB", "the unit's size from the last round"
 
         # Live folders and a preview, from the computer.
@@ -1058,6 +1095,7 @@ def _root_unknown_page(t: Ui, name: str) -> None:
     pg.wait_for_selector(".list .blank >> text=没有可浏览的目录")
     assert f"PVE 上没有登记 {name} 可以浏览的目录" in t.text(".list .blank")
     assert pg.locator(".tree").count() == 0 and pg.locator(".rows").count() == 0 and pg.locator("input[type=checkbox]").count() == 0
+    assert pg.locator(".crumbs button").count() == 0, "no place to show (and no empty button)"
     # Only the reason: nothing about time points or ticking, and no 「立即重试」/「立即备份」 (PVE would refuse them).
     notes, foot = t.text(".notes"), t.text(".foot")
     assert "时间点" not in notes and "勾选" not in notes + foot and foot == "还没有选择任何内容。", (notes, foot)
@@ -1109,6 +1147,46 @@ def test_a_computer_whose_root_is_not_known_on_the_real_chain(host: Any, live_we
         t.shot("desktop-root-unknown-offline")
         asked = sorted({p for _m, p, *_ in api.real})
         assert asked == ["/api/login", "/api/overview", "/api/session"], asked
+    finally:
+        api.close()
+    api.check()
+
+
+def test_a_root_that_comes_and_goes_while_the_page_stays_open(host: Any, live_web: Any, ui: Any) -> None:
+    """Review st3r T1, on the real service: the page stays open (no reload) while PVE learns the computer's root (the
+    first round after joining) and loses it again.  The overview poll (every 30 s; the browser clock is moved on)
+    brings the change.  With a root the page opens the computer as on a click: files, ticks, the tree; without one
+    it drops the old folder, ticks and listings and shows the reason.  No script error either way (Ui.close)."""
+    from vault_web import contract
+
+    no_root = {"host": "192.0.2.10", "port": 22}
+    host.write("sources", no_root)
+    api = FakeApi(live_web, forward=frozenset(contract.ENDPOINTS))
+    try:
+        t = ui(api.base, now="2026-12-13T10:00:00Z")
+        t.login()
+        pg = t.pg
+        _root_unknown_page(t, "desktop")
+
+        def overviews() -> list[Any]:  # the real service's answers (recorded once answered)
+            return [json.loads(b) for _m, p, _d, _st, b in api.real if p == "/api/overview"]
+
+        def poll() -> list[str]:
+            seen = len(overviews())
+            pg.clock.fast_forward(31_000)
+            until(lambda: len(overviews()) > seen, "the overview poll answered")
+            return overviews()[-1]["computers"][0]["roots"]
+
+        host.write("sources", {**no_root, "root": "/data"})
+        assert poll() == ["/data"]
+        t.row("projects").wait_for()
+        assert t.tree("/data").count() == 1 and pg.locator(".rows input[type=checkbox]").count() > 0
+        assert "没有可浏览的目录" not in t.text(".list") and [b.inner_text() for b in pg.locator(".crumbs button").all()] == ["/data"]
+        t.no_overflow("root now known")
+        host.write("sources", no_root)
+        assert poll() == []
+        _root_unknown_page(t, "desktop")
+        assert pg.locator(".crumbs button").count() == 0 and pg.locator(".pv .pv-src, .pv pre").count() == 0
     finally:
         api.close()
     api.check()

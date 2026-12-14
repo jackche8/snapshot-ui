@@ -264,6 +264,8 @@ eq(P.stateInfo('empty').label, '未勾选'); eq(P.stateInfo(spare.state).label, 
 assert(P.keepText(desk.keep).includes('7 天') && P.keepText(desk.keep).includes('30 天') && P.keepText(desk.keep).includes('不能删除'))
 assert(P.keepText(desk.keep, true).includes('30 天'))
 eq(P.everyText(desk.keep), '每 20 分钟自动备份')
+eq(P.reportedEvery(desk.keep), '上次报告的备份频率：每 20 分钟', 'N7: the last report, not a promise')
+eq(P.reportedEvery(null), '')
 assert(P.historyKeep(desk.keep).includes('7 天'))
 for (const text of [P.keepText(newpc.keep), P.keepText(newpc.keep, true), P.everyText(newpc.keep), P.historyKeep(newpc.keep)]) {
   assert(!/\d/.test(text), `no number without a report: ${text}`)

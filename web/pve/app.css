@@ -216,6 +216,7 @@ pre.code.wrap span:before{text-indent:0}
   .notes{padding:0 10px 8px}
   .foot{margin:8px 10px 10px;padding:8px 10px}
   .foot .sum{flex:1 1 100%}
+  .foot>.i:first-child+.sum{flex-basis:calc(100% - 32px)}  /* 前面的图标（18px + 间距）和文字在同一行，按钮换到下一行 */
   .foot .btn.pri{flex:1}
   .foot .usage{flex:1 1 100%;max-width:none}
   .thead,.trow{grid-template-columns:40px minmax(0,1fr) 92px 36px}

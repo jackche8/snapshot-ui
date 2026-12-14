@@ -7,7 +7,7 @@
 
 | 截图 | 内容 |
 | --- | --- |
-| `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量。第一期不预测时间：底栏只说上次成功备份的时间和这份勾选是否已经生效（按 `pending_revision`、`applied_revision`；这里修订 8 已保存、7 已生效），不在文件上方另加提示；备份频率在悬停提示里 |
+| `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量。第一期不预测时间：底栏只说上次成功备份的时间和这份勾选是否已经生效（按 `pending_revision`、`applied_revision`；这里修订 8 已保存、7 已生效），不在文件上方另加提示；悬停提示里是电脑上次报告的备份频率（电脑上的设置可能已经改了） |
 | `desktop-unsaved.png` | 重新勾选之前取消的文件夹后，底栏显示「未保存」 |
 | `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示；保存后在下一次成功备份时生效，不写时间 |
 | `desktop-save-widened.png` | 草稿里已经有一条新增（勾选 restore），notes 又从 include 变成整个文件夹：按试算的 `widened` 逐处列出「备份范围有扩大」、按 `narrowed` 逐处列出「不再同步」，页面已经列出的同类行不重复；只要有扩大，保存前一定确认 |
@@ -21,7 +21,7 @@
 | `desktop-history-sensitive.png` | 在时间点里重新打开 `.env`：同样只显示信息，没有下载，只有找回命令 |
 | `desktop-error-timeout.png` | 读取超时，可以重试 |
 | `desktop-quota-stopped.png` | 保险库空间达到停止阈值、已停止备份（已有时间点不会被删除） |
-| `desktop-root-unknown.png` | PVE 不知道这台电脑的根目录（总览 `roots` 为空、失败）：只显示 PVE 给的原因，不浏览、不勾选、不看时间点，没有「立即重试」「立即备份」（PVE 会拒绝），文件区提示用「添加电脑」重新加入（样例 `overview__root_unknown`） |
+| `desktop-root-unknown.png` | PVE 不知道这台电脑的根目录（总览 `roots` 为空、失败）：只显示 PVE 给的原因，不浏览、不勾选、不看时间点，没有「立即重试」「立即备份」（PVE 会拒绝），文件区提示用「添加电脑」重新加入（样例 `overview__root_unknown`）。页面开着时 PVE 知道了根目录（或者又不知道了），总览更新后页面自己重新打开这台电脑，不用刷新 |
 | `desktop-root-unknown-offline.png` | 同样不知道根目录，电脑又连不上：离线优先，只说离线的原因和最后在线时间，不提时间点和勾选；照样不浏览（真实服务，`test_vault_live_host` 那条链） |
 | `desktop-offline-history.png` | 离线的电脑：查看最近的时间点，只能取消勾选；部分勾选的项点一下取消整项 |
 | `desktop-offline-widens.png` | 离线时保存一份会扩大备份范围的草稿（include 变成整个文件夹、再取消一项）：按试算的 `widens` 拦下，并列出这次的全部改动：扩大的位置按 `widened`、不再同步的位置按 `narrowed` 逐条列出 |
