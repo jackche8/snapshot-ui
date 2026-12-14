@@ -398,8 +398,8 @@ function keepText(keep, short) {
     : '取消勾选只表示以后不再同步。已有的备份按这台电脑的保留规则照常保留，页面上不能删除备份。'
 }
 const historyKeep = (keep) => (keep ? `最近 ${keep.keep_all_days} 天的时间点全部保留，之后每天一份保留到 ${keep.keep_daily_days} 天` : '时间点按这台电脑的保留规则保留')
-const everyText = (keep) => (keep ? `每 ${keep.every_minutes} 分钟自动备份` : '按这台电脑的设置自动备份')
-// 底栏悬停提示里的频率：总览的 keep 来自电脑上次的报告，电脑上的设置可能已经改了，只说是上次报告的（N7）
+// 底栏悬停提示里的频率：总览的 keep 来自电脑上次的报告，电脑上的设置可能已经改了，只说是上次报告的（N7）；
+// 页面上的文字不写具体频率
 const reportedEvery = (keep) => (keep ? `上次报告的备份频率：每 ${keep.every_minutes} 分钟` : '')
 // 保存过的勾选是否已经生效（pending_revision、applied_revision；第一期不预测时间）。没有保存过、或者 PVE 用不了
 // 这份勾选（pending_revision 为空但还没生效，原因在提示条里）时不说
@@ -430,7 +430,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = { stateInfo, fmtSize, fmtCount, toSec, fmtHm, fmtDay, fmtWhen, snapSeconds, snapLabel, joinPath, parentPath,
     baseName, isUnder, relOf, absOf, crumbs, apiUrl, wizardSteps, entryIcon, cloneSel, canonSel, sameSel, cpCmp, covered, draftCheck,
     isUnitDir, shownCheck, toggleSel, selDiff, changeLists, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
-    keepText, historyKeep, everyText, reportedEvery, appliedText, joinedInfo, sameView, expiryText, pcRoot, truncatedText, HISTORY_PARTIAL }
+    keepText, historyKeep, reportedEvery, appliedText, joinedInfo, sameView, expiryText, pcRoot, truncatedText, HISTORY_PARTIAL }
 }
 
 // ======================================================================== 页面
@@ -1311,7 +1311,8 @@ if (typeof document !== 'undefined') (() => {
         snap ? btn('', 'i-term', '找回这个文件夹', () => restoreDialog(S.cwd), { key: 'foot:restore' }) : null, backupBtn())
     }
     if (!(c.selection && c.selection.items)) {
-      return h('div', { class: 'foot' }, icon('i-info', 'c-mute'), h('span', { class: 'sum sp' }, `还没有选择任何内容。勾选文件夹或文件并保存后，${everyText(c.keep)}。`),
+      return h('div', { class: 'foot' }, icon('i-info', 'c-mute'),
+        h('span', { class: 'sum sp', title: reportedEvery(c.keep) || null }, '还没有选择任何内容。勾选文件夹或文件并保存后会定时自动备份。'),
         btn('pri', 'i-save', '保存勾选', save, { disabled: true, key: 'foot:save' }))
     }
     // 不预测下一轮的时间：只说上次成功的备份和这份勾选是否已经生效；备份频率放在悬停提示里

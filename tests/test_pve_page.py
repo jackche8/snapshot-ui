@@ -805,7 +805,9 @@ def test_server_time_and_settings_come_from_the_overview(fake: Any, ui: Any) -> 
     assert t.row("projects").locator(".sz").inner_text() == "下一轮统计"
     pg.locator(".pcrow", has_text="spare").click()
     pg.wait_for_selector(".rows .trow >> text=code")
-    assert "还没有选择任何内容。勾选文件夹或文件并保存后，按这台电脑的设置自动备份。" in t.text(".foot")
+    # Nothing selected: no frequency in the text (only the tooltip may name the last reported one; spare has no report)
+    empty = pg.locator(".foot .sum")
+    assert empty.inner_text() == "还没有选择任何内容。勾选文件夹或文件并保存后会定时自动备份。" and empty.get_attribute("title") is None
     assert "未勾选" in t.text(".pcrow.on .chip")
 
 
