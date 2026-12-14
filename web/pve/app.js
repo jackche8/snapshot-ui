@@ -1042,7 +1042,7 @@ if (typeof document !== 'undefined') (() => {
   function notes() {
     const c = comp(), out = []
     if (!c) return h('div', { class: 'notes' })
-    const info = stateInfo(c.state), sel = c.selection || {}, rooted = !!rootOf(c)
+    const info = stateInfo(c.state), rooted = !!rootOf(c)
     // 已经请求过立即备份、PVE 还没处理时，不再重复请求；不知道根目录时 PVE 会拒绝，不给这个按钮，只说原因
     const nowBtn = (label, key) => (!rooted ? null : c.backup_requested
       ? btn('sm', 'i-wait', '已请求立即备份', null, { disabled: true, title: '已请求立即备份，等 PVE 下一轮处理', key })
@@ -1063,11 +1063,7 @@ if (typeof document !== 'undefined') (() => {
       out.push(h('div', { class: 'banner', role: 'status' }, icon('i-wait'), h('span', { class: 'txt' },
         `${why}${/[。！？]$/.test(why) ? '' : '。'}完成前还没有可以找回的时间点。`), nowBtn('立即备份', 'note:backup')))
     }
-    // 「已保存，下一次成功备份时生效」只在没有新的未保存改动时显示，免得和底栏的「未保存」同时出现
-    if (!dirty() && c.online && c.state !== 'waiting' && sel.pending_revision !== null && sel.pending_revision !== undefined && sel.pending_revision !== sel.applied_revision) {
-      out.push(h('div', { class: 'banner ok', role: 'status' }, icon('i-ok'), h('span', { class: 'txt' },
-        h('b', null, '已保存，'), '下一次成功备份时生效。'), nowBtn('立即备份', 'note:backup')))
-    }
+    // 保存过、还没生效的勾选只在底栏说（appliedText），这里不再重复
     const use = usageInfo(c.vault_usage)
     if (use && use.alert) {
       out.push(h('div', { class: 'banner ' + use.tone, role: use.tone === 'failed' ? 'alert' : 'status' }, icon('i-disk'),

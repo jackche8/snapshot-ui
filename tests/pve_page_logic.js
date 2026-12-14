@@ -44,6 +44,7 @@ const sel = SEL('normal').selection
 const root = '/data'
 for (const [selName, fx, dir] of [['normal', 'live_ls__root', '/data'], ['normal', 'live_ls__unit_excludes', '/data/projects'],
   ['normal', 'live_ls__include_mode', '/data/notes'], ['normal', 'live_ls__excluded_dir', '/data/projects/old'],
+  ['normal', 'live_ls__history_incomplete', '/data/projects/old2'],
   ['studio', 'live_ls__studio_root', '/data'], ['studio', 'live_ls__studio_work', '/data/work'],
   ['newpc', 'live_ls__newpc_root', '/data'], ['spare', 'live_ls__spare_root', '/data']]) {
   const s = SEL(selName).selection

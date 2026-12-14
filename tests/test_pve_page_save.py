@@ -52,7 +52,8 @@ def test_live_browse_sizes_and_save(fake: Any, ui: Any) -> None:
     assert "已选 3 项 · 约 7.8 GB · 212,440 个文件（上一轮统计） + 1 项待统计" in foot
     assert "保险库已用 39 GB / 50 GB（78%）" in foot and "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效" in foot
     assert "计算大小" not in pg.content() and "统计中" not in pg.content()
-    assert "已保存，下一次成功备份时生效。" in t.text(".notes"), "revision 8 is saved but not applied yet"
+    # Revision 8 is saved but not applied yet: said once, in the footer (no banner above the files)
+    assert pg.locator(".notes .banner").count() == 0, t.text(".notes")
     t.no_overflow("desktop live root")
     assert t.unnamed_buttons() == [] and t.duplicate_keys() == []
     t.shot("desktop-live-root")
@@ -73,7 +74,6 @@ def test_live_browse_sizes_and_save(fake: Any, ui: Any) -> None:
     # Tick「old」again, save: dry run first, its notices in a confirmation, then the real save — the fixture pair.
     old.locator("input").check()
     assert "未保存：新增 1 项" in t.text(".foot.dirty") and "已停止同步" not in old.inner_text()
-    assert "已保存" not in t.text(".notes"), "no 「已保存」 banner next to unsaved changes"
     t.shot("desktop-unsaved")
     pg.locator(".foot .btn.pri").click()
     dlg = pg.locator(".dlg")
@@ -791,3 +791,28 @@ def test_the_server_selection_is_what_is_saved(fake: Any, ui: Any) -> None:
     assert "PVE 整理后" not in t.text("#toast"), "what was saved is PVE's version, sent as it is"
     assert api.selection_posts() == [dry, dry2, saved2], "PVE's version is tried, then saved exactly"
     pg.wait_for_selector(".foot:not(.dirty)")
+
+
+def test_a_save_pve_tidied_after_the_dry_run_says_so(fake: Any, ui: Any) -> None:
+    """The real save's answer is what counts too: when its selection is not the one sent (PVE tidied it after the
+    dry run), the toast says so after 「已保存，下一次成功备份时生效」 and the page takes PVE's version (nothing left
+    unsaved).  Injected answer for the real save (see test_the_server_selection_is_what_is_saved)."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    pg.wait_for_selector(".rows .trow >> text=restore")
+    saved = fixture("selection_post__saved_restore")["request"]["body"]
+    tidy = copy.deepcopy(saved["selection"])
+    for u in tidy["units"]:
+        if u["path"] == "/data/restore":
+            u["exclude"] = ["tmp/"]
+    api.inject("POST", "/api/selection", saved, 200, {"revision": 9, "notices": [], "selection": tidy, "widens": True,
+                                                      "widened": widened_over("selection_get__normal", tidy),
+                                                      "narrowed": narrowed_over("selection_get__normal", tidy)})
+    t.row("restore").locator("input").check()
+    pg.locator(".foot .btn.pri").click()
+    pg.locator(".dlg footer .btn.pri").click()
+    pg.wait_for_selector("#toast >> text=PVE 整理后")
+    assert t.text("#toast") == "已保存，下一次成功备份时生效。PVE 整理后的勾选和提交的不完全一样，页面按 PVE 保存的显示"
+    pg.wait_for_selector(".foot:not(.dirty)")
+    assert api.selection_posts() == [fixture("selection_post__dry_run_restore")["request"]["body"], saved]

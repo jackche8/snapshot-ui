@@ -7,7 +7,7 @@
 
 | 截图 | 内容 |
 | --- | --- |
-| `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量。第一期不预测时间：上方「已保存，下一次成功备份时生效」（修订 8 已保存、7 已生效），底栏只说上次成功备份的时间和这份勾选是否已经生效（按 `pending_revision`、`applied_revision`），备份频率在悬停提示里 |
+| `desktop-live-root.png` | 电脑上的实时文件：勾选三态、上一轮统计的大小、根目录下的文件不能单独勾选、没有读取权限、链接，底栏的已选汇总和保险库用量。第一期不预测时间：底栏只说上次成功备份的时间和这份勾选是否已经生效（按 `pending_revision`、`applied_revision`；这里修订 8 已保存、7 已生效），不在文件上方另加提示；备份频率在悬停提示里 |
 | `desktop-unsaved.png` | 重新勾选之前取消的文件夹后，底栏显示「未保存」 |
 | `desktop-save-confirm.png` | 保存前先试算（dry_run），确认框里列出实际改变的备份范围和需要知道的提示；保存后在下一次成功备份时生效，不写时间 |
 | `desktop-save-widened.png` | 草稿里已经有一条新增（勾选 restore），notes 又从 include 变成整个文件夹：按试算的 `widened` 逐处列出「备份范围有扩大」、按 `narrowed` 逐处列出「不再同步」，页面已经列出的同类行不重复；只要有扩大，保存前一定确认 |
@@ -16,7 +16,7 @@
 | `desktop-save-tidied.png` | PVE 整理后的勾选和页面上的草稿不同：先说明，列出整理后的改动，保存的是整理后的勾选 |
 | `desktop-switch-guard.png` | 有没保存的改动时切换电脑，先问一句 |
 | `desktop-loading.png` | 打开文件夹时从电脑读取（1 到 3 秒） |
-| `desktop-live-marks-incomplete.png`、`phone-live-marks-incomplete.png` | 最新的时间点里这个文件夹读不了（实时列表的 `history_complete` 为 false）：列表照常，上方提示「已停止同步」的标注不完整，r.txt 没有标注；能读时没有这条提示，r.txt 标「已停止同步」（真实服务，`test_vault_live_host` 那条链） |
+| `desktop-live-marks-incomplete.png`、`phone-live-marks-incomplete.png` | PVE 没能拿最新的时间点核对 /data/projects/old2（实时列表的 `history_complete` 为 false，样例 `live_ls__history_incomplete`）：列表照常，上方提示「已停止同步」的标注不完整；回到 projects（核对过）就没有这条提示。加载下一页后，只要有一页没核对完，提示就一直在 |
 | `desktop-preview-text.png`、`desktop-preview-sensitive.png` | 文本预览；`.env` 一类只显示信息，不显示内容 |
 | `desktop-history-sensitive.png` | 在时间点里重新打开 `.env`：同样只显示信息，没有下载，只有找回命令 |
 | `desktop-error-timeout.png` | 读取超时，可以重试 |

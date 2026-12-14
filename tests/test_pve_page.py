@@ -980,64 +980,51 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
 HISTORY_PARTIAL = "这一层的「已停止同步」标注不完整，有些项可能没有标出来。"
 
 
-def test_stopped_marks_that_could_not_be_checked_on_the_real_chain(host: Any, live_web: Any, ui: Any) -> None:
-    """history_complete on the real chain (review st3 B1; as in test_vault_live_host): /data/restore is not ticked and
-    its r.txt is in the newest time point, so r.txt is 「已停止同步」.  When that time point's restore cannot be read,
-    the live list is the same but the mark could not be checked: the real answer has history_complete false, the page
-    says so above the list (desktop and phone, no sideways scrolling) and r.txt has no mark.  Readable again, the
-    note goes and the mark is back."""
-    from vault_web import contract
-
-    applied = cvc.canonical_selection(LIVE_SELECTION, root="/data")[0]
-    host.write("status", {"source": "desktop", "applied_revision": 3, "applied_selection": applied,
-                          "effective_config": {"root": "/data"}, "last_seen": "2026-12-13T09:58:00Z"})
-    hist = host.root / "mirror" / ".zfs" / "snapshot" / "code-20261213-095800" / "data"
-    (hist / "restore").mkdir(parents=True)
-    (hist / "restore" / "r.txt").write_text("then")
-    then = 1797152400  # 2026-12-13T09:00:00Z: the page's 「今天 09:00」, not the real clock
-    os.utime(host.pc.put("restore/r.txt", "now"), (then, then))
-    snap = json.loads(host.snap.read_text())
-    snap["sources"]["desktop"]["mountpoint"] = str(host.root / "mirror")
-    host.snap.write_text(json.dumps(snap))
-    api = FakeApi(live_web, forward=frozenset(contract.ENDPOINTS))
-
-    def restore_page(size: dict[str, int]) -> tuple[Ui, Any]:
-        t = ui(api.base, size=size, now="2026-12-13T10:00:00Z")
-        t.login()
+def test_stopped_marks_that_could_not_be_checked(fake: Any, ui: Any) -> None:
+    """live_ls__history_incomplete (review st3 B1): PVE could not check /data/projects/old2 against the newest time
+    point (history_complete false), so the list is shown as it is and a note above it says the 「已停止同步」 marks may
+    be missing.  projects itself was checked (history_complete true): no note there, before or after.  Desktop and
+    phone, no sideways scrolling."""
+    api = fake()
+    for size, shot in ((DESKTOP, "desktop-live-marks-incomplete"), (PHONE, "phone-live-marks-incomplete")):
+        t = ui(api.base, size)
+        pg = t.pg
         if size is PHONE:  # the computer list is the first screen on a phone
-            t.pg.locator(".pcrow", has_text="desktop").click()
-        t.row("restore").wait_for()
-        assert t.pg.locator(".histnote").count() == 0, "the root's marks were checked"
-        t.row("restore").locator(".nmb").click()
-        t.row("r.txt").wait_for()
-        return t, t.row("r.txt")
+            pg.locator(".pcrow", has_text="desktop").click()
+        t.row("projects").locator(".nmb").click()
+        t.row("old2").wait_for()
+        assert pg.locator(".histnote").count() == 0, "projects was checked"
+        t.row("old2").locator(".nmb").click()
+        t.row("draft.txt").wait_for()
+        note = pg.locator(".list .histnote")
+        assert note.inner_text() == HISTORY_PARTIAL
+        assert note.bounding_box()["y"] < pg.locator(".list .rows").bounding_box()["y"], "above the list"
+        assert "已停止同步" not in t.text(".list .rows") and "自动排除 · .gitignore 规则" in t.row("v2.zip").inner_text()
+        t.no_overflow(f"marks incomplete {size['width']}")
+        t.shot(shot)
+        # The note is about old2 only: back in projects, none.
+        pg.locator(".crumbs button", has_text="projects").click()
+        t.row("old2").wait_for()
+        assert pg.locator(".histnote").count() == 0
 
-    def last_restore_answer() -> Any:
-        got = [json.loads(body) for m, p, d, _st, body in api.real if p == "/api/live/ls" and d.get("path") == "restore"]
-        return got[-1]
 
-    try:
-        (hist / "restore").chmod(0)
-        try:
-            for size, shot in ((DESKTOP, "desktop-live-marks-incomplete"), (PHONE, "phone-live-marks-incomplete")):
-                t, row = restore_page(size)
-                answer = last_restore_answer()
-                assert answer["history_complete"] is False and [e["sync_state"] for e in answer["entries"]] == ["none"], answer
-                note = t.pg.locator(".list .histnote")
-                assert note.inner_text() == HISTORY_PARTIAL
-                assert note.bounding_box()["y"] < t.pg.locator(".list .rows").bounding_box()["y"], "above the list"
-                assert "已停止同步" not in row.inner_text() and (size is PHONE or "今天 09:00" in row.inner_text())
-                t.no_overflow(f"marks incomplete {size['width']}")
-                t.shot(shot)
-        finally:
-            (hist / "restore").chmod(0o755)
-        t, row = restore_page(DESKTOP)
-        assert last_restore_answer()["history_complete"] is True
-        assert "已停止同步，保留最后版本" in row.inner_text() and t.pg.locator(".histnote").count() == 0
-        assert api.bad == []
-    finally:
-        api.close()
-    api.check()
+def test_the_incomplete_note_stays_when_more_is_loaded(fake: Any, ui: Any) -> None:
+    """The note is about the folder: once a page could not be checked, it stays when the next page (checked) is
+    added.  docs/photos' first page is answered with history_complete false (otherwise live_ls__huge_page1)."""
+    api = fake()
+    page1 = fixture("live_ls__huge_page1")
+    assert fixture("live_ls__huge_page2")["response"]["body"]["history_complete"] is True
+    api.inject("GET", "/api/live/ls", page1["request"]["query"], 200, {**page1["response"]["body"], "history_complete": False})
+    t = ui(api.base)
+    pg = t.pg
+    t.row("docs").locator(".nmb").click()
+    t.row("photos").wait_for()
+    t.row("photos").locator(".nmb").click()
+    pg.wait_for_selector(".more >> text=已显示 200 / 12,480 项")
+    assert t.text(".list .histnote") == HISTORY_PARTIAL
+    pg.locator(".more .btn", has_text="再加载 200 项").click()
+    pg.wait_for_selector(".more >> text=已显示 400 / 12,480 项")
+    assert pg.locator(".list .histnote").count() == 1, "still there after a checked page"
 
 
 def _root_unknown_page(t: Ui, name: str) -> None:
