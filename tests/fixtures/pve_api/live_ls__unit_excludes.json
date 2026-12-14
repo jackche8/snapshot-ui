@@ -136,10 +136,21 @@
      "excluded": null,
      "check": "all",
      "sync_state": "active"
+    },
+    {
+     "name": "old2",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
     }
    ],
    "next_cursor": null,
-   "total": 9,
+   "total": 10,
    "too_many": false,
    "history_complete": true
   }

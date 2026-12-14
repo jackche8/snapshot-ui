@@ -4,7 +4,7 @@
   "history_incomplete",
   "none"
  ],
- "note": "/data/projects/old2：没有勾选，最新的时间点里这个文件夹读不了（或者历史列表被截断、这一页有名字没列到）：实时列表照常显示，这些项按 none 显示，页面提示「历史标注不完整」",
+ "note": "/data/projects/old2（projects 单元里，从 live_ls__unit_excludes 点进来）：draft.txt 在勾选里（active，不用问历史）；v2.zip 被 .gitignore 挡住，要问最新的时间点才知道是 stopped 还是 none。那里这个文件夹读不了（或者历史列表被截断、这一页有名字没列到）：实时列表照常显示，v2.zip 按 none 显示，页面提示「历史标注不完整」",
  "request": {
   "method": "GET",
   "path": "/api/live/ls",
@@ -28,8 +28,8 @@
      "unreadable": false,
      "sensitive": false,
      "excluded": null,
-     "check": "none",
-     "sync_state": "none"
+     "check": "all",
+     "sync_state": "active"
     },
     {
      "name": "v2.zip",
@@ -38,9 +38,13 @@
      "mtime": "2026-12-13T11:20:00Z",
      "unreadable": false,
      "sensitive": false,
-     "excluded": null,
-     "check": "none",
-     "sync_state": "none"
+     "excluded": {
+      "by": "gitignore",
+      "rule": "*.zip"
+     },
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "gitignore"
     }
    ],
    "next_cursor": null,

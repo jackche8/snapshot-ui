@@ -203,6 +203,7 @@ ls("live_ls__unit_excludes", ["partial", "dir_rule", "stopped", "builtin", "giti
        entry("package.json", size=1_733, check="all", sync_state="active"),
        entry("gone", "dir", check="all", sync_state="active"),
        entry("link_out", "dir", check="all", sync_state="active"),
+       entry("old2", "dir", check="all", sync_state="active"),      # 点进去是 live_ls__history_incomplete
    ])
 ls("live_ls__app", ["all", "preview_text", "binary"], "/data/projects/app：单元里的普通文件，可以预览", "projects/app", [
     entry("bin.dat", size=9_000, check="all", sync_state="active"),
@@ -214,10 +215,11 @@ ls("live_ls__excluded_dir", ["dir_rule", "stopped"], "/data/projects/old：用�
        entry("notes.txt", size=640, excluded={"by": "dir_rule", "rule": "old/"}, check="none", sync_state="stopped"),
    ])
 ls("live_ls__history_incomplete", ["history_incomplete", "none"],
-   "/data/projects/old2：没有勾选，最新的时间点里这个文件夹读不了（或者历史列表被截断、这一页有名字没列到）："
-   "实时列表照常显示，这些项按 none 显示，页面提示「历史标注不完整」", "projects/old2", [
-       entry("draft.txt", size=1_024, check="none"),
-       entry("v2.zip", size=4_096_000, check="none"),
+   "/data/projects/old2（projects 单元里，从 live_ls__unit_excludes 点进来）：draft.txt 在勾选里（active，不用问历史）；"
+   "v2.zip 被 .gitignore 挡住，要问最新的时间点才知道是 stopped 还是 none。那里这个文件夹读不了（或者历史列表被截断、"
+   "这一页有名字没列到）：实时列表照常显示，v2.zip 按 none 显示，页面提示「历史标注不完整」", "projects/old2", [
+       entry("draft.txt", size=1_024, check="all", sync_state="active"),
+       entry("v2.zip", size=4_096_000, excluded={"by": "gitignore", "rule": "*.zip"}, check="blocked", block_reason="gitignore"),
    ], history_complete=False)
 ls("live_ls__include_mode", ["include_mode", "all", "none", "builtin", "gitignore", "override"],
    "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；"
