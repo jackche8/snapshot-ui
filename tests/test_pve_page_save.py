@@ -41,7 +41,7 @@ def test_live_browse_sizes_and_save(fake: Any, ui: Any) -> None:
     assert docs.locator(".sz").get_attribute("title") == "上一轮备份（11:20）时统计"
     assert notes.locator(".sz").inner_text() == "已选部分 约 51.2 KB"
     assert projects.locator(".sz").inner_text() == "已选部分 约 6.7 GB"
-    assert restore.locator(".sz").inner_text() == "—" and restore.locator(".sz").get_attribute("title") == "勾选并保存后，下一轮备份时统计"
+    assert restore.locator(".sz").inner_text() == "—" and restore.locator(".sz").get_attribute("title") == "没有勾选"
     assert docs.locator("input[type=checkbox]").is_checked()
     assert pg.evaluate("() => [...document.querySelectorAll('.rows .trow')].filter(r => r.querySelector('input:indeterminate')).length") == 2
     readme = t.row("README.md")
@@ -459,9 +459,10 @@ def test_offline_tidied_selection_with_additions_is_not_saved(fake: Any, ui: Any
     assert "未保存：取消 1 项" in t.text(".foot.dirty")
     pg.locator(".foot .btn.pri").click()
     pg.wait_for_selector(".dlg >> text=电脑离线，这次改动暂时不能保存")  # PVE's version widens: refused before any confirmation
-    listed = t.text(".dlg")
-    assert "全部勾选\n/home/alice/code" in listed and "备份范围有扩大\n/home/alice/code/build" in listed, \
-        "PVE's version brings back code/build: listed where widened says"
+    places = [r.inner_text() for r in pg.locator(".dlg ul.chg:not(.ops) li").all()]
+    ops = [r.inner_text() for r in pg.locator(".dlg ul.chg.ops li").all()]
+    assert places == ["备份范围有扩大\n/home/alice/code/build", "不再同步\n/home/alice/music"], places
+    assert ops == ["全部勾选\n/home/alice/code"], "the page's own row for the same change: listed apart (N1)"
     assert api.selection_posts() == [dry, dry2], "two dry runs, no real save"
 
 
@@ -490,6 +491,34 @@ def test_every_place_the_backup_shrinks_is_listed(fake: Any, ui: Any) -> None:
     pg.wait_for_selector(".dlg >> text=保存 2 处改动")
     rows = [r.inner_text() for r in pg.locator(".dlg .chg li").all()]
     assert rows == ["不再同步\n/data/projects", "备份范围有扩大\n/data/projects/app"], rows
+    pg.locator(".dlg footer .btn.pri").click()
+    pg.wait_for_selector("#toast >> text=已保存")
+    assert api.selection_posts() == [dry, saved]
+
+
+def test_operations_are_listed_apart_from_the_places(fake: Any, ui: Any) -> None:
+    """N1 (review batch 2r): on studio, README.md in work is ticked; work becomes one include-mode unit taking in api
+    and site.  PVE counts one place (work, widened); the page's own row 「新增 README.md」 is the operation that led to it:
+    listed apart under the change and not counted.  Fixtures selection_post__{dry_run,saved}_merge."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    dry, saved = (fixture(f"selection_post__{k}_merge")["request"]["body"] for k in ("dry_run", "saved"))
+    assert fixture("selection_post__dry_run_merge")["response"]["body"]["widened"] == ["/data/work"]
+    pg.wait_for_selector(".rows .trow >> text=docs")
+    pg.locator(".pcrow", has_text="studio").click()
+    pg.wait_for_selector(".rows .trow >> text=work")
+    t.row("work").locator(".nmb").click()
+    pg.wait_for_selector(".rows .trow >> text=README.md")
+    t.row("README.md").locator("input").check()
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector(".dlg >> text=保存 1 处改动")
+    places = [r.inner_text() for r in pg.locator(".dlg ul.chg:not(.ops) li").all()]
+    ops = [r.inner_text() for r in pg.locator(".dlg ul.chg.ops li").all()]
+    assert places == ["备份范围有扩大\n/data/work"] and ops == ["新增\n/data/work/README.md"], (places, ops)
+    assert "页面上的操作（已经算在上面的变化里，不另计数）" in t.text(".dlg")
+    t.no_overflow("operations listed apart")
+    t.shot("desktop-save-operations")
     pg.locator(".dlg footer .btn.pri").click()
     pg.wait_for_selector("#toast >> text=已保存")
     assert api.selection_posts() == [dry, saved]

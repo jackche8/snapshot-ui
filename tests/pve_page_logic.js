@@ -120,8 +120,9 @@ for (const code of refusedCodes) {
 const T = (s, p, isDir, on) => P.toggleSel(s, root, p, isDir, on)
 eq(sel.units[2].exclude, ['a[1].log', 'old/'], 'the input selection is never changed')
 eq(Object.keys(P.cloneSel(sel)).sort(), ['globals', 'units'], 'only the keys the contract allows')
-assert(P.isTopItem(sel.units, '/data/docs', true) && P.isTopItem(sel.units, '/data/notes/plan', true))
-assert(!P.isTopItem(sel.units, '/data/projects/app', true) && !P.isTopItem(sel.units, '/data/restore', true))
+// Only a unit has a folder total (decision #23): not an include folder (plan), not a folder inside a unit, not a file at a unit's path
+assert(P.isUnitDir(sel.units, '/data/docs', true) && !P.isUnitDir(sel.units, '/data/notes/plan', true) && !P.isUnitDir(sel.units, '/data/docs', false))
+assert(!P.isUnitDir(sel.units, '/data/projects/app', true) && !P.isUnitDir(sel.units, '/data/restore', true))
 // Code-point order like Python's sorted(), not UTF-16 order
 eq(P.canonSel({ globals: { exclude: ['\u{10000}', '￿', 'b', 'a', 'a'] }, units: [] }).globals.exclude, ['a', 'b', '￿', '\u{10000}'])
 assert(P.cpCmp('￿', '\u{10000}') < 0 && P.cpCmp('a', 'ab') < 0 && P.cpCmp('b', 'a') > 0 && P.cpCmp('x', 'x') === 0)
@@ -149,25 +150,31 @@ eq(D(laptop, untick(laptop, '/home/alice/music', true)), [['/home/alice/music', 
 // Whether a change widens the backup is the server's (selection_widens, decision #20): the page only shows it.
 // Offline the page accepts unticks only: no untick ever widens (every toggle vector that unticks says widens=false)
 // Where the backup grows and where it shrinks are the server's too (selection_widened / selection_narrowed, decisions
-// #20, #21): every place in widened shows in the change list as an addition and every place in narrowed as a removal
-// (a row the page already lists of that kind at that path is not repeated), none is left out; widens is exactly
-// "widened is not empty"; with nothing widened there is no addition row, with nothing narrowed no removal row
-const L = (saved, next, dry) => P.shownRows(P.selDiff(saved, next), dry).map((r) => [r.path, r.label, r.add])
+// #20, #21): after the dry run the change list (and its count) is exactly widened + narrowed, each place once, an
+// addition for widened and a removal for narrowed, named like the page's own row at that path when there is one.
+// The page's other rows are the operation summary, listed apart and not counted (review N1).  widens is exactly
+// "widened is not empty"
+const L = (saved, next, dry) => P.changeLists(P.selDiff(saved, next), dry).places.map((r) => [r.path, r.label, r.add])
+const OPS = (saved, next, dry) => P.changeLists(P.selDiff(saved, next), dry).ops.map((r) => [r.path, r.label, r.add])
 const widenedDiffer = [] // checked at the end
 for (const v of V.toggle.filter((x) => !x.on && x.result && x.widens !== false)) widenedDiffer.push(`toggle ${v.name}: an untick widens (${JSON.stringify(v.widened)})`)
 const checkPlaces = (what, saved, next, res) => {
   eq(res.widens, res.widened.length > 0, `${what}: widens is "widened is not empty"`)
-  const rows = P.shownRows(P.selDiff(saved, next), res)
-  for (const [field, add] of [['widened', true], ['narrowed', false]]) {
-    const at = rows.filter((r) => r.add === add).map((r) => r.path)
-    const missing = res[field].filter((p) => !at.includes(p))
-    if (missing.length) widenedDiffer.push(`${what}: ${field} ${JSON.stringify(missing)} not listed (list ${JSON.stringify(rows.map((r) => [r.path, r.label]))})`)
-    if (at.length !== new Set(at).size) widenedDiffer.push(`${what}: a ${field} place listed twice`)
-    if (!res[field].length && at.length) widenedDiffer.push(`${what}: rows ${JSON.stringify(at)} although ${field} is empty`)
-  }
+  const rows = P.selDiff(saved, next), { places, ops } = P.changeLists(rows, res)
+  const got = places.map((r) => [r.path, r.add]), want = [...res.widened.map((p) => [p, true]), ...res.narrowed.map((p) => [p, false])]
+  const key = (x) => JSON.stringify(x)
+  if (key(got.map(key).sort()) !== key(want.map(key).sort())) widenedDiffer.push(`${what}: places ${key(got)} / PVE ${key(want)}`)
+  if (places.length + ops.length !== rows.length + places.filter((r) => !rows.includes(r)).length) widenedDiffer.push(`${what}: a page row lost`)
 }
 for (const w of V.widens) checkPlaces(`widens ${w.name}`, w.saved || { units: [] }, w.selection, w)
 for (const v of V.toggle.filter((x) => x.result)) checkPlaces(`toggle ${v.name}`, v.selection, v.result, v)
+// N1 (review batch 2r, the reviewer's show-rows.js): ticking the partly ticked unit projects restores three excluded
+// places.  PVE counts those three; the page's own row 「全部勾选 projects」 is the same change seen from above: it is
+// listed apart as the operation and not counted again
+const WHOLE = V.toggle.find((v) => v.name === 'check_partly_checked_unit')
+eq(L(WHOLE.selection, WHOLE.result, WHOLE), [['/data/projects/a[1].log', '备份范围有扩大', true],
+  ['/data/projects/app/cache', '备份范围有扩大', true], ['/data/projects/old', '备份范围有扩大', true]])
+eq(OPS(WHOLE.selection, WHOLE.result, WHOLE), [['/data/projects', '全部勾选', true]])
 // R1 (the fixture pair): notes becomes the whole folder, then todo.md is unticked — the list says the range grows at notes
 const R1 = FXALL('selection_post__dry_run_notes_whole_but_todo')
 eq(L(sel, R1.request.body.selection, R1.response.body), [['/data/notes', '备份范围有扩大', true], ['/data/notes/todo.md', '不再同步', false]])
@@ -185,15 +192,21 @@ eq(L(sel, OLD.request.body.selection, OLD.response.body), [['/data/projects/old'
 // boundaries; PVE's narrowed and widened name both places
 const DOWN = FXALL('selection_post__dry_run_unit_moves_down')
 eq(L(sel, DOWN.request.body.selection, DOWN.response.body), [['/data/projects', '不再同步', false], ['/data/projects/app', '备份范围有扩大', true]])
-eq(P.shownRows([], undefined), [], 'no dry run yet: only the rows the page works out')
+eq(P.changeLists([], undefined), { places: [], ops: [] }, 'no dry run yet: only the rows the page works out')
 
 // Size column (decision #15)
 const rootLs = FX('live_ls__root').entries, byName = (list, n) => list.find((e) => e.name === n)
 eq(P.sizeCell(byName(rootLs, 'docs'), 'all', true), { text: '约 1.1 GB · 3,120 个文件', short: '约 1.1 GB', title: '上一轮备份（11:20）时统计' })
 eq(P.sizeCell(byName(rootLs, 'notes'), 'partial', true).text, '已选部分 约 51.2 KB')
-eq(P.sizeCell(byName(rootLs, 'restore'), 'none', false), { text: '—', title: '勾选并保存后，下一轮备份时统计' })
+eq(P.sizeCell(byName(rootLs, 'restore'), 'none', false), { text: '—', title: '没有勾选' })
 eq(P.sizeCell(byName(rootLs, 'restore'), 'all', true), { text: '下一轮统计', title: '保存后，下一轮备份时统计', faint: true })
 eq(P.sizeCell(byName(FX('live_ls__unit_excludes').entries, 'app'), 'all', false).text, '—', 'a subfolder inside a unit')
+// S7 (review batch 2r, the reviewer's type.js line 3): an include folder without a total is 「—」 with no promise of one
+const planChk = P.draftCheck(sel.units, '/data/notes/plan', true), planUnit = P.isUnitDir(sel.units, '/data/notes/plan', true)
+eq([planChk, planUnit], ['all', false])
+eq(P.sizeCell({ type: 'dir', stats: null }, planChk, planUnit), { text: '—', title: '不单独统计：第一期只统计备份单元的总量' })
+eq(P.sizeCell({ type: 'dir', stats: null }, 'partial', false).text, '—', 'partly ticked, not a unit: no total either')
+eq(P.sizeCell({ type: 'dir', stats: null }, 'partial', true).text, '下一轮统计', 'a unit with rules, not counted yet')
 eq(P.sizeCell(byName(rootLs, 'README.md'), 'blocked', false).text, '2 KB')
 eq(P.sizeCell(byName(rootLs, 'latest'), 'none', false).text, '链接')
 
@@ -219,7 +232,9 @@ eq(P.footSummary(spare.selection), '还没有选择任何内容')
 eq(P.usageInfo(desk.vault_usage), { text: '保险库已用 39 GB / 50 GB（78%）', tone: '', alert: '', short: '' })
 eq(P.usageInfo(laptopPc.vault_usage).alert, '保险库空间已用 88%，接近上限')
 const stopped = FX('overview__quota_stopped').computers[0]
-eq(P.usageInfo(stopped.vault_usage).alert, '保险库空间已满，已停止备份；已有的时间点不会被删除')
+// N4: the stop threshold can be below 100 %, so the page does not say the vault is full
+eq(P.usageInfo(stopped.vault_usage).alert, '保险库空间达到停止阈值，已停止备份；已有的时间点不会被删除')
+eq(P.usageInfo({ ...stopped.vault_usage, percent: 90 }).short, '保险库空间达到停止阈值，已停止备份')
 eq(P.usageInfo({ used: null, quota: null, percent: null, warn: false, stopped: false }), null)
 eq(P.stateInfo('empty').label, '未勾选'); eq(P.stateInfo(spare.state).label, '未勾选')
 

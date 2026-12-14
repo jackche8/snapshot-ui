@@ -513,6 +513,18 @@ def test_previews_and_folder_states(fake: Any, ui: Any) -> None:
     pg.wait_for_selector(f".pv >> text={unsupported}")
     assert pg.locator(".pv .btn", has_text="重试").count() == 0
 
+    # A layer too big to explain (too_complex): same handling, PVE's sentence, no retry, back up to where the whole
+    # folder can be ticked or unticked.
+    complex_ = fixture("live_ls__error_too_complex")["response"]["body"]["error"]["message"]
+    pg.locator(".crumbs button", has_text="notes").click()
+    pg.wait_for_selector(".rows .trow >> text=node_modules")
+    t.row("node_modules").locator(".nmb").click()
+    pg.wait_for_selector(f".blank >> text={complex_}")
+    assert [b.inner_text() for b in pg.locator(".blank .btn").all()] == ["回到上一级"], "no retry"
+    pg.locator(".blank .btn", has_text="回到上一级").click()
+    pg.wait_for_selector(".rows .trow >> text=todo.md")
+    assert t.text(".crumbs").endswith("notes"), t.text(".crumbs")
+
     # Errors for a folder: busy and timeout offer a retry, with the message from the contract.
     for name, text in (("live_ls__error_busy", "这台电脑同时读取的请求太多，请稍后再试"), ("live_ls__error_timeout", "读取超时，请稍后再试")):
         api.use(name)
@@ -531,9 +543,9 @@ def test_previews_and_folder_states(fake: Any, ui: Any) -> None:
     pg.wait_for_selector(".notes .banner.failed")
     pg.wait_for_selector(".rows .trow >> text=docs")
     notes = t.text(".notes")
-    assert "保险库空间已满，已停止备份；已有的时间点不会被删除" in notes and "保险库已用 48 GB / 50 GB（96%），含历史时间点" in notes
+    assert "保险库空间达到停止阈值，已停止备份；已有的时间点不会被删除" in notes and "保险库已用 48 GB / 50 GB（96%），含历史时间点" in notes
     assert "立即重试" not in notes, "retrying cannot help while the quota is full"
-    assert "保险库空间已满，已停止备份" in t.text(".pcrow.on")
+    assert "保险库空间达到停止阈值，已停止备份" in t.text(".pcrow.on")
     t.shot("desktop-quota-stopped")
 
 

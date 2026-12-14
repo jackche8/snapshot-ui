@@ -179,14 +179,8 @@ function draftCheck(units, path, isDir) {
   if (isDir && u.exclude.some((n) => n.startsWith(rel + '/'))) return 'partial'
   return 'all'
 }
-// 这一项本身是不是单元或 include 项：第一期只有这一层有上一轮统计的大小（§5）
-function isTopItem(units, path, isDir) {
-  const u = unitOf(units, path)
-  if (!u) return false
-  if (u.path === path) return isDir
-  const rel = relOf(u.path, path)
-  return u.include !== null && !rel.includes('/') && u.include.includes(relName(rel, isDir))
-}
+// 这一项是不是单元（整个勾选的文件夹）：第一期只有单元有文件夹总量（决策 #23）；include 里的文件夹不统计
+const isUnitDir = (units, path, isDir) => isDir && units.some((u) => u.path === path)
 // 显示的三态：没有改动时以后端给的为准；页面上改过的，按改后的规范形算。
 function shownCheck(entry, path, saved, draft) {
   if (entry && entry.check === 'blocked') return 'blocked'
@@ -241,16 +235,15 @@ function diffLabel(r, saved) {
   const was = rel !== null && u.exclude.some((n) => nameMatches(n, rel, r.isDir))
   return (was ? '恢复同步' : '新增') + (r.after === 'partial' ? '一部分' : '')
 }
-// 改动清单加上 PVE 试算给出的每一处扩大（widened，决策 #20、#21）和每一处不再备份（narrowed）：
-// 已经作为新增行列出的扩大位置、已经作为取消行列出的缩小位置不再重复，其余的逐条补一行
-// 「备份范围有扩大」或「不再同步」。哪里扩大、哪里缩小只看 PVE 的回答，页面不自己推断。
-function shownRows(rows, dry) {
-  if (!dry) return rows
-  const listed = (add) => new Set(rows.filter((r) => r.add === add).map((r) => r.path))
-  const adds = listed(true), dels = listed(false)
-  const more = [...dry.widened.filter((p) => !adds.has(p)).map((path) => ({ path, add: true, label: '备份范围有扩大' })),
-    ...dry.narrowed.filter((p) => !dels.has(p)).map((path) => ({ path, add: false, label: '不再同步' }))]
-  return [...rows, ...more].sort((a, b) => cpCmp(a.path, b.path))
+// 试算之后的改动清单（决策 #20、#21，复审 N1）：PVE 给出的每一处扩大（widened）和不再备份（narrowed）是「备份范围的
+// 变化」，标题按它计数；页面自己算出的同一路径、同一方向的那一行只用来给它更具体的说法（新增、恢复同步……）。
+// 页面算出的其余行是「页面上的操作」（例如部分勾选的文件夹改成全部勾选），另外列出，不计数。哪里扩大、哪里缩小只看 PVE。
+function changeLists(rows, dry) {
+  if (!dry) return { places: rows, ops: [] }
+  const place = (path, add, label) => rows.find((r) => r.add === add && r.path === path) || { path, add, label }
+  const places = [...dry.widened.map((p) => place(p, true, '备份范围有扩大')), ...dry.narrowed.map((p) => place(p, false, '不再同步'))]
+    .sort((a, b) => cpCmp(a.path, b.path))
+  return { places, ops: rows.filter((r) => !places.includes(r)) }
 }
 function toggleSel(sel, root, path, isDir, on) {
   const r = toggleRaw(sel, root, path, isDir, on)
@@ -320,21 +313,20 @@ function selectionError(s) {
 }
 
 // ------------------------------------------------------------------------ 显示（设计 §5 的调整）
-// 文件夹的大小：已勾选的单元和 include 项显示上一轮统计；新勾选的「下一轮统计」；未勾选「—」；单元里的子文件夹第一期「—」。
-function sizeCell(e, chk, top) {
+// 文件夹的大小（决策 #23）：第一期只有单元（unit）有总量，显示上一轮统计，还没算出来时「下一轮统计」；
+// 单元里面的文件夹（包括 include 的文件夹）一律「—」，不承诺以后统计；未勾选「—」。文件显示自己的大小。
+const NO_TOTAL = '不单独统计：第一期只统计备份单元的总量'
+function sizeCell(e, chk, unit) {
   if (e.type === 'file') return { text: fmtSize(e.size) }
   if (e.type === 'link') return { text: '链接' }
   if (e.type !== 'dir') return { text: '' }
   const st = e.stats
   const when = st ? `上一轮备份（${fmtHm(st.at)}）时统计` : ''
-  if (chk === 'partial') return st ? { text: `已选部分 约 ${fmtSize(st.bytes)}`, short: `约 ${fmtSize(st.bytes)}`, title: `已选部分：${when}，只算已备份的部分` } : { text: '—', title: '下一轮备份时统计' }
-  if (chk === 'all') {
-    if (st) return { text: `约 ${fmtSize(st.bytes)} · ${fmtCount(st.files)} 个文件`, short: `约 ${fmtSize(st.bytes)}`, title: when }
-    if (top) return { text: '下一轮统计', title: '保存后，下一轮备份时统计', faint: true }
-    return { text: '—', title: '只统计勾选的那一层文件夹的大小' }
-  }
+  const next = unit ? { text: '下一轮统计', title: '保存后，下一轮备份时统计', faint: true } : { text: '—', title: NO_TOTAL }
+  if (chk === 'partial') return st ? { text: `已选部分 约 ${fmtSize(st.bytes)}`, short: `约 ${fmtSize(st.bytes)}`, title: `已选部分：${when}，只算已备份的部分` } : next
+  if (chk === 'all') return st ? { text: `约 ${fmtSize(st.bytes)} · ${fmtCount(st.files)} 个文件`, short: `约 ${fmtSize(st.bytes)}`, title: when } : next
   if (chk === 'blocked') return { text: '—', title: '不会备份' }
-  return { text: '—', title: '勾选并保存后，下一轮备份时统计' }
+  return { text: '—', title: '没有勾选' }
 }
 // 名字下面的一行说明
 function entryNote(e, chk) {
@@ -367,7 +359,8 @@ function usageInfo(u) {
   if (!u || typeof u.used !== 'number') return null
   const pct = typeof u.percent === 'number' ? `（${Math.round(u.percent)}%）` : ''
   const text = `保险库已用 ${fmtSize(u.used)}${typeof u.quota === 'number' ? ` / ${fmtSize(u.quota)}` : ''}${pct}`
-  if (u.stopped) return { text, tone: 'failed', alert: '保险库空间已满，已停止备份；已有的时间点不会被删除', short: '保险库空间已满，已停止备份' }
+  // 停止备份的阈值可以低于 100%（复审 N4）：不说「已满」，说达到停止阈值
+  if (u.stopped) return { text, tone: 'failed', alert: '保险库空间达到停止阈值，已停止备份；已有的时间点不会被删除', short: '保险库空间达到停止阈值，已停止备份' }
   if (u.warn) {
     const alert = `保险库空间已用${typeof u.percent === 'number' ? ` ${Math.round(u.percent)}%` : '得较多'}，接近上限`
     return { text, tone: 'stale', alert, short: alert }
@@ -424,7 +417,7 @@ const sameView = (a, b) => a.pc === b.pc && a.path === b.path && a.live === b.li
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { stateInfo, fmtSize, fmtCount, toSec, fmtHm, fmtDay, fmtWhen, snapSeconds, snapLabel, joinPath, parentPath,
     baseName, isUnder, relOf, absOf, crumbs, apiUrl, wizardSteps, entryIcon, cloneSel, canonSel, sameSel, cpCmp, covered, draftCheck,
-    isTopItem, shownCheck, toggleSel, selDiff, shownRows, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
+    isUnitDir, shownCheck, toggleSel, selDiff, changeLists, sizeCell, entryNote, footSummary, usageInfo, noticeText, LOCAL_ERRORS,
     keepText, historyKeep, everyText, joinedInfo, sameView, expiryText, pcRoot, truncatedText }
 }
 
@@ -718,7 +711,7 @@ if (typeof document !== 'undefined') (() => {
   // 勾选以 PVE 的回答为准（selection 是 canonical_selection 的结果）：试算答回来的和草稿不同时，
   // 按 PVE 整理后的勾选再试算一次、列出整理后的改动，请用户确认后才保存。
   // 是否扩大备份范围只看最后一次试算的 widens / widened（决策 #20、#21，服务端判断）：扩大时在线一律先确认、
-  // 列出每一处扩大；电脑离线时一律不保存。PVE 还列出了页面清单里没有的缩小位置（narrowed）时，也先确认。
+  // 列出每一处扩大；电脑离线时一律不保存。PVE 给出的变化和页面自己的清单对不上时（多出位置或多出操作），也先确认。
   // 正式提交前一律复核（submitCheck）：要提交的就是最后一次试算的请求体；电脑现在是否在线重新读总览。
   async function save() {
     const c = comp()
@@ -747,7 +740,8 @@ if (typeof document !== 'undefined') (() => {
       return
     }
     if (offline() && widens(freeze)) { S.freeze = null; render(); offlineRefused('电脑离线，这次改动暂时不能保存', freeze); return }
-    if (freeze.tidied || (dry.notices || []).length || widens(freeze) || listRows(freeze).length !== freeze.rows.length) {
+    const { places, ops } = lists(freeze)
+    if (freeze.tidied || (dry.notices || []).length || widens(freeze) || ops.length || places.some((r) => !freeze.rows.includes(r))) {
       confirmSave(c, freeze, dry.notices || [])
     } else doSave(c, freeze)
   }
@@ -759,7 +753,7 @@ if (typeof document !== 'undefined') (() => {
     return res
   }
   const widens = (freeze) => !!freeze.dry && freeze.dry.res.widens !== false
-  const listRows = (freeze) => shownRows(freeze.rows, freeze.dry && freeze.dry.res)
+  const lists = (freeze) => changeLists(freeze.rows, freeze.dry && freeze.dry.res)
   // 正式提交前的复核；不通过时返回要告诉用户的话（一个函数），通过时返回 null
   async function submitCheck(c, freeze) {
     if (!freeze.dry || freeze.dry.body !== JSON.stringify({ ...freeze.body, dry_run: true })) {
@@ -801,10 +795,10 @@ if (typeof document !== 'undefined') (() => {
   // 离线时不能扩大备份范围：不提交，说明原因（试算后就看出来的，和正式提交前复核时才发现的，用同一个说明），
   // 并列出这次的全部改动（扩大的和不再同步的都逐条列出，和确认框同一份清单）
   function offlineRefused(title, freeze) {
-    const rows = listRows(freeze)
+    const L = lists(freeze)
     const close = dialog(title, 'i-plug', h('div', null,
-      h('p', null, '离线时只能取消勾选。PVE 试算的结果是这次改动会扩大备份范围，要等电脑上线后再保存' + (rows.length ? '。这次的改动：' : '。')),
-      rows.length ? changeList(rows) : null,
+      h('p', null, '离线时只能取消勾选。PVE 试算的结果是这次改动会扩大备份范围，要等电脑上线后再保存' + (L.places.length ? '。这次的改动：' : '。')),
+      ...changeBlock(L),
       h('p', { class: 'mute' }, '可以先撤销全部改动，只取消勾选后保存；或者等电脑上线。')),
     [btn('', null, '返回', () => close(), { key: 'dlg:back' }), btn('', 'i-undo', '撤销全部改动', () => { close(); undo() }, { key: 'dlg:undo' })], null, 'foot:save')
   }
@@ -821,15 +815,19 @@ if (typeof document !== 'undefined') (() => {
     }
     toast(`未保存：${e.message}`, true)
   }
-  const changeList = (rows) => h('ul', { class: 'chg' }, rows.map((r) => h('li', null,
+  const changeList = (rows, cls = '') => h('ul', { class: 'chg' + cls }, rows.map((r) => h('li', null,
     h('span', { class: 'tag ' + (r.add ? 'add' : 'del') }, r.label), h('span', { class: 'mono ell sp', title: r.path }, r.path))))
+  // 备份范围的变化（计数的那份），再加上不计数的页面操作
+  const changeBlock = (L) => [L.places.length ? changeList(L.places) : h('p', null, '备份的内容没有变化。'),
+    L.ops.length ? h('p', { class: 'mute' }, '页面上的操作（已经算在上面的变化里，不另计数）：') : null,
+    L.ops.length ? changeList(L.ops, ' ops') : null]
   function confirmSave(c, freeze, notices) {
-    const rows = listRows(freeze), removes = rows.some((r) => !r.add)
+    const L = lists(freeze), removes = [...L.places, ...L.ops].some((r) => !r.add)
     let confirmed = false
-    const close = dialog(`保存 ${rows.length} 处改动`, 'i-save', h('div', null,
+    const close = dialog(L.places.length ? `保存 ${L.places.length} 处改动` : '保存勾选', 'i-save', h('div', null,
       freeze.tidied ? h('p', { class: 'tidied' }, icon('i-info', 's c-teal'),
         h('span', null, 'PVE 按规则整理了这份勾选，和页面上的草稿不完全一样。下面是整理后的改动，保存的也是整理后的勾选。')) : null,
-      changeList(rows),
+      ...changeBlock(L),
       h('ul', { class: 'notes-list' }, notices.map((n) => h('li', null, icon('i-info', 's c-teal'), h('span', null, noticeText(n) || n.code)))),
       removes ? h('div', { class: 'keep' }, icon('i-shield', 's c-teal'), h('span', null, keepText(c.keep))) : null,
       h('p', { class: 'mute' }, c.next_round ? `保存后，下一轮备份（${fmtHm(c.next_round)}）时生效。` : '保存后，下一轮备份时生效。')),
@@ -1043,14 +1041,14 @@ if (typeof document !== 'undefined') (() => {
 
   // ---------- 中间：文件表 ----------
   // 读不到文件夹：能重试的给「重试」；「回到上一级」不会走出根目录（在根目录时只给重试）。
-  // 名字暂不支持（路径里有反斜杠）时重试也没用：只给「回到上一级」，在上一层勾选它
+  // 名字暂不支持（路径里有反斜杠）或这一层内容太多（too_complex）时重试也没用：只给「回到上一级」，在上一层勾选或取消整个文件夹
   function errorBlank(e, path) {
     const atRoot = path === rootOf(comp())
     const retry = btn('', 'i-play', '重试', () => load(path), { key: 'blank:retry' })
     const back = atRoot ? null : btn('', 'i-back', '回到上一级', () => openDir(parentPath(path)), { key: 'blank:up' })
     const up = back || retry
     switch (e.code) {
-      case 'unsupported_name': return blank('i-bad', e.message, '', back)
+      case 'unsupported_name': case 'too_complex': return blank('i-bad', e.message, '', back)
       case 'unreadable': return blank('i-lock', '没有读取权限', `${e.message}。这个文件夹仍然可以勾选，备份时读不到的部分会如实显示。`)
       case 'not_found': return S.live ? blank('i-empty', e.message, '', up) : blank('i-empty', '这个时间点里没有这个文件夹', e.message, up)
       case 'is_link': case 'outside_root': return blank('i-link', e.message, '', up)
@@ -1105,7 +1103,7 @@ if (typeof document !== 'undefined') (() => {
     const nameEl = openable
       ? h('button', { type: 'button', class: 'nmb', key: 'open:' + path, title: e.type === 'dir' ? `打开 ${e.name}` : `预览 ${e.name}`, onclick: act }, icon(entryIcon(e)), label)
       : h('span', { class: 'nmb', title: '链接和特殊文件只列出，不会被打开' }, icon(entryIcon(e)), label)
-    const size = S.live ? sizeCell(e, chk, isTopItem(draftSel().units, path, e.type === 'dir'))
+    const size = S.live ? sizeCell(e, chk, isUnitDir(draftSel().units, path, e.type === 'dir'))
       : { text: e.type === 'file' ? fmtSize(e.size) : e.type === 'link' ? '链接' : '' }
     const end = !S.live && (e.type === 'dir' || e.type === 'file')
       ? icoBtn('i-term', `找回 ${e.name}`, () => restoreDialog(path), { class: 'btn ico sm plain', key: 'restore:' + path })
@@ -1124,7 +1122,7 @@ if (typeof document !== 'undefined') (() => {
       const L = listOf(S.cwd), entry = entryAt(S.cwd), isRoot = S.cwd === rootOf(c)
       const chk = isRoot ? draftCheck(draftSel().units, S.cwd, true) : entry ? shownCheck(entry, S.cwd, savedSel(), draftSel()) : null
       const auto = (L && L.entries ? L.entries : []).filter((e) => e.check === 'blocked' && e.block_reason !== 'root_level_file')
-      const size = S.live && entry ? sizeCell(entry, chk, isTopItem(draftSel().units, S.cwd, true)) : null
+      const size = S.live && entry ? sizeCell(entry, chk, isUnitDir(draftSel().units, S.cwd, true)) : null
       // 明确的「取消勾选」：部分勾选的文件夹也能一次取消整项（离线时同样可以），最后一项不能取消
       const canUntick = showChecks() && !isRoot && (chk === 'all' || chk === 'partial')
       const blockedWhy = canUntick ? (S.freeze ? '正在保存勾选，请稍等' : untickBlocked(S.cwd, true) ? '至少保留一项' : '') : ''
