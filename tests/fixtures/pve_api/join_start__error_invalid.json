@@ -1,0 +1,29 @@
+{
+ "name": "join_start__error_invalid",
+ "states": [
+  "join",
+  "invalid"
+ ],
+ "note": "电脑名不合规",
+ "request": {
+  "method": "POST",
+  "path": "/api/join",
+  "body": {
+   "name": "Spare 2",
+   "root": "/data",
+   "host": null,
+   "port": 22
+  }
+ },
+ "response": {
+  "status": 422,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "invalid",
+    "message": "电脑名只能用小写字母、数字和连字符，最长 32 个字符"
+   }
+  }
+ }
+}

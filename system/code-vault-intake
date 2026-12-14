@@ -5,12 +5,16 @@ The web container cannot change anything on the host.  It can only have the
 read-only gate drop a request file into `<web dir>/queue/`.  This program (run
 as root by a systemd path unit) validates each request and applies it.
 
-Four kinds of request exist, and that is the whole list:
+Three kinds of request exist, and that is the whole list:
 
   selection   what of one computer is backed up (v2: units and the three global settings);
-  config      which directories of one computer are synced, and the excludes (part B page);
   backup_now  ask for a sync of one computer in the next round;
   join        add a computer (dataset, container user, keys, registration).
+
+`selection` is the only way the page changes what is backed up.  The A page's `config` request
+(a plain directory list) is gone: it bypassed the revision check and could empty a computer.
+A refused request answers with a stable code (contract: vault_web/contract.py ERRORS) and a
+message for the user.
 
 None of them deletes a snapshot, releases a hold or changes retention: this
 program never calls `zfs destroy`, `zfs release` or `zfs set`, and never edits
@@ -86,7 +90,12 @@ esac
 
 
 class IntakeError(Exception):
-    """A request that is refused; the message is shown on the page, so it is written for the user."""
+    """A request that is refused; the message is shown on the page, so it is written for the user.
+    `code` is the stable error code the page decides on (vault_web/contract.py ERRORS)."""
+
+    def __init__(self, message: str, code: str = "invalid") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class Bins:
@@ -151,48 +160,66 @@ def source_root(name: str) -> str | None:
 # ------------------------------------------------------------------ config
 
 
-def apply_config(req: dict[str, Any], snap: dict[str, Any]) -> None:
-    name = req.get("source")
-    if name not in snap["sources"]:
-        raise IntakeError("没有这台电脑")
-    root = source_root(name)
-    if root is None:
-        raise IntakeError("还没有这台电脑的同步结果，等下一轮备份完成后再修改目录")
-    vault, err = cvc.validate_host_vault(req.get("vault"), root=root)
-    if err or vault is None:
-        raise IntakeError(cvc.reason_zh(err or "invalid host vault settings"))
-    _write("config", name, {"schema": 1, **vault, "updated_at": cvc.iso_utc(cvc.get_now())})
+UNREADABLE_SELECTION = "PVE 上保存的勾选无法读取，为了不覆盖它，这次没有保存。请在 PVE 上检查后再试"
+
+
+def read_page_config(name: str) -> dict[str, Any] | None:
+    """What the page saved for one computer; None only when nothing was saved yet.
+
+    A file that is there but cannot be read, or has an unknown schema or no usable revision, is an
+    error and never "nothing saved": that would restart the revision at 0 and let any old page
+    overwrite it.  Schema 1 is the empty start written when a computer joins (revision 0).
+    """
+    data, missing, err = cvc.safe_read_bounded_json(_web("config", f"{name}.json"), max_bytes=2 * cvc.MAX_REPORT_BYTES)
+    if missing:
+        return None
+    if err or not isinstance(data, dict):
+        raise IntakeError(UNREADABLE_SELECTION, "host_refused")
+    if data.get("schema") == 1:
+        return data
+    revision = data.get("revision")
+    if data.get("schema") != cvc.SELECTION_SCHEMA or isinstance(revision, bool) or not isinstance(revision, int) \
+            or revision < 1:
+        raise IntakeError(UNREADABLE_SELECTION, "host_refused")
+    return data
 
 
 def apply_selection(req: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]:
     """Save a v2 selection.  It is checked with canonical_selection against the computer's root, the
     same check the container repeats when a round applies it.  `base_revision` must be the revision
-    the page started from, so two pages cannot silently overwrite each other."""
+    the page started from, so two pages cannot silently overwrite each other.  A dry run goes through
+    every check and writes nothing.  Both return the canonical selection, the one the page then shows."""
+    dry_run = req.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise IntakeError("dry_run 只能是 true 或 false")
     name = req.get("source")
     if name not in snap["sources"]:
-        raise IntakeError("没有这台电脑")
+        raise IntakeError("没有这台电脑", "not_enrolled")
     root = source_root(name)
     if root is None:
-        raise IntakeError("还没有这台电脑的根目录，请在页面上重新加入这台电脑")
-    current = _read("config", name) or {}
-    revision = current.get("revision", 0) if current.get("schema") == cvc.SELECTION_SCHEMA else 0
+        raise IntakeError("还没有这台电脑的根目录，请在页面上重新加入这台电脑", "host_refused")
+    current = read_page_config(name) or {}
+    revision = current["revision"] if current.get("schema") == cvc.SELECTION_SCHEMA else 0
     base = req.get("base_revision")
     if isinstance(base, bool) or not isinstance(base, int) or base != revision:
-        raise IntakeError("勾选已经在别处改过，请刷新后再保存")
-    selection, _code, err = cvc.canonical_selection(req.get("selection"), root=root)
+        raise IntakeError("勾选已经在别处改过，请刷新后再保存", "conflict")
+    selection, code, err = cvc.canonical_selection(req.get("selection"), root=root)
     if selection is None:
-        raise IntakeError(cvc.reason_zh(err or "invalid selection"))
-    if req.get("dry_run") is True:
-        return {"revision": None}
-    _write("config", name, {"schema": cvc.SELECTION_SCHEMA, "revision": revision + 1,
-                            "updated_at": cvc.iso_utc(cvc.get_now()), **selection})
-    return {"revision": revision + 1}
+        raise IntakeError(cvc.reason_zh(err or "invalid selection"), code or "invalid")
+    size = cvc.selection_size(selection, revision + 1)
+    if size > cvc.MAX_HOST_INPUT_BYTES:  # saved, it could never be read by a round
+        raise IntakeError(f"勾选的内容太大（保存后约 {size} 字节，上限 {cvc.MAX_HOST_INPUT_BYTES} 字节），"
+                          "请减少排除的项目后再保存；上一次保存的勾选不变")
+    if dry_run:
+        return {"revision": None, "selection": selection}
+    _write("config", name, cvc.selection_document(selection, revision + 1, cvc.iso_utc(cvc.get_now())))
+    return {"revision": revision + 1, "selection": selection}
 
 
 def apply_backup_now(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> None:
     name = req.get("source")
     if name not in snap["sources"]:
-        raise IntakeError("没有这台电脑")
+        raise IntakeError("没有这台电脑", "not_enrolled")
     _write("request", name, {"nonce": f"web-{secrets.token_hex(12)}", "requested_at": cvc.iso_utc(cvc.get_now())})
     try:  # start a round now instead of waiting for the timer; failing to do so only costs a few minutes
         _run([bins.systemctl, "start", "--no-block", "code-vault-snap.service"], timeout=20)
@@ -359,7 +386,7 @@ def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, A
     # 6) PVE-managed settings start empty: nothing is synced until folders are picked on the page.
     _write("sources", name, {"root": j["root"], "host": j["host"], "port": j["port"],
                              "enrolled_at": cvc.iso_utc(cvc.get_now())})
-    if _read("config", name) is None:
+    if not os.path.lexists(_web("config", f"{name}.json")):  # never over a saved (or unreadable) selection
         _write("config", name, {"schema": 1, "dirs": [], "exclude": [], "dir_excludes": {},
                                 "updated_at": cvc.iso_utc(cvc.get_now())})
 
@@ -422,8 +449,6 @@ def process_queue(bins: Bins | None = None) -> int:
             kind = req.get("kind")
             if kind == "selection":
                 outcome.update(apply_selection(req, snap))
-            elif kind == "config":
-                apply_config(req, snap)
             elif kind == "backup_now":
                 apply_backup_now(req, snap, bins)
             elif kind == "join":
@@ -435,10 +460,10 @@ def process_queue(bins: Bins | None = None) -> int:
             else:
                 raise IntakeError("不认识的请求类型")
         except IntakeError as exc:
-            outcome = {"ok": False, "error": str(exc)}
+            outcome = {"ok": False, "error": str(exc), "code": exc.code}
         except (RuntimeError, OSError, ValueError) as exc:
             cvc.log_msg(bins.logger, "code-vault-intake", f"ERROR: request {request_id} failed: {exc}")
-            outcome = {"ok": False, "error": "PVE 上处理请求失败，详情见 PVE 日志"}
+            outcome = {"ok": False, "error": "PVE 上处理请求失败，详情见 PVE 日志", "code": "internal"}
         if re.fullmatch(r"[0-9]{1,12}-[0-9a-f]{16}", request_id):
             _write("result", request_id, {**outcome, "finished_at": cvc.iso_utc(cvc.get_now())})
         os.unlink(path)  # the request file in our own queue; nothing else is ever removed here

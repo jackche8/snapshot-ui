@@ -1,9 +1,10 @@
 {
  "name": "selection_post__saved",
  "states": [
-  "saved"
+  "saved",
+  "restore_deletes"
  ],
- "note": "正式保存：revision = base_revision + 1，下一轮生效",
+ "note": "正式保存：在 projects 里重新勾选 old/：恢复整个 old，停止同步期间删掉的文件也会从最新备份里删掉",
  "request": {
   "method": "POST",
   "path": "/api/selection",
@@ -13,26 +14,18 @@
    "selection": {
     "globals": {
      "exclude": [
+      ".cache/",
       ".pp/tmp/",
-      "node_modules/",
-      ".venv*/",
-      "venv/",
-      "__pycache__/",
       ".pytest_cache/",
-      ".cache/"
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
      ],
      "keep_env": true,
      "respect_gitignore": true
     },
     "units": [
-     {
-      "path": "/data/projects",
-      "include": null,
-      "exclude": [
-       "old/",
-       "a[1].log"
-      ]
-     },
      {
       "path": "/data/docs",
       "include": null,
@@ -41,11 +34,18 @@
      {
       "path": "/data/notes",
       "include": [
-       "todo.md",
+       "build/",
        "plan/",
-       "build/"
+       "todo.md"
       ],
       "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log"
+      ]
      }
     ]
    }
@@ -57,7 +57,51 @@
   "body": {
    "revision": 9,
    "applies_at": "2026-12-13T12:00:00Z",
-   "notices": []
+   "notices": [
+    {
+     "code": "restore_deletes",
+     "path": "/data/projects/old",
+     "affected": []
+    }
+   ],
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "build/",
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log"
+      ]
+     }
+    ]
+   }
   }
  }
 }

@@ -13,6 +13,7 @@
   "status": 200,
   "delay_ms": 0,
   "body": {
+   "now": "2026-12-13T11:45:00Z",
    "computers": [
     {
      "name": "desktop",
@@ -40,7 +41,14 @@
       "percent": 96.0,
       "warn": true,
       "stopped": true
-     }
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": {
+      "every_minutes": 20,
+      "keep_all_days": 7,
+      "keep_daily_days": 30
+     },
+     "backup_requested": false
     }
    ]
   }

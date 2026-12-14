@@ -1,0 +1,27 @@
+{
+ "name": "preview__readme",
+ "states": [
+  "preview_text",
+  "root_level_file"
+ ],
+ "note": "根目录下的文件：不能单独勾选，但可以预览",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "README.md"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "text",
+   "size": 2048,
+   "mtime": "2026-12-13T11:20:00Z",
+   "text": "# /data\n\n这台电脑的数据盘。\n"
+  }
+ }
+}

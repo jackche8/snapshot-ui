@@ -1,0 +1,20 @@
+{
+ "name": "overview__no_computers",
+ "states": [
+  "no_computers"
+ ],
+ "note": "还没有加入任何电脑",
+ "request": {
+  "method": "GET",
+  "path": "/api/overview",
+  "query": {}
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "now": "2026-12-13T11:45:00Z",
+   "computers": []
+  }
+ }
+}

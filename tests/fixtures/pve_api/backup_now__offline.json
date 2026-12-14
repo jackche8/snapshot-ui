@@ -1,0 +1,23 @@
+{
+ "name": "backup_now__offline",
+ "states": [
+  "backup_now",
+  "offline"
+ ],
+ "note": "离线电脑也可以请求：连上之后的下一轮备份",
+ "request": {
+  "method": "POST",
+  "path": "/api/backup-now",
+  "body": {
+   "source": "laptop"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "ok": true,
+   "note": "已请求。电脑连上之后，PVE 在下一轮开始备份"
+  }
+ }
+}

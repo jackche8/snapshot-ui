@@ -1,0 +1,28 @@
+{
+ "name": "ls__error_not_found",
+ "states": [
+  "history",
+  "not_found"
+ ],
+ "note": "最早的时间点刚被保留规则清理掉",
+ "request": {
+  "method": "GET",
+  "path": "/api/ls",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261212T230000Z-w5t2mx7e",
+   "path": "/data"
+  }
+ },
+ "response": {
+  "status": 404,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "not_found",
+    "message": "找不到这个文件或文件夹，或者这个时间点已经不在了"
+   }
+  }
+ }
+}

@@ -1,0 +1,22 @@
+{
+ "name": "snapshots__spare",
+ "states": [
+  "history",
+  "no_snapshots"
+ ],
+ "note": "spare 还没有时间点",
+ "request": {
+  "method": "GET",
+  "path": "/api/snapshots",
+  "query": {
+   "source": "spare"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "snapshots": []
+  }
+ }
+}

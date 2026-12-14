@@ -1,0 +1,27 @@
+{
+ "name": "file__image_inline",
+ "states": [
+  "history",
+  "preview_image"
+ ],
+ "note": "图片原图（inline=1），假服务按 content_type 返回解码后的字节",
+ "request": {
+  "method": "GET",
+  "path": "/api/file",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/logo.png",
+   "inline": "1"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "content_type": "image/png",
+   "filename": "logo.png",
+   "data_b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+A8AAAEBAQBdCi20AAAAAElFTkSuQmCC"
+  }
+ }
+}

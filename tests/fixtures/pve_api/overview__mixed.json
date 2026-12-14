@@ -6,9 +6,12 @@
   "failed",
   "waiting",
   "quota_warn",
-  "pending"
+  "pending",
+  "last_seen",
+  "backup_requested",
+  "nothing_selected"
  ],
- "note": "四台电脑：正常（有未生效的新勾选）、离线、失败、刚加入等待第一轮；laptop 用量接近配额",
+ "note": "五台电脑：desktop 正常（有未生效的新勾选）；laptop 离线（最后在线 09:12，用量接近配额）；studio 失败；newpc 刚加入、等第一轮、已请求立即备份；spare 什么都没选。now 是服务器当前时间",
  "request": {
   "method": "GET",
   "path": "/api/overview",
@@ -18,6 +21,7 @@
   "status": 200,
   "delay_ms": 0,
   "body": {
+   "now": "2026-12-13T11:45:00Z",
    "computers": [
     {
      "name": "desktop",
@@ -45,26 +49,33 @@
       "percent": 78.0,
       "warn": false,
       "stopped": false
-     }
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": {
+      "every_minutes": 20,
+      "keep_all_days": 7,
+      "keep_daily_days": 30
+     },
+     "backup_requested": false
     },
     {
      "name": "laptop",
      "online": false,
      "state": "offline",
      "reason": "电脑现在连不上（关机、断网或休眠）",
-     "last_backup": "2026-12-13T11:20:00Z",
+     "last_backup": "2026-12-13T09:00:00Z",
      "next_round": "2026-12-13T12:00:00Z",
      "roots": [
       "/home/alice"
      ],
      "selection": {
-      "revision": 7,
-      "applied_revision": 7,
+      "revision": 5,
+      "applied_revision": 5,
       "pending_revision": null,
       "items": 3,
-      "bytes": 8412331008,
-      "files": 212440,
-      "stats_at": "2026-12-13T11:20:00Z",
+      "bytes": 3221225472,
+      "files": 48120,
+      "stats_at": "2026-12-13T09:00:00Z",
       "pending_items": 0
      },
      "vault_usage": {
@@ -73,7 +84,14 @@
       "percent": 88.0,
       "warn": true,
       "stopped": false
-     }
+     },
+     "last_seen": "2026-12-13T09:12:00Z",
+     "keep": {
+      "every_minutes": 20,
+      "keep_all_days": 7,
+      "keep_daily_days": 30
+     },
+     "backup_requested": false
     },
     {
      "name": "studio",
@@ -86,12 +104,12 @@
       "/data"
      ],
      "selection": {
-      "revision": 7,
-      "applied_revision": 7,
+      "revision": 3,
+      "applied_revision": 3,
       "pending_revision": null,
       "items": 3,
-      "bytes": 8412331008,
-      "files": 212440,
+      "bytes": 912680550,
+      "files": 7310,
       "stats_at": "2026-12-13T11:20:00Z",
       "pending_items": 0
      },
@@ -101,7 +119,14 @@
       "percent": 78.0,
       "warn": false,
       "stopped": false
-     }
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": {
+      "every_minutes": 20,
+      "keep_all_days": 7,
+      "keep_daily_days": 30
+     },
+     "backup_requested": false
     },
     {
      "name": "newpc",
@@ -129,7 +154,41 @@
       "percent": 0.0,
       "warn": false,
       "stopped": false
-     }
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": null,
+     "backup_requested": true
+    },
+    {
+     "name": "spare",
+     "online": true,
+     "state": "empty",
+     "reason": "还没有勾选要备份的内容",
+     "last_backup": null,
+     "next_round": null,
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 0,
+      "applied_revision": null,
+      "pending_revision": null,
+      "items": 0,
+      "bytes": null,
+      "files": null,
+      "stats_at": null,
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 0,
+      "quota": 53687091200,
+      "percent": 0.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "keep": null,
+     "backup_requested": false
     }
    ]
   }

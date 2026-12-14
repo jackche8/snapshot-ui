@@ -1,23 +1,46 @@
 """浏览器 ↔ vault_web 契约（v2 设计 §7.1）：样例数据全部通过 vault_web.contract 的校验，
-覆盖设计要求的状态；故意改坏的样例必须被拒绝（证明校验真的在检查）。"""
+覆盖设计要求的状态，而且页面上能点到的每一处都有样例；故意改坏的样例必须被拒绝（证明校验真的在检查）。"""
 
 from __future__ import annotations
 
 import copy
 import json
+import posixpath
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
+from conftest import PROJECT_ROOT
 from vault_web import contract
 
 FIXTURES = contract.load_fixtures()
+MAKER = PROJECT_ROOT / "tests" / "fixtures" / "make_pve_api_fixtures.py"
 
 REQUIRED_STATES = {
     "normal", "offline", "loading", "unreadable", "unreadable_entry", "huge", "paging", "too_many", "blocked_any",
     "builtin", "gitignore", "dir_rule", "stopped", "nested_unit", "root_level_file", "last_unit", "conflict",
     "include_mode", "override", "sensitive", "link", "outside_root", "timeout", "busy", "dry_run", "saved",
     "preview_text", "preview_image", "too_large", "binary", "quota_warn", "quota_stopped", "waiting", "failed", "login",
+    # 第二批（主管第 3 项）
+    "no_computers", "empty_dir", "nothing_selected", "last_seen", "backup_requested", "gone", "link_out",
+    "restore_deletes", "adds_whole", "absorbs_excludes", "merge_gitignore", "remove_unit",
+    "history", "no_snapshots", "incomplete", "versions", "download", "restore_command", "backup_now", "accepted_pending",
+    "too_many_requests", "join", "fingerprint", "already_registered", "expired", "done",
 }
+# 页面上看得到、但样例里故意不给内容的文件夹（点开时假服务回「没有样例数据」）；其余文件夹和文件都能点开
+NOT_OPENED = {
+    ("desktop", "notes/plan"), ("desktop", "notes/build"), ("desktop", "notes/node_modules"),
+    ("desktop", "projects/node_modules"), ("desktop", "projects/dist"),
+    ("studio", "music"), ("studio", "work/api"), ("studio", "work/site"),
+    ("newpc", "projects"), ("newpc", "games"), ("spare", "code"), ("spare", "photos"),
+    ("desktop", "/data/docs"), ("desktop", "/data/notes"), ("desktop", "/data/oldstuff"),
+    ("desktop", "/data/projects/app"), ("desktop", "/data/projects/old"),
+    ("laptop", "/home/alice/code"), ("laptop", "/home/alice/documents"), ("laptop", "/home/alice/music"),
+    ("studio", "/data/music"), ("studio", "/data/work"),
+}
+PAGING = {"live_ls__huge_page1", "live_ls__huge_page2", "live_ls__too_many"}  # 只有第一张图片给了预览
 
 
 def test_fixture_directory_is_not_empty() -> None:
@@ -48,6 +71,173 @@ def test_every_error_code_has_a_status_and_live_codes_come_from_common() -> None
         assert status == contract.ERROR_STATUS[code] and body["error"]["code"] == code and body["ok"] is False
 
 
+def _requests(method: str, path: str) -> list[dict]:
+    return [fx["request"] for fx in FIXTURES.values() if (fx["request"]["method"], fx["request"]["path"]) == (method, path)]
+
+
+def test_fixtures_are_exactly_what_the_maker_writes(tmp_path: Path) -> None:
+    subprocess.run([sys.executable, "-I", str(MAKER), str(tmp_path)], check=True, capture_output=True)
+    made = {p.name: p.read_text(encoding="utf-8") for p in tmp_path.glob("*.json")}
+    kept = {p.name: p.read_text(encoding="utf-8") for p in contract.FIXTURE_DIR.glob("*.json")}
+    assert made == kept, "edit tests/fixtures/make_pve_api_fixtures.py and run it, do not edit the JSON by hand"
+
+
+def test_every_endpoint_has_a_normal_answer_and_every_request_is_unique() -> None:
+    for method, path in contract.ENDPOINTS:
+        assert any(fx["response"]["status"] == 200 for fx in FIXTURES.values()
+                   if (fx["request"]["method"], fx["request"]["path"]) == (method, path)), (method, path)
+    keys = [json.dumps(fx["request"], sort_keys=True, ensure_ascii=False) for fx in FIXTURES.values()
+            if fx["response"]["status"] == 200 and fx["request"]["path"] not in ("/api/session", "/api/join", "/api/overview")]
+    assert len(keys) == len(set(keys)), "two normal answers to the same request: the fake service could not choose"
+
+
+def test_every_computer_and_everything_listed_can_be_clicked() -> None:
+    """主管第 3 项：样例里的状态都能从页面上点到。"""
+    overview = FIXTURES["overview__mixed"]["response"]["body"]["computers"]
+    live = {(q["query"]["source"], q["query"]["path"]) for q in _requests("GET", "/api/live/ls")}
+    history = {(q["query"]["source"], q["query"]["path"]) for q in _requests("GET", "/api/ls")}
+    for c in overview:
+        for method, path in (("GET", "/api/selection"), ("GET", "/api/snapshots")):
+            assert {"source": c["name"]} in [r["query"] for r in _requests(method, path)], (c["name"], path)
+        assert (c["name"], "") in live, c["name"]
+    previews = {(r["query"]["source"], r["query"]["path"]) for r in _requests("GET", "/api/live/preview")}
+    history_previews = {(r["query"]["source"], r["query"]["path"]) for r in _requests("GET", "/api/preview")}
+    versions = {(r["query"]["source"], r["query"]["path"]) for r in _requests("GET", "/api/versions")}
+    for name, fx in FIXTURES.items():
+        req, body = fx["request"], fx["response"]["body"]
+        if fx["response"]["status"] != 200 or req["path"] not in ("/api/live/ls", "/api/ls"):
+            continue
+        source, base = req["query"]["source"], req["query"]["path"]
+        opened, shown = (live, previews) if req["path"] == "/api/live/ls" else (history, history_previews)
+        for e in body["entries"]:
+            path = posixpath.join(base, e["name"]) if base else e["name"]
+            if e["type"] == "dir":
+                assert (source, path) in opened or (source, path) in NOT_OPENED, (name, path)
+            elif name not in PAGING:
+                assert (source, path) in shown, (name, path)
+                if req["path"] == "/api/ls":
+                    assert (source, path) in versions, (name, path, "every file in history has a version list")
+    for source, path in NOT_OPENED:
+        assert (source, path) not in live | history, f"{source}:{path} has a listing, drop it from NOT_OPENED"
+    assert ("desktop", "docs/photos/IMG_00000.jpg") in previews
+
+
+def _roots() -> dict[str, str]:
+    return {c["name"]: c["roots"][0] for c in FIXTURES["overview__mixed"]["response"]["body"]["computers"]}
+
+
+def _selection_errors(fx: dict) -> list[str]:
+    """B10：勾选是否合法只由 common.canonical_selection 判断（契约只管结构）。成功的样例必须原样通过
+    （已是规范形）；故意出错的样例得到的错误码必须就是 common 给的那个；revision 0 表示还没有保存过。"""
+    cvc, roots = contract.common(), _roots()
+    req, status, body = fx["request"], fx["response"]["status"], fx["response"]["body"]
+    if req["method"] == "GET":
+        sel = body["selection"]
+        if body["revision"] == 0:
+            return [] if sel["units"] == [] and body["updated_at"] is None else ["revision 0 means nothing saved yet"]
+        got, want = cvc.canonical_selection(sel, root=roots[req["query"]["source"]]), (sel, None, None)
+        return [] if got == want else [f"stored selection is not canonical: {got[1:] if got[0] is None else got[0]}"]
+    sel = req["body"]["selection"]
+    got = cvc.canonical_selection(sel, root=roots[req["body"]["source"]])
+    code = body["error"]["code"] if status != 200 else None
+    if code in cvc.SELECTION_ERROR_CODES:
+        return [] if got[0] is None and got[1] == code else [f"common says {got[1]}, the fixture says {code}"]
+    if got != (sel, None, None):
+        return [f"the request is not a canonical selection: {got[1:] if got[0] is None else got[0]}"]
+    return [] if status != 200 or body["selection"] == got[0] else ["the answer's selection is not common's canonical form"]
+
+
+def test_every_selection_in_the_fixtures_is_judged_by_common_alone() -> None:
+    names = [n for n, fx in FIXTURES.items() if fx["request"]["path"] == "/api/selection"]
+    assert len(names) >= 20
+    for name in names:
+        assert _selection_errors(FIXTURES[name]) == [], name
+
+
+def test_history_entries_say_sensitive_by_the_rule_in_common() -> None:
+    cvc, seen = contract.common(), set()
+    for fx in FIXTURES.values():
+        if fx["request"]["path"] == "/api/ls" and fx["response"]["status"] == 200:
+            for e in fx["response"]["body"]["entries"]:
+                assert e["sensitive"] == cvc.history_entry_sensitive(e["name"], e["type"]), e
+                seen.add(e["sensitive"])
+    assert seen == {True, False}
+
+
+def test_the_page_can_reach_every_refusal_of_a_save_with_a_body_it_really_sends() -> None:
+    """前端需求 1：试算和正式保存的 conflict、宿主机无响应，请求体和页面真的会发出的一样（勾上 restore）。"""
+    dry = FIXTURES["selection_post__dry_run_restore"]["request"]["body"]
+    got = {(fx["request"]["body"].get("dry_run", False), fx["response"]["body"]["error"]["code"])
+           for fx in FIXTURES.values() if fx["request"]["path"] == "/api/selection" and fx["response"]["status"] != 200
+           and fx["request"]["body"]["selection"] == dry["selection"] and fx["request"]["body"]["base_revision"] == dry["base_revision"]}
+    assert got == {(True, "conflict"), (True, "host_unavailable"), (False, "conflict"), (False, "host_unavailable")}
+
+
+def test_a_rejoin_of_the_same_name_can_be_followed_to_the_end() -> None:
+    code = FIXTURES["join_start__rejoin"]["response"]["body"]["code"]
+    states = {fx["response"]["body"]["state"] for fx in FIXTURES.values()
+              if fx["request"]["path"] == "/api/join" and fx["request"]["method"] == "GET" and fx["request"]["query"] == {"code": code}}
+    assert {"new", "hello", "queued", "ready", "done"} <= states
+    assert FIXTURES["join_confirm__rejoin_queued"]["request"]["body"] == {"code": code}
+
+
+def test_two_computers_have_a_file_at_the_same_path_with_different_previews() -> None:
+    by_path: dict[str, dict[str, str]] = {}
+    for fx in FIXTURES.values():
+        if fx["request"]["path"] == "/api/live/preview" and fx["response"]["body"].get("kind") == "text":
+            q = fx["request"]["query"]
+            by_path.setdefault(q["path"], {})[q["source"]] = fx["response"]["body"]["text"]
+    same = {p: t for p, t in by_path.items() if len(t) > 1 and len(set(t.values())) > 1}
+    assert "README.md" in same, "N4：切换电脑后，同一路径的预览必须能区分来源"
+
+
+def test_the_contract_takes_its_limits_from_common_and_judges_no_names() -> None:
+    cvc = contract.common()
+    assert (contract.MAX_UNITS, contract.MAX_UNIT_RULES) == (cvc.VAULT_MAX_DIRS, cvc.MAX_UNIT_RULES)
+    # A request with names common refuses still has the right structure: the contract lets it through,
+    # common decides (and the server answers with common's code).
+    body = copy.deepcopy(FIXTURES["selection_post__saved"]["request"]["body"])
+    for bad in ("./x", "a//b", "x\ny", "../x", "/abs"):
+        body["selection"]["units"][0]["exclude"] = [bad]
+        assert contract.validate_request("POST", "/api/selection", body) == [], bad
+        assert cvc.canonical_selection(body["selection"], root="/data")[1] == "invalid", bad
+
+
+def test_sensitive_files_follow_the_one_rule_in_common_live_and_history() -> None:
+    """决定 #17：名单只在 common 里；实时和历史一样不给内容，也不能经浏览器下载。"""
+    cvc = contract.common()
+    for name, fx in FIXTURES.items():
+        req, status, body = fx["request"], fx["response"]["status"], fx["response"]["body"]
+        if status == 200 and req["path"] == "/api/live/ls":
+            for e in body["entries"]:
+                assert e["sensitive"] is (e["type"] == "file" and cvc.is_sensitive_name(e["name"])), (name, e["name"])
+        elif req["path"] in ("/api/live/preview", "/api/preview") and status == 200:
+            assert (body["kind"] == "sensitive") is cvc.is_sensitive_name(req["query"]["path"]), name
+            assert body["kind"] != "sensitive" or not {"text", "data_b64", "mime"} & set(body), name
+        elif req["path"] == "/api/file":
+            sensitive = cvc.is_sensitive_name(req["query"]["path"])
+            assert (status, body.get("error", {}).get("code")) == (403, "sensitive") if sensitive else status == 200, name
+    assert {"history_preview__sensitive", "file__error_sensitive", "preview__sensitive"} <= set(FIXTURES)
+
+
+def test_save_flows_are_pairs_and_notices_follow_the_request() -> None:
+    """每个试算都有一模一样的正式保存（只差 dry_run），两者给出同样的提示；不同的请求给出不同的提示。"""
+    posts = [fx for fx in FIXTURES.values() if fx["request"]["path"] == "/api/selection"
+             and fx["request"]["method"] == "POST" and fx["response"]["status"] == 200]
+    dry = {json.dumps({k: v for k, v in fx["request"]["body"].items() if k != "dry_run"}, sort_keys=True): fx
+           for fx in posts if fx["request"]["body"].get("dry_run")}
+    real = {json.dumps(fx["request"]["body"], sort_keys=True): fx for fx in posts if not fx["request"]["body"].get("dry_run")}
+    assert dry.keys() == real.keys() and len(dry) >= 6
+    for key, fx in dry.items():
+        assert fx["response"]["body"]["notices"] == real[key]["response"]["body"]["notices"], fx["name"]
+    codes = {n["code"] for fx in dry.values() for n in fx["response"]["body"]["notices"]}
+    assert codes == set(contract.NOTICES)
+    bases = {fx["request"]["query"]["source"]: fx["response"]["body"]["revision"]
+             for fx in FIXTURES.values() if fx["name"].startswith("selection_get__")}
+    for fx in posts:
+        assert fx["request"]["body"]["base_revision"] == bases[fx["request"]["body"]["source"]], fx["name"]
+
+
 def _mutated(name: str, fn) -> dict:
     fx = copy.deepcopy(FIXTURES[name])
     fn(fx)
@@ -74,14 +264,26 @@ BROKEN = {
     "too_many with a wrong total": ("live_ls__too_many", lambda fx: fx["response"]["body"].update(total=19_999)),
     "text preview carrying an image": ("preview__text", lambda fx: fx["response"]["body"].update(data_b64="AA==")),
     "sensitive preview carrying text": ("preview__sensitive", lambda fx: fx["response"]["body"].update(text="SECRET=1")),
-    "escaped name in the canonical form (B3a)": ("selection_get__normal", lambda fx: fx["response"]["body"]["selection"]["units"][0]
-                                                 .update(exclude=["/a\\[1\\].log"])),
-    "two-level include (phase 1)": ("selection_get__normal",
-                                    lambda fx: fx["response"]["body"]["selection"]["units"][2].update(include=["plan/x.md"])),
-    "anchored global exclude": ("selection_get__normal",
-                                lambda fx: fx["response"]["body"]["selection"]["globals"].update(exclude=["/build/"])),
-    "overlapping units": ("selection_get__normal", lambda fx: fx["response"]["body"]["selection"]["units"].append(
-        {"path": "/data/projects/app", "include": None, "exclude": []})),
+    "notice without the affected units": ("selection_post__dry_run_absorbs",
+                                          lambda fx: fx["response"]["body"]["notices"][0].update(affected=[])),
+    "notice outside the selection sent": ("selection_post__dry_run",
+                                          lambda fx: fx["response"]["body"]["notices"][0].update(path="/data/elsewhere")),
+    "notice as a bare code (old format)": ("selection_post__dry_run",
+                                           lambda fx: fx["response"]["body"].update(notices=["restore_deletes"])),
+    "offline computer shown online": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][1].update(online=True)),
+    "empty computer with items": ("overview__mixed",
+                                  lambda fx: fx["response"]["body"]["computers"][4]["selection"].update(items=2)),
+    "overview without the server time": ("overview__mixed", lambda fx: fx["response"]["body"].pop("now")),
+    "history text preview without truncated": ("history_preview__text", lambda fx: fx["response"]["body"].pop("truncated")),
+    "history directory with a size": ("ls__desktop_root", lambda fx: _root_entries(fx)[0].update(size=5)),
+    "history time as ISO (A uses Unix seconds)": ("ls__desktop_root",
+                                                  lambda fx: _root_entries(fx)[0].update(mtime="2026-12-13T11:20:00Z")),
+    "bad snapshot name": ("ls__desktop_root", lambda fx: fx["request"]["query"].update(snap="latest")),
+    "success body saying ok false": ("backup_now__ok", lambda fx: fx["response"]["body"].update(ok=False)),
+    "202 answered as a success": ("backup_now__pending", lambda fx: fx["response"].update(status=200)),
+    "unknown join state": ("join_status__new", lambda fx: fx["response"]["body"].update(state="waiting")),
+    "join steps with a number": ("join_status__done", lambda fx: fx["response"]["body"]["steps"].update(account=1)),
+    "bad join code": ("join_confirm__queued", lambda fx: fx["request"]["body"].update(code="short")),
     "dry run that saved": ("selection_post__dry_run", lambda fx: fx["response"]["body"].update(revision=9)),
     "save skipping a revision": ("selection_post__saved", lambda fx: fx["response"]["body"].update(revision=11)),
     "error code with the wrong HTTP status": ("live_ls__error_offline", lambda fx: fx["response"].update(status=500)),
@@ -95,6 +297,30 @@ BROKEN = {
                         lambda fx: fx["response"]["body"]["computers"][0].update(last_backup="2026-12-13 11:20")),
     "bad source in the query": ("live_ls__root", lambda fx: fx["request"]["query"].update(source="Desk Top")),
 }
+
+
+# 勾选的业务规则由 common 判断（B10）：这些改坏的样例结构仍然合法，但 common 不认
+BROKEN_SELECTIONS = {
+    "escaped name in the canonical form (B3a)": ("selection_get__normal", lambda fx: fx["response"]["body"]["selection"]["units"][2]
+                                                 .update(exclude=["/a\\[1\\].log"])),
+    "two-level include stored (phase 1)": ("selection_get__normal",
+                                           lambda fx: fx["response"]["body"]["selection"]["units"][1].update(include=["plan/x.md"])),
+    "units not sorted": ("selection_get__normal", lambda fx: fx["response"]["body"]["selection"]["units"].reverse()),
+    "excludes not sorted in a request": ("selection_post__error_conflict",
+                                         lambda fx: fx["request"]["body"]["selection"]["units"][2]["exclude"].reverse()),
+    "duplicate include": ("selection_get__normal",
+                          lambda fx: fx["response"]["body"]["selection"]["units"][1]["include"].append("todo.md")),
+    "anchored global exclude": ("selection_get__normal",
+                                lambda fx: fx["response"]["body"]["selection"]["globals"].update(exclude=["/build/"])),
+    "overlapping units": ("selection_get__normal", lambda fx: fx["response"]["body"]["selection"]["units"].append(
+        {"path": "/data/projects/app", "include": None, "exclude": []})),
+}
+
+
+@pytest.mark.parametrize("label", sorted(BROKEN_SELECTIONS))
+def test_broken_selections_are_rejected_by_common(label: str) -> None:
+    name, fn = BROKEN_SELECTIONS[label]
+    assert _selection_errors(_mutated(name, fn)) != [], label
 
 
 @pytest.mark.parametrize("label", sorted(BROKEN))

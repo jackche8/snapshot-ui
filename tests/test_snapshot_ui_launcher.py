@@ -89,8 +89,14 @@ def test_nautilus_script_passes_selection(opener, tmp_path: Path) -> None:
     assert q == {"add": str(dash), "src": "ctx"}
 
 
+INSTALLED_ROOT = "/data/projects/snapshot-ui"  # where deploy/backup.desktop and the Nautilus script expect the checkout
+
+
 def test_desktop_entry_passes_files() -> None:
+    """The desktop entry and the Nautilus script name the installed checkout, not wherever this test runs
+    (a worktree, CI); the launcher they name ships in this checkout at the same relative path."""
     text = (PROJECT_ROOT / "deploy" / "backup.desktop").read_text(encoding="utf-8")
     exec_line = next(x for x in text.splitlines() if x.startswith("Exec="))
-    assert exec_line == f"Exec={OPEN} --src ext %F"
+    assert exec_line == f"Exec={INSTALLED_ROOT}/deploy/snapshot-ui-open --src ext %F"
+    assert f'exec {INSTALLED_ROOT}/deploy/snapshot-ui-open --src ctx -- "$@"' in NAUTILUS.read_text(encoding="utf-8")
     assert os.access(OPEN, os.X_OK) and os.access(NAUTILUS, os.X_OK)

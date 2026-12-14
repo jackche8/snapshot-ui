@@ -1,0 +1,34 @@
+{
+ "name": "join_status__rejoin_new",
+ "states": [
+  "join",
+  "rejoin"
+ ],
+ "note": "重新加入 desktop：等电脑上运行命令",
+ "request": {
+  "method": "GET",
+  "path": "/api/join",
+  "query": {
+   "code": "J0inC0de-Example_desktop00"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "code": "J0inC0de-Example_desktop00",
+   "state": "new",
+   "name": "desktop",
+   "root": "/data",
+   "port": 22,
+   "host": null,
+   "expires": 1797163200,
+   "fingerprints": [],
+   "has_zfs": null,
+   "hostname": null,
+   "steps": null,
+   "error": null,
+   "already_registered": true
+  }
+ }
+}

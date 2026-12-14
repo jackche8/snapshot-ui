@@ -1,0 +1,27 @@
+{
+ "name": "history_preview__sensitive",
+ "states": [
+  "history",
+  "sensitive"
+ ],
+ "note": "历史里的 .env：和实时一样只给大小和时间，不给内容（决定 #17）",
+ "request": {
+  "method": "GET",
+  "path": "/api/preview",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/.env"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/projects/.env",
+   "size": 310,
+   "mtime": 1797160800,
+   "kind": "sensitive"
+  }
+ }
+}

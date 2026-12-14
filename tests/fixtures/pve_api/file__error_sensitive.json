@@ -1,0 +1,28 @@
+{
+ "name": "file__error_sensitive",
+ "states": [
+  "history",
+  "sensitive"
+ ],
+ "note": "敏感文件不能经浏览器下载；找回命令照常可以恢复",
+ "request": {
+  "method": "GET",
+  "path": "/api/file",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/.env"
+  }
+ },
+ "response": {
+  "status": 403,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "sensitive",
+    "message": "敏感文件不在浏览器里显示或下载。需要时请用「找回」生成命令，在电脑上恢复"
+   }
+  }
+ }
+}

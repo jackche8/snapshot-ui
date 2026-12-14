@@ -1,0 +1,49 @@
+{
+ "name": "versions__auto_desktop_data_projects_logo_png",
+ "states": [
+  "history",
+  "versions"
+ ],
+ "note": "历史列表里每个文件都能看版本（自动生成的样例）",
+ "request": {
+  "method": "GET",
+  "path": "/api/versions",
+  "query": {
+   "source": "desktop",
+   "path": "/data/projects/logo.png"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/projects/logo.png",
+   "versions": [
+    {
+     "snap": "code-20261213T112000Z-k3v9d2qa",
+     "time": 1797160800,
+     "type": "file",
+     "size": 70,
+     "mtime": 1797160800,
+     "changed": false
+    },
+    {
+     "snap": "code-20261213T110000Z-p81nz0cw",
+     "time": 1797159600,
+     "type": "file",
+     "size": 70,
+     "mtime": 1797160800,
+     "changed": false
+    },
+    {
+     "snap": "code-20261212T230000Z-w5t2mx7e",
+     "time": 1797116400,
+     "type": "file",
+     "size": 70,
+     "mtime": 1797160800,
+     "changed": true
+    }
+   ]
+  }
+ }
+}

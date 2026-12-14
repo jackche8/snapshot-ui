@@ -8,7 +8,7 @@
   "gitignore",
   "sensitive"
  ],
- "note": "/data/projects 单元内部：old/ 和 a[1].log 是用户自己取消的（可以重新勾选，镜像里保留最后版本），node_modules 内置排除，dist 被 .gitignore 排除",
+ "note": "/data/projects 单元内部：old/ 和 a[1].log 是用户自己取消的（可以重新勾选，镜像里保留最后版本），node_modules 内置排除，dist 被 .gitignore 排除；gone 在列出之后被删掉了（展开时报 not_found），link_out 是挂到根目录之外的位置（展开时报 outside_root）",
  "request": {
   "method": "GET",
   "path": "/api/live/ls",
@@ -114,10 +114,32 @@
      "excluded": null,
      "check": "all",
      "sync_state": "active"
+    },
+    {
+     "name": "gone",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    },
+    {
+     "name": "link_out",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
     }
    ],
    "next_cursor": null,
-   "total": 7,
+   "total": 9,
    "too_many": false
   }
  }

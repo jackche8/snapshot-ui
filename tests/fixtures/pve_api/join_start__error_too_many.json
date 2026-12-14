@@ -1,0 +1,29 @@
+{
+ "name": "join_start__error_too_many",
+ "states": [
+  "join",
+  "too_many_requests"
+ ],
+ "note": "同时进行的添加太多",
+ "request": {
+  "method": "POST",
+  "path": "/api/join",
+  "body": {
+   "name": "spare3",
+   "root": "/data",
+   "host": null,
+   "port": 22
+  }
+ },
+ "response": {
+  "status": 429,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "too_many_requests",
+    "message": "正在进行的添加太多，请先完成或取消"
+   }
+  }
+ }
+}

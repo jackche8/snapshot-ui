@@ -3,7 +3,7 @@
  "states": [
   "root_level_file"
  ],
- "note": "保存被拒：root_level_file",
+ "note": "保存被拒（root_level_file）：单元就是根目录（为了勾选根目录下的文件）",
  "request": {
   "method": "POST",
   "path": "/api/selection",
@@ -13,37 +13,22 @@
    "selection": {
     "globals": {
      "exclude": [
+      ".cache/",
       ".pp/tmp/",
-      "node_modules/",
-      ".venv*/",
-      "venv/",
-      "__pycache__/",
       ".pytest_cache/",
-      ".cache/"
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
      ],
      "keep_env": true,
      "respect_gitignore": true
     },
     "units": [
      {
-      "path": "/data/projects",
-      "include": null,
-      "exclude": [
-       "old/",
-       "a[1].log"
-      ]
-     },
-     {
-      "path": "/data/docs",
-      "include": null,
-      "exclude": []
-     },
-     {
-      "path": "/data/notes",
+      "path": "/data",
       "include": [
-       "todo.md",
-       "plan/",
-       "build/"
+       "README.md"
       ],
       "exclude": []
      }

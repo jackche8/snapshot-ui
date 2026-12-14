@@ -1,0 +1,29 @@
+{
+ "name": "history_preview__text",
+ "states": [
+  "history",
+  "preview_text"
+ ],
+ "note": "历史文本预览（A 版：最多 256 KB，truncated 表示截断）",
+ "request": {
+  "method": "GET",
+  "path": "/api/preview",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/package.json"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/projects/package.json",
+   "size": 1733,
+   "mtime": 1797160800,
+   "kind": "text",
+   "text": "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\"\n}\n",
+   "truncated": false
+  }
+ }
+}

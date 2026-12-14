@@ -1,0 +1,26 @@
+{
+ "name": "backup_now__error_nothing_selected",
+ "states": [
+  "backup_now",
+  "nothing_selected"
+ ],
+ "note": "什么都没选时不能立即备份",
+ "request": {
+  "method": "POST",
+  "path": "/api/backup-now",
+  "body": {
+   "source": "spare"
+  }
+ },
+ "response": {
+  "status": 409,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "nothing_selected",
+    "message": "还没有勾选要备份的内容，先勾选再备份"
+   }
+  }
+ }
+}

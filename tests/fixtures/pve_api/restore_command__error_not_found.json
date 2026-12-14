@@ -1,0 +1,28 @@
+{
+ "name": "restore_command__error_not_found",
+ "states": [
+  "history",
+  "not_found"
+ ],
+ "note": "要找回的项在这个时间点里不存在",
+ "request": {
+  "method": "POST",
+  "path": "/api/restore-command",
+  "body": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/gone.txt"
+  }
+ },
+ "response": {
+  "status": 404,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "not_found",
+    "message": "这个时间点里没有这个文件"
+   }
+  }
+ }
+}

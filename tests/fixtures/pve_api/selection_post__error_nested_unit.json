@@ -3,7 +3,7 @@
  "states": [
   "nested_unit"
  ],
- "note": "保存被拒：nested_unit",
+ "note": "保存被拒（nested_unit）：两层 include（第一期不支持）：请勾选上层文件夹",
  "request": {
   "method": "POST",
   "path": "/api/selection",
@@ -13,22 +13,36 @@
    "selection": {
     "globals": {
      "exclude": [
+      ".cache/",
       ".pp/tmp/",
-      "node_modules/",
-      ".venv*/",
-      "venv/",
-      "__pycache__/",
       ".pytest_cache/",
-      ".cache/"
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
      ],
      "keep_env": true,
      "respect_gitignore": true
     },
     "units": [
      {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "build/",
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": []
+     },
+     {
       "path": "/data/projects",
       "include": [
-       "README.md"
+       "app/src/"
       ],
       "exclude": []
      }

@@ -11,7 +11,7 @@ from typing import Any
 
 DEFAULT_SOCKET = "/run/code-vault-gate/gate.sock"
 # 网页能向宿主机提出的全部请求种类。宿主机一侧还有同样的白名单（code-vault-gate、code-vault-intake）。
-REQUEST_KINDS = ("config", "backup_now", "join")
+REQUEST_KINDS = ("selection", "backup_now", "join")
 
 
 class GateError(Exception):

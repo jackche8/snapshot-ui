@@ -11,7 +11,7 @@
   "stopped",
   "unreadable_entry"
  ],
- "note": "/data 根目录：projects 部分勾选（单元带排除）、docs 全选、notes 是 include 模式（部分）、根目录下的文件不能单独勾选、链接、无权读取的目录",
+ "note": "/data 根目录：projects 部分勾选（单元带排除）、docs 全选、notes 是 include 模式（部分）、restore 未勾选且是空的、根目录下的文件不能单独勾选、链接、无权读取的目录",
  "request": {
   "method": "GET",
   "path": "/api/live/ls",

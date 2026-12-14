@@ -176,7 +176,7 @@ def test_a2_empty_vault_end_to_end_no_sync_no_snapshot_and_ui_never_ok(
     lay_now = ui_vault.layer(settings, now=T0 + 120, cfg_vault=cfg_empty)
     assert lay_now["verdict"] == "empty" and lay_now["state"] == "off" and EMPTY_TEXT in lay_now["reason"], lay_now
     assert lay_now["now"] == {"state": "empty"}
-    refused = ui_vault.request_now(settings, T0 + 120, "desktop", dirs_empty=True)
+    refused = ui_vault.request_now(settings, T0 + 120, cfg_empty)
     assert refused["ok"] is False and refused["error"] == EMPTY_TEXT
 
     # Next PVE round: the container reports "empty", the host takes no snapshot and prunes nothing.

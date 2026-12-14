@@ -1,0 +1,51 @@
+{
+ "name": "live_ls__newpc_root",
+ "states": [
+  "pending",
+  "none"
+ ],
+ "note": "newpc 的 /data：projects 已勾选、还没备份过（sync_state none，没有大小）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "newpc",
+   "root": "0",
+   "path": ""
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "",
+   "entries": [
+    {
+     "name": "projects",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "none"
+    },
+    {
+     "name": "games",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    }
+   ],
+   "next_cursor": null,
+   "total": 2,
+   "too_many": false
+  }
+ }
+}

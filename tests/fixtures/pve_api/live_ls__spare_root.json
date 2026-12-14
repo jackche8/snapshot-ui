@@ -1,0 +1,64 @@
+{
+ "name": "live_ls__spare_root",
+ "states": [
+  "nothing_selected",
+  "none",
+  "root_level_file"
+ ],
+ "note": "spare 的 /data：什么都没勾选",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "spare",
+   "root": "0",
+   "path": ""
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "",
+   "entries": [
+    {
+     "name": "code",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    },
+    {
+     "name": "photos",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    },
+    {
+     "name": "notes.txt",
+     "type": "file",
+     "size": 120,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "root_level_file"
+    }
+   ],
+   "next_cursor": null,
+   "total": 3,
+   "too_many": false
+  }
+ }
+}

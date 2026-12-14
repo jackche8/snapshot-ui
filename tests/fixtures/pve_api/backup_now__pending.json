@@ -1,0 +1,26 @@
+{
+ "name": "backup_now__pending",
+ "states": [
+  "backup_now",
+  "accepted_pending"
+ ],
+ "note": "宿主机 20 秒内没处理完（HTTP 202，页面当作提示）",
+ "request": {
+  "method": "POST",
+  "path": "/api/backup-now",
+  "body": {
+   "source": "studio"
+  }
+ },
+ "response": {
+  "status": 202,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "accepted_pending",
+    "message": "已提交，PVE 还没有处理完，稍后刷新页面查看"
+   }
+  }
+ }
+}

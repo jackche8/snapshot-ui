@@ -1,0 +1,28 @@
+{
+ "name": "versions__error_not_found",
+ "states": [
+  "history",
+  "versions",
+  "not_found"
+ ],
+ "note": "要看版本的文件在任何时间点里都没有",
+ "request": {
+  "method": "GET",
+  "path": "/api/versions",
+  "query": {
+   "source": "desktop",
+   "path": "/data/projects/gone.txt"
+  }
+ },
+ "response": {
+  "status": 404,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "not_found",
+    "message": "这个时间点里没有这个文件"
+   }
+  }
+ }
+}

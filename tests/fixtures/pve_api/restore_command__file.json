@@ -1,0 +1,26 @@
+{
+ "name": "restore_command__file",
+ "states": [
+  "history",
+  "restore_command"
+ ],
+ "note": "找回一个文件：一次性命令，15 分钟内有效",
+ "request": {
+  "method": "POST",
+  "path": "/api/restore-command",
+  "body": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/package.json"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "command": "code-vault-restore 'http://pve.example:8080/r/Rt7mXq2LpZ9vB4nK8sWc1dYe'",
+   "expires": 1797163200,
+   "note": "在要找回文件的那台电脑上运行。文件放到 /data/restore/ 下，不会覆盖任何已有文件。"
+  }
+ }
+}

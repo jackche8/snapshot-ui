@@ -1,0 +1,52 @@
+{
+ "name": "live_ls__include_unlisted",
+ "states": [
+  "include_mode",
+  "none",
+  "adds_whole"
+ ],
+ "note": "/data/notes/archive：include 模式下未包含的顶层目录里面；勾选其中一项时会加入整个 archive/（提示 adds_whole）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "notes/archive"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "notes/archive",
+   "entries": [
+    {
+     "name": "2018.md",
+     "type": "file",
+     "size": 3100,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    },
+    {
+     "name": "2019.md",
+     "type": "file",
+     "size": 2950,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    }
+   ],
+   "next_cursor": null,
+   "total": 2,
+   "too_many": false
+  }
+ }
+}

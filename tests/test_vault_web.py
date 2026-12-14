@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -122,12 +123,12 @@ def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
     assert set(server.ROUTES) == {
         ("GET", "/api/session"), ("POST", "/api/login"), ("POST", "/api/logout"), ("GET", "/api/overview"),
         ("GET", "/api/snapshots"), ("GET", "/api/ls"), ("GET", "/api/preview"), ("GET", "/api/file"),
-        ("GET", "/api/versions"), ("POST", "/api/dirs"), ("POST", "/api/backup-now"),
+        ("GET", "/api/versions"), ("POST", "/api/backup-now"),
         ("POST", "/api/restore-command"), ("POST", "/api/join"), ("GET", "/api/join"),
         ("POST", "/api/join/confirm"), ("POST", "/api/join/cancel")}
     assert {r for r, (_h, login) in server.ROUTES.items() if not login} == {("GET", "/api/session"), ("POST", "/api/login")}
     assert server.JOIN_ROUTES == {("GET", "install.py"), ("GET", "bundle.tar"), ("POST", "hello"), ("GET", "wait"), ("POST", "done")}
-    assert gate_client.REQUEST_KINDS == ("config", "backup_now", "join")
+    assert gate_client.REQUEST_KINDS == ("selection", "backup_now", "join")
     assert not [m for m in dir(server.Handler) if m.startswith("do_") and m not in ("do_GET", "do_POST")]
     # The web container's code runs no commands at all and never names a snapshot-changing verb.
     for path in sorted((PROJECT_ROOT / "vault_web").glob("*.py")):
@@ -311,7 +312,65 @@ def test_browse_preview_download_versions_and_restore(chain: Chain, tmp_path: Pa
     assert chain.p["snap_cfg"].read_bytes() == snap_json_before
 
 
-def test_folders_excludes_backup_now_and_states(chain: Chain) -> None:
+SECRET = "TOKEN=synthetic-test-value"
+SENSITIVE = (".env", ".env.local", "deploy/server.pem", "keys/id_ed25519", "credentials.prod.json", "home/.netrc")
+
+
+def test_sensitive_files_are_never_shown_or_downloaded_from_history_but_can_be_restored(chain: Chain) -> None:
+    """Decision #17: the same rule as live browsing, checked before any content is read; restore is unchanged."""
+    from urllib.parse import quote
+
+    (chain.projects / "app.py").write_text("print('ok')\n")
+    for rel in SENSITIVE:
+        (chain.projects / rel).parent.mkdir(parents=True, exist_ok=True)
+        (chain.projects / rel).write_text(f"{SECRET} {rel}\n")
+    snap = chain.round(0)[0]
+    taken = chain.mount / ".zfs" / "snapshot" / snap / "data" / "projects"
+    assert all((taken / rel).is_file() for rel in SENSITIVE), "they are backed up as usual"
+    b = chain.web.browser().login()
+    gate = chain.web.httpd.app.service.gate
+    opened: list[tuple[str, Any]] = []
+    real_open = gate.open
+    gate.open = lambda route, **q: (opened.append((route, q.get("path"))), real_open(route, **q))[1]
+
+    for rel in SENSITIVE:
+        query = f"source=desktop&snap={snap}&path={quote('/data/projects/' + rel)}"
+        status, body = b.get(f"/api/preview?{query}")
+        assert status == 200 and body["kind"] == "sensitive" and "text" not in body, (rel, body)
+        assert body["size"] == len(f"{SECRET} {rel}\n") and SECRET not in json.dumps(body)
+        for inline in ("", "&inline=1"):
+            status, data, _resp = b.call("GET", f"/api/file?{query}{inline}", raw=True)
+            assert status == 403 and SECRET.encode() not in data, (rel, status, data)
+    assert opened == [], "a sensitive file's content is never read for the browser"
+    for folder in sorted({posixpath.dirname("/data/projects/" + rel) for rel in SENSITIVE}):
+        status, body = b.get(f"/api/ls?source=desktop&snap={snap}&path={quote(folder)}")
+        assert status == 200, body
+        for e in body["entries"]:
+            rel = posixpath.relpath(posixpath.join(folder, e["name"]), "/data/projects")
+            assert e["sensitive"] is (rel in SENSITIVE), (folder, e)
+
+    query = f"source=desktop&snap={snap}&path=/data/projects/app.py"
+    assert b.get(f"/api/preview?{query}")[1]["text"] == "print('ok')\n", "other files are shown as before"
+    status, res = b.post("/api/restore-command", {"source": "desktop", "snap": snap, "path": "/data/projects/.env"})
+    assert status == 200 and res["command"].startswith("code-vault-restore '"), res
+
+
+def _select(chain: Chain, units: list[tuple[str, list[str]]], base: int, exclude: list[str] | None = None) -> dict[str, Any]:
+    """Save a selection the way the page does: a `selection` request through the gate, answered by the real intake."""
+    from vault_web import gate as gate_client
+
+    gate = gate_client.Gate(chain.web.sock)
+    selection = {"globals": {"exclude": exclude or [], "keep_env": True, "respect_gitignore": True},
+                 "units": [{"path": path, "include": None, "exclude": ex} for path, ex in units]}
+    request_id = gate.post_request({"kind": "selection", "source": "desktop", "base_revision": base, "selection": selection})
+    deadline = time.monotonic() + 20
+    while (res := gate.get("/v1/result", id=request_id)["result"]) is None:
+        assert time.monotonic() < deadline, "intake did not answer"
+        time.sleep(0.03)
+    return res
+
+
+def test_selection_backup_now_and_states(chain: Chain) -> None:
     (chain.projects / "app.py").write_text("v0\n")
     (chain.p["remote_data"] / "notes").mkdir(exist_ok=True)
     (chain.p["remote_data"] / "notes" / "todo.md").write_text("n0\n")
@@ -320,32 +379,28 @@ def test_folders_excludes_backup_now_and_states(chain: Chain) -> None:
     b = chain.web.browser().login()
     cfg_path = chain.web_dir / "config" / "desktop.json"
     assert not cfg_path.exists(), "until the first change on the page the computer's own list keeps driving"
+    assert b.post("/api/dirs", {"source": "desktop", "action": "remove", "dir": "/data/projects"})[0] == 404, \
+        "the A page's directory list entry is gone: it bypassed the revision"
 
-    # Add a folder; smuggled retention keys in the request are dropped on the way.
-    status, res = b.post("/api/dirs", {"source": "desktop", "action": "add", "dir": "/data/notes", "keep_all_days": 0,
-                                       "keep_daily_days": 1, "every_minutes": 1, "root": "/", "vault": {"keep_all_days": 0}})
-    assert (status, res) == (200, {"ok": True})
-    saved = read_json(cfg_path)
-    assert saved["dirs"] == ["/data/projects", "/data/notes"]
-    assert not {"keep_all_days", "keep_daily_days", "every_minutes", "root", "keep_all_days_floor"} & set(saved)
+    # Check a second folder on PVE; the computer's own list stays what it is.
+    assert _select(chain, [("/data/notes", []), ("/data/projects", [])], 0)["revision"] == 1
     src = b.get("/api/overview")[1]["sources"][0]
-    assert src["managed"] is True and [d["path"] for d in src["dirs"]] == ["/data/projects", "/data/notes"]
-    assert [d["state"] for d in src["dirs"]] == ["ok", "waiting"], "a new folder waits for its first sync"
-    for bad in ("/etc", "/", "/data/../etc", "relative", "/data/projects/*", "/data/notes"):
-        assert b.post("/api/dirs", {"source": "desktop", "action": "add", "dir": bad})[0] == 400, bad
-    assert b.post("/api/dirs", {"source": "desktop", "action": "destroy", "dir": "/data/notes"})[0] == 400
-    assert b.post("/api/dirs", {"source": "nobody", "action": "add", "dir": "/data/x"})[0] == 404
+    assert src["managed"] is True and [d["path"] for d in src["dirs"]] == ["/data/notes", "/data/projects"]
+    assert [d["state"] for d in src["dirs"]] == ["waiting", "ok"], "a new folder waits for its first sync"
 
     # Exclude rules: global and per folder.
-    assert b.post("/api/dirs", {"source": "desktop", "action": "excludes", "exclude": ["node_modules/", "*.log"]})[0] == 200
-    assert b.post("/api/dirs", {"source": "desktop", "action": "excludes", "dir": "/data/notes", "dir_exclude": ["drafts/"]})[0] == 200
-    saved = read_json(cfg_path)
-    assert saved["exclude"] == ["node_modules/", "*.log"] and saved["dir_excludes"] == {"/data/notes": ["drafts/"]}
-    assert b.post("/api/dirs", {"source": "desktop", "action": "excludes", "exclude": ["../x"]})[0] == 400
+    saved = _select(chain, [("/data/notes", ["drafts/"]), ("/data/projects", [])], 1, exclude=["*.log", "node_modules/"])
+    assert saved["revision"] == 2
+    cfg = read_json(cfg_path)
+    assert cfg["globals"]["exclude"] == ["*.log", "node_modules/"] and cfg["units"][0]["exclude"] == ["drafts/"]
+    src = b.get("/api/overview")[1]["sources"][0]
+    assert src["exclude"] == ["*.log", "node_modules/"] and [d["exclude"] for d in src["dirs"]] == [["drafts/"], []]
+    assert _select(chain, [("/data/notes", ["../x"])], 2)["code"] == "invalid"
+    assert _select(chain, [("/data/notes", [])], 1)["code"] == "conflict"
 
     # Back up now: a request for the host, which keeps its own minimum interval.
     status, res = b.post("/api/backup-now", {"source": "desktop"})
-    assert status == 200 and "PVE" in res["note"]
+    assert status == 200 and "PVE" in res["note"], res
     assert read_json(chain.web_dir / "request" / "desktop.json")["nonce"].startswith("web-")
     assert b.get("/api/overview")[1]["sources"][0]["backup_requested"] is True
     names = chain.round(1320)
@@ -354,24 +409,19 @@ def test_folders_excludes_backup_now_and_states(chain: Chain) -> None:
     src = b.get("/api/overview")[1]["sources"][0]
     assert src["state"] == "ok" and [d["state"] for d in src["dirs"]] == ["ok", "ok"] and src["backup_requested"] is False
 
-    # Remove folders: future syncs stop; what is already in the vault stays, snapshots included.
-    assert b.post("/api/dirs", {"source": "desktop", "action": "remove", "dir": "/data/notes"})[0] == 200
-    assert b.post("/api/dirs", {"source": "desktop", "action": "remove", "dir": "/data/notes"})[0] == 400
-    assert b.post("/api/dirs", {"source": "desktop", "action": "remove", "dir": "/data/projects"})[0] == 200, "the last one can go too"
-    assert read_json(cfg_path)["dirs"] == []
-    src = b.get("/api/overview")[1]["sources"][0]
-    assert src["state"] == "empty" and src["reason"].startswith("保险库为空，拖入文件夹开始备份") and src["dirs"] == []
-    status, res = b.post("/api/backup-now", {"source": "desktop"})
-    assert status == 400 and res["error"].startswith("保险库为空")
+    # Uncheck a folder: future syncs stop; what is already in the vault stays, snapshots included.  The last one stays.
+    assert _select(chain, [("/data/projects", [])], 2)["revision"] == 3
+    assert _select(chain, [], 3)["code"] == "last_unit"
+    assert [d["path"] for d in b.get("/api/overview")[1]["sources"][0]["dirs"]] == ["/data/projects"]
+    (chain.p["remote_data"] / "notes" / "todo.md").write_text("n1 must not be copied\n")
     after = chain.round(2640)
-    assert set(names) <= set(after), "no snapshot was deleted by removing folders"
+    assert set(names) <= set(after), "no snapshot was deleted by unchecking a folder"
+    assert (mirror / "notes" / "todo.md").read_text() == "n0\n"
     assert all(s["name"] in after for s in b.get("/api/snapshots?source=desktop")[1]["snapshots"])
     old_file = f"/api/preview?source=desktop&snap={names[-1]}&path=/data/notes/todo.md"
-    assert b.get(old_file)[1]["text"] == "n0\n", "history of a removed folder can still be browsed"
-    assert b.get("/api/overview")[1]["sources"][0]["state"] == "empty", "an empty vault never shows as fine"
+    assert b.get(old_file)[1]["text"] == "n0\n", "history of an unchecked folder can still be browsed"
 
     # Failed and overdue.
-    assert b.post("/api/dirs", {"source": "desktop", "action": "add", "dir": "/data/projects"})[0] == 200
     chain.round(3960)
     assert b.get("/api/overview")[1]["sources"][0]["state"] == "ok"
     chain.web.clock[0] += 3 * 86400

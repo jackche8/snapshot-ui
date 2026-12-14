@@ -1,0 +1,26 @@
+{
+ "name": "login__error_locked",
+ "states": [
+  "login",
+  "too_many_requests"
+ ],
+ "note": "输错太多次，锁一分钟",
+ "request": {
+  "method": "POST",
+  "path": "/api/login",
+  "body": {
+   "password": "又错了"
+  }
+ },
+ "response": {
+  "status": 429,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "too_many_requests",
+    "message": "密码输错次数太多，请一分钟后再试"
+   }
+  }
+ }
+}

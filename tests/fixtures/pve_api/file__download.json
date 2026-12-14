@@ -1,0 +1,26 @@
+{
+ "name": "file__download",
+ "states": [
+  "history",
+  "download"
+ ],
+ "note": "下载这个版本（attachment）",
+ "request": {
+  "method": "GET",
+  "path": "/api/file",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/package.json"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "content_type": "application/octet-stream",
+   "filename": "package.json",
+   "data_b64": "ewogICJuYW1lIjogImFwcCIsCiAgInZlcnNpb24iOiAiMS4wLjAiCn0K"
+  }
+ }
+}

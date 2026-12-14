@@ -3,7 +3,7 @@
  "states": [
   "last_unit"
  ],
- "note": "保存被拒：last_unit",
+ "note": "保存被拒（last_unit）：取消了最后一项",
  "request": {
   "method": "POST",
   "path": "/api/selection",
@@ -13,13 +13,13 @@
    "selection": {
     "globals": {
      "exclude": [
+      ".cache/",
       ".pp/tmp/",
-      "node_modules/",
-      ".venv*/",
-      "venv/",
-      "__pycache__/",
       ".pytest_cache/",
-      ".cache/"
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
      ],
      "keep_env": true,
      "respect_gitignore": true

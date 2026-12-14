@@ -1,7 +1,8 @@
 {
  "name": "live_ls__error_outside_root",
  "states": [
-  "outside_root"
+  "outside_root",
+  "link_out"
  ],
  "note": "列目录失败：outside_root",
  "request": {

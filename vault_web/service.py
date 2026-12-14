@@ -1,4 +1,4 @@
-"""保险库页面的业务规则：状态结论、目录设置、浏览、找回、添加电脑。
+"""保险库页面的业务规则：状态结论、浏览、找回、立即备份、添加电脑。
 
 结论用本机界面同一份规则（snapshot_ui.vault.judge），校验用 system/code_vault_common.py，这里不另写一份。
 凡是会改变宿主机的事，都只是把请求交给宿主机（gate.post_request），由宿主机自己校验后执行。
@@ -26,6 +26,7 @@ PREVIEW_IMAGE_BYTES = 20 * 1024 * 1024
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp", ".bmp": "image/bmp", ".ico": "image/x-icon", ".svg": "image/svg+xml"}
 RESULT_WAIT_SECONDS = 20
+SENSITIVE_TEXT = "敏感文件不在浏览器里显示或下载。需要时请用「找回」生成命令，在电脑上恢复"
 HOST_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) ([A-Za-z0-9+/]{32,1024}={0,2})$")
 ROOT_RE = re.compile(r"^[A-Za-z0-9._/@+-]{2,200}$")
 # 顶栏和左侧列表上的状态：正常 / 失败 / 超时，另有 空、等待
@@ -80,12 +81,19 @@ class Service:
 
     @staticmethod
     def _settings(src: dict[str, Any]) -> dict[str, Any]:
-        """这台电脑现在生效的目录设置：页面上设过就用页面的；没设过（刚迁移过来）就是电脑自己上报的那份。"""
+        """这台电脑现在生效的目录设置：页面上设过就用页面的；没设过（刚迁移过来）就是电脑自己上报的那份。
+        总览和「立即备份」都只用这一个判断。v2 的勾选（schema 2）里，单元就是要备份的目录，单元的排除按目录列出。"""
         status = src.get("status") or {}
         eff = status.get("effective_config") if isinstance(status.get("effective_config"), dict) else {}
         cfg = src.get("config") if isinstance(src.get("config"), dict) else None
         info = src.get("info") if isinstance(src.get("info"), dict) else {}
         base = cfg if cfg is not None else eff
+        if cfg is not None and cfg.get("schema") == _cvc().SELECTION_SCHEMA:
+            units = [u for u in cfg["units"] if isinstance(u, dict) and isinstance(u.get("path"), str)] \
+                if isinstance(cfg.get("units"), list) else []
+            glob = cfg.get("globals") if isinstance(cfg.get("globals"), dict) else {}
+            base = {"dirs": [u["path"] for u in units], "exclude": glob.get("exclude"),
+                    "dir_excludes": {u["path"]: u.get("exclude") for u in units}}
         dirs = [d for d in base.get("dirs", []) if isinstance(d, str)] if isinstance(base.get("dirs"), list) else []
         exclude = [x for x in base.get("exclude", []) if isinstance(x, str)] if isinstance(base.get("exclude"), list) else []
         dir_ex = base.get("dir_excludes") if isinstance(base.get("dir_excludes"), dict) else {}
@@ -168,7 +176,8 @@ class Service:
     def ls(self, q: dict[str, Any]) -> dict[str, Any]:
         src, snap, path = self._browse_args(q)
         data = self.gate.get("/v1/ls", source=src["name"], snap=snap, path=path.lstrip("/"))
-        return {"path": path, "entries": data["entries"], "truncated": data["truncated"]}
+        entries = [{**e, "sensitive": _cvc().history_entry_sensitive(e["name"], e["type"])} for e in data["entries"]]
+        return {"path": path, "entries": entries, "truncated": data["truncated"]}
 
     def versions(self, q: dict[str, Any]) -> dict[str, Any]:
         """同一个文件在各个时间点的版本；和上一个（更早的）时间点相比大小或修改时间变了的标为 changed。"""
@@ -188,8 +197,16 @@ class Service:
         return {"path": path, "versions": out}
 
     def preview(self, q: dict[str, Any]) -> dict[str, Any]:
-        """文本和代码直接给出内容（最多 256 KB）；图片给出类型，由页面另行取原图；其余只给出大小。"""
+        """文本和代码直接给出内容（最多 256 KB）；图片给出类型，由页面另行取原图；其余只给出大小。
+        敏感文件（common.is_sensitive_name）不读内容，只给出大小和修改时间（取自目录列表）。"""
         src, snap, path = self._browse_args(q)
+        if _cvc().is_sensitive_name(path):
+            parent, name = posixpath.split(path)
+            listing = self.gate.get("/v1/ls", source=src["name"], snap=snap, path=parent.lstrip("/"))
+            entry = next((e for e in listing["entries"] if e["name"] == name and e["type"] == "file"), None)
+            if entry is None:
+                raise ServiceError("这个时间点里没有这个文件", 404)
+            return {"path": path, "size": entry["size"] or 0, "mtime": entry["mtime"], "kind": "sensitive"}
         ext = posixpath.splitext(path)[1].lower()
         conn, resp = self.gate.open("/v1/file", source=src["name"], snap=snap, path=path.lstrip("/"), limit=PREVIEW_TEXT_BYTES)
         try:
@@ -211,12 +228,15 @@ class Service:
         return {**base, "kind": "text", "text": text, "truncated": size > len(data)}
 
     def open_file(self, q: dict[str, Any]) -> tuple[Any, Any, str, str | None]:
-        """整份文件的数据流（下载，或图片预览）。返回 (连接, 回应, 文件名, 图片类型或 None)。"""
+        """整份文件的数据流（下载，或图片预览）。返回 (连接, 回应, 文件名, 图片类型或 None)。
+        敏感文件不经浏览器下载，读取之前就拒绝；需要时用找回命令恢复到电脑上。"""
         src, snap, path = self._browse_args(q)
+        if _cvc().is_sensitive_name(path):
+            raise ServiceError(SENSITIVE_TEXT, 403)
         conn, resp = self.gate.open("/v1/file", source=src["name"], snap=snap, path=path.lstrip("/"))
         return conn, resp, posixpath.basename(path) or "file", IMAGE_TYPES.get(posixpath.splitext(path)[1].lower())
 
-    # ---------- 目录设置、立即备份 ----------
+    # ---------- 立即备份 ----------
     def _wait_result(self, request_id: str) -> None:
         deadline = time.monotonic() + RESULT_WAIT_SECONDS
         while time.monotonic() < deadline:
@@ -227,46 +247,6 @@ class Service:
                 return
             time.sleep(0.25)
         raise ServiceError("已提交，PVE 还没有处理完，稍后刷新页面查看", 202)
-
-    def change_dirs(self, body: dict[str, Any]) -> dict[str, Any]:
-        """加入或移出一个目录、修改排除规则。移出只是以后不再同步它，已有的历史照常按保留规则保留。"""
-        src = self._source(body.get("source"))
-        cur = self._settings(src)
-        if not cur["root"]:
-            raise ServiceError("还没有这台电脑的同步结果，等下一轮备份完成后再修改目录")
-        dirs, exclude, dir_ex = list(cur["dirs"]), list(cur["exclude"]), {k: list(v) for k, v in cur["dir_excludes"].items()}
-        action = body.get("action")
-        if action == "add":
-            path = _abs_path(body.get("dir"))
-            if path in dirs:
-                raise ServiceError("这个目录已经在保险库里")
-            dirs.append(path)
-        elif action == "remove":
-            path = _abs_path(body.get("dir"))
-            if path not in dirs:
-                raise ServiceError("保险库里没有这个目录")
-            dirs.remove(path)
-            dir_ex.pop(path, None)
-        elif action == "excludes":
-            if "exclude" in body:
-                exclude = body.get("exclude")
-            if "dir" in body:
-                path = _abs_path(body.get("dir"))
-                if path not in dirs:
-                    raise ServiceError("保险库里没有这个目录")
-                pats = body.get("dir_exclude")
-                if pats:
-                    dir_ex[path] = pats
-                else:
-                    dir_ex.pop(path, None)
-        else:
-            raise ServiceError("不支持的操作")
-        vault = {"dirs": dirs, "exclude": exclude, "dir_excludes": dir_ex}
-        _clean, err = _cvc().validate_host_vault(vault, root=cur["root"])
-        if err:
-            raise ServiceError(rules.zh(err))
-        self._wait_result(self.gate.post_request({"kind": "config", "source": src["name"], "vault": vault}))
-        return {"ok": True}
 
     def backup_now(self, body: dict[str, Any]) -> dict[str, Any]:
         src = self._source(body.get("source"))

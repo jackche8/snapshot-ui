@@ -1,0 +1,83 @@
+{
+ "name": "ls__desktop_projects",
+ "states": [
+  "history",
+  "stopped"
+ ],
+ "note": "desktop 最新时间点的 /data/projects：old 和 a[1].log 已取消勾选（停止同步，保留最后版本）",
+ "request": {
+  "method": "GET",
+  "path": "/api/ls",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/projects",
+   "entries": [
+    {
+     "name": "app",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    },
+    {
+     "name": "old",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797160800,
+     "sync_state": "stopped",
+     "sensitive": false
+    },
+    {
+     "name": ".env",
+     "type": "file",
+     "size": 310,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": true
+    },
+    {
+     "name": "a[1].log",
+     "type": "file",
+     "size": 5120,
+     "mtime": 1797160800,
+     "sync_state": "stopped",
+     "sensitive": false
+    },
+    {
+     "name": "dist.zip",
+     "type": "file",
+     "size": 48213,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    },
+    {
+     "name": "logo.png",
+     "type": "file",
+     "size": 70,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    },
+    {
+     "name": "package.json",
+     "type": "file",
+     "size": 1733,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    }
+   ],
+   "truncated": false
+  }
+ }
+}

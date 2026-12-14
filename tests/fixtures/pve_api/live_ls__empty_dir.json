@@ -1,0 +1,27 @@
+{
+ "name": "live_ls__empty_dir",
+ "states": [
+  "empty_dir"
+ ],
+ "note": "空文件夹（已勾选的 docs 里面）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "docs/drafts"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "docs/drafts",
+   "entries": [],
+   "next_cursor": null,
+   "total": 0,
+   "too_many": false
+  }
+ }
+}

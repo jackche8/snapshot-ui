@@ -1,0 +1,59 @@
+{
+ "name": "ls__desktop_root",
+ "states": [
+  "history",
+  "stopped"
+ ],
+ "note": "desktop 最新时间点的 /data：oldstuff 以前勾选过、现在不再同步（保留最后版本）",
+ "request": {
+  "method": "GET",
+  "path": "/api/ls",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data",
+   "entries": [
+    {
+     "name": "docs",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    },
+    {
+     "name": "notes",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    },
+    {
+     "name": "oldstuff",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797160800,
+     "sync_state": "stopped",
+     "sensitive": false
+    },
+    {
+     "name": "projects",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    }
+   ],
+   "truncated": false
+  }
+ }
+}

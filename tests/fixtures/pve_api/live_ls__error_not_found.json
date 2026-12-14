@@ -1,7 +1,8 @@
 {
  "name": "live_ls__error_not_found",
  "states": [
-  "not_found"
+  "not_found",
+  "gone"
  ],
  "note": "列目录失败：not_found",
  "request": {

@@ -1,0 +1,28 @@
+{
+ "name": "live_ls__empty_unchecked",
+ "states": [
+  "empty_dir",
+  "none"
+ ],
+ "note": "空文件夹（未勾选）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "restore"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "restore",
+   "entries": [],
+   "next_cursor": null,
+   "total": 0,
+   "too_many": false
+  }
+ }
+}

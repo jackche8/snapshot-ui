@@ -1,0 +1,39 @@
+{
+ "name": "selection_get__spare",
+ "states": [
+  "nothing_selected"
+ ],
+ "note": "什么都没选：revision 0，还没有保存过勾选（第一次保存的 base_revision 是 0）",
+ "request": {
+  "method": "GET",
+  "path": "/api/selection",
+  "query": {
+   "source": "spare"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": 0,
+   "applied_revision": null,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": []
+   },
+   "updated_at": null
+  }
+ }
+}

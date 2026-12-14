@@ -3,36 +3,28 @@
  "states": [
   "conflict"
  ],
- "note": "保存被拒：conflict",
+ "note": "保存被拒（conflict）：base_revision 7 已经过时（当前是 8）",
  "request": {
   "method": "POST",
   "path": "/api/selection",
   "body": {
    "source": "desktop",
-   "base_revision": 8,
+   "base_revision": 7,
    "selection": {
     "globals": {
      "exclude": [
+      ".cache/",
       ".pp/tmp/",
-      "node_modules/",
-      ".venv*/",
-      "venv/",
-      "__pycache__/",
       ".pytest_cache/",
-      ".cache/"
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
      ],
      "keep_env": true,
      "respect_gitignore": true
     },
     "units": [
-     {
-      "path": "/data/projects",
-      "include": null,
-      "exclude": [
-       "old/",
-       "a[1].log"
-      ]
-     },
      {
       "path": "/data/docs",
       "include": null,
@@ -41,11 +33,19 @@
      {
       "path": "/data/notes",
       "include": [
-       "todo.md",
+       "build/",
        "plan/",
-       "build/"
+       "todo.md"
       ],
       "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
      }
     ]
    }

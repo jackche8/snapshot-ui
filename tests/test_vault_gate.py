@@ -94,13 +94,13 @@ def test_gate_interface_is_read_plus_three_requests_and_nothing_else(rig: Rig) -
         ("GET", "/v1/join"), ("GET", "/v1/result"), ("GET", "/v1/file"), ("GET", "/v1/tar"),
         ("POST", "/v1/requests"),
     }
-    assert rig.gate.REQUEST_KINDS == ("config", "backup_now", "join")
+    assert rig.gate.REQUEST_KINDS == ("selection", "backup_now", "join")
     for method in ("DELETE", "PUT", "PATCH"):
         assert rig.call(method, "/v1/snapshots?source=desktop")[0] == 501
     for url in ("/v1/destroy", "/v1/release", "/v1/retention", "/v1/hold", "/v1/keep", "/"):
         assert rig.call("POST", url, {"source": "desktop", "snap": SNAP_A})[0] == 404
     snaps_before = sorted(os.listdir(rig.mounts["desktop"] / ".zfs" / "snapshot"))
-    for kind in ("delete_snapshot", "release", "set_retention", "prune", "destroy"):
+    for kind in ("delete_snapshot", "release", "set_retention", "prune", "destroy", "config"):
         status, _, _ = rig.call("POST", "/v1/requests", {"kind": kind, "source": "desktop", "snap": SNAP_A})
         assert status == 400
     assert sorted(os.listdir(rig.mounts["desktop"] / ".zfs" / "snapshot")) == snaps_before

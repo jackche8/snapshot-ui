@@ -1,0 +1,85 @@
+{
+ "name": "selection_post__dry_run_laptop",
+ "states": [
+  "dry_run",
+  "offline",
+  "remove_unit"
+ ],
+ "note": "试算：离线时取消勾选整个 music（离线只允许取消）",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "laptop",
+   "base_revision": 5,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/home/alice/code",
+      "include": null,
+      "exclude": [
+       "build/"
+      ]
+     },
+     {
+      "path": "/home/alice/documents",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "dry_run": true
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": null,
+   "applies_at": null,
+   "notices": [],
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/home/alice/code",
+      "include": null,
+      "exclude": [
+       "build/"
+      ]
+     },
+     {
+      "path": "/home/alice/documents",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   }
+  }
+ }
+}

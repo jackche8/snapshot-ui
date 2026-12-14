@@ -1,4 +1,4 @@
-"""浏览器 ↔ vault_web 的接口契约（v2 设计 §7.1）：唯一权威来源。
+"""浏览器 ↔ vault_web 的接口契约（v2 设计 §7.1）：唯一权威来源，页面用到的全部接口都在 REQUESTS 里。
 
 前端按 tests/fixtures/pve_api/*.json 接线；这些样例数据和服务端的真实响应都必须通过本模块的校验，
 所以契约只在这里写一次：
@@ -12,6 +12,16 @@
 错误响应统一是 {"ok": false, "error": {"code": <ERROR_STATUS 中的键>, "message": <中文>}}，
 HTTP 状态码由 ERROR_STATUS 决定。电脑和同步容器产生的错误码来自 code_vault_common.LIVE_ERRORS，
 这里只给它们配上状态码，不另写一份清单。
+
+两类时间：v2 新接口（总览、实时浏览、勾选）用 ISO 字符串；历史类接口（时间点、历史列表和预览、版本、
+找回命令、添加电脑）沿用 A 版的 Unix 秒（epoch），成功时的响应结构也是 A 版原样。
+
+/api/file 返回的是文件本身。样例里它的 body 写成 {content_type, filename, data_b64}，
+假服务把 data_b64 解码后按 content_type 原样返回；真实服务出错时仍是上面的 JSON 错误格式。
+
+勾选只在这里检查结构（键、类型、数量上限，上限取自 common）。是否合法、规范形是什么，只由
+common.canonical_selection 判断（第一批审查 B10）：规范形里每个列表按码点排好序、不重复，单元按 path
+排序，同一份勾选只有一种写法；服务端保存时用它，样例测试也用它（tests/test_pve_api_contract.py）。
 """
 
 from __future__ import annotations
@@ -51,6 +61,13 @@ _WEB_ERRORS: dict[str, tuple[int, str]] = {
     "request_too_large": (413, "请求太大"),
     "internal": (500, "页面服务内部出错"),
     "host_unavailable": (502, "宿主机暂时没有响应"),
+    "wrong_password": (401, "密码不对"),
+    "too_many_requests": (429, "请求太多，请稍后再试"),
+    "expired": (410, "已经过期，请在页面上重新开始"),
+    "host_refused": (422, "PVE 没有接受这个请求"),
+    "nothing_selected": (409, "还没有勾选要备份的内容"),
+    "sensitive": (403, "敏感文件不在浏览器里显示或下载。需要时请用「找回」生成命令，在电脑上恢复"),
+    "accepted_pending": (202, "已提交，PVE 还没有处理完，稍后刷新页面查看"),
 }
 
 
@@ -78,7 +95,7 @@ def error_body(code: str, message: str | None = None) -> tuple[int, dict[str, An
 
 # ---------------------------------------------------------------- 枚举和上限
 
-COMPUTER_STATES = ("ok", "partial", "failed", "offline", "waiting", "stale")
+COMPUTER_STATES = ("ok", "partial", "failed", "offline", "waiting", "stale", "empty")
 ENTRY_TYPES = ("file", "dir", "link", "special")
 EXCLUDED_BY = ("builtin", "gitignore", "dir_rule")
 CHECK_STATES = ("all", "partial", "none", "blocked")
@@ -87,16 +104,22 @@ SYNC_STATES = ("active", "stopped", "none")
 PREVIEW_KINDS = ("text", "image", "binary", "link", "special", "sensitive", "too_large")
 IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 NOTICES = ("merge_gitignore", "restore_deletes", "adds_whole", "absorbs_excludes")
+NOTICES_WITH_AFFECTED = ("merge_gitignore", "absorbs_excludes")  # 这两种提示还要列出受影响的原单元
+HISTORY_TYPES = ("file", "dir", "link", "other")                  # A 版 code-vault-gate entry_kind
+HISTORY_PREVIEW_KINDS = ("text", "image", "binary", "sensitive")
+JOIN_STATES = ("new", "hello", "queued", "ready", "done", "failed", "expired")
 
 PAGE_SIZE = 200            # 每页最多 200 项（设计 §1）
 LIST_CAP = 20_000          # 单层最多给 20,000 项，超过时 too_many=true
 PREVIEW_TEXT_BYTES = 256 * 1024
 PREVIEW_IMAGE_BYTES = 2 * 1024 * 1024
-MAX_UNITS = 50
-MAX_UNIT_RULES = 200
+MAX_UNITS = common().VAULT_MAX_DIRS
+MAX_UNIT_RULES = common().MAX_UNIT_RULES
+HISTORY_LIST_CAP = 5000    # A 版 code-vault-gate MAX_LIST_ENTRIES，超过时 truncated=true
 
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+JOIN_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")  # 与 vault_web.server.CODE_RE 相同
 
 # ---------------------------------------------------------------- 结构描述
 
@@ -121,6 +144,11 @@ class _Enum:
         self.values = values
 
 
+class _Map:
+    def __init__(self, spec: Any, max_len: int) -> None:
+        self.spec, self.max_len = spec, max_len
+
+
 def opt(spec: Any) -> _Opt:
     return _Opt(spec)
 
@@ -137,12 +165,26 @@ def enum(*values: str) -> _Enum:
     return _Enum(values)
 
 
+def map_of(spec: Any, max_len: int) -> _Map:
+    """键是字符串、值都符合 spec 的对象（键不固定）。"""
+    return _Map(spec, max_len)
+
+
 def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _is_snap(v: Any) -> bool:
+    return isinstance(v, str) and bool(common().SNAP_NAME_UTC_RE.fullmatch(v) or common().SNAP_NAME_LEGACY_RE.fullmatch(v))
+
+
 _SCALARS: dict[str, Callable[[Any], bool]] = {
     "str": lambda v: isinstance(v, str),
+    "true": lambda v: v is True,
+    "false": lambda v: v is False,
+    "epoch": lambda v: _is_int(v) and v >= 0,
+    "snap": _is_snap,
+    "join_code": lambda v: isinstance(v, str) and bool(JOIN_CODE_RE.fullmatch(v)),
     "int": lambda v: _is_int(v) and v >= 0,
     "num": lambda v: (isinstance(v, (int, float)) and not isinstance(v, bool)) and v >= 0,
     "bool": lambda v: isinstance(v, bool),
@@ -157,6 +199,15 @@ def _check(spec: Any, value: Any, where: str) -> list[str]:
         return [] if value is None else _check(spec.spec, value, where)
     if isinstance(spec, _Enum):
         return [] if value in spec.values else [f"{where}: {value!r} is not one of {list(spec.values)}"]
+    if isinstance(spec, _Map):
+        if not isinstance(value, dict):
+            return [f"{where}: expected an object"]
+        if len(value) > spec.max_len:
+            return [f"{where}: more than {spec.max_len} keys"]
+        errs = []
+        for key, item in value.items():
+            errs += _check(spec.spec, item, f"{where}.{key}")
+        return errs
     if isinstance(spec, _List):
         if not isinstance(value, list):
             return [f"{where}: expected a list"]
@@ -188,7 +239,7 @@ def _check(spec: Any, value: Any, where: str) -> list[str]:
 # ---------------------------------------------------------------- 各接口的结构
 
 SELECTION = {
-    "globals": {"exclude": list_of("str", MAX_UNIT_RULES), "keep_env": "bool", "respect_gitignore": "bool"},
+    "globals": {"exclude": list_of("str", common().VAULT_MAX_EXCLUDES), "keep_env": "bool", "respect_gitignore": "bool"},
     "units": list_of(
         {"path": "abs_path", "include": nullable(list_of("str", MAX_UNIT_RULES)), "exclude": list_of("str", MAX_UNIT_RULES)},
         MAX_UNITS,
@@ -214,7 +265,11 @@ COMPUTER = {
         "pending_items": "int",
     },
     "vault_usage": {"used": nullable("int"), "quota": nullable("int"), "percent": nullable("num"), "warn": "bool", "stopped": "bool"},
+    "last_seen": nullable("iso"),          # 最后一次连上这台电脑的时间（离线时页面显示「最后在线」）
+    "keep": nullable({"every_minutes": "int", "keep_all_days": "int", "keep_daily_days": "int"}),  # 还没有报告时为 null
+    "backup_requested": "bool",            # 页面请求的「立即备份」还没被宿主机处理（A 版规则，最多显示一小时）
 }
+OVERVIEW = {"now": "iso", "computers": list_of(COMPUTER)}
 
 ENTRY = {
     "name": "str",
@@ -258,60 +313,85 @@ SELECTION_GET = {
     "updated_at": nullable("iso"),
 }
 SELECTION_POST_BODY = {"source": "source", "base_revision": "int", "selection": SELECTION, "dry_run": opt("bool")}
-SELECTION_POST = {"revision": nullable("int"), "applies_at": nullable("iso"), "notices": list_of(enum(*NOTICES))}
+# 保存前要提示的事项：path 是被勾选、恢复或加入的那一项；affected 是被吸收或合并的原单元（只有两种提示带）
+NOTICE = {"code": enum(*NOTICES), "path": "abs_path", "affected": list_of("abs_path", MAX_UNITS)}
+# selection：common.canonical_selection 给出的规范形（试算和正式保存都返回）。页面以它为准，和本地草稿不同时提示用户
+SELECTION_POST = {"revision": nullable("int"), "applies_at": nullable("iso"), "notices": list_of(NOTICE), "selection": SELECTION}
 
-ERROR = {"ok": "bool", "error": {"code": enum(*ERRORS), "message": "str"}}
+# ---- 历史类接口（A 版原样，ls 每项加 sync_state）
+SOURCE_QUERY = {"source": "source"}
+SNAPSHOTS = {"snapshots": list_of({"name": "snap", "time": nullable("epoch"), "complete": nullable("bool")})}
+HISTORY_QUERY = {"source": "source", "snap": "snap", "path": "abs_path"}
+# sensitive：common.history_entry_sensitive（不是文件夹、名字在敏感名单里），页面不用先请求预览才知道
+HISTORY_ENTRY = {"name": "str", "type": enum(*HISTORY_TYPES), "size": nullable("int"), "mtime": "epoch",
+                 "sync_state": enum(*SYNC_STATES), "sensitive": "bool"}
+HISTORY_LS = {"path": "abs_path", "entries": list_of(HISTORY_ENTRY, HISTORY_LIST_CAP), "truncated": "bool"}
+HISTORY_PREVIEW = {"path": "abs_path", "size": "int", "mtime": "epoch", "kind": enum(*HISTORY_PREVIEW_KINDS),
+                   "text": opt("str"), "truncated": opt("bool")}
+VERSIONS_QUERY = {"source": "source", "path": "abs_path"}
+VERSIONS = {"path": "abs_path", "versions": list_of({"snap": "snap", "time": nullable("epoch"), "type": enum(*HISTORY_TYPES),
+                                                     "size": nullable("int"), "mtime": "epoch", "changed": "bool"})}
+FILE_QUERY = {"source": "source", "snap": "snap", "path": "abs_path", "inline": opt(enum("1"))}
+FILE = {"content_type": "str", "filename": "str", "data_b64": "str"}  # 只在样例里这样写，见模块说明
+RESTORE_COMMAND = {"command": "str", "expires": "epoch", "note": "str"}
+BACKUP_NOW = {"ok": "true", "note": "str"}
+OK = {"ok": "true"}
 
-REQUESTS: dict[tuple[str, str], Any] = {
-    ("GET", "/api/overview"): {},
-    ("GET", "/api/live/ls"): LIVE_LS_QUERY,
-    ("GET", "/api/live/preview"): PREVIEW_QUERY,
-    ("GET", "/api/selection"): SELECTION_QUERY,
-    ("POST", "/api/selection"): SELECTION_POST_BODY,
+# ---- 登录和添加电脑（A 版原样）
+SESSION = {"logged_in": "bool", "password_set": "bool"}
+JOIN_START_BODY = {"name": "str", "root": "str", "host": nullable("str"), "port": "int"}
+JOIN_CODE = {"code": "join_code"}
+JOIN_VIEW = {
+    "code": "join_code", "state": enum(*JOIN_STATES), "name": "source", "root": "abs_path", "port": "int",
+    "host": nullable("str"), "expires": "epoch", "fingerprints": list_of("str", 4), "has_zfs": nullable("bool"),
+    "hostname": nullable("str"), "steps": nullable(map_of("str", 12)), "error": nullable("str"),
+    "already_registered": "bool",
 }
-RESPONSES: dict[tuple[str, str], Any] = {
-    ("GET", "/api/overview"): {"computers": list_of(COMPUTER)},
-    ("GET", "/api/live/ls"): LIVE_LS,
-    ("GET", "/api/live/preview"): PREVIEW,
-    ("GET", "/api/selection"): SELECTION_GET,
-    ("POST", "/api/selection"): SELECTION_POST,
+JOIN_START = {**JOIN_VIEW, "command": "str", "uninstall": "str"}
+
+ERROR = {"ok": "false", "error": {"code": enum(*ERRORS), "message": "str"}}
+
+# 页面用到的全部接口：(方法, 路径) → 请求结构（GET 的查询参数或 POST 的请求体）、响应结构
+ENDPOINTS: dict[tuple[str, str], tuple[Any, Any]] = {
+    ("GET", "/api/overview"): ({}, OVERVIEW),
+    ("GET", "/api/live/ls"): (LIVE_LS_QUERY, LIVE_LS),
+    ("GET", "/api/live/preview"): (PREVIEW_QUERY, PREVIEW),
+    ("GET", "/api/selection"): (SELECTION_QUERY, SELECTION_GET),
+    ("POST", "/api/selection"): (SELECTION_POST_BODY, SELECTION_POST),
+    ("GET", "/api/snapshots"): (SOURCE_QUERY, SNAPSHOTS),
+    ("GET", "/api/ls"): (HISTORY_QUERY, HISTORY_LS),
+    ("GET", "/api/preview"): (HISTORY_QUERY, HISTORY_PREVIEW),
+    ("GET", "/api/versions"): (VERSIONS_QUERY, VERSIONS),
+    ("GET", "/api/file"): (FILE_QUERY, FILE),
+    ("POST", "/api/restore-command"): (HISTORY_QUERY, RESTORE_COMMAND),
+    ("POST", "/api/backup-now"): (SOURCE_QUERY, BACKUP_NOW),
+    ("GET", "/api/session"): ({}, SESSION),
+    ("POST", "/api/login"): ({"password": "str"}, OK),
+    ("POST", "/api/logout"): ({}, OK),
+    ("POST", "/api/join"): (JOIN_START_BODY, JOIN_START),
+    ("GET", "/api/join"): (JOIN_CODE, JOIN_VIEW),
+    ("POST", "/api/join/confirm"): (JOIN_CODE, JOIN_VIEW),
+    ("POST", "/api/join/cancel"): (JOIN_CODE, OK),
 }
+REQUESTS: dict[tuple[str, str], Any] = {k: req for k, (req, _resp) in ENDPOINTS.items()}
+RESPONSES: dict[tuple[str, str], Any] = {k: resp for k, (_req, resp) in ENDPOINTS.items()}
 
 # ---------------------------------------------------------------- 跨字段规则
 
 
-def _check_selection(sel: Any, where: str) -> list[str]:
-    """规范形只存原名（设计 §4.1，B3a）：相对于单元、不带开头的 /、不转义；include 只有一层。"""
+def _check_overview(body: dict[str, Any]) -> list[str]:
     errs: list[str] = []
-    if not isinstance(sel, dict):
-        return errs
-    for i, pat in enumerate(sel.get("globals", {}).get("exclude", []) or []):
-        if isinstance(pat, str) and pat.startswith("/"):
-            errs.append(f"{where}.globals.exclude[{i}]: anchored global exclude is not allowed")
-    paths: list[str] = []
-    for i, unit in enumerate(sel.get("units", []) or []):
-        if not isinstance(unit, dict):
-            continue
-        at = f"{where}.units[{i}]"
-        path = unit.get("path")
-        if isinstance(path, str):
-            paths.append(path.rstrip("/"))
-        include = unit.get("include")
-        if isinstance(include, list):
-            if not include:
-                errs.append(f"{at}.include: empty include list (remove the unit instead)")
-            for j, name in enumerate(include):
-                if not isinstance(name, str) or not name or name.startswith("/") or "/" in name.rstrip("/"):
-                    errs.append(f"{at}.include[{j}]: must be one top-level name, got {name!r}")
-        for j, rel in enumerate(unit.get("exclude", []) or []):
-            if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/"):
-                errs.append(f"{at}.exclude[{j}]: must be a raw path relative to the unit, got {rel!r}")
-    for a in paths:
-        for b in paths:
-            if a != b and b.startswith(a + "/"):
-                errs.append(f"{where}.units: {a} and {b} overlap")
-    if len(set(paths)) != len(paths):
-        errs.append(f"{where}.units: duplicate unit path")
+    names = [c["name"] for c in body["computers"]]
+    if len(set(names)) != len(names):
+        errs.append("duplicate computer names")
+    for i, c in enumerate(body["computers"]):
+        at = f"computers[{i}]"
+        if (c["state"] == "offline") != (c["online"] is False):
+            errs.append(f"{at}: state offline goes with online=false and only with it")
+        if c["state"] == "empty" and (c["selection"]["items"] or c["selection"]["pending_items"]):
+            errs.append(f"{at}: state empty means nothing is selected")
+        if c["vault_usage"]["stopped"] and not c["vault_usage"]["warn"]:
+            errs.append(f"{at}: a stopped vault is also a warning")
     return errs
 
 
@@ -345,6 +425,19 @@ def _check_ls(body: dict[str, Any]) -> list[str]:
     return errs
 
 
+def _check_history_ls(body: dict[str, Any]) -> list[str]:
+    errs = [f"entries[{i}]: directory size must be null" for i, e in enumerate(body["entries"])
+            if e["type"] == "dir" and e["size"] is not None]
+    names = [e["name"] for e in body["entries"]]
+    return errs + (["duplicate entry names"] if len(set(names)) != len(names) else [])
+
+
+def _check_history_preview(body: dict[str, Any]) -> list[str]:
+    if (body["kind"] == "text") != ("text" in body) or ("text" in body) != ("truncated" in body):
+        return ["text and truncated are present exactly when kind is text"]
+    return []
+
+
 def _check_preview(body: dict[str, Any]) -> list[str]:
     kind = body.get("kind")
     has_text, has_img = "text" in body, ("data_b64" in body or "mime" in body)
@@ -366,6 +459,15 @@ def _check_preview(body: dict[str, Any]) -> list[str]:
 
 
 def _check_selection_post(body: dict[str, Any], request: dict[str, Any] | None) -> list[str]:
+    errs: list[str] = []
+    units = [u.get("path", "") for u in (request or {}).get("selection", {}).get("units", []) if isinstance(u, dict)]
+    for i, n in enumerate(body.get("notices") or []):
+        if (n["code"] in NOTICES_WITH_AFFECTED) != bool(n["affected"]):
+            errs.append(f"notices[{i}]: only {list(NOTICES_WITH_AFFECTED)} list the affected units")
+        if request is not None and not any(n["path"] == u or n["path"].startswith(u + "/") for u in units):
+            errs.append(f"notices[{i}]: {n['path']} is not inside the selection that was sent")
+    if errs:
+        return errs
     dry = bool((request or {}).get("dry_run"))
     if dry and (body.get("revision") is not None or body.get("applies_at") is not None):
         return ["a dry run saves nothing: revision and applies_at are null"]
@@ -379,14 +481,21 @@ def _check_selection_post(body: dict[str, Any], request: dict[str, Any] | None) 
 # ---------------------------------------------------------------- 对外函数
 
 
+_RESPONSE_CHECKS: dict[tuple[str, str], Callable[[dict[str, Any], Any], list[str]]] = {
+    ("GET", "/api/overview"): lambda body, _req: _check_overview(body),
+    ("GET", "/api/live/ls"): lambda body, _req: _check_ls(body),
+    ("GET", "/api/live/preview"): lambda body, _req: _check_preview(body),
+    ("POST", "/api/selection"): _check_selection_post,
+    ("GET", "/api/ls"): lambda body, _req: _check_history_ls(body),
+    ("GET", "/api/preview"): lambda body, _req: _check_history_preview(body),
+}
+
+
 def validate_request(method: str, path: str, data: Any) -> list[str]:
     spec = REQUESTS.get((method, path))
     if spec is None:
         return [f"unknown endpoint {method} {path}"]
-    errs = _check(spec, data, "request")
-    if (method, path) == ("POST", "/api/selection") and not errs:
-        errs += _check_selection(data["selection"], "request.selection")
-    return errs
+    return _check(spec, data, "request")
 
 
 def validate_response(method: str, path: str, status: int, body: Any, request: Any = None) -> list[str]:
@@ -403,17 +512,10 @@ def validate_response(method: str, path: str, status: int, body: Any, request: A
             errs.append(f"error code {code} goes with HTTP {ERROR_STATUS.get(code)}, not {status}")
         return errs
     errs = _check(RESPONSES[(method, path)], body, "response")
-    if errs:
+    check = _RESPONSE_CHECKS.get((method, path))
+    if errs or check is None:
         return errs
-    if path == "/api/live/ls":
-        errs += _check_ls(body)
-    elif path == "/api/live/preview":
-        errs += _check_preview(body)
-    elif path == "/api/selection" and method == "GET":
-        errs += _check_selection(body["selection"], "response.selection")
-    elif path == "/api/selection" and method == "POST":
-        errs += _check_selection_post(body, request)
-    return errs
+    return check(body, request)
 
 
 FIXTURE_KEYS = {"name", "states", "note", "request", "response"}

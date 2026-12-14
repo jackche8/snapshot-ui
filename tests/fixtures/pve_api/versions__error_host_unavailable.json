@@ -1,0 +1,28 @@
+{
+ "name": "versions__error_host_unavailable",
+ "states": [
+  "history",
+  "versions",
+  "host_unavailable"
+ ],
+ "note": "读版本列表时宿主机没有响应（和 versions__package_json 同一个请求，用 scene 选）",
+ "request": {
+  "method": "GET",
+  "path": "/api/versions",
+  "query": {
+   "source": "desktop",
+   "path": "/data/projects/package.json"
+  }
+ },
+ "response": {
+  "status": 502,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "host_unavailable",
+    "message": "宿主机暂时没有响应"
+   }
+  }
+ }
+}

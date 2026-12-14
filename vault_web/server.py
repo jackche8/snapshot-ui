@@ -60,7 +60,6 @@ ROUTES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/preview"): ("preview", True),
     ("GET", "/api/file"): ("file", True),
     ("GET", "/api/versions"): ("versions", True),
-    ("POST", "/api/dirs"): ("dirs", True),
     ("POST", "/api/backup-now"): ("backup_now", True),
     ("POST", "/api/restore-command"): ("restore_command", True),
     ("POST", "/api/join"): ("join_start", True),
@@ -288,10 +287,7 @@ class Handler(BaseHTTPRequestHandler):
         self._head(200, image if inline and image else "application/octet-stream", int(resp.headers.get("Content-Length") or 0), extra)
         self._pipe(conn, resp)
 
-    # ---------- 改动：只有这三类 ----------
-    def r_dirs(self, body: dict[str, Any]) -> None:
-        self._json(200, self.app.service.change_dirs(body))
-
+    # ---------- 改动：立即备份、找回命令 ----------
     def r_backup_now(self, body: dict[str, Any]) -> None:
         self._json(200, self.app.service.backup_now(body))
 

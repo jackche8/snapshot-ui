@@ -1,0 +1,29 @@
+{
+ "name": "history_preview__auto_desktop_data_projects_a1_log",
+ "states": [
+  "history",
+  "preview_text"
+ ],
+ "note": "历史列表里每个文件都能点开预览（自动生成的样例）",
+ "request": {
+  "method": "GET",
+  "path": "/api/preview",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/a[1].log"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/projects/a[1].log",
+   "size": 5120,
+   "mtime": 1797160800,
+   "kind": "text",
+   "text": "（a[1].log 在这个时间点的示例内容）\n",
+   "truncated": false
+  }
+ }
+}

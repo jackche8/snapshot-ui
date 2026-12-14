@@ -351,7 +351,7 @@ def test_rejoin_then_round_c_selection_saved_on_the_page(world: World) -> None:
     world.put("docs/build/new.bin", "n\n")                    # *.bin: 只在 PVE 的全局排除里
 
     report = _assert_due_round_synced(world, seed, world.round(T_DUE))
-    assert report["effective_config"]["dirs"] == [u["path"] for u in PVE_SELECTION["units"]]
+    assert report["effective_config"]["dirs"] == sorted(u["path"] for u in PVE_SELECTION["units"]), "saved in canonical order"
     assert world.status()["applied_revision"] == revision
     present = {rel: world.mirror(rel).is_file() for rel in (
         "docs/manual.txt", "projects/app/node_modules/m.js", "projects/app/.env.local", "projects/old/new.txt",
@@ -494,7 +494,7 @@ def test_rejoin_then_round_f_unexpected_exception_has_its_own_code(world: World,
 @pytest.mark.parametrize("hand_line", ["same_as_join", "written_differently"])
 def test_uninstall_after_rejoin_keeps_the_lines_that_were_there_before(world: World, monkeypatch: pytest.MonkeyPatch,
                                                                        hand_line: str) -> None:
-    if hand_line == "written_differently":   # 同一个标记，但选项顺序不同：加入命令会换成自己的写法
+    if hand_line == "written_differently":   # 同一个标记，选项顺序不同：等价，加入命令原样保留
         world.root_auth.write_text(f'{OWN_KEY_LINE}\nfrom="{CT_IP}",command="/usr/bin/rrsync -ro /data",restrict '
                                    f"{PULL_PUB} {MARK}\n", encoding="utf-8")
     root_before, agent_before = world.root_auth.read_text(), world.agent_auth.read_text()

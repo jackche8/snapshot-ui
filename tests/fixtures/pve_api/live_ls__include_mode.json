@@ -8,7 +8,7 @@
   "gitignore",
   "override"
  ],
- "note": "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；other.txt 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选",
+ "note": "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；other.txt 和 archive/ 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选",
  "request": {
   "method": "GET",
   "path": "/api/live/ls",
@@ -115,10 +115,21 @@
      "check": "blocked",
      "sync_state": "none",
      "block_reason": "gitignore"
+    },
+    {
+     "name": "archive",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
     }
    ],
    "next_cursor": null,
-   "total": 6,
+   "total": 7,
    "too_many": false
   }
  }

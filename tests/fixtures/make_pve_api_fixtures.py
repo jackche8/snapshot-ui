@@ -1,0 +1,605 @@
+"""生成 tests/fixtures/pve_api/*.json：样例数据只在这里写，JSON 是生成结果（前端的假服务和 JS 测试直接读 JSON）。
+结构由 vault_web/contract.py 校验；tests/test_pve_api_contract.py 检查重新生成的结果和提交的 JSON 一字不差。
+
+样例世界（页面时钟固定在 2026-12-13 11:45 UTC）：
+  desktop  在线、正常，根目录 /data：实时浏览、勾选（恢复整个 X、加入整个 Z、取消一个单元）、历史、版本、找回
+  laptop   离线，根目录 /home/alice：实时浏览报离线，只能看 PVE 上的勾选和取消勾选，历史照常
+  studio   在线、失败，根目录 /data：两个嵌套在 work/ 下的单元，用来演示吸收（absorbs_excludes）和合并（merge_gitignore）
+  newpc    刚加入，等第一轮：新勾选尚未生效，还没有时间点，已请求立即备份
+  spare    什么都没选：revision 0，还没有时间点
+用法：python3 -I tests/fixtures/make_pve_api_fixtures.py tests/fixtures/pve_api
+"""
+
+import base64
+import datetime
+import json
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # never leave system/__pycache__ behind (tests assert the agent is loaded without one)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "system"))
+import code_vault_common as cvc  # noqa: E402  (the one sensitive-name rule, decision #17)
+
+OUT = Path(sys.argv[1])
+OUT.mkdir(parents=True, exist_ok=True)
+for old in OUT.glob("*.json"):
+    old.unlink()
+
+NOW = "2026-12-13T11:45:00Z"
+T = "2026-12-13T11:40:00Z"
+T_PREV = "2026-12-13T11:20:00Z"
+T_NEXT = "2026-12-13T12:00:00Z"
+
+
+def epoch(iso):
+    return int(datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp())
+
+
+GLOBALS = {"exclude": sorted([".pp/tmp/", "node_modules/", ".venv*/", "venv/", "__pycache__/", ".pytest_cache/", ".cache/"]),
+           "keep_env": True, "respect_gitignore": True}
+
+
+def unit(path, include=None, exclude=()):
+    return {"path": path, "include": sorted(include) if include is not None else None, "exclude": sorted(exclude)}
+
+
+def sel(*units):
+    return {"globals": GLOBALS, "units": sorted(units, key=lambda u: u["path"])}
+
+
+DOCS, NOTES, PROJECTS = unit("/data/docs"), unit("/data/notes", ["todo.md", "plan/", "build/"]), unit("/data/projects", None, ["old/", "a[1].log"])
+SELECTION = sel(PROJECTS, DOCS, NOTES)
+KEEP = {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
+
+
+def computer(name, **kw):
+    base = {
+        "name": name, "online": True, "state": "ok", "reason": None, "last_backup": T_PREV, "next_round": T_NEXT,
+        "roots": ["/data"],
+        "selection": {"revision": 7, "applied_revision": 7, "pending_revision": None, "items": 3,
+                      "bytes": 8_412_331_008, "files": 212_440, "stats_at": T_PREV, "pending_items": 0},
+        "vault_usage": {"used": 41_875_931_136, "quota": 53_687_091_200, "percent": 78.0, "warn": False, "stopped": False},
+        "last_seen": T, "keep": KEEP, "backup_requested": False,
+    }
+    for k, v in kw.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            base[k] = {**base[k], **v}
+        else:
+            base[k] = v
+    return base
+
+
+def entry(name, typ="file", **kw):
+    e = {"name": name, "type": typ, "size": None if typ == "dir" else 1024, "mtime": T_PREV, "unreadable": False,
+         "sensitive": False, "excluded": None, "check": "none", "sync_state": "none"}
+    e.update(kw)
+    return e
+
+
+LISTED = {"/api/live/preview": {}, "/api/preview": {}}   # 列表里出现过的文件：(source, path) → 列表项
+PREVIEWED = {"/api/live/preview": set(), "/api/preview": set(), "/api/versions": set()}
+
+
+def fx(name, states, note, method, path, data, status, body, delay_ms=0):
+    key = "body" if method == "POST" else "query"
+    if path in PREVIEWED:
+        PREVIEWED[path].add((data["source"], data["path"]))
+    doc = {"name": name, "states": states, "note": note,
+           "request": {"method": method, "path": path, key: data},
+           "response": {"status": status, "delay_ms": delay_ms, "body": body}}
+    target = OUT / f"{name}.json"
+    assert not target.exists(), name
+    target.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def err(code, status, message):
+    return status, {"ok": False, "error": {"code": code, "message": message}}
+
+
+def notice(code, path, *affected):
+    return {"code": code, "path": path, "affected": list(affected)}
+
+
+OFFLINE_MSG = "电脑现在连不上（关机、断网或休眠）"
+
+# ======================================================================= overview
+EMPTY_SEL = {"revision": 0, "applied_revision": None, "pending_revision": None, "items": 0, "bytes": None,
+             "files": None, "stats_at": None, "pending_items": 0}
+fx("overview__mixed", ["normal", "offline", "failed", "waiting", "quota_warn", "pending", "last_seen", "backup_requested",
+                       "nothing_selected"],
+   "五台电脑：desktop 正常（有未生效的新勾选）；laptop 离线（最后在线 09:12，用量接近配额）；studio 失败；"
+   "newpc 刚加入、等第一轮、已请求立即备份；spare 什么都没选。now 是服务器当前时间",
+   "GET", "/api/overview", {}, 200, {"now": NOW, "computers": [
+       computer("desktop", selection={"revision": 8, "pending_revision": 8, "pending_items": 1}),
+       computer("laptop", online=False, state="offline", reason=OFFLINE_MSG, roots=["/home/alice"],
+                last_backup="2026-12-13T09:00:00Z", last_seen="2026-12-13T09:12:00Z",
+                selection={"revision": 5, "applied_revision": 5, "items": 3, "bytes": 3_221_225_472, "files": 48_120,
+                           "stats_at": "2026-12-13T09:00:00Z"},
+                vault_usage={"used": 47_244_640_256, "quota": 53_687_091_200, "percent": 88.0, "warn": True}),
+       computer("studio", state="failed", reason="同步容器执行失败（退出码 1）：PVE 上保存的目录设置无效",
+                selection={"revision": 3, "applied_revision": 3, "items": 3, "bytes": 912_680_550, "files": 7_310}),
+       computer("newpc", state="waiting", reason="已加入，等待第一轮备份", last_backup=None, keep=None, backup_requested=True,
+                selection={"revision": 1, "applied_revision": None, "pending_revision": 1, "items": 1, "bytes": None,
+                           "files": None, "stats_at": None, "pending_items": 1},
+                vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0}),
+       computer("spare", state="empty", reason="还没有勾选要备份的内容", last_backup=None, next_round=None, keep=None,
+                selection=EMPTY_SEL, vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0}),
+   ]})
+fx("overview__quota_stopped", ["quota_stopped"], "数据集用量达到上限，已停止备份（不会删除快照）",
+   "GET", "/api/overview", {}, 200, {"now": NOW, "computers": [
+       computer("desktop", state="failed", reason="保险库数据集用量超过配额上限，已停止备份（不会删除快照）",
+                vault_usage={"used": 51_539_607_552, "quota": 53_687_091_200, "percent": 96.0, "warn": True, "stopped": True})]})
+fx("overview__no_computers", ["no_computers"], "还没有加入任何电脑", "GET", "/api/overview", {}, 200,
+   {"now": NOW, "computers": []})
+
+# ======================================================================= live ls (desktop, root /data)
+LS = "/api/live/ls"
+Q = {"source": "desktop", "root": "0"}
+
+
+def ls(name, states, note, path, entries, query=None, delay_ms=0, **extra):
+    body = {"path": path, "entries": entries, "next_cursor": None, "total": len(entries), "too_many": False, **extra}
+    source = (query or Q)["source"]
+    for e in entries:
+        if e["type"] == "file":
+            LISTED["/api/live/preview"][(source, f"{path}/{e['name']}".lstrip("/"))] = e
+    fx(name, states, note, "GET", LS, query or {**Q, "path": path}, 200, body, delay_ms)
+
+
+ls("live_ls__root", ["normal", "partial", "all", "include_mode", "root_level_file", "sensitive", "link", "stopped", "unreadable_entry"],
+   "/data 根目录：projects 部分勾选（单元带排除）、docs 全选、notes 是 include 模式（部分）、restore 未勾选且是空的、"
+   "根目录下的文件不能单独勾选、链接、无权读取的目录", "", [
+       entry("docs", "dir", check="all", sync_state="active", stats={"bytes": 1_204_332_544, "files": 3_120, "at": T_PREV}),
+       entry("notes", "dir", check="partial", sync_state="active", stats={"bytes": 52_431, "files": 14, "at": T_PREV}),
+       entry("projects", "dir", check="partial", sync_state="active", stats={"bytes": 7_207_946_033, "files": 209_306, "at": T_PREV}),
+       entry("restore", "dir"),
+       entry("secret-vault", "dir", unreadable=True),
+       entry("latest", "link", size=12, link_target="projects/app"),
+       entry(".env", sensitive=True, check="blocked", block_reason="root_level_file"),
+       entry("README.md", size=2_048, check="blocked", block_reason="root_level_file"),
+   ])
+ls("live_ls__loading", ["loading", "all"], "/data/docs（整个目录已勾选），假服务延迟 1.6 秒返回，用来演示「读取中」。"
+   "单元里面的子文件夹第一期不显示大小（设计 §5）", "docs", [
+       entry("drafts", "dir", check="all", sync_state="active"),
+       entry("photos", "dir", check="all", sync_state="active"),
+       entry("scans", "dir", check="all", sync_state="active"),
+       entry("manual.pdf", size=4_812_331, check="all", sync_state="active"),
+   ], delay_ms=1600)
+ls("live_ls__empty_dir", ["empty_dir"], "空文件夹（已勾选的 docs 里面）", "docs/drafts", [])
+ls("live_ls__empty_unchecked", ["empty_dir", "none"], "空文件夹（未勾选）", "restore", [])
+
+ls("live_ls__unit_excludes", ["partial", "dir_rule", "stopped", "builtin", "gitignore", "sensitive"],
+   "/data/projects 单元内部：old/ 和 a[1].log 是用户自己取消的（可以重新勾选，镜像里保留最后版本），node_modules 内置排除，"
+   "dist 被 .gitignore 排除；gone 在列出之后被删掉了（展开时报 not_found），link_out 是挂到根目录之外的位置（展开时报 outside_root）",
+   "projects", [
+       entry("app", "dir", check="all", sync_state="active"),
+       entry("old", "dir", excluded={"by": "dir_rule", "rule": "old/"}, check="none", sync_state="stopped"),
+       entry("a[1].log", size=5_120, excluded={"by": "dir_rule", "rule": "a[1].log"}, check="none", sync_state="stopped"),
+       entry("node_modules", "dir", excluded={"by": "builtin", "rule": "node_modules/"}, check="blocked", block_reason="builtin"),
+       entry("dist", "dir", excluded={"by": "gitignore", "rule": "dist/"}, check="blocked", block_reason="gitignore"),
+       entry(".env", size=310, sensitive=True, check="all", sync_state="active"),
+       entry("package.json", size=1_733, check="all", sync_state="active"),
+       entry("gone", "dir", check="all", sync_state="active"),
+       entry("link_out", "dir", check="all", sync_state="active"),
+   ])
+ls("live_ls__app", ["all", "preview_text", "binary"], "/data/projects/app：单元里的普通文件，可以预览", "projects/app", [
+    entry("bin.dat", size=9_000, check="all", sync_state="active"),
+    entry("main.py", size=118, check="all", sync_state="active"),
+])
+ls("live_ls__excluded_dir", ["dir_rule", "stopped"], "/data/projects/old：用户取消勾选的目录里面，内容停止同步，PVE 保留最后版本",
+   "projects/old", [
+       entry("v1.zip", size=8_812_000, excluded={"by": "dir_rule", "rule": "old/"}, check="none", sync_state="stopped"),
+       entry("notes.txt", size=640, excluded={"by": "dir_rule", "rule": "old/"}, check="none", sync_state="stopped"),
+   ])
+ls("live_ls__include_mode", ["include_mode", "all", "none", "builtin", "gitignore", "override"],
+   "/data/notes 是 include 模式：todo.md、plan/ 已包含；build/ 已包含但命中 .gitignore（显式勾选盖过规则，照常备份）；"
+   "other.txt 和 archive/ 未包含、可以勾选；node_modules 和 sub.log 命中规则，不能勾选", "notes", [
+       entry("todo.md", size=812, check="all", sync_state="active", stats={"bytes": 812, "files": 1, "at": T_PREV}),
+       entry("plan", "dir", check="all", sync_state="active", stats={"bytes": 51_619, "files": 12, "at": T_PREV}),
+       entry("build", "dir", excluded={"by": "gitignore", "rule": "build/"}, check="all", sync_state="active",
+             stats={"bytes": 0, "files": 0, "at": T_PREV}),
+       entry("other.txt", size=77),
+       entry("node_modules", "dir", excluded={"by": "builtin", "rule": "node_modules/"}, check="blocked", block_reason="builtin"),
+       entry("sub.log", size=900, excluded={"by": "gitignore", "rule": "*.log"}, check="blocked", block_reason="gitignore"),
+       entry("archive", "dir"),
+   ])
+ls("live_ls__include_unlisted", ["include_mode", "none", "adds_whole"],
+   "/data/notes/archive：include 模式下未包含的顶层目录里面；勾选其中一项时会加入整个 archive/（提示 adds_whole）",
+   "notes/archive", [entry("2018.md", size=3_100), entry("2019.md", size=2_950)])
+
+
+# ---- huge directory paging
+def many(prefix, start, n):
+    return [entry(f"{prefix}{i:05d}.jpg", size=100_000 + i, check="all", sync_state="active") for i in range(start, start + n)]
+
+
+fx("live_ls__huge_page1", ["huge", "paging"], "超大目录第一页：共 12,480 项，每页 200 项，next_cursor 取下一页",
+   "GET", LS, {**Q, "path": "docs/photos"}, 200,
+   {"path": "docs/photos", "entries": many("IMG_", 0, 200), "next_cursor": "200", "total": 12_480, "too_many": False})
+fx("live_ls__huge_page2", ["huge", "paging"], "超大目录第二页（cursor=200）",
+   "GET", LS, {**Q, "path": "docs/photos", "cursor": "200"}, 200,
+   {"path": "docs/photos", "entries": many("IMG_", 200, 200), "next_cursor": "400", "total": 12_480, "too_many": False})
+fx("live_ls__too_many", ["huge", "too_many"], "单层超过 20,000 项：只提供前 20,000 项（按名称排序），页面提示「只显示前 20,000 项」",
+   "GET", LS, {**Q, "path": "docs/scans"}, 200,
+   {"path": "docs/scans", "entries": many("scan_", 0, 200), "next_cursor": "200", "total": 20_000, "too_many": True})
+
+# ---- live errors
+for code, status, msg, path, states in (
+    ("offline", 503, OFFLINE_MSG, "projects", ["offline"]),
+    ("timeout", 504, "读取超时，请稍后再试", "projects", ["timeout"]),
+    ("unreadable", 403, "没有读取这个位置的权限", "secret-vault", ["unreadable"]),
+    ("not_found", 404, "这个位置不存在了（可能已被删除或改名）", "projects/gone", ["not_found", "gone"]),
+    ("is_link", 400, "这是一个符号链接，不能展开或预览", "latest", ["link"]),
+    ("outside_root", 400, "这个位置不在可以浏览的根目录里", "projects/link_out", ["outside_root", "link_out"]),
+    ("busy", 429, "这台电脑同时读取的请求太多，请稍后再试", "projects", ["busy"]),
+):
+    s, b = err(code, status, msg)
+    fx(f"live_ls__error_{code}", states, f"列目录失败：{code}", "GET", LS, {**Q, "path": path}, s, b)
+s, b = err("unauthorized", 401, "请先登录")
+fx("live_ls__error_unauthorized", ["login"], "登录过期", "GET", LS, {**Q, "path": ""}, s, b)
+
+# ======================================================================= live preview (desktop)
+PV = "/api/live/preview"
+PNG = base64.b64encode(bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+    "1f15c4890000000d49444154789c6360f80f0000010101005d0a2db40000000049454e44ae426082")).decode()
+fx("preview__text", ["preview_text"], "文本预览（≤ 256 KiB 取全文）", "GET", PV, {**Q, "path": "projects/package.json"}, 200,
+   {"kind": "text", "size": 1733, "mtime": T_PREV, "text": "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\"\n}\n"})
+fx("preview__code", ["preview_text"], "代码文件预览", "GET", PV, {**Q, "path": "projects/app/main.py"}, 200,
+   {"kind": "text", "size": 118, "mtime": T_PREV,
+    "text": "import sys\n\n\ndef main() -> int:\n    print(\"hello from app\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n"})
+fx("preview__readme", ["preview_text", "root_level_file"], "根目录下的文件：不能单独勾选，但可以预览", "GET", PV,
+   {**Q, "path": "README.md"}, 200, {"kind": "text", "size": 2048, "mtime": T_PREV, "text": "# /data\n\n这台电脑的数据盘。\n"})
+fx("preview__image", ["preview_image"], "图片预览（≤ 2 MiB）", "GET", PV, {**Q, "path": "docs/photos/IMG_00000.jpg"}, 200,
+   {"kind": "image", "size": 70, "mtime": T_PREV, "mime": "image/png", "data_b64": PNG})
+fx("preview__sensitive", ["sensitive"], ".env 一类只显示信息、不预览内容（内容不离开电脑）", "GET", PV, {**Q, "path": "projects/.env"}, 200,
+   {"kind": "sensitive", "size": 310, "mtime": T_PREV})
+fx("preview__sensitive_root", ["sensitive", "root_level_file"], "根目录下的 .env：同样不预览内容", "GET", PV, {**Q, "path": ".env"}, 200,
+   {"kind": "sensitive", "size": 1024, "mtime": T_PREV})
+fx("preview__too_large", ["too_large"], "超过预览上限", "GET", PV, {**Q, "path": "docs/manual.pdf"}, 200,
+   {"kind": "too_large", "size": 4_812_331, "mtime": T_PREV})
+fx("preview__binary", ["binary"], "无法预览的二进制文件", "GET", PV, {**Q, "path": "projects/app/bin.dat"}, 200,
+   {"kind": "binary", "size": 9000, "mtime": T_PREV})
+fx("preview__link", ["link"], "符号链接：只显示指向，不预览", "GET", PV, {**Q, "path": "latest"}, 200,
+   {"kind": "link", "size": 12, "mtime": T_PREV})
+s, b = err("offline", 503, OFFLINE_MSG)
+fx("preview__error_offline", ["offline"], "预览时电脑离线", "GET", PV, {**Q, "path": "projects/package.json"}, s, b)
+
+# ======================================================================= selection (desktop, revision 8)
+SEL = "/api/selection"
+
+
+def save_pair(name, states, note, source, base, selection, notices, next_round=T_NEXT):
+    """试算和正式保存成对出现：请求体只差 dry_run；正式保存也返回同样的提示。两者都返回规范形（common.canonical_selection
+    的结果，样例里的请求本来就是规范形，所以和请求里的一样）。"""
+    body = {"source": source, "base_revision": base, "selection": selection}
+    fx(f"selection_post__dry_run{name}", ["dry_run", *states], f"试算：{note}", "POST", SEL, {**body, "dry_run": True}, 200,
+       {"revision": None, "applies_at": None, "notices": notices, "selection": selection})
+    fx(f"selection_post__saved{name}", ["saved", *states], f"正式保存：{note}", "POST", SEL, body, 200,
+       {"revision": base + 1, "applies_at": next_round, "notices": notices, "selection": selection})
+
+
+fx("selection_get__normal", ["normal", "pending"], "当前勾选（规范形只存原名，不转义，列表排好序）；revision 8 尚未生效（applied 7）",
+   "GET", SEL, {"source": "desktop"}, 200, {"revision": 8, "applied_revision": 7, "selection": SELECTION, "updated_at": T})
+save_pair("", ["restore_deletes"], "在 projects 里重新勾选 old/：恢复整个 old，停止同步期间删掉的文件也会从最新备份里删掉",
+          "desktop", 8, sel(unit("/data/projects", None, ["a[1].log"]), DOCS, NOTES),
+          [notice("restore_deletes", "/data/projects/old")])
+save_pair("_adds_whole", ["adds_whole", "include_mode"], "在 include 模式的 notes 里勾选 archive/2018.md：加入整个 archive/",
+          "desktop", 8, sel(PROJECTS, DOCS, unit("/data/notes", ["todo.md", "plan/", "build/", "archive/"])),
+          [notice("adds_whole", "/data/notes/archive")])
+save_pair("_plain", ["remove_unit"], "取消勾选整个 docs：没有要提示的事项，直接保存", "desktop", 8, sel(PROJECTS, NOTES), [])
+RESTORE_ADDED = sel(PROJECTS, DOCS, NOTES, unit("/data/restore"))
+save_pair("_restore", ["add_unit"], "勾选 restore（未勾选的空文件夹）：没有要提示的事项", "desktop", 8, RESTORE_ADDED, [])
+# 页面真的会发出的请求遇到的拒绝：和 selection_post__dry_run_restore / saved_restore 是同一个请求体，用 scene 选它们
+for code, status, msg, dry, note in (
+    ("conflict", 409, "勾选已经在别处改过，请刷新后再保存", True, "试算时发现勾选已经在别处保存成 9"),
+    ("host_unavailable", 502, "宿主机暂时没有响应", True, "试算时宿主机没有响应（通用的服务错误）"),
+    ("conflict", 409, "勾选已经在别处改过，请刷新后再保存", False, "试算通过、确认之后，正式保存前别处已经保存成 9"),
+    ("host_unavailable", 502, "宿主机暂时没有响应", False, "正式保存时宿主机没有响应"),
+):
+    s_, b_ = err(code, status, msg)
+    kind = "dry_run" if dry else "saved"
+    fx(f"selection_post__{kind}_restore_error_{code}", [kind, code], f"勾选 restore，{note}", "POST", SEL,
+       {"source": "desktop", "base_revision": 8, "selection": RESTORE_ADDED, **({"dry_run": True} if dry else {})}, s_, b_)
+
+NESTED = sel(unit("/data/projects", ["app/src/"]), DOCS, NOTES)
+for code, status, msg, body, states, note in (
+    ("nested_unit", 422, "请勾选上层文件夹", {"source": "desktop", "base_revision": 8, "selection": NESTED}, ["nested_unit"],
+     "两层 include（第一期不支持）：请勾选上层文件夹"),
+    ("root_level_file", 422, "根目录下的单个文件暂不支持，请勾选所在的文件夹",
+     {"source": "desktop", "base_revision": 8, "selection": sel(unit("/data", ["README.md"]))}, ["root_level_file"],
+     "单元就是根目录（为了勾选根目录下的文件）"),
+    ("last_unit", 422, "至少保留一项", {"source": "desktop", "base_revision": 8, "selection": sel()}, ["last_unit"],
+     "取消了最后一项"),
+    ("conflict", 409, "勾选已经在别处改过，请刷新后再保存", {"source": "desktop", "base_revision": 7, "selection": SELECTION},
+     ["conflict"], "base_revision 7 已经过时（当前是 8）"),
+    ("invalid", 422, "请求的内容不正确", {"source": "desktop", "base_revision": 8, "selection": sel(unit("/etc"))}, ["invalid"],
+     "单元不在这台电脑的根目录下"),
+):
+    s, b = err(code, status, msg)
+    fx(f"selection_post__error_{code}", states, f"保存被拒（{code}）：{note}", "POST", SEL, body, s, b)
+
+# ======================================================================= laptop (offline, root /home/alice)
+LAPTOP = sel(unit("/home/alice/code", None, ["build/"]), unit("/home/alice/documents"), unit("/home/alice/music", ["playlists/"]))
+fx("selection_get__laptop", ["offline", "normal"], "离线电脑：勾选来自 PVE 上保存的规范形，页面只允许取消勾选",
+   "GET", SEL, {"source": "laptop"}, 200,
+   {"revision": 5, "applied_revision": 5, "selection": LAPTOP, "updated_at": "2026-12-12T20:00:00Z"})
+s, b = err("offline", 503, OFFLINE_MSG)
+fx("live_ls__laptop_offline", ["offline"], "离线电脑的实时浏览：根目录也读不到", "GET", LS,
+   {"source": "laptop", "root": "0", "path": ""}, s, b)
+save_pair("_laptop", ["offline", "remove_unit"], "离线时取消勾选整个 music（离线只允许取消）", "laptop", 5,
+          sel(unit("/home/alice/code", None, ["build/"]), unit("/home/alice/documents")), [])
+
+# ======================================================================= studio (online, failed; nested units under work/)
+STUDIO = sel(unit("/data/music"), unit("/data/work/api"), unit("/data/work/site", None, ["tmp/"]))
+fx("selection_get__studio", ["normal"], "work/ 下面有两个单元（site 带排除）", "GET", SEL, {"source": "studio"}, 200,
+   {"revision": 3, "applied_revision": 3, "selection": STUDIO, "updated_at": "2026-12-12T18:00:00Z"})
+QS = {"source": "studio", "root": "0"}
+ls("live_ls__studio_root", ["partial", "all", "root_level_file"], "studio 的 /data：work 部分勾选（里面有单元）", "", [
+    entry("music", "dir", check="all", sync_state="active", stats={"bytes": 900_000_000, "files": 210, "at": T_PREV}),
+    entry("work", "dir", check="partial", sync_state="active"),
+    entry("Desktop.txt", size=210, check="blocked", block_reason="root_level_file"),
+    entry("README.md", size=96, check="blocked", block_reason="root_level_file"),
+], query={**QS, "path": ""})
+fx("preview__studio_readme", ["preview_text", "same_path"], "studio 的 README.md：和 desktop 的 README.md 路径相同、内容不同（复现 N4：切换电脑后不能显示上一台的预览）",
+   "GET", PV, {**QS, "path": "README.md"}, 200, {"kind": "text", "size": 96, "mtime": T_PREV, "text": "# studio 的 /data\n\n这是 studio，不是 desktop。\n"})
+ls("live_ls__studio_work", ["partial", "all", "none", "absorbs_excludes", "merge_gitignore"],
+   "studio 的 /data/work：勾选 work 会吸收 site（提示 absorbs_excludes）；勾选 README.md 会把两个单元合并成 work（提示 merge_gitignore）",
+   "work", [
+       entry("api", "dir", check="all", sync_state="active", stats={"bytes": 12_000_000, "files": 900, "at": T_PREV}),
+       entry("site", "dir", check="partial", sync_state="active", stats={"bytes": 680_550, "files": 6_200, "at": T_PREV}),
+       entry("README.md", size=1_200),
+   ], query={**QS, "path": "work"})
+save_pair("_absorbs", ["absorbs_excludes"], "勾选 work：备份它下面的全部内容，之前在 site 里取消的 tmp/ 会恢复", "studio", 3,
+          sel(unit("/data/music"), unit("/data/work")), [notice("absorbs_excludes", "/data/work", "/data/work/site")])
+save_pair("_merge", ["merge_gitignore"], "勾选 work/README.md：api 和 site 合并成 include 模式的 work，work 的 .gitignore 也会作用到它们里面",
+          "studio", 3, sel(unit("/data/music"), unit("/data/work", ["README.md", "api/", "site/"], ["site/tmp/"])),
+          [notice("merge_gitignore", "/data/work", "/data/work/api", "/data/work/site")])
+
+# ======================================================================= newpc (waiting) and spare (nothing selected)
+fx("selection_get__newpc", ["pending", "waiting"], "刚加入：第一份勾选（revision 1）等第一轮生效", "GET", SEL, {"source": "newpc"}, 200,
+   {"revision": 1, "applied_revision": None, "selection": sel(unit("/data/projects")), "updated_at": "2026-12-13T11:30:00Z"})
+ls("live_ls__newpc_root", ["pending", "none"], "newpc 的 /data：projects 已勾选、还没备份过（sync_state none，没有大小）", "", [
+    entry("projects", "dir", check="all"),
+    entry("games", "dir"),
+], query={"source": "newpc", "root": "0", "path": ""})
+fx("selection_get__spare", ["nothing_selected"], "什么都没选：revision 0，还没有保存过勾选（第一次保存的 base_revision 是 0）",
+   "GET", SEL, {"source": "spare"}, 200, {"revision": 0, "applied_revision": None, "selection": sel(), "updated_at": None})
+ls("live_ls__spare_root", ["nothing_selected", "none", "root_level_file"], "spare 的 /data：什么都没勾选", "", [
+    entry("code", "dir"),
+    entry("photos", "dir"),
+    entry("notes.txt", size=120, check="blocked", block_reason="root_level_file"),
+], query={"source": "spare", "root": "0", "path": ""})
+save_pair("_first", ["nothing_selected"], "第一次勾选（spare 勾选 code）", "spare", 0, sel(unit("/data/code")), [])
+
+# ======================================================================= history (A shapes, Unix seconds)
+SNAPS = {
+    "desktop": [("code-20261213T112000Z-k3v9d2qa", T_PREV, True), ("code-20261213T110000Z-p81nz0cw", "2026-12-13T11:00:00Z", True),
+                ("code-20261212T230000Z-w5t2mx7e", "2026-12-12T23:00:00Z", False)],
+    "laptop": [("code-20261213T090000Z-a7c2e9f1", "2026-12-13T09:00:00Z", True),
+               ("code-20261212T210000Z-b3d8f0a2", "2026-12-12T21:00:00Z", True)],
+    "studio": [("code-20261213T112000Z-s1t2u3v4", T_PREV, True)],
+    "newpc": [], "spare": [],
+}
+for src, snaps in SNAPS.items():
+    states = ["history"] + ([] if snaps else ["no_snapshots"]) + (["incomplete"] if any(not c for *_x, c in snaps) else [])
+    fx(f"snapshots__{src}", states,
+       f"{src} 的时间点（新的在前，顺序取自报告；complete=false 是没有拍完整的那一次）" if snaps else f"{src} 还没有时间点",
+       "GET", "/api/snapshots", {"source": src}, 200,
+       {"snapshots": [{"name": n, "time": epoch(t), "complete": c} for n, t, c in snaps]})
+LATEST, OLDEST = SNAPS["desktop"][0][0], SNAPS["desktop"][2][0]
+
+
+def hentry(name, typ="file", size=None, mtime=T_PREV, sync_state="active"):
+    return {"name": name, "type": typ, "size": size if typ == "file" else None, "mtime": epoch(mtime), "sync_state": sync_state,
+            "sensitive": cvc.history_entry_sensitive(name, typ)}
+
+
+def hls(name, states, note, source, snap, path, entries):
+    for e in entries:
+        if e["type"] == "file":
+            LISTED["/api/preview"][(source, f"{path}/{e['name']}")] = {**e, "snap": snap}
+    fx(name, states, note, "GET", "/api/ls", {"source": source, "snap": snap, "path": path}, 200,
+       {"path": path, "entries": entries, "truncated": False})
+
+
+hls("ls__desktop_root", ["history", "stopped"], "desktop 最新时间点的 /data：oldstuff 以前勾选过、现在不再同步（保留最后版本）",
+    "desktop", LATEST, "/data", [
+        hentry("docs", "dir"), hentry("notes", "dir"), hentry("oldstuff", "dir", sync_state="stopped"), hentry("projects", "dir"),
+    ])
+hls("ls__desktop_projects", ["history", "stopped"], "desktop 最新时间点的 /data/projects：old 和 a[1].log 已取消勾选（停止同步，保留最后版本）",
+    "desktop", LATEST, "/data/projects", [
+        hentry("app", "dir"), hentry("old", "dir", sync_state="stopped"), hentry(".env", size=310),
+        hentry("a[1].log", size=5_120, sync_state="stopped"), hentry("dist.zip", size=48_213), hentry("logo.png", size=70),
+        hentry("package.json", size=1_733),
+    ])
+s, b = err("not_found", 404, "找不到这个文件或文件夹，或者这个时间点已经不在了")
+fx("ls__error_not_found", ["history", "not_found"], "最早的时间点刚被保留规则清理掉", "GET", "/api/ls",
+   {"source": "desktop", "snap": OLDEST, "path": "/data"}, s, b)
+hls("ls__laptop_root", ["history", "offline"], "离线电脑的历史照常可以浏览", "laptop", SNAPS["laptop"][0][0], "/home/alice", [
+    hentry("code", "dir", mtime="2026-12-13T08:50:00Z"), hentry("documents", "dir", mtime="2026-12-13T08:50:00Z"),
+    hentry("music", "dir", mtime="2026-12-13T08:50:00Z"),
+])
+hls("ls__studio_root", ["history"], "studio 最新时间点的 /data", "studio", SNAPS["studio"][0][0], "/data", [
+    hentry("music", "dir"), hentry("work", "dir"),
+])
+
+s, b = err("host_unavailable", 502, "宿主机暂时没有响应")
+fx("snapshots__error_host_unavailable", ["history", "host_unavailable"], "读时间点时宿主机没有响应（和 snapshots__laptop 同一个请求，用 scene 选）",
+   "GET", "/api/snapshots", {"source": "laptop"}, s, b)
+fx("versions__error_host_unavailable", ["history", "versions", "host_unavailable"],
+   "读版本列表时宿主机没有响应（和 versions__package_json 同一个请求，用 scene 选）", "GET", "/api/versions",
+   {"source": "desktop", "path": "/data/projects/package.json"}, s, b)
+s, b = err("not_found", 404, "这个时间点里没有这个文件")
+fx("versions__error_not_found", ["history", "versions", "not_found"], "要看版本的文件在任何时间点里都没有", "GET", "/api/versions",
+   {"source": "desktop", "path": "/data/projects/gone.txt"}, s, b)
+
+HP = "/api/preview"
+HQ = {"source": "desktop", "snap": LATEST}
+PKG = "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\"\n}\n"
+fx("history_preview__text", ["history", "preview_text"], "历史文本预览（A 版：最多 256 KB，truncated 表示截断）", "GET", HP,
+   {**HQ, "path": "/data/projects/package.json"}, 200,
+   {"path": "/data/projects/package.json", "size": 1733, "mtime": epoch(T_PREV), "kind": "text", "text": PKG, "truncated": False})
+fx("history_preview__image", ["history", "preview_image"], "历史图片：预览只给类型，页面用 /api/file?inline=1 取原图", "GET", HP,
+   {**HQ, "path": "/data/projects/logo.png"}, 200,
+   {"path": "/data/projects/logo.png", "size": 70, "mtime": epoch(T_PREV), "kind": "image"})
+fx("history_preview__sensitive", ["history", "sensitive"], "历史里的 .env：和实时一样只给大小和时间，不给内容（决定 #17）", "GET", HP,
+   {**HQ, "path": "/data/projects/.env"}, 200,
+   {"path": "/data/projects/.env", "size": 310, "mtime": epoch(T_PREV), "kind": "sensitive"})
+fx("history_preview__binary", ["history", "binary"], "历史里的压缩包：只给大小和时间", "GET", HP,
+   {**HQ, "path": "/data/projects/dist.zip"}, 200,
+   {"path": "/data/projects/dist.zip", "size": 48_213, "mtime": epoch(T_PREV), "kind": "binary"})
+s, b = err("sensitive", 403, "敏感文件不在浏览器里显示或下载。需要时请用「找回」生成命令，在电脑上恢复")
+fx("file__error_sensitive", ["history", "sensitive"], "敏感文件不能经浏览器下载；找回命令照常可以恢复", "GET", "/api/file",
+   {**HQ, "path": "/data/projects/.env"}, s, b)
+fx("file__image_inline", ["history", "preview_image"], "图片原图（inline=1），假服务按 content_type 返回解码后的字节", "GET", "/api/file",
+   {**HQ, "path": "/data/projects/logo.png", "inline": "1"}, 200,
+   {"content_type": "image/png", "filename": "logo.png", "data_b64": PNG})
+fx("file__download", ["history", "download"], "下载这个版本（attachment）", "GET", "/api/file",
+   {**HQ, "path": "/data/projects/package.json"}, 200,
+   {"content_type": "application/octet-stream", "filename": "package.json", "data_b64": base64.b64encode(PKG.encode()).decode()})
+fx("versions__package_json", ["history", "versions"], "同一个文件在各个时间点的版本；和更早一个相比变了的标 changed", "GET", "/api/versions",
+   {"source": "desktop", "path": "/data/projects/package.json"}, 200, {"path": "/data/projects/package.json", "versions": [
+       {"snap": LATEST, "time": epoch(T_PREV), "type": "file", "size": 1733, "mtime": epoch(T_PREV), "changed": True},
+       {"snap": SNAPS["desktop"][1][0], "time": epoch("2026-12-13T11:00:00Z"), "type": "file", "size": 1690,
+        "mtime": epoch("2026-12-13T10:41:00Z"), "changed": False},
+       {"snap": OLDEST, "time": epoch("2026-12-12T23:00:00Z"), "type": "file", "size": 1690,
+        "mtime": epoch("2026-12-13T10:41:00Z") - 86_400, "changed": True},
+   ]})
+RC = "/api/restore-command"
+fx("restore_command__file", ["history", "restore_command"], "找回一个文件：一次性命令，15 分钟内有效", "POST", RC,
+   {**HQ, "path": "/data/projects/package.json"}, 200,
+   {"command": "code-vault-restore 'http://pve.example:8080/r/Rt7mXq2LpZ9vB4nK8sWc1dYe'", "expires": epoch(NOW) + 900,
+    "note": "在要找回文件的那台电脑上运行。文件放到 /data/restore/ 下，不会覆盖任何已有文件。"})
+s, b = err("not_found", 404, "这个时间点里没有这个文件")
+fx("restore_command__error_not_found", ["history", "not_found"], "要找回的项在这个时间点里不存在", "POST", RC,
+   {**HQ, "path": "/data/projects/gone.txt"}, s, b)
+s, b = err("too_many_requests", 429, "找回命令生成得太多，请稍后再试")
+fx("restore_command__error_too_many", ["history", "too_many_requests"], "一次性找回命令太多", "POST", RC,
+   {**HQ, "path": "/data/projects/app"}, s, b)
+
+# ======================================================================= backup now
+BN = "/api/backup-now"
+fx("backup_now__ok", ["backup_now"], "已请求立即备份", "POST", BN, {"source": "desktop"}, 200,
+   {"ok": True, "note": "已请求。PVE 在下一轮开始备份，两次备份之间最少间隔由 PVE 决定，页面改不了"})
+fx("backup_now__offline", ["backup_now", "offline"], "离线电脑也可以请求：连上之后的下一轮备份", "POST", BN, {"source": "laptop"}, 200,
+   {"ok": True, "note": "已请求。电脑连上之后，PVE 在下一轮开始备份"})
+s, b = err("nothing_selected", 409, "还没有勾选要备份的内容，先勾选再备份")
+fx("backup_now__error_nothing_selected", ["backup_now", "nothing_selected"], "什么都没选时不能立即备份", "POST", BN,
+   {"source": "spare"}, s, b)
+s, b = err("accepted_pending", 202, "已提交，PVE 还没有处理完，稍后刷新页面查看")
+fx("backup_now__pending", ["backup_now", "accepted_pending"], "宿主机 20 秒内没处理完（HTTP 202，页面当作提示）", "POST", BN,
+   {"source": "studio"}, s, b)
+
+# ======================================================================= login
+fx("session__logged_in", ["login"], "已登录", "GET", "/api/session", {}, 200, {"logged_in": True, "password_set": True})
+fx("session__logged_out", ["login"], "未登录（页面显示登录框）", "GET", "/api/session", {}, 200, {"logged_in": False, "password_set": True})
+fx("session__no_password", ["login"], "还没有设置密码（部署时设置）", "GET", "/api/session", {}, 200,
+   {"logged_in": False, "password_set": False})
+fx("login__ok", ["login"], "登录成功（真实服务同时设置 HttpOnly 的会话 Cookie）", "POST", "/api/login", {"password": "示例密码"}, 200, {"ok": True})
+s, b = err("wrong_password", 401, "密码不对")
+fx("login__error_wrong_password", ["login"], "密码不对", "POST", "/api/login", {"password": "错的"}, s, b)
+s, b = err("too_many_requests", 429, "密码输错次数太多，请一分钟后再试")
+fx("login__error_locked", ["login", "too_many_requests"], "输错太多次，锁一分钟", "POST", "/api/login", {"password": "又错了"}, s, b)
+fx("logout__ok", ["login"], "退出登录", "POST", "/api/logout", {}, 200, {"ok": True})
+
+# ======================================================================= add a computer
+CODE = "J0inC0de-Example_abcdefghijk"
+FP = ["SHA256:6m3xR5S0yW1pQ8kZ2nB7vC4dF9gH0jK1lM2nO3pQ4rS (ssh-ed25519)"]
+JOIN = {"code": CODE, "state": "new", "name": "spare2", "root": "/data", "port": 22, "host": None, "expires": epoch(NOW) + 900,
+        "fingerprints": [], "has_zfs": None, "hostname": None, "steps": None, "error": None, "already_registered": False}
+
+
+def jv(**kw):
+    return {**JOIN, **kw}
+
+
+JOIN_CMD = {"command": f"curl -fsS 'http://pve.example:8080/j/{CODE}/install.py' -o /tmp/vault-join.py && echo "
+                       "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  /tmp/vault-join.py' | sha256sum -c - "
+                       "&& sudo python3 /tmp/vault-join.py",
+            "uninstall": "sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py"}
+fx("join_start__ok", ["join"], "第一步：生成在电脑上运行的命令", "POST", "/api/join",
+   {"name": "spare2", "root": "/data", "host": None, "port": 22}, 200, {**jv(), **JOIN_CMD})
+s, b = err("invalid", 422, "电脑名只能用小写字母、数字和连字符，最长 32 个字符")
+fx("join_start__error_invalid", ["join", "invalid"], "电脑名不合规", "POST", "/api/join",
+   {"name": "Spare 2", "root": "/data", "host": None, "port": 22}, s, b)
+s, b = err("too_many_requests", 429, "正在进行的添加太多，请先完成或取消")
+fx("join_start__error_too_many", ["join", "too_many_requests"], "同时进行的添加太多", "POST", "/api/join",
+   {"name": "spare3", "root": "/data", "host": None, "port": 22}, s, b)
+for state, extra, states, note in (
+    ("new", {}, ["join"], "等电脑上运行命令"),
+    ("hello", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2"}, ["join", "fingerprint"],
+     "电脑已报到：核对指纹后确认"),
+    ("queued", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2"}, ["join"], "已提交给 PVE 登记"),
+    ("ready", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2"}, ["join"],
+     "PVE 已登记，电脑上的命令正在写授权"),
+    ("done", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2",
+              "steps": {"account": "ok", "agent": "ok", "authorized": "ok"}}, ["join", "done"], "完成"),
+    ("failed", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2",
+                "error": "这个名字已经登记给另一台电脑（主机指纹不一致）"}, ["join", "failed"], "PVE 拒绝登记"),
+    ("expired", {}, ["join", "expired"], "加入码过期"),
+):
+    fx(f"join_status__{state}", states, f"添加进度：{note}", "GET", "/api/join", {"code": CODE}, 200, jv(state=state, **extra))
+fx("join_status__already_registered", ["join", "already_registered", "rejoin"], "名字已经登记过：会按同一台电脑重新接入", "GET", "/api/join",
+   {"code": "J0inC0de-Example_desktop00"}, 200,
+   jv(code="J0inC0de-Example_desktop00", name="desktop", state="hello", host="192.0.2.10", fingerprints=FP, has_zfs=True,
+      hostname="desktop", already_registered=True))
+# 同名电脑重新加入，一直走到完成（还是同一台 desktop：PVE 按同一台电脑重新接入，已有的勾选和时间点不变）
+RJ = "J0inC0de-Example_desktop00"
+RJV = {"code": RJ, "name": "desktop"}
+RJ_SEEN = {"host": "192.0.2.10", "fingerprints": FP, "has_zfs": True, "hostname": "desktop"}
+fx("join_start__rejoin", ["join", "already_registered", "rejoin"], "重新加入：名字 desktop 已经登记过，会按同一台电脑重新接入",
+   "POST", "/api/join", {"name": "desktop", "root": "/data", "host": None, "port": 22}, 200,
+   {**jv(**RJV, already_registered=True), **JOIN_CMD, "command": JOIN_CMD["command"].replace(CODE, RJ)})
+for state, extra, note in (
+    ("new", {"already_registered": True}, "等电脑上运行命令"),
+    ("queued", RJ_SEEN, "已确认，交给 PVE 登记"),
+    ("ready", RJ_SEEN, "PVE 已登记（同一台电脑），电脑上的命令正在写授权"),
+    ("done", {**RJ_SEEN, "steps": {"account": "ok", "agent": "ok", "authorized": "ok"}}, "完成"),
+):
+    fx(f"join_status__rejoin_{state}", ["join", "rejoin", *(["done"] if state == "done" else [])], f"重新加入 desktop：{note}",
+       "GET", "/api/join", {"code": RJ}, 200, jv(**RJV, state=state, **extra))
+fx("join_confirm__rejoin_queued", ["join", "rejoin"], "重新加入 desktop：确认指纹一致，交给 PVE 登记", "POST", "/api/join/confirm",
+   {"code": RJ}, 200, jv(**RJV, state="queued", **RJ_SEEN))
+fx("join_confirm__queued", ["join"], "确认指纹一致：交给 PVE 登记", "POST", "/api/join/confirm", {"code": CODE}, 200,
+   jv(state="queued", host="192.0.2.21", fingerprints=FP, has_zfs=True, hostname="spare2"))
+s, b = err("expired", 410, "加入码不存在或已过期")
+fx("join_confirm__error_expired", ["join", "expired"], "确认时加入码已过期", "POST", "/api/join/confirm",
+   {"code": "J0inC0de-Example_expired00"}, s, b)
+fx("join_cancel__ok", ["join"], "取消这次添加", "POST", "/api/join/cancel", {"code": CODE}, 200, {"ok": True})
+
+# ======================================================================= every listed file can be previewed
+TEXT_EXT = (".md", ".txt", ".log", ".py", ".json", ".html")
+for (source, path), e in sorted(LISTED["/api/live/preview"].items()):
+    if (source, path) in PREVIEWED["/api/live/preview"]:
+        continue
+    slug = path.replace("/", "_").replace(".", "_").replace("[", "").replace("]", "")
+    base = {"size": e["size"], "mtime": e["mtime"]}
+    if e["sensitive"]:
+        body = {"kind": "sensitive", **base}
+    elif path.endswith(TEXT_EXT):
+        body = {"kind": "text", **base, "text": f"（{path.rsplit('/', 1)[-1]} 的示例内容）\n"}
+    else:
+        body = {"kind": "binary", **base}
+    fx(f"preview__auto_{source}_{slug}", [f"preview_{body['kind']}"] if body["kind"] == "text" else [body["kind"]],
+       "列表里每个文件都能点开预览（自动生成的样例）", "GET", PV, {"source": source, "root": "0", "path": path}, 200, body)
+for (source, path), e in sorted(LISTED["/api/preview"].items()):
+    if (source, path) in PREVIEWED["/api/preview"]:
+        continue
+    slug = path.strip("/").replace("/", "_").replace(".", "_").replace("[", "").replace("]", "")
+    kind = "sensitive" if cvc.is_sensitive_name(path) else "text" if path.endswith(TEXT_EXT) else "binary"
+    body = {"path": path, "size": e["size"], "mtime": e["mtime"], "kind": kind,
+            **({"text": f"（{path.rsplit('/', 1)[-1]} 在这个时间点的示例内容）\n", "truncated": False} if kind == "text" else {})}
+    fx(f"history_preview__auto_{source}_{slug}", ["history", {"text": "preview_text"}.get(kind, kind)],
+       "历史列表里每个文件都能点开预览（自动生成的样例）", "GET", HP, {"source": source, "snap": e["snap"], "path": path}, 200, body)
+for (source, path), e in sorted(LISTED["/api/preview"].items()):
+    if (source, path) in PREVIEWED["/api/versions"]:
+        continue
+    slug = path.strip("/").replace("/", "_").replace(".", "_").replace("[", "").replace("]", "")
+    snaps = SNAPS[source]  # 新的在前；这个文件在每个时间点都一样，只有最早的那次算「变了」（第一次出现）
+    fx(f"versions__auto_{source}_{slug}", ["history", "versions"], "历史列表里每个文件都能看版本（自动生成的样例）", "GET", "/api/versions",
+       {"source": source, "path": path}, 200, {"path": path, "versions": [
+           {"snap": name, "time": epoch(t), "type": "file", "size": e["size"], "mtime": e["mtime"], "changed": i == len(snaps) - 1}
+           for i, (name, t, _complete) in enumerate(snaps)]})
+
+print(len(list(OUT.glob("*.json"))), "fixtures")

@@ -1,0 +1,26 @@
+{
+ "name": "snapshots__error_host_unavailable",
+ "states": [
+  "history",
+  "host_unavailable"
+ ],
+ "note": "读时间点时宿主机没有响应（和 snapshots__laptop 同一个请求，用 scene 选）",
+ "request": {
+  "method": "GET",
+  "path": "/api/snapshots",
+  "query": {
+   "source": "laptop"
+  }
+ },
+ "response": {
+  "status": 502,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "host_unavailable",
+    "message": "宿主机暂时没有响应"
+   }
+  }
+ }
+}

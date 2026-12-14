@@ -1,0 +1,81 @@
+{
+ "name": "live_ls__studio_root",
+ "states": [
+  "partial",
+  "all",
+  "root_level_file"
+ ],
+ "note": "studio 的 /data：work 部分勾选（里面有单元）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "studio",
+   "root": "0",
+   "path": ""
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "",
+   "entries": [
+    {
+     "name": "music",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 900000000,
+      "files": 210,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "work",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "partial",
+     "sync_state": "active"
+    },
+    {
+     "name": "Desktop.txt",
+     "type": "file",
+     "size": 210,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "root_level_file"
+    },
+    {
+     "name": "README.md",
+     "type": "file",
+     "size": 96,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "blocked",
+     "sync_state": "none",
+     "block_reason": "root_level_file"
+    }
+   ],
+   "next_cursor": null,
+   "total": 4,
+   "too_many": false
+  }
+ }
+}

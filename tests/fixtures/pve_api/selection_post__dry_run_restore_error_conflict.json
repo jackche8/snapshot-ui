@@ -1,0 +1,72 @@
+{
+ "name": "selection_post__dry_run_restore_error_conflict",
+ "states": [
+  "dry_run",
+  "conflict"
+ ],
+ "note": "勾选 restore，试算时发现勾选已经在别处保存成 9",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "build/",
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     },
+     {
+      "path": "/data/restore",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "dry_run": true
+  }
+ },
+ "response": {
+  "status": 409,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "conflict",
+    "message": "勾选已经在别处改过，请刷新后再保存"
+   }
+  }
+ }
+}

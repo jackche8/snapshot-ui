@@ -3,7 +3,7 @@
  "states": [
   "invalid"
  ],
- "note": "保存被拒：invalid",
+ "note": "保存被拒（invalid）：单元不在这台电脑的根目录下",
  "request": {
   "method": "POST",
   "path": "/api/selection",
@@ -13,38 +13,21 @@
    "selection": {
     "globals": {
      "exclude": [
+      ".cache/",
       ".pp/tmp/",
-      "node_modules/",
-      ".venv*/",
-      "venv/",
-      "__pycache__/",
       ".pytest_cache/",
-      ".cache/"
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
      ],
      "keep_env": true,
      "respect_gitignore": true
     },
     "units": [
      {
-      "path": "/data/projects",
+      "path": "/etc",
       "include": null,
-      "exclude": [
-       "old/",
-       "a[1].log"
-      ]
-     },
-     {
-      "path": "/data/docs",
-      "include": null,
-      "exclude": []
-     },
-     {
-      "path": "/data/notes",
-      "include": [
-       "todo.md",
-       "plan/",
-       "build/"
-      ],
       "exclude": []
      }
     ]

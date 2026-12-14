@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -110,3 +111,58 @@ def test_local_page_script_points_to_the_pve_page_instead_of_asking_for_a_passwo
     script = f"console.log(JSON.stringify({json.dumps(cases)}.map((ST) => ({rule})())))"
     out = json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
     assert out == ["https://a", "http://b", "", ""], "the same order as vault.pve_link on the backend"
+
+
+PC_LIST_EMPTY = {"dirs": [], "exclude": [], "dir_excludes": {}, "keep_env": True, "respect_gitignore": True,
+                 "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
+
+
+def test_status_and_backup_now_use_one_judgment_of_what_is_selected(env: Env, server, monkeypatch) -> None:  # noqa: F811, ANN001
+    app, tok = server, {"X-Snapshot-Token": server.token}
+
+    def both() -> tuple[str | None, bool]:
+        verdict = next(p for p in state.build_status(Settings())["protection"] if p["key"] == "vault")["verdict"]
+        asked = req(app, "POST", "/api/vault/now", tok, {})[1]["ok"]
+        env.write_request(None)
+        return verdict, asked
+
+    env.write_config(vault=PC_LIST_EMPTY)
+    env.write_vault("backed_up")
+    # Not run from the PVE page: the computer's own list is what is selected (as before v2).
+    assert both() == ("empty", False)
+    # Run from the PVE page with the computer's own list left empty (zero steps on the computer): PVE decides.
+    monkeypatch.setenv("SNAPSHOT_UI_PVE_URL", "http://192.168.1.60:8080")
+    app.s.pve_url = "http://192.168.1.60:8080"
+    assert both() == ("ok", True), "the page shows the vault as fine, so backing up now must work too"
+    rep = json.loads(env.vault.read_text(encoding="utf-8"))
+    rep.update(status="empty", ok=False, errors=[], anomalies=[])
+    rep["effective_config"]["dirs"] = []
+    env.vault.write_text(json.dumps(rep), encoding="utf-8")
+    assert both() == ("empty", False)
+    env.write_config()  # the computer's own list is not empty, PVE still says nothing is selected
+    assert both() == ("empty", False)
+
+
+@pytest.mark.parametrize("bad", [
+    "https://:8080", "https://pve.example:99999", "https://pve.example:0", "https://pve.example:", "http:///vault",
+    "https://user:pw@pve.example", "https://pve.example/vault?x=1", "https://pve.example/#top", "ftp://pve.example",
+    "https://-bad-.example", "https://pve..example", "javascript:ignore",
+])
+def test_an_unusable_marker_address_never_hides_the_valid_service_address(env: Env, bad: str) -> None:
+    marker = Path(Settings().vault_managed_path)
+    marker.write_text(json.dumps({"url": bad, "source": "desktop"}))
+    s = Settings(pve_url="https://valid.example:8443/vault")
+    assert vault.managed(s) is None and vault.pve_link(s) == "https://valid.example:8443/vault", bad
+    s.pve_url = bad
+    assert vault.pve_url(s) is None and vault.pve_link(s) is None, bad
+
+
+@pytest.mark.parametrize("good", [
+    "https://pve.example", "http://192.168.1.60:8080", "https://pve.example:8443/vault", "http://[fd00::5]:8080/",
+    "https://pve-1.lan/vault/",
+])
+def test_a_usable_marker_address_wins(env: Env, good: str) -> None:
+    marker = Path(Settings().vault_managed_path)
+    marker.write_text(json.dumps({"url": good}))
+    s = Settings(pve_url="https://valid.example")
+    assert vault.managed(s) == {"url": good} and vault.pve_link(s) == good

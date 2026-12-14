@@ -1,0 +1,26 @@
+{
+ "name": "preview__sensitive_root",
+ "states": [
+  "sensitive",
+  "root_level_file"
+ ],
+ "note": "根目录下的 .env：同样不预览内容",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": ".env"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "sensitive",
+   "size": 1024,
+   "mtime": "2026-12-13T11:20:00Z"
+  }
+ }
+}

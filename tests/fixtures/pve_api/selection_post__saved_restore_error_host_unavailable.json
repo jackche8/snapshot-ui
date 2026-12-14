@@ -1,0 +1,71 @@
+{
+ "name": "selection_post__saved_restore_error_host_unavailable",
+ "states": [
+  "saved",
+  "host_unavailable"
+ ],
+ "note": "勾选 restore，正式保存时宿主机没有响应",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "build/",
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     },
+     {
+      "path": "/data/restore",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   }
+  }
+ },
+ "response": {
+  "status": 502,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "host_unavailable",
+    "message": "宿主机暂时没有响应"
+   }
+  }
+ }
+}

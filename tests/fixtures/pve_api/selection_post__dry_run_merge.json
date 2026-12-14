@@ -1,0 +1,101 @@
+{
+ "name": "selection_post__dry_run_merge",
+ "states": [
+  "dry_run",
+  "merge_gitignore"
+ ],
+ "note": "试算：勾选 work/README.md：api 和 site 合并成 include 模式的 work，work 的 .gitignore 也会作用到它们里面",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "studio",
+   "base_revision": 3,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/music",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/work",
+      "include": [
+       "README.md",
+       "api/",
+       "site/"
+      ],
+      "exclude": [
+       "site/tmp/"
+      ]
+     }
+    ]
+   },
+   "dry_run": true
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": null,
+   "applies_at": null,
+   "notices": [
+    {
+     "code": "merge_gitignore",
+     "path": "/data/work",
+     "affected": [
+      "/data/work/api",
+      "/data/work/site"
+     ]
+    }
+   ],
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/music",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/work",
+      "include": [
+       "README.md",
+       "api/",
+       "site/"
+      ],
+      "exclude": [
+       "site/tmp/"
+      ]
+     }
+    ]
+   }
+  }
+ }
+}

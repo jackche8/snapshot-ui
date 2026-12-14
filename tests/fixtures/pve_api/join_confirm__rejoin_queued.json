@@ -1,0 +1,36 @@
+{
+ "name": "join_confirm__rejoin_queued",
+ "states": [
+  "join",
+  "rejoin"
+ ],
+ "note": "重新加入 desktop：确认指纹一致，交给 PVE 登记",
+ "request": {
+  "method": "POST",
+  "path": "/api/join/confirm",
+  "body": {
+   "code": "J0inC0de-Example_desktop00"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "code": "J0inC0de-Example_desktop00",
+   "state": "queued",
+   "name": "desktop",
+   "root": "/data",
+   "port": 22,
+   "host": "192.0.2.10",
+   "expires": 1797163200,
+   "fingerprints": [
+    "SHA256:6m3xR5S0yW1pQ8kZ2nB7vC4dF9gH0jK1lM2nO3pQ4rS (ssh-ed25519)"
+   ],
+   "has_zfs": true,
+   "hostname": "desktop",
+   "steps": null,
+   "error": null,
+   "already_registered": false
+  }
+ }
+}

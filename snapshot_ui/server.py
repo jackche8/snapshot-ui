@@ -257,8 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                 root = app.s.vault_root or state.load_config(app.s)["vault"].get("root") or "/data"
                 self._json(200, locate.find(app.s, root, body.get("name"), body.get("children")))
             elif url.path == "/api/vault/now":
-                vcfg = state.load_config(app.s)["vault"]
-                self._json(200, vault.request_now(app.s, state.now_ts(app.s), vcfg.get("source_name"), dirs_empty=not vcfg["dirs"]))
+                self._json(200, vault.request_now(app.s, state.now_ts(app.s), state.load_config(app.s)["vault"]))
             elif url.path == "/api/config":
                 action = str(body.get("action") or "")
                 if admin.pve_owned(action, body.get("args")):  # 只在 PVE 页面上改：本机不弹密码框，只给出页面地址

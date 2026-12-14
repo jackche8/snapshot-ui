@@ -1,0 +1,26 @@
+{
+ "name": "preview__code",
+ "states": [
+  "preview_text"
+ ],
+ "note": "代码文件预览",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/app/main.py"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "text",
+   "size": 118,
+   "mtime": "2026-12-13T11:20:00Z",
+   "text": "import sys\n\n\ndef main() -> int:\n    print(\"hello from app\")\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n"
+  }
+ }
+}

@@ -2184,7 +2184,7 @@ def load_host_web_input(source_name: str) -> tuple[bytes | None, str | None]:
         if kind == "config" and data.get("schema") == cvc.SELECTION_SCHEMA:
             # v2 selection saved by intake; the container checks it with canonical_selection
             revision = data.get("revision")
-            if set(data) != {"schema", "revision", "updated_at", "globals", "units"} or isinstance(revision, bool) \
+            if set(data) != set(cvc.SELECTION_DOC_KEYS) or isinstance(revision, bool) \
                     or not isinstance(revision, int) or revision < 1:
                 return None, f"PVE-managed selection for {source_name} has unexpected content"
             payload.update(selection={"globals": data["globals"], "units": data["units"]}, revision=revision)
@@ -2201,7 +2201,7 @@ def load_host_web_input(source_name: str) -> tuple[bytes | None, str | None]:
         found = True
     if not found:
         return None, None
-    return json.dumps(payload, ensure_ascii=False).encode("utf-8"), None
+    return cvc.host_input_bytes(payload), None
 
 
 def publish_web_status(source_name: str, **fields: Any) -> str | None:
@@ -2947,7 +2947,6 @@ def _process_one_source(
                     source_name,
                     effective_config=sync_res.get("effective_config"),
                     last_round={"at": cvc.iso_utc(run_start_ts), "outcome": sync_res["outcome"]},
-                    **({"applied_revision": sync_res["applied_revision"]} if sync_res.get("applied_revision") else {}),
                     **({"served_request": served} if served and sync_res["outcome"] in ("synced", "partial", "empty") else {}),
                 )
                 if pub_err:
@@ -3498,7 +3497,13 @@ def _process_one_source(
                 state["last_report_seq"] = report_seq
                 state["last_report_status"] = final_rep["status"]
                 save_host_state(state_path, state)
-            pub_err = publish_web_status(source_name, report=final_rep)
+            # Decision #16 (revised): the page's selection counts as applied once a round ran with it and
+            # its snapshot was taken and held (report backed_up or partial; why a part failed is shown from
+            # the report).  A failed round, no snapshot or no hold keeps the last applied revision, and the
+            # page keeps showing the new one as pending.
+            ran_revision = sync_res.get("applied_revision") if sync_res is not None else None
+            applied = bool(ran_revision) and snapshot_taken and snapshot_held and final_rep["status"] in ("backed_up", "partial")
+            pub_err = publish_web_status(source_name, report=final_rep, **({"applied_revision": ran_revision} if applied else {}))
             if pub_err:
                 host_warnings.append(pub_err)
             if rep_used_fb:

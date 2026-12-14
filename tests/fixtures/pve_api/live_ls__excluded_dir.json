@@ -1,0 +1,57 @@
+{
+ "name": "live_ls__excluded_dir",
+ "states": [
+  "dir_rule",
+  "stopped"
+ ],
+ "note": "/data/projects/old：用户取消勾选的目录里面，内容停止同步，PVE 保留最后版本",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "desktop",
+   "root": "0",
+   "path": "projects/old"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "projects/old",
+   "entries": [
+    {
+     "name": "v1.zip",
+     "type": "file",
+     "size": 8812000,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "dir_rule",
+      "rule": "old/"
+     },
+     "check": "none",
+     "sync_state": "stopped"
+    },
+    {
+     "name": "notes.txt",
+     "type": "file",
+     "size": 640,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": {
+      "by": "dir_rule",
+      "rule": "old/"
+     },
+     "check": "none",
+     "sync_state": "stopped"
+    }
+   ],
+   "next_cursor": null,
+   "total": 2,
+   "too_many": false
+  }
+ }
+}

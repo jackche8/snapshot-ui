@@ -9,6 +9,7 @@ Pure Python 3.11+ standard library.
 from __future__ import annotations
 
 import datetime
+import fnmatch
 import json
 import os
 import posixpath
@@ -207,7 +208,8 @@ GLOB_CHARS = set("*?[]{}")
 SOURCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 CONTAINER_MP_RE = re.compile(r"^mp[0-9]+$")
 DATASET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
-REQUEST_NONCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+REQUEST_NONCE_MAX = 64
+REQUEST_NONCE_RE = re.compile(rf"^[A-Za-z0-9._:-]{{1,{REQUEST_NONCE_MAX}}}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 
 
@@ -349,6 +351,11 @@ def load_json_no_dup_keys(raw_text: str) -> Any:
     return parsed
 
 
+def json_file_bytes(data: dict[str, Any]) -> bytes:
+    """Exactly the bytes atomic_write_json puts on disk (so a size can be checked before writing)."""
+    return (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8", errors="strict")
+
+
 def atomic_write_json(
     path: str,
     data: dict[str, Any],
@@ -359,9 +366,7 @@ def atomic_write_json(
     surr_err = has_surrogate_or_unencodable(data)
     if surr_err:
         raise ValueError(f"refusing to write unencodable JSON to {path}: {surr_err}")
-    raw_bytes = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
-        "utf-8", errors="strict"
-    )
+    raw_bytes = json_file_bytes(data)
     if max_bytes is not None and len(raw_bytes) > max_bytes:
         raise ValueError(
             f"serialized JSON for {path} ({len(raw_bytes)} bytes) exceeds {max_bytes} bytes limit"
@@ -926,6 +931,7 @@ def first_sync_error_code(errors: Any) -> str | None:
 # rsync rules only when a round compiles them (`unit_filter_rules`, one `rsync_literal` each).
 # Identity, schedule and retention never come from here: they stay in the computer's config.
 SELECTION_SCHEMA = 2
+SELECTION_DOC_KEYS = ("schema", "revision", "updated_at", "globals", "units")
 SELECTION_GLOBAL_KEYS = ("exclude", "keep_env", "respect_gitignore")
 SELECTION_UNIT_KEYS = ("path", "include", "exclude")
 MAX_UNIT_RULES = 200
@@ -959,14 +965,26 @@ def _rel_name_error(raw: Any) -> str | None:
     return None
 
 
+SELECTION_ERROR_CODES = ("invalid", "last_unit", "nested_unit", "root_level_file")
+
+
 def canonical_selection(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """The one validator of a PVE selection, used by intake when saving and by the container
     when a round applies it (same function, same input: the selection and the computer's root).
 
-    Returns (clean, None, None) or (None, code, message); code is `invalid` or `last_unit`.
+    Returns (clean, None, None) or (None, code, message); code is one of SELECTION_ERROR_CODES.
+    The clean form is canonical: units sorted by path, every name list sorted by code point.
+    Order is normalised; duplicates and everything else that is not a valid selection are refused.
+
+    Phase 1 rules (design §4.1, §4.3): a unit lies strictly below the root and units never overlap;
+    `include` is null (the whole folder) or a non-empty list of top-level names (a name with a `/`
+    inside would be a second level: `nested_unit`); a unit at the root itself is a single file
+    picked at the root (`root_level_file`) when it has an include list, otherwise just invalid;
+    no exclude may name an included top-level item (the `+` rule would win and the page would
+    show it as unchecked while it is backed up).
     """
-    def bad(message: str) -> tuple[None, str, str]:
-        return None, "invalid", message
+    def bad(message: str, code: str = "invalid") -> tuple[None, str, str]:
+        return None, code, message
 
     if not isinstance(raw, dict) or set(raw) != {"globals", "units"}:
         return bad("selection must be an object with exactly globals and units")
@@ -991,20 +1009,35 @@ def canonical_selection(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, 
         return bad(f"selection units must be a list of at most {VAULT_MAX_DIRS}")
     if not units:
         return None, "last_unit", "at least one unit must stay selected"
+    clean_root, root_err = validate_vault_root(root)
+    if root_err or clean_root is None:
+        return bad(root_err or "invalid vault root")
     clean_units: list[dict[str, Any]] = []
     for unit in units:
         if not isinstance(unit, dict) or set(unit) != set(SELECTION_UNIT_KEYS):
             return bad(f"selection units must have exactly {list(SELECTION_UNIT_KEYS)}")
-        path, err = validate_vault_dir(unit["path"], vault_root=root)
+        include, rules = unit["include"], unit["exclude"]
+        if unit["path"] == clean_root:
+            if include is not None:
+                return bad("a single file directly in the root cannot be selected yet; select its folder", "root_level_file")
+            return bad(f"the root {clean_root} itself cannot be a unit")
+        path, err = validate_vault_dir(unit["path"], vault_root=clean_root)
         if err or path is None:
             return bad(err or "invalid unit path")
         for other in clean_units:
             if paths_overlap(path, other["path"]):
                 return bad(f"selection units overlap: {path} and {other['path']}")
-        if unit["include"] is not None:
-            # Units that keep only some of their top-level entries come with the selection model (part 2).
-            return bad("selecting only part of a folder is not supported yet")
-        rules = unit["exclude"]
+        if include is not None:
+            if not isinstance(include, list) or not include or len(include) > MAX_UNIT_RULES:
+                return bad(f"unit include must be null or a list of 1 to {MAX_UNIT_RULES} names (remove the unit instead)")
+            for name in include:
+                err = _rel_name_error(name)
+                if err:
+                    return bad(err)
+                if "/" in name.rstrip("/"):
+                    return bad(f"only top-level items of {path} can be included: {name!r}", "nested_unit")
+            if len(set(include)) != len(include):
+                return bad(f"duplicate include in unit {path}")
         if not isinstance(rules, list) or len(rules) > MAX_UNIT_RULES:
             return bad(f"unit exclude must be a list of at most {MAX_UNIT_RULES} names")
         for name in rules:
@@ -1013,17 +1046,73 @@ def canonical_selection(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, 
                 return bad(err)
         if len(set(rules)) != len(rules):
             return bad(f"duplicate exclude in unit {path}")
-        clean_units.append({"path": path, "include": None, "exclude": list(rules)})
-    return {"globals": {"exclude": list(excl), "keep_env": glob["keep_env"],
-                        "respect_gitignore": glob["respect_gitignore"]}, "units": clean_units}, None, None
+        both = {n.rstrip("/") for n in include or []} & {n.rstrip("/") for n in rules}
+        if both:
+            return bad(f"unit {path} both includes and excludes {sorted(both)[0]!r}")
+        clean_units.append({"path": path, "include": sorted(include) if include is not None else None,
+                            "exclude": sorted(rules)})
+    return {"globals": {"exclude": sorted(excl), "keep_env": glob["keep_env"],
+                        "respect_gitignore": glob["respect_gitignore"]},
+            "units": sorted(clean_units, key=lambda u: u["path"])}, None, None
+
+
+def selection_document(selection: dict[str, Any], revision: int, updated_at: str) -> dict[str, Any]:
+    """The file intake saves as <web dir>/config/<name>.json (keys: SELECTION_DOC_KEYS)."""
+    return {"schema": SELECTION_SCHEMA, "revision": revision, "updated_at": updated_at, **selection}
+
+
+def host_input_bytes(payload: dict[str, Any]) -> bytes:
+    """What code-vault-snap hands to `code-vault-sync --host-config-stdin` (read with MAX_HOST_INPUT_BYTES)."""
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def selection_size(selection: dict[str, Any], revision: int) -> int:
+    """The larger of the two forms a saved selection takes on the host: the file intake writes and the
+    input code-vault-snap passes to the container, with the longest "back up now" nonce beside it.
+    Both are read with MAX_HOST_INPUT_BYTES, so a selection over that must be refused before saving."""
+    saved = json_file_bytes(selection_document(selection, revision, iso_utc(0)))
+    passed = host_input_bytes({"vault": None, "request_nonce": "n" * REQUEST_NONCE_MAX,
+                               "selection": selection, "revision": revision})
+    return max(len(saved), len(passed))
+
+
+# Files whose content never goes to a browser, live or from history (design §12 #4, decision #17):
+# no preview, no download; they are backed up as usual and the restore command recovers them.
+# Matched on the file's own name, ignoring case (blocking too much is the safe side).
+SENSITIVE_NAME_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.p12", ".netrc",
+                           ".pgpass", ".git-credentials", ".npmrc", ".pypirc", "*.kdbx", "credentials*.json")
+
+
+def history_entry_sensitive(name: str, entry_type: str) -> bool:
+    """A history listing entry is marked sensitive when it is not a folder and its name is on the list:
+    the same entries whose preview and download are refused (decision #17)."""
+    return entry_type != "dir" and is_sensitive_name(name)
+
+
+def is_sensitive_name(path: str) -> bool:
+    name = posixpath.basename(path.rstrip("/")).lower()
+    return any(fnmatch.fnmatchcase(name, pat) for pat in SENSITIVE_NAME_PATTERNS)
+
+
+def _anchored(name: str) -> str:
+    """A raw unit-relative name as an rsync pattern anchored at the unit (the transfer root): one
+    rsync_literal per name, the directory slash kept outside the escaping."""
+    body, slash = (name[:-1], "/") if name.endswith("/") else (name, "")
+    return f"/{rsync_literal(body)}{slash}"
 
 
 def unit_filter_rules(unit: dict[str, Any]) -> list[str]:
-    """A unit's own excludes as rsync patterns anchored at the unit (the transfer root)."""
+    """A unit's own rules as rsync filter rules, in order (design §4.2).
+
+    Include mode: `+ /<name>` for each included top-level item, then `- /*` (top level only, so
+    deeper levels keep the usual rules, keep_env included); then the unit's excludes as `- /<name>`.
+    These go before keep_env and the global rules (build_rsync_filter_args, decision #18).
+    """
     out = []
-    for name in unit["exclude"]:
-        body, slash = (name[:-1], "/") if name.endswith("/") else (name, "")
-        out.append(f"/{rsync_literal(body)}{slash}")
+    if unit["include"] is not None:
+        out += [f"+ {_anchored(name)}" for name in unit["include"]]
+        out.append("- /*")
+    out += [f"- {_anchored(name)}" for name in unit["exclude"]]
     return out
 
 
@@ -1097,16 +1186,19 @@ def validate_request_nonce(raw: Any) -> str | None:
 
 
 def build_rsync_filter_args(vault_cfg: dict[str, Any], src_dir: str, unit_rules: list[str] | None = None) -> list[str]:
-    """Filter order: keep_env '+' -> per-dir '-' -> global '-' -> ':- .gitignore'.
+    """Filter order (rsync: first match wins): per-dir '-' -> keep_env '+' -> global '-' -> ':- .gitignore'.
 
-    `unit_rules` (compiled from a PVE selection unit) take the place of the computer's dir_excludes.
+    What the user excluded in this very directory (decision #18: an explicit uncheck) wins over keep_env;
+    keep_env still wins over the global excludes and .gitignore.  `unit_rules` (compiled from a PVE
+    selection unit) take the place of the computer's dir_excludes.
     """
-    args: list[str] = []
+    if unit_rules is not None:
+        args = [f"--filter={rule}" for rule in unit_rules]
+    else:
+        args = [f"--filter=- {pat}" for pat in vault_cfg.get("dir_excludes", {}).get(src_dir, [])]
     if vault_cfg["keep_env"]:
         args.append("--filter=+ .env")
         args.append("--filter=+ .env.*")
-    for pat in unit_rules if unit_rules is not None else vault_cfg.get("dir_excludes", {}).get(src_dir, []):
-        args.append(f"--filter=- {pat}")
     for pat in vault_cfg["exclude"]:
         args.append(f"--filter=- {pat}")
     if vault_cfg["respect_gitignore"]:

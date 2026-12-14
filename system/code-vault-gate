@@ -56,7 +56,7 @@ MAX_REQUEST_BYTES = 64 * 1024
 MAX_QUEUE_FILES = 200
 MAX_PATH_BYTES = 4096
 READ_CHUNK = 256 * 1024
-REQUEST_KINDS = ("config", "backup_now", "join")
+REQUEST_KINDS = ("selection", "backup_now", "join")
 JOIN_ID_RE = cvc.REQUEST_NONCE_RE
 REQUEST_ID_RE = re.compile(r"^[0-9]{1,12}-[0-9a-f]{16}$")
 

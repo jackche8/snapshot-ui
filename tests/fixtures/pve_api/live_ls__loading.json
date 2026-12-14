@@ -1,9 +1,10 @@
 {
  "name": "live_ls__loading",
  "states": [
-  "loading"
+  "loading",
+  "all"
  ],
- "note": "同 live_ls__root，假服务延迟 1.6 秒返回，用来演示「读取中」",
+ "note": "/data/docs（整个目录已勾选），假服务延迟 1.6 秒返回，用来演示「读取中」。单元里面的子文件夹第一期不显示大小（设计 §5）",
  "request": {
   "method": "GET",
   "path": "/api/live/ls",
@@ -20,17 +21,6 @@
    "path": "docs",
    "entries": [
     {
-     "name": "manual.pdf",
-     "type": "file",
-     "size": 4812331,
-     "mtime": "2026-12-13T11:20:00Z",
-     "unreadable": false,
-     "sensitive": false,
-     "excluded": null,
-     "check": "all",
-     "sync_state": "active"
-    },
-    {
      "name": "drafts",
      "type": "dir",
      "size": null,
@@ -40,10 +30,43 @@
      "excluded": null,
      "check": "all",
      "sync_state": "active"
+    },
+    {
+     "name": "photos",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    },
+    {
+     "name": "scans",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
+    },
+    {
+     "name": "manual.pdf",
+     "type": "file",
+     "size": 4812331,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active"
     }
    ],
    "next_cursor": null,
-   "total": 2,
+   "total": 4,
    "too_many": false
   }
  }

@@ -1,0 +1,42 @@
+{
+ "name": "ls__studio_root",
+ "states": [
+  "history"
+ ],
+ "note": "studio 最新时间点的 /data",
+ "request": {
+  "method": "GET",
+  "path": "/api/ls",
+  "query": {
+   "source": "studio",
+   "snap": "code-20261213T112000Z-s1t2u3v4",
+   "path": "/data"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data",
+   "entries": [
+    {
+     "name": "music",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    },
+    {
+     "name": "work",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797160800,
+     "sync_state": "active",
+     "sensitive": false
+    }
+   ],
+   "truncated": false
+  }
+ }
+}

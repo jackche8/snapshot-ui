@@ -1,0 +1,19 @@
+{
+ "name": "logout__ok",
+ "states": [
+  "login"
+ ],
+ "note": "退出登录",
+ "request": {
+  "method": "POST",
+  "path": "/api/logout",
+  "body": {}
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "ok": true
+  }
+ }
+}

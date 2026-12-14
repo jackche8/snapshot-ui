@@ -1,0 +1,22 @@
+{
+ "name": "backup_now__ok",
+ "states": [
+  "backup_now"
+ ],
+ "note": "已请求立即备份",
+ "request": {
+  "method": "POST",
+  "path": "/api/backup-now",
+  "body": {
+   "source": "desktop"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "ok": true,
+   "note": "已请求。PVE 在下一轮开始备份，两次备份之间最少间隔由 PVE 决定，页面改不了"
+  }
+ }
+}

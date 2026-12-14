@@ -1,0 +1,27 @@
+{
+ "name": "history_preview__image",
+ "states": [
+  "history",
+  "preview_image"
+ ],
+ "note": "历史图片：预览只给类型，页面用 /api/file?inline=1 取原图",
+ "request": {
+  "method": "GET",
+  "path": "/api/preview",
+  "query": {
+   "source": "desktop",
+   "snap": "code-20261213T112000Z-k3v9d2qa",
+   "path": "/data/projects/logo.png"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/projects/logo.png",
+   "size": 70,
+   "mtime": 1797160800,
+   "kind": "image"
+  }
+ }
+}

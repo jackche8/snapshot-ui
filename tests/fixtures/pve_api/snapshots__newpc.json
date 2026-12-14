@@ -1,0 +1,22 @@
+{
+ "name": "snapshots__newpc",
+ "states": [
+  "history",
+  "no_snapshots"
+ ],
+ "note": "newpc 还没有时间点",
+ "request": {
+  "method": "GET",
+  "path": "/api/snapshots",
+  "query": {
+   "source": "newpc"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "snapshots": []
+  }
+ }
+}

@@ -1,0 +1,51 @@
+{
+ "name": "ls__laptop_root",
+ "states": [
+  "history",
+  "offline"
+ ],
+ "note": "离线电脑的历史照常可以浏览",
+ "request": {
+  "method": "GET",
+  "path": "/api/ls",
+  "query": {
+   "source": "laptop",
+   "snap": "code-20261213T090000Z-a7c2e9f1",
+   "path": "/home/alice"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/home/alice",
+   "entries": [
+    {
+     "name": "code",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797151800,
+     "sync_state": "active",
+     "sensitive": false
+    },
+    {
+     "name": "documents",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797151800,
+     "sync_state": "active",
+     "sensitive": false
+    },
+    {
+     "name": "music",
+     "type": "dir",
+     "size": null,
+     "mtime": 1797151800,
+     "sync_state": "active",
+     "sensitive": false
+    }
+   ],
+   "truncated": false
+  }
+ }
+}

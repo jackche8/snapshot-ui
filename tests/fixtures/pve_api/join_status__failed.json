@@ -1,0 +1,36 @@
+{
+ "name": "join_status__failed",
+ "states": [
+  "join",
+  "failed"
+ ],
+ "note": "添加进度：PVE 拒绝登记",
+ "request": {
+  "method": "GET",
+  "path": "/api/join",
+  "query": {
+   "code": "J0inC0de-Example_abcdefghijk"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "code": "J0inC0de-Example_abcdefghijk",
+   "state": "failed",
+   "name": "spare2",
+   "root": "/data",
+   "port": 22,
+   "host": "192.0.2.21",
+   "expires": 1797163200,
+   "fingerprints": [
+    "SHA256:6m3xR5S0yW1pQ8kZ2nB7vC4dF9gH0jK1lM2nO3pQ4rS (ssh-ed25519)"
+   ],
+   "has_zfs": true,
+   "hostname": "spare2",
+   "steps": null,
+   "error": "这个名字已经登记给另一台电脑（主机指纹不一致）",
+   "already_registered": false
+  }
+ }
+}

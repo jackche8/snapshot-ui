@@ -4,7 +4,7 @@
   "normal",
   "pending"
  ],
- "note": "当前勾选（规范形只存原名，不转义）；revision 8 尚未生效（applied 7）",
+ "note": "当前勾选（规范形只存原名，不转义，列表排好序）；revision 8 尚未生效（applied 7）",
  "request": {
   "method": "GET",
   "path": "/api/selection",
@@ -21,26 +21,18 @@
    "selection": {
     "globals": {
      "exclude": [
+      ".cache/",
       ".pp/tmp/",
-      "node_modules/",
-      ".venv*/",
-      "venv/",
-      "__pycache__/",
       ".pytest_cache/",
-      ".cache/"
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
      ],
      "keep_env": true,
      "respect_gitignore": true
     },
     "units": [
-     {
-      "path": "/data/projects",
-      "include": null,
-      "exclude": [
-       "old/",
-       "a[1].log"
-      ]
-     },
      {
       "path": "/data/docs",
       "include": null,
@@ -49,11 +41,19 @@
      {
       "path": "/data/notes",
       "include": [
-       "todo.md",
+       "build/",
        "plan/",
-       "build/"
+       "todo.md"
       ],
       "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
      }
     ]
    },

@@ -1,0 +1,46 @@
+{
+ "name": "selection_get__newpc",
+ "states": [
+  "pending",
+  "waiting"
+ ],
+ "note": "刚加入：第一份勾选（revision 1）等第一轮生效",
+ "request": {
+  "method": "GET",
+  "path": "/api/selection",
+  "query": {
+   "source": "newpc"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": 1,
+   "applied_revision": null,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "updated_at": "2026-12-13T11:30:00Z"
+  }
+ }
+}

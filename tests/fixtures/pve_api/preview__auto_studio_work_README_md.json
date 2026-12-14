@@ -1,0 +1,26 @@
+{
+ "name": "preview__auto_studio_work_README_md",
+ "states": [
+  "preview_text"
+ ],
+ "note": "列表里每个文件都能点开预览（自动生成的样例）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "studio",
+   "root": "0",
+   "path": "work/README.md"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "text",
+   "size": 1200,
+   "mtime": "2026-12-13T11:20:00Z",
+   "text": "（README.md 的示例内容）\n"
+  }
+ }
+}

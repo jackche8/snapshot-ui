@@ -1,0 +1,27 @@
+{
+ "name": "preview__studio_readme",
+ "states": [
+  "preview_text",
+  "same_path"
+ ],
+ "note": "studio 的 README.md：和 desktop 的 README.md 路径相同、内容不同（复现 N4：切换电脑后不能显示上一台的预览）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/preview",
+  "query": {
+   "source": "studio",
+   "root": "0",
+   "path": "README.md"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "kind": "text",
+   "size": 96,
+   "mtime": "2026-12-13T11:20:00Z",
+   "text": "# studio 的 /data\n\n这是 studio，不是 desktop。\n"
+  }
+ }
+}

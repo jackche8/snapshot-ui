@@ -15,6 +15,7 @@ status 为 backed_up / partial / failed；保险库目录为空时发一份 empt
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import json
 import math
 import os
@@ -22,6 +23,7 @@ import re
 import secrets
 import stat
 import tempfile
+import urllib.parse
 from typing import Any
 
 from .contract import vault_agent
@@ -268,12 +270,22 @@ def request_state(s: Settings, now: float, rep: dict | None) -> dict[str, Any]:
     return {**out, "state": "requested" if now - at <= REQUEST_START_WINDOW else "late"}
 
 
-def request_now(s: Settings, now: float, source: str | None = None, dirs_empty: bool = False) -> dict[str, Any]:
-    """写入新的请求 nonce（原子替换）。已有未处理且未超时的请求时不重复写。source：本机电脑名。
-    dirs_empty：保险库没有目录，没有可备份的内容，不写请求。"""
-    rep, _ = read_report(s, source)
+def vault_empty(s: Settings, cfg_vault: dict, rep: dict | None) -> bool:
+    """保险库里是否没有任何要备份的内容。layer() 的结论和 request_now() 是否接受请求都只用这一个判断。
+    由 PVE 页面勾选时（知道页面地址，见 pve_link），以 PVE 报告里生效的目录为准，本机配置的目录列表不再算数
+    （电脑端零操作，那份列表可能是空的，也可能是旧的）；否则以本机配置为准。"""
+    if pve_link(s):
+        return rep is not None and rep["status"] == "empty" and rep["settings"]["dirs"] == []
+    return cfg_vault.get("dirs") == []
+
+
+def request_now(s: Settings, now: float, cfg_vault: dict | None = None) -> dict[str, Any]:
+    """写入新的请求 nonce（原子替换）。已有未处理且未超时的请求时不重复写。cfg_vault：本机配置的 vault 部分
+    （电脑名，以及 vault_empty 的判断）；保险库为空时没有可备份的内容，不写请求。"""
+    vcfg = cfg_vault or {}
+    rep, _ = read_report(s, vcfg.get("source_name"))
     cur = request_state(s, now, rep)
-    if dirs_empty:
+    if cfg_vault is not None and vault_empty(s, cfg_vault, rep):
         return {"ok": False, "error": empty_text(), "now": {"state": "empty"}}
     if cur["state"] == "not_installed":
         return {"ok": False, "error": "保险库尚未安装", "now": cur}
@@ -351,19 +363,37 @@ def judge(rep: dict | None, err: str | None, now: float, *, dirs_empty: bool, ev
 
 def layer(s: Settings, now: float, cfg_vault: dict) -> dict[str, Any]:
     """防删保护里的「异地备份」一行：读本机收到的报告和立即备份请求，结论由 judge() 给出。
-    知道 PVE 页面地址时（vault-managed 标记或 SNAPSHOT_UI_PVE_URL），是否为空以报告里的目录为准，不再看本机配置。"""
+    是否为空由 vault_empty() 判断（与「立即备份」同一份）。"""
     base = {"key": "vault", "name": "异地备份", "how": "PVE 定时同步代码目录并拍快照加锁，本机无法删除那边的历史"}
     rep, err = read_report(s, cfg_vault.get("source_name"))
     req = request_state(s, now, rep)
-    if pve_link(s):
-        dirs_empty = rep is not None and rep["settings"]["dirs"] == [] and rep["status"] == "empty"
-    else:
-        dirs_empty = cfg_vault.get("dirs") == []
-    res = judge(rep, err, now, dirs_empty=dirs_empty, every_default=cfg_vault.get("every_minutes"))
+    res = judge(rep, err, now, dirs_empty=vault_empty(s, cfg_vault, rep), every_default=cfg_vault.get("every_minutes"))
     return {**base, **res, "now": {"state": "empty"} if res["verdict"] == "empty" else req}
 
 
 MANAGED_URL_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]{1,255}(/[A-Za-z0-9._~/\-]{0,200})?$")
+HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def usable_url(raw: Any) -> str | None:
+    """PVE 页面地址能不能当链接用（标记文件和 SNAPSHOT_UI_PVE_URL 都用这一个判断）：只允许 http(s)、
+    一个主机名或 IP、可选的端口 1–65535 和不带参数的路径；不带账号密码、查询串和 #。不能用时为 None。"""
+    if not isinstance(raw, str) or not MANAGED_URL_RE.fullmatch(raw):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        port = parts.port  # 不是 1–65535 的数字时抛 ValueError
+    except ValueError:
+        return None
+    host = parts.hostname or ""
+    if parts.netloc.endswith(":") or port == 0 or parts.username is not None or parts.query or parts.fragment:
+        return None
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if parts.netloc.startswith("[") or not all(HOST_LABEL_RE.fullmatch(label) for label in host.split(".")):
+            return None
+    return raw
 
 
 def managed(s: Settings) -> dict[str, str] | None:
@@ -375,7 +405,7 @@ def managed(s: Settings) -> dict[str, str] | None:
 
 def pve_url(s: Settings) -> str | None:
     """部署时写进用户服务的 SNAPSHOT_UI_PVE_URL（电脑端零操作时没有标记文件）；不是可用的 http(s) 地址时为 None。"""
-    return s.pve_url if MANAGED_URL_RE.fullmatch(s.pve_url) else None
+    return usable_url(s.pve_url)
 
 
 def pve_link(s: Settings) -> str | None:
@@ -393,5 +423,4 @@ def _marker_url(path: str) -> str | None:
             data = json.load(fh)
     except (OSError, ValueError):
         return None
-    url = data.get("url") if isinstance(data, dict) else None
-    return url if isinstance(url, str) and MANAGED_URL_RE.fullmatch(url) else None
+    return usable_url(data.get("url") if isinstance(data, dict) else None)

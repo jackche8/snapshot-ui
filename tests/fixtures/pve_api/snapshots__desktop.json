@@ -1,0 +1,38 @@
+{
+ "name": "snapshots__desktop",
+ "states": [
+  "history",
+  "incomplete"
+ ],
+ "note": "desktop 的时间点（新的在前，顺序取自报告；complete=false 是没有拍完整的那一次）",
+ "request": {
+  "method": "GET",
+  "path": "/api/snapshots",
+  "query": {
+   "source": "desktop"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "snapshots": [
+    {
+     "name": "code-20261213T112000Z-k3v9d2qa",
+     "time": 1797160800,
+     "complete": true
+    },
+    {
+     "name": "code-20261213T110000Z-p81nz0cw",
+     "time": 1797159600,
+     "complete": true
+    },
+    {
+     "name": "code-20261212T230000Z-w5t2mx7e",
+     "time": 1797116400,
+     "complete": false
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,21 @@
+{
+ "name": "login__ok",
+ "states": [
+  "login"
+ ],
+ "note": "登录成功（真实服务同时设置 HttpOnly 的会话 Cookie）",
+ "request": {
+  "method": "POST",
+  "path": "/api/login",
+  "body": {
+   "password": "示例密码"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "ok": true
+  }
+ }
+}

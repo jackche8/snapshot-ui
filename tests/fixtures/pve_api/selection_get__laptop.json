@@ -1,0 +1,60 @@
+{
+ "name": "selection_get__laptop",
+ "states": [
+  "offline",
+  "normal"
+ ],
+ "note": "离线电脑：勾选来自 PVE 上保存的规范形，页面只允许取消勾选",
+ "request": {
+  "method": "GET",
+  "path": "/api/selection",
+  "query": {
+   "source": "laptop"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": 5,
+   "applied_revision": 5,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/home/alice/code",
+      "include": null,
+      "exclude": [
+       "build/"
+      ]
+     },
+     {
+      "path": "/home/alice/documents",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/home/alice/music",
+      "include": [
+       "playlists/"
+      ],
+      "exclude": []
+     }
+    ]
+   },
+   "updated_at": "2026-12-12T20:00:00Z"
+  }
+ }
+}

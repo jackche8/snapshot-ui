@@ -1,0 +1,75 @@
+{
+ "name": "live_ls__studio_work",
+ "states": [
+  "partial",
+  "all",
+  "none",
+  "absorbs_excludes",
+  "merge_gitignore"
+ ],
+ "note": "studio 的 /data/work：勾选 work 会吸收 site（提示 absorbs_excludes）；勾选 README.md 会把两个单元合并成 work（提示 merge_gitignore）",
+ "request": {
+  "method": "GET",
+  "path": "/api/live/ls",
+  "query": {
+   "source": "studio",
+   "root": "0",
+   "path": "work"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "work",
+   "entries": [
+    {
+     "name": "api",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "all",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 12000000,
+      "files": 900,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "site",
+     "type": "dir",
+     "size": null,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "partial",
+     "sync_state": "active",
+     "stats": {
+      "bytes": 680550,
+      "files": 6200,
+      "at": "2026-12-13T11:20:00Z"
+     }
+    },
+    {
+     "name": "README.md",
+     "type": "file",
+     "size": 1200,
+     "mtime": "2026-12-13T11:20:00Z",
+     "unreadable": false,
+     "sensitive": false,
+     "excluded": null,
+     "check": "none",
+     "sync_state": "none"
+    }
+   ],
+   "next_cursor": null,
+   "total": 3,
+   "too_many": false
+  }
+ }
+}

@@ -1,0 +1,32 @@
+{
+ "name": "snapshots__laptop",
+ "states": [
+  "history"
+ ],
+ "note": "laptop 的时间点（新的在前，顺序取自报告；complete=false 是没有拍完整的那一次）",
+ "request": {
+  "method": "GET",
+  "path": "/api/snapshots",
+  "query": {
+   "source": "laptop"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "snapshots": [
+    {
+     "name": "code-20261213T090000Z-a7c2e9f1",
+     "time": 1797152400,
+     "complete": true
+    },
+    {
+     "name": "code-20261212T210000Z-b3d8f0a2",
+     "time": 1797109200,
+     "complete": true
+    }
+   ]
+  }
+ }
+}
