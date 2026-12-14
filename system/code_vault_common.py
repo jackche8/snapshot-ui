@@ -43,6 +43,11 @@ MAX_REMOTE_CONFIG_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 256 * 1024
 MAX_SYNC_RESULT_BYTES = 256 * 1024
 MAX_WEB_FILE_BYTES = 2 * MAX_REPORT_BYTES   # a file under the web dir (status, config): written and read within this
+# Review B5b: two budgets.  A request body the gate accepts from the web container, and that request as the gate
+# queues it for intake (re-serialized, with its id): the gate checks the exact bytes against the second before
+# writing, intake reads the queue within it, so whatever is queued reaches intake's own checks.
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_QUEUE_FILE_BYTES = MAX_REQUEST_BYTES + 1024
 MAX_REQUEST_NONCE_BYTES = 64
 MAX_RUN_MARKER_BYTES = 256
 MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024

@@ -52,7 +52,7 @@ DEFAULT_SOCKET = "/run/code-vault-gate/gate.sock"
 DEFAULT_SNAP_CONFIG = "/etc/code-vault/snap.json"
 MAX_LIST_ENTRIES = 5000
 MAX_TAR_ENTRIES = 1_000_000
-MAX_REQUEST_BYTES = 64 * 1024
+MAX_REQUEST_BYTES = cvc.MAX_REQUEST_BYTES
 MAX_QUEUE_FILES = 200
 MAX_PATH_BYTES = 4096
 READ_CHUNK = 256 * 1024
@@ -335,6 +335,8 @@ def r_request(body: dict[str, Any]) -> dict[str, Any]:
             raise GateError(429, "too many pending requests")
         request_id = f"{int(time.time())}-{secrets.token_hex(8)}"
         payload = json.dumps({**body, "id": request_id}, ensure_ascii=False).encode("utf-8")
+        if len(payload) > cvc.MAX_QUEUE_FILE_BYTES:  # intake reads no more: never queue what it could not judge
+            raise GateError(413, "request too large to queue")
         tmp = os.path.join(queue, f".{request_id}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
         with os.fdopen(fd, "wb") as fh:

@@ -138,6 +138,42 @@ def test_deletions_are_judged_against_the_selection_not_the_stopped_content(
     assert len(list((mirror / "notes" / "big").iterdir())) == 240
 
 
+def test_files_back_within_the_threshold_make_the_next_round_clean_and_move_the_baseline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review batch 2rr S4: the deletion alarm uses this round's base (decision #22 continued), the file-count drop
+    the last clean round's count (prev_files, design §4.5); one rule, two bases.  The review's four rounds with real
+    rsync and unchanged rules: 300 files, 50 gone (both alarms, threshold 30), 21 back (271: down 29 from 300, within
+    the drop threshold 30), unchanged.  Before: the drop was measured against this round's base (250, threshold 25;
+    then 271, 27), so the last two rounds stayed partial and the baseline never moved from 300."""
+    rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_recovery")
+    data = rig.p["remote_data"]
+    batch, elsewhere = data / "batch", data / "elsewhere"
+    batch.mkdir()
+    elsewhere.mkdir()
+    for i in range(300):
+        (batch / f"{i:03d}").write_text("same\n")
+    (data / "projects" / "app.py").write_text("v0\n")          # the computer's own config backs up projects
+
+    def baseline() -> int:
+        return read_json(rig.p["sync_state"])["dir_file_counts"]["/data/batch"]
+
+    assert rig.rnd(0).returncode == 0
+    st = _page_round(rig, 1320, [{"path": "/data/batch", "include": None, "exclude": []}], 0)
+    assert (st["report"]["status"], _reasons(st), baseline()) == ("backed_up", [], 300)
+    for i in range(50):
+        (batch / f"{i:03d}").rename(elsewhere / f"{i:03d}")
+    assert rig.rnd(2640).returncode == 1
+    st = read_json(rig.web / "status" / "desktop.json")
+    assert (st["report"]["status"], baseline()) == ("partial", 300)
+    assert _reasons(st) == ["本轮删除 50 个文件，超过阈值 30", "文件总数由 300 降至 250，降幅超过阈值 30"]
+    for i in range(21):
+        (elsewhere / f"{i:03d}").rename(batch / f"{i:03d}")
+    for at in (3960, 5280):
+        assert rig.rnd(at).returncode == 0, at
+        st = read_json(rig.web / "status" / "desktop.json")
+        assert (st["report"]["status"], _reasons(st), baseline()) == ("backed_up", [], 271), at
+
+
 def _f3d0b72_common() -> Any:
     """f3d0b72's code_vault_common (the computers keep that agent): its report validator decides what they accept."""
     top = subprocess.run(["git", "-C", str(SYSTEM_DIR), "rev-parse", "--show-toplevel"], capture_output=True, text=True,

@@ -829,6 +829,12 @@ def rrsync_remote_spec(pull_target: str, src_dir: str, rrsync_root: str) -> str:
     return f"{pull_target}:/{rrsync_literal_path(rel_under_root)}/"
 
 
+def alert_threshold(cfg: dict[str, Any], base: int) -> int:
+    """The one rule for the deletion and file-drop alarms: max(delete_alert_min, base x delete_alert_ratio).
+    Each alarm passes its own base (sync_directory)."""
+    return max(cfg["delete_alert_min"], int(base * cfg["delete_alert_ratio"]))
+
+
 def sync_directory(
     cfg: dict[str, Any],
     src: dict[str, Any],
@@ -950,9 +956,12 @@ def sync_directory(
     # never against content that only keeps its last version in the mirror (unchecked, so rsync neither sends
     # nor deletes it) and never counting what this round created.  One way whether the rules changed or not,
     # from rsync's filtered --stats (all entries, as `files` and `deleted_files`): after - created + deleted.
-    # A change of rules only skips the file-count drop check below (prev_files is None then).
+    # The file-count drop is another comparison: with the last clean round's count under the same rules
+    # (prev_files, design §4.5), so its threshold is taken from that count, by the same rule (review batch 2rr S4:
+    # sharing this round's base kept a count back within the threshold partial, and the baseline never moved on).
+    # A change of rules only skips the drop check (prev_files is None then).
     base_count = max(0, stats["files"] - stats["created_files"] + stats["deleted_files"])
-    alert_threshold = max(cfg["delete_alert_min"], int(base_count * cfg["delete_alert_ratio"]))
+    delete_threshold = alert_threshold(cfg, base_count)
 
     missing_dir = rc in (12, 23) and (
         "no such file or directory" in stderr_lower
@@ -978,18 +987,19 @@ def sync_directory(
         # B2: rc=24 (vanished source files) is allowed for ok=True unless mass deletion anomaly also triggers.
         dir_warnings.append(f"同步期间部分源文件消失 [{src_dir}] (rsync rc=24)")
 
-    if stats["deleted_files"] > alert_threshold:
+    if stats["deleted_files"] > delete_threshold:
         anomalies.append(
             {
                 "dir": src_dir,
                 "code": "deleted_over_threshold",
-                "params": {"deleted_files": stats["deleted_files"], "threshold": alert_threshold, **changed},
+                "params": {"deleted_files": stats["deleted_files"], "threshold": delete_threshold, **changed},
             }
         )
+    drop_threshold = None if prev_files is None else alert_threshold(cfg, prev_files)
     if (
-        prev_files is not None
+        drop_threshold is not None
         and stats["files_raw"] > 0
-        and (prev_files - stats["files"]) > alert_threshold
+        and (prev_files - stats["files"]) > drop_threshold
     ):
         anomalies.append(
             {
@@ -998,7 +1008,7 @@ def sync_directory(
                 "params": {
                     "prev_files": prev_files,
                     "files": stats["files"],
-                    "threshold": alert_threshold,
+                    "threshold": drop_threshold,
                 },
             }
         )

@@ -399,6 +399,113 @@ def test_an_answer_too_large_to_reach_the_page_is_refused_before_anything_is_wri
     assert read_json(cfg_path)["units"][0]["exclude"] == []
 
 
+def _padded(excludes: int, pad: int) -> dict[str, Any]:
+    """_long(excludes) with `pad` more characters spread over its names (each one appears twice in the answer)."""
+    names = [f"item{i:03d}" for i in range(excludes)]
+    for i in range(len(names)):
+        take = min(80, pad)
+        names[i], pad = names[i] + "k" * take, pad - take
+    assert pad == 0
+    return {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True},
+            "units": [{"path": LONG_UNIT, "include": None, "exclude": names}]}
+
+
+def test_a_dry_run_and_a_save_decide_alike_to_the_byte(host: Host) -> None:
+    """Review batch 2rr B5a: a dry run answers with revision null, longer than a revision of up to three digits, so
+    measuring only the save's answer let a dry run through whose answer was one or two bytes over what the gate reads
+    (7,186 bytes of selection: 524,289 bytes of answer, read by the gate as nothing).  Both answers are measured and
+    the larger decides: up to the last byte that fits both are accepted and read whole, from the next both refused."""
+    gate = load_script_module(SYSTEM_DIR / "code-vault-gate", "code_vault_gate_b5a")
+    limit = host.intake.cvc.MAX_WEB_FILE_BYTES
+    cfg_path = host.web / "config" / "desktop.json"
+
+    def send(selection: dict[str, Any], dry_run: bool) -> tuple[dict[str, Any], int, dict[str, Any] | None]:
+        res = _save(host, 1, selection, dry_run=dry_run)
+        request_id = f"{1000 + host.seq}-{host.seq:016x}"
+        return res, (host.web / "result" / f"{request_id}.json").stat().st_size, gate.r_result({"id": request_id})["result"]
+
+    assert _save(host, 0, _long(0))["revision"] == 1
+    before = cfg_path.read_bytes()
+    lo, hi = 0, 200                                   # the most places whose dry-run answer fits
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if _save(host, 1, _long(mid), dry_run=True)["ok"] else (lo, mid)
+    z0, z1 = send(_padded(lo, 0), True)[1], send(_padded(lo, 1), True)[1]
+    step = z1 - z0
+    last = (limit - z0) // step                       # the most padding whose dry-run answer fits
+    over = z0 + step * (last + 1)
+    # The narrow window of the review: one more character puts the dry run's answer over, not the save's.
+    assert step == 2 and limit < over <= limit + step and over - len("null") + len("2") <= limit, (z0, step, over)
+
+    res, size, read = send(_padded(lo, last), True)
+    assert res["ok"] and res["revision"] is None and size == z0 + step * last <= limit and read == res
+    res, size, read = send(_padded(lo, last), False)
+    assert res["ok"] and res["revision"] == 2 and size == z0 + step * last - 3 and read == res
+    cfg_path.write_bytes(before)                      # back to revision 1 for the next try
+    for dry_run in (True, False):
+        res, size, read = send(_padded(lo, last + 1), dry_run)
+        assert (res["ok"], res["code"]) == (False, "selection_too_large") and str(over) in res["error"], res
+        assert read == res and cfg_path.read_bytes() == before
+
+
+def _queued(body: dict[str, Any], size: int) -> dict[str, Any]:
+    """`body` with a selection that makes the gate's queue file exactly `size` bytes (the gate's id is 27 characters
+    until the year 2286): three units of 200 rules with a CJK character each, padded or trimmed one byte at a time."""
+    units = [{"path": p, "include": None, "exclude": [f"{i:03d}" + "x" * 93 + "文" for i in range(200)]}
+             for p in ("/data/backup", "/data/docs", "/data/projects")]
+    sel = {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True}, "units": units}
+
+    def length() -> int:
+        return len(json.dumps({**body, "selection": sel, "id": "1" * 10 + "-" + "0" * 16}, ensure_ascii=False).encode())
+    need = size - length()
+    for u in units:
+        for i, n in enumerate(u["exclude"]):
+            take = max(-30, min(30, need))
+            u["exclude"][i] = n + "k" * take if take >= 0 else n[:3] + n[3 - take:]
+            need -= take
+    assert need == 0 and length() == size and cvc.canonical_selection(sel, root="/data")[0] == sel
+    return {**body, "selection": sel}
+
+
+@pytest.mark.parametrize("size", [64 * 1024, 64 * 1024 + 1], ids=["65536", "65537"])
+def test_whatever_the_gate_queues_reaches_the_selection_checks(host: Host, size: int) -> None:
+    """Review batch 2rr B5b: the gate adds the request's id before queuing it, and intake read the queue with the
+    gate's request budget (64 KiB), so a dry run that crossed it by its id was "unreadable" (invalid) while the save
+    of the same selection, 17 bytes shorter, was selection_too_large.  Two budgets (common.MAX_REQUEST_BYTES,
+    MAX_QUEUE_FILE_BYTES): the gate checks the exact bytes it queues against the second, intake reads within it."""
+    gate = load_script_module(SYSTEM_DIR / "code-vault-gate", "code_vault_gate_b5b")
+    cvc = host.intake.cvc
+    cfg_path = host.web / "config" / "desktop.json"
+    assert _save(host, 0)["revision"] == 1
+    before = cfg_path.read_bytes()
+    for dry_run in (True, False):
+        body = _queued({"kind": "selection", "source": "desktop", "base_revision": 1, "dry_run": dry_run}, size)
+        wire = len(json.dumps(body, ensure_ascii=False).encode())
+        assert wire <= cvc.MAX_REQUEST_BYTES, "a body the gate accepts"
+        request_id = gate.r_request(body)["id"]
+        assert (host.web / "queue" / f"{request_id}.json").stat().st_size == size
+        assert host.intake.process_queue() == 1
+        res = gate.r_result({"id": request_id})["result"]
+        assert (res["ok"], res["code"]) == (False, "selection_too_large") and "保存后约" in res["error"], (dry_run, res)
+        assert cfg_path.read_bytes() == before
+
+    # The gate never queues what intake could not read (re-serialized larger than the budget): nothing is written.
+    body = _queued({"kind": "selection", "source": "desktop", "base_revision": 1}, cvc.MAX_QUEUE_FILE_BYTES + 1)
+    with pytest.raises(gate.GateError) as refused:
+        gate.r_request(body)
+    assert refused.value.status == 413 and os.listdir(host.web / "queue") == []
+    # ... and intake reads within that budget, not a byte more (files written here, as the gate would).
+    for extra, code in ((0, "selection_too_large"), (1, "invalid")):
+        request_id = "1" * 10 + "-" + f"{extra:016x}"
+        body = _queued({"kind": "selection", "source": "desktop", "base_revision": 1}, cvc.MAX_QUEUE_FILE_BYTES + extra)
+        queued = host.web / "queue" / f"{request_id}.json"
+        queued.write_bytes(json.dumps({**body, "id": request_id}, ensure_ascii=False).encode())
+        assert queued.stat().st_size == cvc.MAX_QUEUE_FILE_BYTES + extra
+        assert host.intake.process_queue() == 1
+        assert read_json(host.web / "result" / f"{request_id}.json")["code"] == code
+        assert cfg_path.read_bytes() == before
+
+
 def test_backup_now_writes_a_fresh_nonce_and_starts_a_round(host: Host) -> None:
     assert host.send({"kind": "backup_now", "source": "desktop"})["ok"] is True
     first = read_json(host.web / "request" / "desktop.json")["nonce"]

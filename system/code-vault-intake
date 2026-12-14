@@ -220,18 +220,20 @@ def apply_selection(req: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]
     answer = {"selection": selection, "notices": cvc.selection_notices(saved or {"units": []}, selection),
               "widened": widened, "widens": bool(widened), "narrowed": cvc.selection_narrowed(saved, selection)}
     # Review B5: every notice and every widened or narrowed place carries a whole path, so the answer grows with the
-    # places changed times the length of their unit's path, not with the selection.  It is measured in the very form
-    # the result file takes (that of a save, so a dry run and a save decide alike) against what the gate reads,
-    # before anything is written; nothing is ever cut from it.
-    answer_size = len(cvc.json_file_bytes(result_document({"ok": True, "revision": revision + 1, **answer})))
+    # places changed times the length of their unit's path, not with the selection.  Both answers, the dry run's
+    # (revision null) and the save's, are measured in the very form the result file takes, and the larger decides
+    # (review B5a: "null" is longer than a revision of up to three digits), so a dry run and a save of the same
+    # change decide alike against what the gate reads, before anything is written; nothing is ever cut from them.
+    dry, saved_answer = {"revision": None, **answer}, {"revision": revision + 1, **answer}
+    answer_size = max(len(cvc.json_file_bytes(result_document({"ok": True, **a}))) for a in (dry, saved_answer))
     if answer_size > cvc.MAX_WEB_FILE_BYTES:
         raise IntakeError(f"这次改动涉及的位置太多（回答约 {answer_size} 字节，上限 {cvc.MAX_WEB_FILE_BYTES} 字节），"
                           "PVE 无法把结果完整传回页面；请分几次修改，每次少改一些。上一次保存的勾选不变",
                           "selection_too_large")
     if dry_run:
-        return {"revision": None, **answer}
+        return dry
     _write("config", name, cvc.selection_document(selection, revision + 1, cvc.iso_utc(cvc.get_now())))
-    return {"revision": revision + 1, **answer}
+    return saved_answer
 
 
 def apply_backup_now(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> None:
@@ -462,7 +464,7 @@ def process_queue(bins: Bins | None = None) -> int:
     handled = 0
     for fname in sorted(f for f in os.listdir(queue) if f.endswith(".json")):
         path = os.path.join(queue, fname)
-        req, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=64 * 1024)
+        req, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=cvc.MAX_QUEUE_FILE_BYTES)
         request_id = fname[:-5]
         outcome: dict[str, Any] = {"ok": True}
         try:
