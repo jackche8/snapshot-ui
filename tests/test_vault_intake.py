@@ -728,3 +728,187 @@ def test_join_rejects_bad_input_before_touching_anything(host: Host, field: str,
         assert not (host.web / "join").exists() or os.listdir(host.web / "join") == []
     fake = host.fake()
     assert fake["zfs_calls"] == [] and fake["calls"] == [] and read_json(host.snap_json) == before
+
+
+# ------------------------------------------------------------------ migrate (design §9, subtask 5, decision Q1)
+
+# A computer's own config the way f3d0b72's own page writes it: per-folder excludes are anchored paths (`patOf`: /a/b/).
+PC_VAULT = {"source_name": "desktop", "dirs": ["/data/projects", "/data/notes"], "exclude": ["node_modules", "*.pyc"],
+            "dir_excludes": {"/data/projects": ["/old/", "/a/b/"]}, "keep_env": True, "respect_gitignore": True,
+            "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
+PC_SELECTION = {"globals": {"exclude": ["*.pyc", "node_modules"], "keep_env": True, "respect_gitignore": True},
+                "units": [{"path": "/data/notes", "include": None, "exclude": []},
+                          {"path": "/data/projects", "include": None, "exclude": ["a/b/", "old/"]}]}
+A_DOC = {"schema": 1, "dirs": ["/data/projects"], "exclude": ["*.log"], "dir_excludes": {"/data/projects": ["/old/"]},
+         "updated_at": "2026-12-12T09:00:00Z"}                     # what the A page (a489992) saved
+EMPTY_DOC = {"schema": 1, "dirs": [], "exclude": [], "dir_excludes": {}, "updated_at": "2026-12-12T09:00:00Z"}  # joined
+V2_DOC = cvc.selection_document(SELECTION, 3, "2026-12-13T00:00:00Z")
+
+
+def _blocks(args: list[str]) -> list[Any]:
+    """rsync filter args with every run of `-` rules as a sorted list: the order inside one decides nothing."""
+    out: list[Any] = []
+    run: list[str] = []
+    for arg in args:
+        if arg.startswith("--filter=- "):
+            run.append(arg)
+            continue
+        if run:
+            out.append(sorted(run))
+            run = []
+        out.append(arg)
+    return out + ([sorted(run)] if run else [])
+
+
+def test_the_f3d0b72_page_settings_become_a_selection_whose_rounds_run_the_very_same_rsync_filters() -> None:
+    clean, err = cvc.validate_vault_config(PC_VAULT, expected_root="/data")
+    assert err is None
+    assert cvc.selection_from_vault_config(clean, root="/data") == (PC_SELECTION, None)
+    merged, _err = cvc.selection_vault(clean, PC_SELECTION, root="/data")      # what a round runs with (code-vault-sync)
+    for unit in PC_SELECTION["units"]:
+        assert _blocks(cvc.build_rsync_filter_args(merged, unit["path"], cvc.unit_filter_rules(unit))) == \
+            _blocks(cvc.build_rsync_filter_args(clean, unit["path"])), unit["path"]
+    for change, needle in (({"dir_excludes": {"/data/projects": ["/a/*.log"]}}, "含通配符"),
+                           ({"exclude": ["/build"]}, "以 / 开头"),
+                           ({"dir_excludes": {"/data/projects": ["tmp/"]}}, "开头没有 /")):
+        bad, err = cvc.validate_vault_config({**PC_VAULT, **change}, expected_root="/data")
+        assert err is None, change
+        selection, why = cvc.selection_from_vault_config(bad, root="/data")
+        assert selection is None and needle in why, (change, why)
+
+
+def _fake_set(host: Host, **fields: Any) -> None:
+    write_json(host.state, {**host.fake(), **fields})
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _migrate(host: Host, capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, str, str]:
+    rc = host.intake.migrate(list(args))
+    out = capsys.readouterr()
+    return rc, out.out, out.err
+
+
+MIGRATE_CASES = [   # what install.sh found on the host, the document in config/, the branch, can it be migrated
+    ("f3d0b72", None, "new", True),
+    ("f3d0b72", A_DOC, "replace", True),
+    ("f3d0b72", EMPTY_DOC, "replace", True),
+    ("f3d0b72", V2_DOC, "replace", True),
+    ("f3d0b72", "{not json", "replace", False),
+    ("v2", None, "new", True),
+    ("v2", V2_DOC, "keep_v2", True),
+    ("v2", EMPTY_DOC, "keep_empty", True),
+    ("v2", A_DOC, "keep_as_is", False),
+    ("v2", {"schema": 7, "units": []}, "keep_as_is", False),
+]
+
+
+@pytest.mark.parametrize("programs, doc, branch, migrated", MIGRATE_CASES)
+def test_migrate_takes_the_ruled_branch_says_why_and_its_check_writes_nothing(
+        host: Host, capsys: pytest.CaptureFixture[str], programs: str, doc: Any, branch: str, migrated: bool) -> None:
+    """Coordinator's rulings on subtask 5.  f3d0b72 on the host (the first upgrade): nothing in the web dir is in effect,
+    the computer's own config is; a document there is backed up and replaced by that config (revision 1, or the one
+    after a v2 selection's).  A v2 install ran before: a v2 selection and the empty start are kept; the A page's
+    directories, or a document that is not readable, cannot be made a selection: stopped unless allowed, never
+    overwritten.  --check says per computer what it found and which branch, and writes nothing."""
+    cfg = host.web / "config" / "desktop.json"
+    if doc is not None:
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+    original = cfg.read_bytes() if doc is not None else None
+    _fake_set(host, sync_states={"desktop": {"last_valid_vault_config": PC_VAULT}})
+    plan, backup = host.tmp / "plan.json", host.tmp / "backup"
+    before = _tree(host.web)
+
+    rc, out, _err = _migrate(host, capsys, "--programs", programs, "--check", "--plan-out", str(plan))
+    assert rc == (0 if migrated else 3), out
+    assert _tree(host.web) == before and not backup.exists(), "--check writes nothing"
+    assert not [c for c in host.fake()["calls"] if c[0] == "exec" and c[1] in ("browse-user", "user", "write-sync")]
+    assert host.intake.PROGRAMS_TEXT[programs] in out and host.intake.BRANCH_TEXT[branch] in out, out
+    if migrated and branch in ("new", "replace"):
+        revision = 4 if doc == V2_DOC else 1
+        assert f"按电脑现在的配置生成修订 {revision}：" in out
+        assert "单元 /data/projects  排除：a/b/、old/" in out and "全局：排除 *.pyc、node_modules；保留 .env：是；遵守 .gitignore：是" in out
+    if doc == A_DOC and programs == "f3d0b72":
+        assert out.count("A 版文档和电脑配置的差异：") == 1
+        for line in ("目录：只有电脑配置里有 /data/notes", "全局排除：只有 A 版文档里有 *.log",
+                     "全局排除：只有电脑配置里有 *.pyc、node_modules", "/data/projects 的排除：A 版文档 /old/；电脑配置 /a/b/、/old/"):
+            assert "\n         " + line + "\n" in out, line
+    if not migrated:
+        assert "表示不了：" in out and "怎么办：" in out
+        rc, _out, err = _migrate(host, capsys, "--programs", programs, "--expect", str(plan), "--backup-dir", str(backup))
+        assert rc == 3 and "--allow-unmigrated" in err and _tree(host.web) == before, "stopped before writing"
+        rc, _out, err = _migrate(host, capsys, "--programs", programs, "--expect", str(plan), "--backup-dir", str(backup),
+                                 "--allow-unmigrated")
+    else:
+        rc, _out, err = _migrate(host, capsys, "--programs", programs, "--expect", str(plan), "--backup-dir", str(backup))
+    assert rc == 0, err
+
+    if branch == "replace":
+        assert (backup / "desktop.json").read_bytes() == original, "the old document is kept"
+    else:
+        assert not backup.exists()
+    if branch in ("keep_v2", "keep_empty", "keep_as_is"):
+        assert cfg.read_bytes() == original, "never written over"
+    elif migrated:
+        saved = read_json(cfg)
+        assert {k: saved[k] for k in ("schema", "revision", "globals", "units")} == {
+            "schema": 2, "revision": 4 if doc == V2_DOC else 1, **PC_SELECTION}
+    else:
+        assert not cfg.exists(), "moved away (backed up): the rounds keep the computer's own folders"
+    assert read_json(host.web / "sources" / "desktop.json")["root"] == "/data"
+    assert host.fake()["browse"] == {"desktop": "ok"}, "the live-browsing account, through the one entry"
+
+
+def test_a_computer_whose_config_a_selection_cannot_say_or_was_never_read_is_listed_with_why_and_what_to_do(
+        host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = host.web / "config" / "desktop.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(json.dumps(A_DOC))
+    wild = {**PC_VAULT, "dir_excludes": {"/data/projects": ["/a/*.log"]}}
+    for states, needle in (({"desktop": {"last_valid_vault_config": wild}}, "含通配符"),
+                           ({"desktop": {"last_valid_vault_config": None}}, "还没有成功取到过这台电脑的配置"),
+                           ({}, "读不到同步容器里这台电脑的状态文件")):
+        _fake_set(host, sync_states=states)
+        rc, out, _err = _migrate(host, capsys, "--programs", "f3d0b72", "--check")
+        assert rc == 3 and needle in out and f"怎么办：{host.intake.UNMIGRATED_ADVICE}" in out, out
+        assert "[迁移] 共 1 台电脑；1 台表示不了：desktop" in out
+    backup = host.tmp / "backup"
+    rc, _out, _err = _migrate(host, capsys, "--programs", "f3d0b72", "--backup-dir", str(backup), "--allow-unmigrated")
+    assert rc == 0 and read_json(backup / "desktop.json") == A_DOC and not cfg.exists(), \
+        "the A page's folders would come into effect with the new programs: kept aside, the computer's own ones stay"
+
+
+def test_migrate_stops_when_things_changed_since_the_check_and_a_rerun_takes_the_right_branch(
+        host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg, plan = host.web / "config" / "desktop.json", host.tmp / "plan.json"
+    _fake_set(host, sync_states={"desktop": {"last_valid_vault_config": PC_VAULT}})
+    assert _migrate(host, capsys, "--programs", "f3d0b72", "--check", "--plan-out", str(plan))[0] == 0
+    _fake_set(host, sync_states={"desktop": {"last_valid_vault_config": {**PC_VAULT, "dirs": ["/data/projects"]}}})
+    rc, _out, err = _migrate(host, capsys, "--programs", "f3d0b72", "--expect", str(plan))
+    assert rc == 1 and "和安装前的检查不一致" in err and not cfg.exists() and "browse" not in host.fake()
+
+    _fake_set(host, sync_states={"desktop": {"last_valid_vault_config": PC_VAULT}})
+    assert _migrate(host, capsys, "--programs", "f3d0b72")[0] == 0
+    first = read_json(cfg)
+    # The install stopped after this (say, while putting the new programs): the host still runs f3d0b72, so a rerun
+    # is a first upgrade again and gives the same selection, one revision on; once v2 runs, it is kept as it is.
+    backup = host.tmp / "backup"
+    assert _migrate(host, capsys, "--programs", "f3d0b72", "--backup-dir", str(backup))[0] == 0
+    again = read_json(cfg)
+    assert (again["revision"], again["units"], again["globals"]) == (2, first["units"], first["globals"])
+    assert read_json(backup / "desktop.json") == first
+    before = cfg.read_bytes()
+    rc, out, _err = _migrate(host, capsys, "--programs", "v2")
+    assert rc == 0 and cfg.read_bytes() == before and host.intake.BRANCH_TEXT["keep_v2"] in out
+
+
+def test_what_is_backed_up_is_migrated_first_and_a_browse_account_that_fails_stops_with_why(
+        host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    _fake_set(host, sync_states={"desktop": {"last_valid_vault_config": PC_VAULT}}, browse_answer="differs")
+    rc, _out, err = _migrate(host, capsys, "--programs", "f3d0b72")
+    assert rc == 1 and "迁移没有做完" in err and "vb-desktop" in err
+    assert read_json(host.web / "config" / "desktop.json")["revision"] == 1, "the selection is there already"
+    assert host.intake.main(["migrate"]) == 2 and host.intake.main(["what"]) == 2

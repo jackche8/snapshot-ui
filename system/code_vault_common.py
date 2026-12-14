@@ -1600,6 +1600,45 @@ def selection_vault(pc_vault: dict[str, Any], selection: dict[str, Any], *, root
     return validate_vault_config(merged, expected_root=root)
 
 
+def selection_from_vault_config(pc_vault: dict[str, Any], *, root: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The PVE selection that backs up exactly what a computer's own validated vault config does (design §9: the
+    migration saves it as revision 1, so the page shows what is backed up instead of nothing): (selection, None),
+    or (None, why in Chinese, for the person running install.sh).
+
+    Every directory is a whole-folder unit.  Its excludes are the computer's per-directory rules, which its own
+    page writes as anchored literal paths (`/a/b/`); without the leading `/` they are the unit's excludes.  The
+    three globals are taken as they are.  What is made is checked rule by rule: for every directory, the rsync
+    filters a round runs with the selection must be the computer's own, the excludes of a block in code-point
+    order (each is a `-` rule, so their order decides nothing).  Anything a selection cannot say the same way
+    gives None."""
+    units = []
+    for d in pc_vault["dirs"]:
+        names = []
+        for pat in pc_vault["dir_excludes"].get(d, []):
+            if any(ch in RSYNC_WILDCARDS for ch in pat):
+                return None, f"目录 {d} 的排除规则「{pat}」含通配符，页面上的勾选只能排除具体的文件或文件夹"
+            if not pat.startswith("/") or pat == "/":
+                return None, f"目录 {d} 的排除规则「{pat}」不是从这个目录开始的路径（开头没有 /），页面上的勾选表示不了"
+            names.append(pat[1:])
+        units.append({"path": d, "include": None, "exclude": names})
+    for pat in pc_vault["exclude"]:
+        if pat.startswith("/"):
+            return None, f"全局排除规则「{pat}」以 / 开头（只排除根目录下的这一项），页面上的全局排除只能是不带 / 开头的规则"
+    raw = {"globals": {"exclude": list(pc_vault["exclude"]), "keep_env": pc_vault["keep_env"],
+                       "respect_gitignore": pc_vault["respect_gitignore"]}, "units": units}
+    selection, _code, err = canonical_selection(raw, root=root)
+    if selection is None:
+        return None, f"页面上的勾选表示不了这份设置：{reason_zh(err or 'invalid selection')}"
+    as_selection, _err = selection_vault(pc_vault, selection, root=root)
+    own = {**pc_vault, "exclude": sorted(pc_vault["exclude"]),
+           "dir_excludes": {d: sorted(p) for d, p in pc_vault["dir_excludes"].items()}}
+    if as_selection is None or sorted(as_selection["dirs"]) != sorted(pc_vault["dirs"]) or any(
+            build_rsync_filter_args(as_selection, u["path"], unit_filter_rules(u)) != build_rsync_filter_args(own, u["path"])
+            for u in selection["units"]):
+        return None, "按页面勾选编译出来的过滤规则和电脑现在的不完全相同"
+    return selection, None
+
+
 # ---- PVE-managed vault settings (part B) ----------------------------------
 # The web page on PVE may change only which directories are synced and what is
 # excluded.  Retention, schedule and identity never come from the web.

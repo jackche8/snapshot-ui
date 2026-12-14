@@ -260,8 +260,18 @@ def make_server(socket_path: str | None, pct_bin: str) -> LiveServer:
     return server
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    """No arguments: the service.  `--once <request line>`: answer one request on stdout and exit, through the very
+    same checks and command (install.sh lists each computer's root once this way as vb-<name>, design §9; Q2)."""
+    args = sys.argv[1:] if argv is None else argv
     pct_bin = cvc.find_bin("PCT_BIN", "pct", ("/usr/sbin/pct", "/sbin/pct", "/usr/bin/pct"))
+    if args[:1] == ["--once"] and len(args) == 2:
+        answer = handle(args[1].encode("utf-8") + b"\n", pct_bin, Limits())
+        print(json.dumps(answer, ensure_ascii=False))
+        return 0 if answer.get("ok") is True else 1
+    if args:
+        print("usage: code-vault-live [--once <request line>]", file=sys.stderr)
+        return 2
     server = make_server(os.environ.get("CODE_VAULT_LIVE_SOCKET"), pct_bin)
     try:
         server.serve_forever()

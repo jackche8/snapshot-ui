@@ -3,9 +3,12 @@
 #
 #   已有保险库（迁移）：  WEB_CTID=121 WEB_IP=192.168.1.61/24 GW=192.168.1.1 bash deploy/pve/install.sh
 #   全新的 PVE：          再加上 SYNC_CTID=120 SYNC_IP=192.168.1.60/24 VAULT_QUOTA=180G
+#   只检查、不改动：      bash deploy/pve/install.sh --check
+#   有电脑表示不了也继续：bash deploy/pve/install.sh --allow-unmigrated（先看 --check 的说明）
 #
-# 它做的事：升级宿主机和同步容器里的程序（旧文件先备份）；装只读小接口 code-vault-gate 和请求处理
-# code-vault-intake；新建一个独立的非特权容器跑网页。它不删除、不改动任何数据集和快照。
+# 它做的事：升级宿主机和同步容器里的程序（旧文件先备份）；把每台电脑现在备份的目录写成 PVE 上的勾选
+# （修订 1）；装只读小接口 code-vault-gate、请求处理 code-vault-intake 和实时浏览 code-vault-live；
+# 新建一个独立的非特权容器跑网页。它不删除、不改动任何数据集和快照。
 # 说明、迁移和回退步骤见 docs/pve-deploy.md。
 set -euo pipefail
 
@@ -37,6 +40,20 @@ print("" if value is None else value)
 PY
 }
 same() { [[ -f "$2" ]] && cmp -s "$1" "$2"; }
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+
+CHECK=0; ALLOW_UNMIGRATED=0
+for arg in "$@"; do
+  case "$arg" in
+    --check) CHECK=1 ;;
+    --allow-unmigrated) ALLOW_UNMIGRATED=1 ;;
+    *) die "不认识的参数 $arg（只有 --check 和 --allow-unmigrated）" ;;
+  esac
+done
+TMP="$(mktemp -d)"
+trap 'rm -rf -- "$TMP"' EXIT
+STOPS=()                                  # --check：安装会在哪里停下
+stop_or_note() { if [[ $CHECK == 1 ]]; then say 检查 "安装会在这里停下：$*"; STOPS+=("$*"); else die "$*"; fi; }
 put() { # put 源 目标 权限 ：内容相同就跳过
   if same "$1" "$2"; then return 0; fi
   install -D -m "$3" "$1" "$2"
@@ -45,12 +62,13 @@ put() { # put 源 目标 权限 ：内容相同就跳过
 
 # ---------- 0. 检查 ----------
 [[ -n "$R" || $EUID -eq 0 ]] || die "请用 root 运行"
-for c in pct zfs python3 systemctl pveam pvesm lvs; do
+for c in pct zfs python3 systemctl pveam pvesm lvs sha256sum; do
   command -v "$c" >/dev/null || die "没有找到 $c。这个脚本要在 PVE 宿主机上运行"
 done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || die "宿主机的 Python 低于 3.11（需要 PVE 8 或更新）"
 for f in system/code-vault-snap system/code-vault-sync system/code-vault-gate system/code-vault-intake \
-         system/code_vault_common.py vault_web/server.py web/pve/index.html deploy/pc/join.py; do
+         system/code-vault-live system/code_vault_common.py vault_web/server.py web/pve/index.html deploy/pc/join.py \
+         deploy/pve/baseline-f3d0b72.sha256; do
   [[ -f "$REPO/$f" ]] || die "仓库不完整，缺少 $f"
 done
 
@@ -96,6 +114,79 @@ ct_exists() { pct status "$1" >/dev/null 2>&1; }
 ct_running() { pct status "$1" 2>/dev/null | grep -q running; }
 ct_start() { ct_running "$1" || { pct start "$1"; sleep "${CODE_VAULT_DEPLOY_SLEEP:-5}"; }; }
 
+# ---------- 0b. 宿主机程序、同步容器的 rsync、迁移预检（都只读：在这里停下时什么都没有改） ----------
+# 迁移的分支按宿主机上 code-vault-snap 的 sha256 定（主管裁决）：等于 f3d0b72 基线是首次升级（它不读 web 目录，
+# config 里的文档现在不生效）；等于仓库里这一份、或者是这个脚本装过的 v2（web.json 的 v2_snap_sha256）是重复运行；
+# 两样都不是就停，不凭猜测选分支。
+BASE_SNAP="$(awk '$2 == "system/code-vault-snap" {print $1}' "$REPO/deploy/pve/baseline-f3d0b72.sha256")"
+REPO_SNAP="$(sha "$REPO/system/code-vault-snap")"
+known_v2() { # known_v2 sha ：web.json 里记着这个脚本装过它
+  python3 -B - "$RECORD" "$1" <<'PY'
+import json, sys
+try:
+    known = json.load(open(sys.argv[1], encoding="utf-8")).get("v2_snap_sha256")
+except (OSError, ValueError, AttributeError):
+    known = None
+sys.exit(0 if isinstance(known, list) and sys.argv[2] in known else 1)
+PY
+}
+PROGRAMS=none
+MIG=(env CODE_VAULT_SNAP_CONFIG="$CONF/snap.json" CODE_VAULT_WEB_DIR="$WEB")
+[[ -z "$R" ]] || MIG+=(CODE_VAULT_SNAP_LOCK="$STATE/test-snap.lock")   # 仅测试：真实环境用 snap.json 里的目录
+check_rsync() { # 同步容器里的 rsync 客户端（Q2）：低于 3.1.0 停；不是验证过的 3.5.2 只提示，以装好后的试列为准
+  local line
+  line="$(pct exec "$SYNC_CTID" -- rsync --version 2>/dev/null | head -n 1 || true)"
+  RSYNC_VERSION="$(sed -n 's/^rsync  *version  *v\{0,1\}\([0-9][0-9.]*\).*/\1/p' <<<"$line")"
+  if [[ -z "$RSYNC_VERSION" ]]; then
+    stop_or_note "读不到同步容器 $SYNC_CTID 里 rsync 的版本（rsync --version 没有输出）"
+  elif [[ "$(printf '%s\n3.1.0\n' "$RSYNC_VERSION" | sort -V | head -n 1)" != 3.1.0 ]]; then
+    stop_or_note "同步容器里的 rsync 是 $RSYNC_VERSION，低于 3.1.0，实时浏览用不了。先在容器里升级 rsync"
+  elif [[ "$RSYNC_VERSION" != 3.5.2 ]]; then
+    say 注意 "同步容器里的 rsync 是 $RSYNC_VERSION：实时浏览只在 3.5.2 上验证过，装好后会用每台电脑的浏览账号试列一次根目录，以试列的结果为准"
+  else
+    say 检测 "同步容器里的 rsync 是 $RSYNC_VERSION（验证过的版本）"
+  fi
+}
+RSYNC_VERSION=""
+if [[ "$MODE" == upgrade ]]; then
+  HOST_SNAP="$(sha "$SBIN/code-vault-snap")"
+  if [[ -n "$HOST_SNAP" && "$HOST_SNAP" == "$BASE_SNAP" ]]; then
+    PROGRAMS=f3d0b72; why="等于 f3d0b72 基线：首次升级"
+  elif [[ -n "$HOST_SNAP" && "$HOST_SNAP" == "$REPO_SNAP" ]]; then
+    PROGRAMS=v2; why="等于仓库里这一份：重复运行"
+  elif [[ -n "$HOST_SNAP" ]] && known_v2 "$HOST_SNAP"; then
+    PROGRAMS=v2; why="是这个脚本装过的 v2（web.json 的 v2_snap_sha256）：重复运行"
+  else
+    PROGRAMS=unknown; why="既不是 f3d0b72 基线 $BASE_SNAP，也不是这个脚本装过的任何 v2"
+  fi
+  say 检测 "宿主机的 code-vault-snap：sha256 ${HOST_SNAP:-（没有这个文件）}，$why"
+  [[ "$PROGRAMS" != unknown ]] || stop_or_note "宿主机上的程序认不出来，不能判断 config 里的文件现在是否生效。先运行 bash deploy/pve/rollback.sh --programs 换回 f3d0b72，或者把这个 sha256 和原因告诉维护者"
+  if ! ct_running "$SYNC_CTID"; then
+    stop_or_note "同步容器 $SYNC_CTID 没有运行，读不到 rsync 的版本和电脑的配置。先运行 pct start $SYNC_CTID"
+  else
+    check_rsync
+    if [[ "$PROGRAMS" != unknown ]]; then
+      rc=0; "${MIG[@]}" python3 -B "$REPO/system/code-vault-intake" migrate --programs "$PROGRAMS" --check \
+        --plan-out "$TMP/plan.json" || rc=$?
+      case $rc in
+        0) ;;
+        3) [[ $ALLOW_UNMIGRATED == 1 ]] || stop_or_note "有电脑表示不了（见上面每台电脑的原因和处理办法）。确认后加 --allow-unmigrated 再运行：这些电脑保持修订 0，沿用电脑自己的目录" ;;
+        *) stop_or_note "迁移检查没有做完（退出码 $rc）" ;;
+      esac
+    fi
+  fi
+else
+  say 检测 "全新部署：没有要迁移的电脑；同步容器建好后检查它的 rsync"
+fi
+if [[ $CHECK == 1 ]]; then
+  if [[ ${#STOPS[@]} -eq 0 ]]; then
+    say 检查 "可以安装。什么都没有改"
+    exit 0
+  fi
+  say 检查 "安装会停下（${#STOPS[@]} 处，见上面）。什么都没有改"
+  exit 3
+fi
+
 # ---------- 1. 停下定时备份，等正在跑的一轮结束 ----------
 if [[ -f "$UNITS/code-vault-snap.timer" ]]; then
   systemctl stop code-vault-snap.timer
@@ -107,7 +198,7 @@ if [[ -f "$UNITS/code-vault-snap.timer" ]]; then
   say 完成 "定时备份已暂停（脚本结束前会重新启用）"
 fi
 resume_timer() { [[ ! -f "$UNITS/code-vault-snap.timer" ]] || systemctl enable --now code-vault-snap.timer || true; }
-trap resume_timer EXIT
+trap 'rm -rf -- "$TMP"; resume_timer' EXIT
 
 # ---------- 2. 全新部署：父数据集、宿主机配置、同步容器 ----------
 if [[ "$MODE" == fresh ]]; then
@@ -164,6 +255,7 @@ PY
  "max_delete_ratio": 0.2, "ssh_connect_timeout": 15, "sources": []}
 JSON
     chmod 0644 /etc/code-vault/sync.json'
+  check_rsync
   put "$REPO/system/code-vault-snap.service" "$UNITS/code-vault-snap.service" 0644
   put "$REPO/system/code-vault-snap.timer" "$UNITS/code-vault-snap.timer" 0644
 fi
@@ -171,7 +263,7 @@ fi
 # ---------- 3. 备份现在的程序和快照清单，再装新程序 ----------
 n=1; while [[ -e "$BACKUP" ]]; do n=$((n + 1)); BACKUP="$STATE/backup/$STAMP-$n"; done
 install -d -m 0700 "$BACKUP/host" "$BACKUP/ct"
-for f in code-vault-snap code_vault_common.py code-vault-gate code-vault-intake; do
+for f in code-vault-snap code_vault_common.py code-vault-gate code-vault-intake code-vault-live; do
   [[ ! -f "$SBIN/$f" ]] || cp -p "$SBIN/$f" "$BACKUP/host/$f"
 done
 ct_start "$SYNC_CTID"
@@ -188,10 +280,21 @@ done
 [[ -n "$(jget "$RECORD" first_backup)" ]] || FIRST_BACKUP="${BACKUP#"$R"}"
 say 备份 "现在的程序和快照清单：${BACKUP#"$R"}"
 
+# 迁移（设计 §9，主管裁决）：在装新程序之前，用仓库里马上要装的 intake 和 common，结果必须和第 0 步的检查相同。
+# 宿主机这时还是原来的程序：迁移没做完就停下，f3d0b72 不读 web 目录，恢复定时备份是安全的，重跑还是首次升级。
+if [[ "$PROGRAMS" == f3d0b72 || "$PROGRAMS" == v2 ]]; then
+  allow=(); [[ $ALLOW_UNMIGRATED == 0 ]] || allow=(--allow-unmigrated)
+  rc=0; "${MIG[@]}" python3 -B "$REPO/system/code-vault-intake" migrate --programs "$PROGRAMS" --expect "$TMP/plan.json" \
+    --backup-dir "$BACKUP/web-config" "${allow[@]}" || rc=$?
+  [[ $rc -eq 0 ]] || die "迁移没有完成（退出码 $rc，原因见上面），新程序没有装，宿主机还是原来的程序。处理后重新运行"
+  say 完成 "迁移：每台电脑的勾选、加入记录和浏览账号已就绪${allow[*]:+（表示不了的电脑保持修订 0）}"
+fi
+
 put "$REPO/system/code_vault_common.py" "$SBIN/code_vault_common.py" 0644
-for f in code-vault-snap code-vault-gate code-vault-intake; do put "$REPO/system/$f" "$SBIN/$f" 0755; done
+for f in code-vault-snap code-vault-gate code-vault-intake code-vault-live; do put "$REPO/system/$f" "$SBIN/$f" 0755; done
 pct push "$SYNC_CTID" "$REPO/system/code_vault_common.py" /usr/local/bin/code_vault_common.py --perms 0644
 pct push "$SYNC_CTID" "$REPO/system/code-vault-sync" /usr/local/bin/code-vault-sync --perms 0755
+pct exec "$SYNC_CTID" -- install -d -o root -g root -m 0755 /var/lib/code-vault-browse
 say 完成 "同步容器里的程序已更新"
 
 # ---------- 4. 只读小接口和请求处理 ----------
@@ -202,7 +305,8 @@ id cvgate >/dev/null 2>&1 || {
 install -d -m 0755 "$WEB" "$WEB/config" "$WEB/request" "$WEB/status" "$WEB/join" "$WEB/result" "$WEB/sources" "$SOCK"
 install -d -m 0700 "$WEB/queue"
 own cvgate:cvgate "$WEB/queue" "$SOCK"
-for u in code-vault-gate.service code-vault-intake.path code-vault-intake.service; do
+for u in code-vault-gate.service code-vault-intake.path code-vault-intake.service code-vault-live.socket \
+         code-vault-live.service; do
   put "$REPO/deploy/pve/$u" "$UNITS/$u" 0644
 done
 DROPIN="$UNITS/code-vault-gate.service.d"
@@ -220,9 +324,10 @@ apply_hardening() {
     rm -f "$DROPIN/10-hardening.conf" "$DROPIN/20-sync-rootfs.conf"
   fi
   systemctl daemon-reload
-  systemctl enable code-vault-gate.service code-vault-intake.path >/dev/null
+  systemctl enable code-vault-gate.service code-vault-intake.path code-vault-live.socket >/dev/null
   systemctl restart code-vault-gate.service
-  systemctl start code-vault-intake.path
+  systemctl start code-vault-intake.path code-vault-live.socket
+  systemctl try-restart code-vault-live.service   # 已经在跑的换成新程序；没在跑的等第一次请求时由 socket 启动
 }
 apply_hardening
 gate_selftest() { # 小接口能否列出一个现有时间点的内容。0 能；1 不能；2 还没有时间点可测
@@ -268,8 +373,6 @@ pct exec "$WEB_CTID" -- bash -euo pipefail -c '
   id vaultweb >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /var/lib/vault-web --shell /usr/sbin/nologin vaultweb
   install -d -o vaultweb -g vaultweb -m 0700 /var/lib/vault-web
   install -d -o root -g root -m 0755 /opt'
-TMP="$(mktemp -d)"
-trap 'rm -rf -- "$TMP"; resume_timer' EXIT
 tar -C "$REPO" --exclude='__pycache__' --owner=0 --group=0 -cf "$TMP/app.tar" vault_web snapshot_ui web/pve deploy/pc \
   system/zfs-vault-agent system/code_vault_common.py system/code-vault-restore system/zfs-autosnap \
   system/zfs-autosnap-admin system/org.ppbox.zfs-autosnap.policy
@@ -297,10 +400,25 @@ if ! pct exec "$WEB_CTID" -- test -s /var/lib/vault-web/auth.json; then
     PYTHONPATH=/opt/snapshot-ui python3 -B -m vault_web set-password >/dev/null
 fi
 
+# ---------- 5b. 用每台电脑的浏览账号试列一次根目录（设计 §9；Q2：rsync 不是 3.5.2 时以这次的结果为准） ----------
+names() { python3 -B -c 'import json, sys; print("\n".join(sorted(json.load(open(sys.argv[1], encoding="utf-8")).get("sources", {}))))' "$1"; }
+UNMIGRATED=""
+[[ ! -f "$TMP/plan.json" ]] || UNMIGRATED="$(python3 -B -c 'import json, sys; print(" ".join(i["name"] for i in json.load(open(sys.argv[1], encoding="utf-8"))["plan"] if i["status"] != "ok"))' "$TMP/plan.json")"
+while read -r name; do
+  [[ -n "$name" ]] || continue
+  if answer="$("${MIG[@]}" python3 -B "$SBIN/code-vault-live" --once \
+       "{\"v\": 1, \"verb\": \"ls\", \"source\": \"$name\", \"root_index\": 0, \"rel\": \"\"}" 2>/dev/null)"; then
+    say 试列 "$name：以 vb-$name 的身份列出了根目录"
+  else
+    say 注意 "$name：以 vb-$name 的身份试列根目录没有成功（${answer:-没有回答}）。电脑在线时运行 bash deploy/pve/verify.sh 再试"
+  fi
+done < <(names "$CONF/snap.json")
+
 # ---------- 6. 记录这次部署，重新启用定时备份 ----------
-python3 -B - "$RECORD" "$WEB_CTID" "$WEB_IP" "$GW" "$WEB_PORT" "$GATE_HARDENING" "${FIRST_BACKUP:-}" "${BACKUP#"$R"}" "$MODE" <<'PY'
+python3 -B - "$RECORD" "$WEB_CTID" "$WEB_IP" "$GW" "$WEB_PORT" "$GATE_HARDENING" "${FIRST_BACKUP:-}" "${BACKUP#"$R"}" "$MODE" \
+  "$REPO_SNAP" "$RSYNC_VERSION" "$PROGRAMS" "$UNMIGRATED" <<'PY'
 import json, os, sys
-path, ctid, ip, gw, port, hardening, first, last, mode = sys.argv[1:10]
+path, ctid, ip, gw, port, hardening, first, last, mode, snap_sha, rsync, programs, unmigrated = sys.argv[1:14]
 try:
     rec = json.load(open(path, encoding="utf-8"))
 except (OSError, ValueError):
@@ -309,6 +427,11 @@ rec.update({"web_ctid": int(ctid), "web_ip": ip, "gw": gw, "web_port": int(port)
 rec.setdefault("installed_as", mode)
 if first:
     rec["first_backup"] = first
+# what this install put on the host (install.sh tells a v2 it installed from an unknown program by this list),
+# the rsync client found in the sync container (verify.sh prints it), the branch it migrated by and who is not migrated
+known = rec.get("v2_snap_sha256") if isinstance(rec.get("v2_snap_sha256"), list) else []
+rec["v2_snap_sha256"] = known + ([snap_sha] if snap_sha not in known else [])
+rec.update({"sync_rsync_version": rsync or None, "migrated_from": programs, "unmigrated": unmigrated.split()})
 with open(path + ".new", "w", encoding="utf-8") as fh:
     json.dump(rec, fh, indent=2)
     fh.write("\n")
@@ -330,5 +453,8 @@ if [[ "$MODE" == upgrade ]]; then
   echo "下一步：打开页面，点「添加电脑」，电脑名和根目录填现有的（例如 desktop 和 /data），在那台电脑上运行生成的命令。"
 else
   echo "下一步：打开页面，点「添加电脑」，在电脑上运行生成的命令。"
+fi
+if [[ -n "$UNMIGRATED" ]]; then
+  echo "这些电脑没有迁移，保持修订 0：$UNMIGRATED。在页面上先勾选再保存，之前沿用电脑自己的目录（原因见上面「表示不了」）。"
 fi
 echo "检查部署：bash deploy/pve/verify.sh"

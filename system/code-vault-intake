@@ -16,6 +16,10 @@ Three kinds of request exist, and that is the whole list:
 A refused request answers with a stable code (contract: vault_web/contract.py ERRORS) and a
 message for the user.
 
+`code-vault-intake migrate` is for install.sh alone (design §9, decision Q1): it gives every computer the
+PVE selection that backs up exactly what it backs up now (revision 1), its enrolment record and its
+live-browsing account; `--check` only reports.  See migration_plan.
+
 None of them deletes a snapshot, releases a hold or changes retention: this
 program never calls `zfs destroy`, `zfs release` or `zfs set`, and never edits
 the retention keys of snap.json.  Removing a directory only stops future
@@ -341,14 +345,19 @@ def _ct_ip(bins: Bins, ctid: int) -> str:
     raise RuntimeError("cannot determine the sync container's IP address")
 
 
+def _sync_entry(sync_cfg: Any, name: str) -> tuple[dict[str, Any], str | None]:
+    """A computer's entry in the container's sync.json and the root it really syncs from (rrsync_root), or None."""
+    entries = sync_cfg.get("sources") if isinstance(sync_cfg, dict) else None
+    entry = next((e for e in entries or [] if isinstance(e, dict) and e.get("name") == name), None) or {}
+    root, err = cvc.validate_vault_root(entry.get("rrsync_root"))
+    return entry, None if err else root
+
+
 def _adopt_record(bins: Bins, ctid: int, j: dict[str, Any]) -> str:
     """A computer registered before the page existed has no record here yet.  Its root is the one
     the container really syncs from (sync.json), not what was typed on the page."""
-    sync_cfg = json.loads(_ct(bins, ctid, "read-sync"))
-    entries = sync_cfg.get("sources") if isinstance(sync_cfg, dict) else None
-    entry = next((e for e in entries or [] if isinstance(e, dict) and e.get("name") == j["name"]), None)
-    root, err = cvc.validate_vault_root(entry.get("rrsync_root") if entry else None)
-    if err or root is None:
+    _entry, root = _sync_entry(json.loads(_ct(bins, ctid, "read-sync")), j["name"])
+    if root is None:
         raise RuntimeError(f"the container's sync.json has no usable rrsync_root for {j['name']}")
     _write("sources", j["name"], {"root": root, "host": j["host"], "port": j["port"],
                                   "adopted_at": cvc.iso_utc(cvc.get_now())})
@@ -533,7 +542,280 @@ def _expire(kind: str) -> None:
             continue
 
 
-def main() -> int:
+# ------------------------------------------------------------------ migrate
+
+MIGRATE_USAGE = ("usage: code-vault-intake migrate --programs f3d0b72|v2 [--check] [--plan-out FILE] "
+                 "[--expect FILE] [--allow-unmigrated] [--backup-dir DIR]")
+UNMIGRATED_ADVICE = "在页面上先勾选再保存，之前沿用电脑自己的目录"
+SYNC_STATE_DIR = "/var/lib/code-vault-sync"   # where CT_HELPER's read-state looks (the default state_dir)
+PLAN_KEYS = ("name", "root", "branch", "status", "doc", "revision", "selection")   # what --expect compares
+PROGRAMS_TEXT = {"f3d0b72": "宿主机程序是 f3d0b72（不读 web 目录，config 里的文档现在不生效）",
+                 "v2": "宿主机程序是已经装过的 v2（config 里的文档现在生效）"}
+DOC_TEXT = {"none": "没有", "selection": "v2 勾选", "schema1-empty": "加入电脑时写的空起点（schema 1，没有目录）",
+            "schema1-dirs": "A 版页面的目录设置（schema 1）", "unreadable": "读不了", "unknown": "认不出的内容"}
+BRANCH_TEXT = {"new": "按电脑现在的配置新建勾选",
+               "replace": "首次升级：先备份这份文档，再按电脑现在的配置替换",
+               "keep_v2": "重复运行：已有 v2 勾选，不改动",
+               "keep_empty": "重复运行：加入后还没有勾选（修订 0，什么都不备份，页面上也什么都没勾），不改动",
+               "keep_as_is": "重复运行：这份文档在生效，但不能当作勾选，不改动"}
+
+
+def _doc(name: str) -> tuple[str, dict[str, Any] | None]:
+    """What config/<name>.json is (DOC_TEXT): read as code-vault-snap's load_host_web_input reads it."""
+    data, missing, err = cvc.safe_read_bounded_json(_web("config", f"{name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES)
+    if missing:
+        return "none", None
+    if err or not isinstance(data, dict):
+        return "unreadable", None
+    if data.get("schema") == 1:   # only `dirs` decides what is synced: with none, nothing is
+        if set(data) - {"schema", "updated_at", *cvc.HOST_VAULT_KEYS} or not isinstance(data.get("dirs"), list):
+            return "unknown", data
+        return ("schema1-dirs" if data["dirs"] else "schema1-empty"), data
+    return ("selection" if (cvc.saved_selection_revision(data) or 0) >= 1 else "unknown"), data
+
+
+def _pc_config(bins: Bins, ctid: int, name: str, root: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The computer's own vault config as the sync container last took it (sync-state.json
+    last_valid_vault_config: only the computer's config, never merged with PVE settings, design §9)."""
+    try:
+        state = json.loads(_ct(bins, ctid, "read-state", name))
+    except RuntimeError:
+        return None, "读不到同步容器里这台电脑的状态文件（sync-state.json）"
+    except ValueError:
+        return None, "同步容器里这台电脑的状态文件不是合法的 JSON"
+    raw = state.get("last_valid_vault_config") if isinstance(state, dict) else None
+    if raw is None:
+        return None, "同步容器还没有成功取到过这台电脑的配置（状态文件里没有 last_valid_vault_config）"
+    clean, err = cvc.validate_vault_config(raw, expected_root=root)
+    if clean is None:
+        return None, f"同步容器缓存的电脑配置不合法：{cvc.reason_zh(err or 'invalid')}"
+    return clean, None
+
+
+def _selection_lines(sel: dict[str, Any]) -> list[str]:
+    g = sel["globals"]
+    lines = [f"单元 {u['path']}  排除：{'、'.join(u['exclude']) or '无'}" for u in sel["units"]]
+    return lines + [f"全局：排除 {'、'.join(g['exclude']) or '无'}；保留 .env：{'是' if g['keep_env'] else '否'}；"
+                    f"遵守 .gitignore：{'是' if g['respect_gitignore'] else '否'}"]
+
+
+def _strs(value: Any) -> list[str]:
+    return sorted({v for v in value if isinstance(v, str)}) if isinstance(value, list) else []
+
+
+def _vault_diff(old: dict[str, Any], pc: dict[str, Any]) -> list[str]:
+    """How the A page's directory settings (schema 1) differ from the computer's own config."""
+    out = []
+    for label, a, b in (("目录", _strs(old.get("dirs")), pc["dirs"]), ("全局排除", _strs(old.get("exclude")), pc["exclude"])):
+        only_old, only_pc = sorted(set(a) - set(b)), sorted(set(b) - set(a))
+        if only_old:
+            out.append(f"{label}：只有 A 版文档里有 {'、'.join(only_old)}")
+        if only_pc:
+            out.append(f"{label}：只有电脑配置里有 {'、'.join(only_pc)}")
+    old_ex = old.get("dir_excludes") if isinstance(old.get("dir_excludes"), dict) else {}
+    pc_ex = pc["dir_excludes"]
+    for d in sorted({k for k in old_ex if isinstance(k, str)} | set(pc_ex)):
+        a, b = _strs(old_ex.get(d)), sorted(pc_ex.get(d, []))
+        if a != b:
+            out.append(f"{d} 的排除：A 版文档 {'、'.join(a) or '无'}；电脑配置 {'、'.join(b) or '无'}")
+    return out or ["和电脑配置完全相同"]
+
+
+def _plan_one(item: dict[str, Any], programs: str, bins: Bins, ctid: int) -> None:
+    """Fill in one computer's branch (migration_plan): `status` stays `unmigrated`, with `reason` and `advice`,
+    unless what is done keeps what is backed up exactly as it is now."""
+    name, root = item["name"], item["root"]
+    kind, data = _doc(name)
+    item["doc"] = kind
+    if kind == "selection":
+        item["details"].append(f"config 里的勾选是修订 {data['revision']}")
+    if programs == "v2" and kind != "none":
+        if kind in ("selection", "schema1-empty"):
+            item.update(branch="keep_v2" if kind == "selection" else "keep_empty", status="ok",
+                        revision=data["revision"] if kind == "selection" else 0)
+            return
+        item["branch"] = "keep_as_is"
+        if kind == "schema1-dirs":
+            item.update(reason="这是 A 版页面留下的目录设置：现在的轮次按它备份，页面上却显示什么都没勾",
+                        advice="在页面上先勾选再保存，之前按 PVE 上这份旧设置备份")
+        else:
+            item.update(reason=f"config/{name}.json {DOC_TEXT[kind]}，不会被覆盖",
+                        advice=f"先在 PVE 上检查 {_web('config', name + '.json')}；修好之前这台电脑的备份轮次会失败，页面上也不能保存勾选")
+        return
+    item["branch"] = "new" if kind == "none" else "replace"
+    if kind in ("unreadable", "unknown"):
+        item["reason"] = f"config/{name}.json {DOC_TEXT[kind]}"
+        item["advice"] = f"先在 PVE 上检查 {_web('config', name + '.json')}；或者加 --allow-unmigrated：先备份再挪走，这台电脑沿用自己的目录"
+        return
+    pc, pc_err = _pc_config(bins, ctid, name, root)
+    if kind.startswith("schema1") and pc:
+        item["details"] += ["A 版文档和电脑配置的差异："] + ["  " + line for line in _vault_diff(data or {}, pc)]
+    selection, sel_err = cvc.selection_from_vault_config(pc, root=root) if pc else (None, pc_err)
+    if selection is None:
+        item["reason"] = sel_err
+        return
+    revision = data["revision"] + 1 if kind == "selection" else 1
+    item.update(status="ok", revision=revision, selection=selection)
+    item["details"] += [f"按电脑现在的配置生成修订 {revision}："] + ["  " + line for line in _selection_lines(selection)]
+
+
+def migration_plan(snap: dict[str, Any], bins: Bins, programs: str) -> list[dict[str, Any]]:
+    """What migrate does for each computer of snap.json (design §9; the coordinator's rulings on subtask 5),
+    decided before anything is written; `--check` prints it and stops there.
+
+    `programs` is what install.sh found on the host before installing anything: `f3d0b72` (its code-vault-snap
+    is the baseline, which never reads the web dir) or `v2` (one this install.sh installed: the web dir is in
+    effect).  Branches (BRANCH_TEXT):
+      f3d0b72: no document -> `new`; any document -> `replace` (backed up first; a v2 selection gets the
+               revision after its own).  An unreadable or unknown one cannot be replaced: unmigrated.
+      v2:      a v2 selection -> `keep_v2`; enrolment's empty start -> `keep_empty`; no document -> `new`;
+               the A page's directories, unreadable or unknown -> `keep_as_is`, unmigrated.
+    `new` and `replace` make the selection with common.selection_from_vault_config from the computer's own config;
+    when it cannot say the same, the computer is unmigrated with the reason."""
+    ctid = int(snap["ctid"])
+    try:
+        sync_cfg = json.loads(_ct(bins, ctid, "read-sync"))
+    except (RuntimeError, ValueError):
+        sync_cfg = None
+    sync_ok = isinstance(sync_cfg, dict) and sync_cfg.get("state_dir", SYNC_STATE_DIR) == SYNC_STATE_DIR
+    plan = []
+    for name in sorted(snap["sources"]):
+        item: dict[str, Any] = {"name": name, "programs": programs, "root": None, "branch": None,
+                                "status": "unmigrated", "doc": None, "revision": None, "selection": None,
+                                "reason": None, "advice": UNMIGRATED_ADVICE, "details": [], "host": None, "port": None}
+        plan.append(item)
+        entry, root = _sync_entry(sync_cfg, name)
+        info, info_err = cvc.read_web_object("sources", name)
+        if not sync_ok:
+            item["reason"] = f"读不到同步容器的 sync.json，或者它的 state_dir 不是 {SYNC_STATE_DIR}"
+        elif root is None:
+            item["reason"] = "同步容器的 sync.json 里没有这台电脑可用的根目录（rrsync_root）"
+        elif info_err or (info and isinstance(info.get("root"), str) and info["root"] != root):
+            item["reason"] = f"PVE 上这台电脑的加入记录读不了，或者其中的根目录和同步容器里的 {root} 不一致"
+        else:
+            item.update(root=root, host=entry.get("host"), port=entry.get("port", 22))
+            _plan_one(item, programs, bins, ctid)
+        if item["reason"]:
+            item["advice"] = item["advice"] if item["root"] else "先在 PVE 上检查同步容器的 /etc/code-vault/sync.json 和 sources/ 下的加入记录"
+    return plan
+
+
+def plan_report(plan: list[dict[str, Any]]) -> list[str]:
+    out = []
+    for item in plan:
+        out.append(f"[迁移] {item['name']}（根目录 {item['root'] or '未知'}）")
+        doc = DOC_TEXT.get(item["doc"], "没有读") if item["doc"] else "没有读"
+        out.append(f"       依据：{PROGRAMS_TEXT[item['programs']]}；config/{item['name']}.json：{doc}")
+        if item["branch"]:
+            out.append(f"       分支：{BRANCH_TEXT[item['branch']]}")
+        out += ["       " + line for line in item["details"]]
+        if item["status"] != "ok":
+            out.append(f"       表示不了：{item['reason']}")
+            out.append(f"       怎么办：{item['advice']}")
+    bad = [i["name"] for i in plan if i["status"] != "ok"]
+    out.append(f"[迁移] 共 {len(plan)} 台电脑；" + (f"{len(bad)} 台表示不了：{'、'.join(bad)}" if bad else "全部可以迁移"))
+    return out
+
+
+def _plan_key(plan: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: item[k] for k in PLAN_KEYS} for item in plan]
+
+
+def _back_up(path: str, backup_dir: str | None, name: str) -> None:
+    if not backup_dir:
+        raise RuntimeError("--backup-dir is needed to replace a document")
+    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+    with open(path, "rb") as src:
+        saved = src.read()
+    fd = os.open(os.path.join(backup_dir, f"{name}.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as dst:
+        dst.write(saved)
+        dst.flush()
+        os.fsync(dst.fileno())
+
+
+def apply_migration(plan: list[dict[str, Any]], snap: dict[str, Any], bins: Bins, backup_dir: str | None) -> None:
+    """First what is backed up (records and documents, all computers), then the live-browsing accounts."""
+    now = cvc.iso_utc(cvc.get_now())
+    for item in plan:
+        name, path = item["name"], _web("config", f"{item['name']}.json")
+        if item["root"] is None:
+            continue                                   # nothing is known to set up for it (listed as unmigrated)
+        if not (cvc.read_web_object("sources", name)[0] or {}).get("root"):
+            _write("sources", name, {"root": item["root"], "host": item["host"], "port": item["port"], "migrated_at": now})
+        if item["branch"] == "replace":
+            _back_up(path, backup_dir, name)
+            if item["status"] != "ok":
+                os.unlink(path)    # backed up above; without it the rounds keep using the computer's own config
+        if item["status"] == "ok" and item["branch"] in ("new", "replace"):
+            if item["branch"] == "new" and os.path.lexists(path):
+                raise RuntimeError(f"config/{name}.json appeared while migrating; nothing was written over it")
+            _write("config", name, cvc.selection_document(item["selection"], item["revision"], now))
+    for item in plan:
+        if item["root"] is not None:
+            browse_account(bins, int(snap["ctid"]), item["name"])
+
+
+def migrate(argv: list[str]) -> int:
+    """install.sh's entry (design §9, decision Q1).  0: done (or, with --check, nothing to stop for); 3: some
+    computer is unmigrated (stopped before writing, unless --allow-unmigrated); 1: stopped (the plan is not the
+    one --expect holds, or a step failed: what is done stays done); 2: usage."""
+    opts: dict[str, Any] = {"check": False, "allow_unmigrated": False, "programs": None, "plan_out": None,
+                            "expect": None, "backup_dir": None}
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        key = arg[2:].replace("-", "_")
+        if arg in ("--check", "--allow-unmigrated"):
+            opts[key] = True
+        elif arg in ("--programs", "--plan-out", "--expect", "--backup-dir") and args:
+            opts[key] = args.pop(0)
+        else:
+            opts["programs"] = None
+            break
+    if opts["programs"] not in PROGRAMS_TEXT:
+        print(MIGRATE_USAGE, file=sys.stderr)
+        return 2
+    snap, bins = load_snap_json(), Bins()
+    plan = migration_plan(snap, bins, opts["programs"])
+    print("\n".join(plan_report(plan)))
+    if opts["plan_out"]:
+        cvc.atomic_write_json(opts["plan_out"], {"plan": _plan_key(plan)}, 0o600)
+    unmigrated = [item["name"] for item in plan if item["status"] != "ok"]
+    if opts["check"]:
+        return 3 if unmigrated else 0
+    if opts["expect"]:
+        expected, _missing, err = cvc.safe_read_bounded_json(opts["expect"], max_bytes=4 * 1024 * 1024)
+        if err or not isinstance(expected, dict) or expected.get("plan") != _plan_key(plan):
+            print("[停止] 迁移的结果和安装前的检查不一致（这期间电脑的配置或 PVE 上的文件变了），什么都没有写。"
+                  "请重新运行 install.sh --check 对照后再安装", file=sys.stderr)
+            return 1
+    if unmigrated and not opts["allow_unmigrated"]:
+        print(f"[停止] 有 {len(unmigrated)} 台电脑表示不了：{'、'.join(unmigrated)}，什么都没有写。确认后加 "
+              "--allow-unmigrated 再运行（这些电脑保持修订 0）", file=sys.stderr)
+        return 3
+    os.makedirs(cvc.web_dir(), mode=0o755, exist_ok=True)
+    with open(_web(".intake.lock"), "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            snap_lock = _lock_snap(snap)
+            try:
+                apply_migration(plan, snap, bins, opts["backup_dir"])
+            finally:
+                snap_lock.close()
+        except (RuntimeError, OSError, ValueError) as exc:
+            print(f"[停止] 迁移没有做完：{exc}。已经做完的电脑不受影响，修好后重新运行 install.sh", file=sys.stderr)
+            return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["migrate"]:
+        return migrate(args[1:])
+    if args:
+        print("usage: code-vault-intake [migrate ...]", file=sys.stderr)
+        return 2
     os.makedirs(cvc.web_dir(), mode=0o755, exist_ok=True)
     with open(_web(".intake.lock"), "a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
