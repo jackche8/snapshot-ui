@@ -193,13 +193,25 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return jar[COOKIE].value if COOKIE in jar else None
 
+    def _drop(self, length: int) -> None:
+        while length > 0:
+            chunk = self.rfile.read(min(MAX_BODY, length))
+            if not chunk:
+                return
+            length -= len(chunk)
+
     def _body(self, path: str) -> dict[str, Any]:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if length < 0 or length > MAX_BODY:
-            self.close_connection = True  # 没读的请求体不能留在连接里被当成下一个请求
+        if length > MAX_BODY:
+            # 太大的请求体也读完（分块读，读了就丢）再回答：对方还在发的时候就回答并关连接，对方的发送会失败，
+            # 读不到这个回答
+            self._drop(length)
+            raise ServiceError(TOO_LARGE.get(path, "request_too_large"))
+        if length < 0:
+            self.close_connection = True  # 不知道请求体有多长，读不完：不能留在连接里被当成下一个请求
             raise ServiceError(TOO_LARGE.get(path, "request_too_large"))
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
@@ -222,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
         api = url.path.startswith("/api/")
         try:
-            # 请求体先整个读完（有上限），再做任何判断：这样被拒绝的请求也不会在连接里留下没读的数据
+            # 请求体先整个读完（超过上限的读了就丢），再做任何判断：这样被拒绝的请求也不会在连接里留下没读的数据
             self._posted = self._body(url.path) if method == "POST" else {}
             if url.path.startswith("/j/"):
                 self._join_route(method, url.path)

@@ -270,6 +270,26 @@ def test_answers_on_a_kept_connection_do_not_wait_for_the_browsers_acknowledgeme
     assert min(took[1:]) < 0.02, took
 
 
+def test_a_request_too_large_is_answered_after_all_of_it_is_read(chain: Chain) -> None:
+    """The service reads the whole announced body before it answers, also one over its limit (in pieces, dropped).
+    An answer written while the sender is still sending, on a connection closed right after, is one the sender never
+    reads: its sending fails first.  Eight megabytes over the limit, so the body cannot wait in the connection's
+    buffers: without the read this request ends in a broken connection, not in an answer.  Nothing of the body is
+    left on the connection either: the next request on it is answered as usual."""
+    from vault_web import contract, server
+
+    conn = http.client.HTTPConnection("127.0.0.1", chain.web.port, timeout=60)
+    for path, code in (("/api/selection", "selection_too_large"), ("/api/login", "request_too_large")):
+        conn.request("POST", path, body=b"x" * (server.MAX_BODY + 8 * 1024 * 1024),
+                     headers={"X-Requested-With": "vault-web", "Content-Type": "application/json"})
+        resp = conn.getresponse()
+        assert (resp.status, json.loads(resp.read())) == contract.error_body(code), path
+        conn.request("GET", "/api/session")
+        resp = conn.getresponse()
+        assert (resp.status, json.loads(resp.read())) == (200, {"logged_in": False, "password_set": True}), path
+    conn.close()
+
+
 def test_browse_preview_download_versions_and_restore(chain: Chain, tmp_path: Path) -> None:
     app = chain.projects / "app.py"
     app.write_text("print('v0')\n")
@@ -652,7 +672,10 @@ def test_a_save_the_host_has_not_finished_is_answered_with_its_id_and_its_result
     (chain.projects / "app.py").write_text("v0\n")
     chain.round(0)
     b = chain.web.browser().login()
-    monkeypatch.setattr(service, "RESULT_WAIT_SECONDS", 0.6)
+    # The host handles its queue in the order of the ids, and an id starts with the second it was made in.  A request
+    # sent after one that is still waiting comes a whole wait later (20 seconds outside this test): the wait here has
+    # to stay over one second, or the dry run and the save after it could be handled the other way round.
+    monkeypatch.setattr(service, "RESULT_WAIT_SECONDS", 1.1)
     queue, cfg_path = chain.web_dir / "queue", chain.web_dir / "config" / "desktop.json"
 
     def result(request_id: str) -> tuple[int, Any]:

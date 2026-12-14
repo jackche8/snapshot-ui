@@ -224,6 +224,22 @@ def test_gate_queues_requests_and_shows_status_files(rig: Rig) -> None:
     assert rig.get("/v1/join?id=../config/desktop")[0] == 400
 
 
+def test_a_request_too_large_is_answered_after_all_of_it_is_read(rig: Rig) -> None:
+    """The gate reads the whole announced body before it answers, also one over its limit (in pieces, dropped).  An
+    answer written while the page service is still sending, on a connection closed right after, is one it never
+    reads: its write to the closed connection fails first, and a selection that is too large comes out as a host
+    that does not answer.  One byte over the limit that happened now and then (the body goes out in a second write,
+    which could come after the gate had closed).  Four megabytes over, the body cannot wait in the socket's buffer:
+    without the read, that request never gets its answer."""
+    for over in (1, 4 * 1024 * 1024):
+        conn = _UnixConn(rig.sock)
+        conn.request("POST", "/v1/requests", body=b"x" * (rig.gate.MAX_REQUEST_BYTES + over))
+        resp = conn.getresponse()
+        assert (resp.status, json.loads(resp.read())) == (413, {"error": "request body missing or too large"}), over
+        conn.close()
+    assert os.listdir(rig.web / "queue") == []
+
+
 def test_a_file_that_cannot_be_read_is_never_taken_for_a_missing_one(rig: Rig, capfd: pytest.CaptureFixture[str]) -> None:
     """Review N2: /v1/sources names the files that are there but cannot be read (the page says so), without their path;
     a result or join file that cannot be read is an error, never "not done yet"."""
