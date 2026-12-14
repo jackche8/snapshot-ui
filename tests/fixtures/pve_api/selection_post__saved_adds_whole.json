@@ -108,7 +108,11 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/notes/archive"
+   ],
+   "widens": true,
+   "narrowed": []
   }
  }
 }

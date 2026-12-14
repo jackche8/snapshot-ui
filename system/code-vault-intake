@@ -143,7 +143,7 @@ def _write(kind: str, name: str, data: dict[str, Any]) -> None:
 
 
 def _read(kind: str, name: str) -> dict[str, Any] | None:
-    data, _missing, err = cvc.safe_read_bounded_json(_web(kind, f"{name}.json"), max_bytes=2 * cvc.MAX_REPORT_BYTES)
+    data, _missing, err = cvc.safe_read_bounded_json(_web(kind, f"{name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES)
     return data if err is None and isinstance(data, dict) else None
 
 
@@ -170,7 +170,7 @@ def read_page_config(name: str) -> dict[str, Any] | None:
     error and never "nothing saved": that would restart the revision at 0 and let any old page
     overwrite it.  Schema 1 is the empty start written when a computer joins (revision 0).
     """
-    data, missing, err = cvc.safe_read_bounded_json(_web("config", f"{name}.json"), max_bytes=2 * cvc.MAX_REPORT_BYTES)
+    data, missing, err = cvc.safe_read_bounded_json(_web("config", f"{name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES)
     if missing:
         return None
     if err or not isinstance(data, dict):
@@ -189,9 +189,11 @@ def apply_selection(req: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]
     same check the container repeats when a round applies it.  `base_revision` must be the revision
     the page started from, so two pages cannot silently overwrite each other.  A dry run goes through
     every check and writes nothing.  Both return the canonical selection, the one the page then shows,
-    the notices for it compared with the saved one (common.selection_notices), and `widens`: whether it
-    backs up anything the saved one does not (common.selection_widens, decision #20; the page allows
-    only saves that do not widen while the computer is offline)."""
+    the notices for it compared with the saved one (common.selection_notices), `widened`: where it may
+    back up something the saved one does not (common.selection_widened, decisions #20, #21; the page
+    lists each), `widens`: whether there is any such place (the page allows only saves that do not
+    widen while the computer is offline), and `narrowed`: where it stops backing up something the saved
+    one did (common.selection_narrowed, exact; the page lists each)."""
     dry_run = req.get("dry_run", False)
     if not isinstance(dry_run, bool):
         raise IntakeError("dry_run 只能是 true 或 false")
@@ -214,8 +216,9 @@ def apply_selection(req: dict[str, Any], snap: dict[str, Any]) -> dict[str, Any]
         raise IntakeError(f"勾选的内容太大（保存后约 {size} 字节，上限 {cvc.MAX_HOST_INPUT_BYTES} 字节），"
                           "请减少排除的项目后再保存；上一次保存的勾选不变")
     saved = cvc.canonical_selection({"globals": current.get("globals"), "units": current.get("units")}, root=root)[0]
+    widened = cvc.selection_widened(saved, selection)
     answer = {"selection": selection, "notices": cvc.selection_notices(saved or {"units": []}, selection),
-              "widens": cvc.selection_widens(saved, selection)}
+              "widened": widened, "widens": bool(widened), "narrowed": cvc.selection_narrowed(saved, selection)}
     if dry_run:
         return {"revision": None, **answer}
     _write("config", name, cvc.selection_document(selection, revision + 1, cvc.iso_utc(cvc.get_now())))

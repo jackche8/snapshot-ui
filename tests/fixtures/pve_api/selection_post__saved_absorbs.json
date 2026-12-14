@@ -83,7 +83,11 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/work"
+   ],
+   "widens": true,
+   "narrowed": []
   }
  }
 }

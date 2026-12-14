@@ -689,3 +689,25 @@ def test_join_script_stops_before_installing_when_the_download_was_tampered_with
     ok.write_text(script)
     res = _run_script(ok, pc, False)
     assert res.returncode == 1 and "openssh-server" in res.stderr and not (pc / "usr").exists()
+
+
+@pytest.mark.parametrize("used, stop, stopped", [
+    (8_996, 90, False),     # 89.96 %: shown as 90.0, but the host has not stopped (it compares the exact ratio)
+    (9_000, 90, True),
+    (7_000, 65, True),      # a stop threshold below the warning level: stopped is a warning too
+    (6_499, 65, False),
+    (7_999, 90, False),
+])
+def test_the_quota_view_judges_like_the_host_and_a_stop_is_a_warning(used: int, stop: int, stopped: bool) -> None:
+    """Reviewer S8: the page's `stopped` is the host's decision (exact ratio >= quota_stop_percent, code-vault-snap);
+    rounding is for display only; `warn` always includes `stopped`.  The overview stays within the contract."""
+    sys.path.insert(0, str(PROJECT_ROOT))
+    from vault_web import contract, service
+
+    view = service.usage_view({"used": used, "quota": 10_000, "stop_percent": stop})
+    assert view is not None and view["stopped"] is stopped and view["stopped"] is (used * 100.0 / 10_000 >= stop)
+    assert view["warn"] is (stopped or used * 100.0 / 10_000 >= service.USAGE_WARN_PERCENT)
+    fx = read_json(PROJECT_ROOT / "tests" / "fixtures" / "pve_api" / "overview__mixed.json")
+    body = fx["response"]["body"]
+    body["computers"][0]["vault_usage"] = view
+    assert contract.validate_response("GET", "/api/overview", 200, body) == []

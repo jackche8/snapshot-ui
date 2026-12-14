@@ -103,7 +103,11 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/projects/old"
+   ],
+   "widens": true,
+   "narrowed": []
   }
  }
 }

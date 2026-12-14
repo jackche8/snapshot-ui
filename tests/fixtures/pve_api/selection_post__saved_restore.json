@@ -109,7 +109,11 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/restore"
+   ],
+   "widens": true,
+   "narrowed": []
   }
  }
 }

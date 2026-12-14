@@ -4,6 +4,7 @@ The rig is the one in test_vault_page_rounds.py; split out so the two files run 
 
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 from pathlib import Path
@@ -89,6 +90,45 @@ def test_rechecking_a_folder_says_its_deletions_may_come_from_the_change(tmp_pat
     assert reasons and not any(cvc.SELECTION_CHANGED_NOTE in r for r in reasons), reasons
 
 
+@pytest.mark.parametrize("extra_uncheck", [False, True], ids=["rules_unchanged", "another_file_unchecked"])
+def test_deletions_are_judged_against_the_selection_not_the_stopped_content(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_uncheck: bool) -> None:
+    """Decision #22 (reviewer S4) with real rsync.  240 unchecked files keep their last version in the mirror; the
+    selection then backs up 26 entries.  24 of them go on the computer.  Whether or not another file is unchecked in
+    the same round, that is a deletion over the threshold (20): the stopped content never raises it.  When the rules
+    changed only the file-count drop is not judged.  Before: the extra uncheck measured the threshold against the 267
+    entries in the mirror (53) and the round was a clean backed_up, the new baseline."""
+    rig = PageRig(tmp_path, monkeypatch, f"code_vault_intake_deletions_{extra_uncheck}")
+    data, mirror = rig.p["remote_data"], Path(rig.p["mountpoint"]) / "data"
+    for i in range(240):
+        (data / "notes" / "big").mkdir(parents=True, exist_ok=True)
+        (data / "notes" / "big" / f"f{i:03d}.txt").write_text("x\n")
+    for i in range(23):
+        (data / "notes" / "keep").mkdir(parents=True, exist_ok=True)
+        (data / "notes" / "keep" / f"k{i:02d}.txt").write_text("k\n")
+    for name in ("a.txt", "b.txt"):
+        (data / "notes" / name).write_text("n\n")
+    (data / "projects").mkdir(exist_ok=True)
+    (data / "projects" / "app.py").write_text("v0\n")          # the computer's own config backs up projects
+    notes = {"path": "/data/notes", "include": None, "exclude": []}
+    assert rig.rnd(0).returncode == 0
+    assert _page_round(rig, 1320, [notes], 0)["report"]["status"] == "backed_up"
+    st = _page_round(rig, 2640, [{**notes, "exclude": ["big/"]}], 1)
+    assert (st["report"]["status"], _reasons(st)) == ("backed_up", []), "unchecking is not a drop"
+    assert len(list((mirror / "notes" / "big").iterdir())) == 240, "the last version stays"
+    for f in (data / "notes" / "keep").iterdir():
+        f.unlink()
+    (data / "notes" / "keep").rmdir()
+    st = _page_round(rig, 3960, [{**notes, "exclude": ["a.txt", "big/"] if extra_uncheck else ["big/"]}], 2)
+    reasons = _reasons(st)
+    assert st["report"]["status"] == "partial", reasons
+    deleted = [r for r in reasons if "删除 24 个" in r and "阈值 20" in r]
+    assert len(deleted) == 1, reasons
+    assert deleted[0].endswith(cvc.SELECTION_CHANGED_NOTE) is extra_uncheck
+    assert any("降幅" in r for r in reasons) is not extra_uncheck, "changed rules: no file-count drop check"
+    assert len(list((mirror / "notes" / "big").iterdir())) == 240
+
+
 def _f3d0b72_common() -> Any:
     """f3d0b72's code_vault_common (the computers keep that agent): its report validator decides what they accept."""
     top = subprocess.run(["git", "-C", str(SYSTEM_DIR), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
@@ -135,7 +175,10 @@ def test_a_round_whose_only_unit_hit_max_delete_is_failed_and_its_report_says_wh
 
 def test_the_page_gets_the_sizes_the_usage_and_the_applied_selection_from_the_round(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Design §5: a unit's size is its rsync --stats (what is backed up), an include item's is read from the mirror."""
+    """Design §5 with decision #23: a unit's size is its rsync --stats (what is backed up), an included file's is read
+    from the mirror (lstat), an included folder has none in phase 1 ("—" on the page).  Review S7: unchecking a file
+    inside an included folder keeps it in the mirror as its last version; the sizes only count what is backed up.
+    Before: the folder was walked in the mirror and still counted the unchecked file, more than its whole unit."""
     rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_sizes")
     data = rig.p["remote_data"]
     files = {"projects/app.py": 10, "projects/lib/util.py": 25, "projects/node_modules/m.js": 1000,
@@ -150,12 +193,19 @@ def test_the_page_gets_the_sizes_the_usage_and_the_applied_selection_from_the_ro
     assert st["report"]["status"] == "backed_up", _reasons(st)
     at = st["last_round"]["at"]
     assert st["selected_sizes"] == {
-        "/data/notes": {"bytes": 77, "files": 3, "at": at}, "/data/notes/plan": {"bytes": 70, "files": 2, "at": at},
+        "/data/notes": {"bytes": 77, "files": 3, "at": at},
         "/data/notes/todo.md": {"bytes": 7, "files": 1, "at": at}, "/data/projects": {"bytes": 35, "files": 2, "at": at}}
     assert st["applied_selection"] == cvc.canonical_selection(
         {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True}, "units": units}, root="/data")[0]
     usage = st["vault_usage"]
     assert usage["quota"] > 0 and usage["used"] >= 0 and usage["at"] == at, usage
+    less = [{**units[0], "exclude": ["plan/b.md"]}, units[1]]
+    st = _page_round(rig, 2640, less, 1)
+    at = st["last_round"]["at"]
+    assert (Path(rig.p["mountpoint"]) / "data" / "notes" / "plan" / "b.md").is_file(), "the last version stays"
+    assert st["selected_sizes"] == {
+        "/data/notes": {"bytes": 37, "files": 2, "at": at},
+        "/data/notes/todo.md": {"bytes": 7, "files": 1, "at": at}, "/data/projects": {"bytes": 35, "files": 2, "at": at}}
 
 
 def test_a_size_not_measured_this_round_keeps_its_last_value_while_it_is_selected() -> None:
@@ -167,5 +217,58 @@ def test_a_size_not_measured_this_round_keeps_its_last_value_while_it_is_selecte
     host_input = cvc.host_input_bytes({"selection": {"globals": {}, "units": [
         {"path": "/data/n", "include": ["plan/", "todo.md"], "exclude": []}, {"path": "/data/p", "include": None, "exclude": []}]}})
     assert snap.selected_paths({"dirs": ["/data/n", "/data/p"]}, host_input) == {
-        "/data/n", "/data/n/plan", "/data/n/todo.md", "/data/p"}
+        "/data/n", "/data/n/todo.md", "/data/p"}, "decision #23: an included folder has no size in phase 1"
     assert snap.selected_paths({"dirs": ["/data/p"]}, None) == {"/data/p"}
+
+
+def test_the_status_for_the_page_stays_within_its_bound_and_is_never_overwritten_blind(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review S6: the status file is written within cvc.MAX_WEB_FILE_BYTES (what the gate reads); the optional sizes
+    give way first (included files, then units) and the rest is kept.  A status that cannot be read (here: over the
+    bound, as an older version could leave it) is an error and stays as it is.  Before: it was read as {} and
+    overwritten, losing effective_config, last_round and vault_usage."""
+    web = tmp_path / "web"
+    (web / "status").mkdir(parents=True)
+    monkeypatch.setenv("CODE_VAULT_WEB_DIR", str(web))
+    snap = load_script_module(SYSTEM_DIR / "code-vault-snap", "code_vault_snap_status_bound")
+    deep = "/data/" + "/".join(["d" * 200] * 10)
+    eff = {"dirs": [deep], "root": "/data"}
+    assert snap.publish_web_status("desktop", effective_config=eff, last_round={"at": "T", "outcome": "synced"},
+                                   vault_usage={"used": 1, "quota": 2, "stop_percent": 90, "at": "T"}) is None
+    many = {f"{deep}/f{i:04d}.txt": {"bytes": 1, "files": 1, "at": "T"} for i in range(250)}
+    sizes = {deep: {"bytes": 250, "files": 250, "at": "T"}, **many}
+    assert len(cvc.json_file_bytes({"selected_sizes": sizes})) > cvc.MAX_WEB_FILE_BYTES
+    assert snap.publish_web_status("desktop", selected_sizes=sizes) is None
+    path = web / "status" / "desktop.json"
+    st = read_json(path)
+    assert path.stat().st_size <= cvc.MAX_WEB_FILE_BYTES
+    assert st["selected_sizes"] == {deep: sizes[deep]}, "included files' sizes go first, the unit's stays"
+    assert st["effective_config"] == eff and st["last_round"]["outcome"] == "synced" and st["vault_usage"]["used"] == 1
+
+    path.write_bytes(b'{"source": "desktop", "pad": "' + b"x" * cvc.MAX_WEB_FILE_BYTES + b'"}')
+    before = path.read_bytes()
+    err = snap.publish_web_status("desktop", last_round={"at": "T2", "outcome": "synced"})
+    assert err is not None and "unreadable" in err and path.read_bytes() == before
+
+
+def test_the_sizes_never_make_a_round_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review S6 with real rsync: a legal selection (a deep unit including 170 files, a few KB) whose sizes would not fit
+    in the sync result (256 KiB).  The round backs up as usual; the unit keeps its size, the included files' sizes give
+    way (the page shows "—").  Before: "sync result exceeded 262144 bytes hard limit", the round failed although the
+    files were already in the mirror."""
+    rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_dense")
+    data, mirror = rig.p["remote_data"], Path(rig.p["mountpoint"]) / "data"
+    deep = "/".join(["d" * 200] * 8)
+    names = [f"f{i:03d}" for i in range(170)]
+    (data / deep).mkdir(parents=True)
+    for name in names:
+        (data / deep / name).write_text("x")
+    (data / "projects").mkdir(exist_ok=True)
+    (data / "projects" / "app.py").write_text("v0\n")
+    unit = {"path": f"/data/{deep}", "include": names, "exclude": []}
+    assert len(json.dumps({u: {"bytes": 1, "files": 1} for u in (f"{unit['path']}/{n}" for n in names)})) > 256 * 1024
+    assert rig.rnd(0).returncode == 0
+    st = _page_round(rig, 1320, [unit], 0)
+    assert (st["report"]["status"], _reasons(st), st["applied_revision"]) == ("backed_up", [], 1)
+    assert all((mirror / deep / name).is_file() for name in names)
+    assert st["selected_sizes"] == {unit["path"]: {"bytes": 170, "files": 170, "at": st["last_round"]["at"]}}

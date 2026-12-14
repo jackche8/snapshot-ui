@@ -284,15 +284,18 @@ SEL = "/api/selection"
 
 def save_pair(name, states, note, source, base, selection, notices, *, saved, next_round=T_NEXT):
     """试算和正式保存成对出现：请求体只差 dry_run；正式保存也返回同样的提示。两者都返回规范形（common.canonical_selection
-    的结果，样例里的请求本来就是规范形，所以和请求里的一样）。widens 由 common.selection_widens(saved, selection) 算出，
-    saved 是这台电脑已保存的勾选（还没保存过时是 None）。"""
+    的结果，样例里的请求本来就是规范形，所以和请求里的一样）。widened 由 common.selection_widened(saved, selection) 算出，
+    widens 是它不为空，narrowed 由 common.selection_narrowed(saved, selection) 算出；saved 是这台电脑已保存的勾选
+    （还没保存过时是 None）。"""
     body = {"source": source, "base_revision": base, "selection": selection}
-    widens = cvc.selection_widens(saved, selection)
-    states = [*states, "widens" if widens else "narrows_only"]
+    widened = cvc.selection_widened(saved, selection)
+    states = [*states, "widens" if widened else "narrows_only"]
+    answer = {"notices": notices, "selection": selection, "widened": widened, "widens": bool(widened),
+              "narrowed": cvc.selection_narrowed(saved, selection)}
     fx(f"selection_post__dry_run{name}", ["dry_run", *states], f"试算：{note}", "POST", SEL, {**body, "dry_run": True}, 200,
-       {"revision": None, "applies_at": None, "notices": notices, "selection": selection, "widens": widens})
+       {"revision": None, "applies_at": None, **answer})
     fx(f"selection_post__saved{name}", ["saved", *states], f"正式保存：{note}", "POST", SEL, body, 200,
-       {"revision": base + 1, "applies_at": next_round, "notices": notices, "selection": selection, "widens": widens})
+       {"revision": base + 1, "applies_at": next_round, **answer})
 
 
 fx("selection_get__normal", ["normal", "pending"], "当前勾选（规范形只存原名，不转义，列表排好序）；revision 8 尚未生效（applied 7）",
@@ -313,6 +316,15 @@ save_pair("_restore", ["add_unit"], "勾选 restore（未勾选的空文件夹�
 save_pair("_notes_whole_but_todo", ["include_mode", "include_to_whole"],
           "notes 从只备份三项改成整个文件夹、再取消 todo.md：原来没选的内容也会开始备份（widens）",
           "desktop", 8, sel(PROJECTS, DOCS, unit("/data/notes", None, ["todo.md"])), [], saved=SELECTION)
+# 审查员 S2：上一条再加勾选 restore。widened 逐个给出扩大的位置（notes 整个、restore），页面每一条都要列出来
+save_pair("_two_widen", ["include_mode", "include_to_whole", "add_unit", "two_widen"],
+          "notes 变成整个文件夹再取消 todo.md，同时勾选 restore：两处扩大，widened 两条都给",
+          "desktop", 8, sel(PROJECTS, DOCS, unit("/data/notes", None, ["todo.md"]), unit("/data/restore")), [], saved=SELECTION)
+# 审查员 S1、决策 #21：取消整个 projects、改勾它下面的 app。结构上只是缩小，但单元根变了：projects/.gitignore 和锚定在
+# projects 上的规则不再管 app，原来被它们排除的文件会开始备份。服务端看不到电脑上的文件，保守算扩大，位置是新单元本身
+save_pair("_unit_moves_down", ["unit_root_moved"],
+          "取消整个 projects、改勾 projects/app：单元根变了，原来的 .gitignore 和排除管不到 app，算扩大（离线不能保存）",
+          "desktop", 8, sel(DOCS, NOTES, unit("/data/projects/app")), [], saved=SELECTION)
 save_pair("_notes_uncheck_todo", ["include_mode", "remove_item"], "在 include 模式的 notes 里只取消 todo.md：只缩小范围",
           "desktop", 8, sel(PROJECTS, DOCS, unit("/data/notes", ["plan/", "build/"])), [], saved=SELECTION)
 # 页面真的会发出的请求遇到的拒绝：和 selection_post__dry_run_restore / saved_restore 是同一个请求体，用 scene 选它们

@@ -243,7 +243,9 @@ def test_save_flows_are_pairs_and_notices_follow_the_request() -> None:
     real = {json.dumps(fx["request"]["body"], sort_keys=True): fx for fx in posts if not fx["request"]["body"].get("dry_run")}
     assert dry.keys() == real.keys() and len(dry) >= 6
     for key, fx in dry.items():
-        assert fx["response"]["body"]["notices"] == real[key]["response"]["body"]["notices"], fx["name"]
+        for field in ("notices", "widened", "widens", "narrowed"):
+            assert fx["response"]["body"][field] == real[key]["response"]["body"][field], (fx["name"], field)
+    assert sum(len(fx["response"]["body"]["widened"]) > 1 for fx in dry.values()) >= 1, "reviewer S2: several places at once"
     codes = {n["code"] for fx in dry.values() for n in fx["response"]["body"]["notices"]}
     assert codes == set(contract.NOTICES)
     bases = {fx["request"]["query"]["source"]: fx["response"]["body"]["revision"]
@@ -299,6 +301,19 @@ BROKEN = {
     "join steps with a number": ("join_status__done", lambda fx: fx["response"]["body"]["steps"].update(account=1)),
     "bad join code": ("join_confirm__queued", lambda fx: fx["request"]["body"].update(code="short")),
     "dry run that saved": ("selection_post__dry_run", lambda fx: fx["response"]["body"].update(revision=9)),
+    "widens without a widened place": ("selection_post__dry_run_plain", lambda fx: fx["response"]["body"].update(widens=True)),
+    "widened place but widens false": ("selection_post__dry_run_two_widen", lambda fx: fx["response"]["body"].update(widens=False)),
+    "widened places out of order": ("selection_post__dry_run_two_widen", lambda fx: fx["response"]["body"]["widened"].reverse()),
+    "widened place inside another": ("selection_post__dry_run_two_widen",
+                                     lambda fx: fx["response"]["body"]["widened"].append("/data/restore/x")),
+    "widened place outside the selection sent": ("selection_post__dry_run_unit_moves_down",
+                                                 lambda fx: fx["response"]["body"].update(widened=["/data/projects"])),
+    "save answer without widened (old format)": ("selection_post__saved", lambda fx: fx["response"]["body"].pop("widened")),
+    "save answer without narrowed": ("selection_post__saved", lambda fx: fx["response"]["body"].pop("narrowed")),
+    "narrowed places out of order": ("selection_post__dry_run_two_widen",
+                                     lambda fx: fx["response"]["body"].update(narrowed=["/data/notes/x", "/data/notes/a"])),
+    "narrowed place inside another": ("selection_post__dry_run_unit_moves_down",
+                                      lambda fx: fx["response"]["body"]["narrowed"].append("/data/projects/old")),
     "save skipping a revision": ("selection_post__saved", lambda fx: fx["response"]["body"].update(revision=11)),
     "error code with the wrong HTTP status": ("live_ls__error_offline", lambda fx: fx["response"].update(status=500)),
     "error in the old string format": ("live_ls__error_offline",

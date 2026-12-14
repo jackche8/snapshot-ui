@@ -42,6 +42,7 @@ VAULT_ROOT_PREFIX = "/data/"
 MAX_REMOTE_CONFIG_BYTES = 64 * 1024
 MAX_REPORT_BYTES = 256 * 1024
 MAX_SYNC_RESULT_BYTES = 256 * 1024
+MAX_WEB_FILE_BYTES = 2 * MAX_REPORT_BYTES   # a file under the web dir (status, config): written and read within this
 MAX_REQUEST_NONCE_BYTES = 64
 MAX_RUN_MARKER_BYTES = 256
 MAX_SUBPROCESS_OUTPUT_BYTES = 1024 * 1024
@@ -1173,13 +1174,14 @@ def _unit_of(units: list[dict[str, Any]], path: str) -> dict[str, Any] | None:
 
 
 def covered(path: str, units: list[dict[str, Any]], *, is_dir: bool) -> bool:
-    """Whether the selection backs up `path`: inside a unit, included (include mode) and not excluded."""
+    """Whether the selection backs up `path`: inside a unit, included (include mode) and not excluded.
+    A unit is a folder: a file that took a unit's path is not backed up (rsync is given `<unit>/`)."""
     unit = _unit_of(units, path)
     if unit is None:
         return False
     rel = _rel_under(path, unit["path"])
     if rel is None:
-        return True
+        return is_dir
     if unit["include"] is not None and not any(_include_matches(n, rel, is_dir) for n in unit["include"]):
         return False
     return not any(_name_matches(n, rel, is_dir) for n in unit["exclude"])
@@ -1285,7 +1287,9 @@ def live_entry_check(units: list[dict[str, Any]], root: str, path: str, *, is_di
     """
     unit = _unit_of(units, path)
     if unit is not None and unit["path"] == path:
-        return ("all" if unit["include"] is None and not unit["exclude"] else "partial"), None, None
+        if is_dir:
+            return ("all" if unit["include"] is None and not unit["exclude"] else "partial"), None, None
+        unit = None             # a file that took a unit's path: not backed up, like any file there
     if unit is not None:
         rel = path[len(unit["path"]) + 1:]
         explicit = unit["include"] is not None and "/" not in rel and \
@@ -1316,6 +1320,12 @@ def toggle_selection(selection: dict[str, Any], path: str, *, is_dir: bool, on: 
               "exclude": list(u["exclude"])} for u in selection["units"]]
     unit = _unit_of(units, path)
     rel = _rel_under(path, unit["path"]) if unit is not None else None
+    if unit is not None and rel is None and not is_dir:
+        # A file that took a unit's path is not backed up (`covered`): unchecking it changes nothing,
+        # checking it is checking a file in the parent folder (which takes the unit in, keeping it).
+        if not on:
+            return canonical_selection(selection, root=root)[0], None
+        unit = None
     if on and unit is not None and rel is None:
         unit["include"], unit["exclude"] = None, []      # the unit itself: the whole folder again
     elif on and unit is not None and rel is not None:
@@ -1346,14 +1356,17 @@ def toggle_selection(selection: dict[str, Any], path: str, *, is_dir: bool, on: 
     elif rel is None:
         units.remove(unit)
     elif covered(path, [unit], is_dir=is_dir):
-        unit["exclude"] = [n for n in unit["exclude"] if not n.startswith(rel + "/")]
         top_item = next((n for n in unit["include"] or [] if n == (f"{rel}/" if is_dir else rel)), None)
         if top_item is not None:
             unit["include"].remove(top_item)
-            if not unit["include"]:
-                units.remove(unit)
         else:
             unit["exclude"].append(f"{rel}/" if is_dir else rel)
+        # The rules below `rel` go with it once no folder `rel` is backed up any more; while one still
+        # is (a file and a folder of that name both included, and only the file unchecked), they stay.
+        if not covered(path, [unit], is_dir=True):
+            unit["exclude"] = [n for n in unit["exclude"] if n == f"{rel}/" or not n.startswith(rel + "/")]
+        if unit["include"] == []:
+            units.remove(unit)
     clean, code, _msg = canonical_selection({"globals": selection["globals"], "units": units}, root=root)
     return (clean, None) if clean is not None else (None, code)
 
@@ -1389,31 +1402,88 @@ def selection_notices(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str
     return sorted(out, key=lambda n: (n["path"], n["code"]))
 
 
-def selection_widens(old: dict[str, Any] | None, new: dict[str, Any]) -> bool:
-    """Whether saving `new` over the saved `old` backs up anything `old` did not (decision #20), as sets:
-    some path, file or folder, that `new` covers and `old` does not, or a global setting that lets
-    more through.  An include-mode unit that becomes a whole folder, and the strict typing of
-    includes (decision #19), count like anything else.  The page blocks such saves while the
-    computer is offline (there only unchecking is allowed).  No saved selection: everything widens.
+def _anchors(units: list[dict[str, Any]]) -> set[str]:
+    """Every unit path and every unit path + included or excluded name: where coverage can change."""
+    out = set()
+    for unit in units:
+        out.add(unit["path"])
+        out.update(f"{unit['path']}/{name.rstrip('/')}" for name in (unit["include"] or []) + unit["exclude"])
+    return out
 
-    Coverage (`covered`) only depends on where a path stands against the "anchors": every unit path
-    and every unit path + included/excluded name, of both selections.  A path equal to an anchor is
-    probed as itself (file and folder); any other path behaves like `<deepest anchor above it>/<a
-    name no rule mentions>`.  So probing those finds every difference.
+
+def _covers_more(more: list[dict[str, Any]], less: list[dict[str, Any]]) -> set[str]:
+    """The places where `more` backs up something `less` does not, by structure (`covered`).
+
+    Coverage only depends on where a path stands against the anchors (_anchors) of both, so a path
+    equal to an anchor is probed as itself (file and folder), any other one like `<anchor above it>/
+    <a name no rule mentions>`; a place is the anchor such a probe starts from."""
+    found = set()
+    for anchor in _anchors(more + less):
+        fresh = f"{anchor}/\x00"       # no rule can name it (names have no control characters)
+        if any(covered(p, more, is_dir=d) and not covered(p, less, is_dir=d)
+               for p, d in ((anchor, False), (anchor, True), (fresh, False))):
+            found.add(anchor)
+    return found
+
+
+def _outermost(places: set[str]) -> list[str]:
+    return [p for p in sorted(places) if not any(p.startswith(q + "/") for q in places)]
+
+
+def selection_widened(old: dict[str, Any] | None, new: dict[str, Any]) -> list[str]:
+    """Where saving `new` over the saved `old` may back up something `old` did not (decisions #20, #21):
+    the outermost such paths, sorted, each inside a unit of `new`; the page lists every one of them.
+    Empty means `new` backs up only less.  No saved selection, or a global rule that lets more
+    through (any removal counts): every unit of `new`.
+
+    Per unit of `new`:
+      a path no unit of `old` had: the unit itself (decision #21).  Its transfer root is new, so the
+        .gitignore files above it and the rules anchored at the old root no longer apply there,
+        whatever the structure says; the server cannot see the computer's files to tell.
+      an included top-level item `old`'s unit at that path did not include: that item.  rsync lets an
+        included item through before keep_env, the global excludes and .gitignore (unit_filter_rules).
+      otherwise where the structure covers more than `old`'s unit (_covers_more).  An include-mode
+        unit made whole is its own unit path.
+    This one is a protection, so it is conservative; selection_narrowed, for display, is exact.
     """
     if old is None:
-        return True
+        return sorted(u["path"] for u in new["units"])
     go, gn = old["globals"], new["globals"]
     if set(go["exclude"]) - set(gn["exclude"]) or (gn["keep_env"] and not go["keep_env"]) \
             or (go["respect_gitignore"] and not gn["respect_gitignore"]):
-        return True       # a global rule removed lets more through (conservative: any removal counts)
-    anchors = set()
-    for unit in old["units"] + new["units"]:
-        anchors.add(unit["path"])
-        anchors.update(f"{unit['path']}/{name.rstrip('/')}" for name in (unit["include"] or []) + unit["exclude"])
-    fresh = "\x00"       # no rule can name it (names have no control characters)
-    probes = [(a, d) for a in anchors for d in (False, True)] + [(f"{a}/{fresh}", False) for a in anchors]
-    return any(covered(p, new["units"], is_dir=d) and not covered(p, old["units"], is_dir=d) for p, d in probes)
+        return sorted(u["path"] for u in new["units"])
+    before_at = {u["path"]: u for u in old["units"]}
+    found: set[str] = set()
+    for unit in new["units"]:
+        path, before = unit["path"], before_at.get(unit["path"])
+        if before is None:
+            found.add(path)
+            continue
+        found |= _covers_more([unit], [before])
+        found.update(f"{path}/{name.rstrip('/')}" for name in unit["include"] or [] if name not in (before["include"] or []))
+    return _outermost(found)
+
+
+def selection_narrowed(old: dict[str, Any] | None, new: dict[str, Any]) -> list[str]:
+    """Where saving `new` over the saved `old` stops backing up something `old` did (shown to the user,
+    not a protection, so exact): the outermost places where `old`'s structure covers more than
+    `new`'s (_covers_more), sorted.  A place is where the difference starts, as in selection_widened:
+    unchecking projects and checking projects/app narrows at projects (all of it but app).  A global
+    rule that lets less through narrows every unit both have.  Nothing saved: nothing narrows."""
+    if old is None:
+        return []
+    found = _covers_more(old["units"], new["units"])
+    go, gn = old["globals"], new["globals"]
+    if set(gn["exclude"]) - set(go["exclude"]) or (go["keep_env"] and not gn["keep_env"]) \
+            or (gn["respect_gitignore"] and not go["respect_gitignore"]):
+        found.update({u["path"] for u in old["units"]} & {u["path"] for u in new["units"]})
+    return _outermost(found)
+
+
+def selection_widens(old: dict[str, Any] | None, new: dict[str, Any]) -> bool:
+    """Whether saving `new` over the saved `old` may back up anything `old` did not (selection_widened).
+    The page blocks such saves while the computer is offline (there only unchecking is allowed)."""
+    return bool(selection_widened(old, new))
 
 
 def selection_vault(pc_vault: dict[str, Any], selection: dict[str, Any], *, root: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -2081,6 +2151,22 @@ def validate_vault_report(
             return None, "report last_success does not match the newest complete snapshot"
 
     return raw, None
+
+
+def shed_selected_sizes(obj: dict[str, Any], unit_paths: set[str],
+                        fits: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+    """Design §5 sizes are optional, the rest of `obj` is not (review S6): when `obj` does not fit,
+    the sizes of a unit's included items go first, then the units' own.  Returns `obj` itself when it
+    fits, else a copy with fewer sizes (which may still not fit: the caller refuses it then)."""
+    sizes = obj.get("selected_sizes")
+    if fits(obj) or not isinstance(sizes, dict) or not sizes:
+        return obj
+    units_only = {p: v for p, v in sizes.items() if p in unit_paths}
+    if len(units_only) < len(sizes):
+        trimmed = {**obj, "selected_sizes": units_only}
+        if fits(trimmed):
+            return trimmed
+    return {**obj, "selected_sizes": {}}
 
 
 def serialize_bounded_json(

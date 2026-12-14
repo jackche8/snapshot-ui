@@ -69,7 +69,11 @@
      ]
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/work"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "check_folder_new_unit",
@@ -118,7 +122,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": true
+   "widened": [
+    "/data/photos"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "check_file_new_include_unit",
@@ -169,7 +177,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": true
+   "widened": [
+    "/data/misc"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "check_file_merges_direct_children",
@@ -245,7 +257,11 @@
      ]
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/work"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "check_file_nested_unit",
@@ -278,7 +294,9 @@
    "result": null,
    "error": "nested_unit",
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "check_file_include_child_nested",
@@ -308,7 +326,9 @@
    "result": null,
    "error": "nested_unit",
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "check_root_level_file",
@@ -336,7 +356,9 @@
    "result": null,
    "error": "root_level_file",
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "check_the_root",
@@ -364,7 +386,9 @@
    "result": null,
    "error": "invalid",
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "check_outside_the_root",
@@ -392,7 +416,9 @@
    "result": null,
    "error": "invalid",
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "check_folder_with_wildcard_name",
@@ -420,7 +446,9 @@
    "result": null,
    "error": "invalid",
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "recheck_excluded_folder",
@@ -507,7 +535,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/projects/old"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "recheck_inside_excluded_folder",
@@ -594,7 +626,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/projects/old"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "recheck_excluded_file_with_wildcard",
@@ -681,7 +717,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/projects/a[1].log"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "check_partly_checked_folder_in_unit",
@@ -768,7 +808,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/projects/app/cache"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "check_partly_checked_unit",
@@ -862,7 +906,13 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/projects/a[1].log",
+    "/data/projects/app/cache",
+    "/data/projects/old"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "check_include_mode_unit",
@@ -945,7 +995,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/notes"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "include_add_inside_folder",
@@ -1034,7 +1088,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/notes/archive"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "include_add_folder",
@@ -1123,7 +1181,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/notes/archive"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "include_add_file",
@@ -1206,7 +1268,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": true
+   "widened": [
+    "/data/notes/b.md"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "include_recheck_inside",
@@ -1292,7 +1358,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/notes/plan/old"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "check_already_checked",
@@ -1374,7 +1444,9 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "uncheck_folder_in_unit",
@@ -1457,7 +1529,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/projects/build"
+   ]
   },
   {
    "name": "uncheck_file_in_unit",
@@ -1540,7 +1616,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/projects/x.log"
+   ]
   },
   {
    "name": "uncheck_wildcard_file_in_unit",
@@ -1623,7 +1703,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/projects/b[2]*.log"
+   ]
   },
   {
    "name": "uncheck_folder_with_excludes_inside",
@@ -1705,7 +1789,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/projects/app"
+   ]
   },
   {
    "name": "uncheck_include_item",
@@ -1784,7 +1872,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/plan"
+   ]
   },
   {
    "name": "uncheck_last_include_item",
@@ -1835,7 +1927,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes"
+   ]
   },
   {
    "name": "uncheck_inside_include_item",
@@ -1918,7 +2014,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/plan/a.md"
+   ]
   },
   {
    "name": "uncheck_whole_unit",
@@ -1991,7 +2091,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/projects"
+   ]
   },
   {
    "name": "uncheck_folder_above_units",
@@ -2047,7 +2151,12 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/work/api",
+    "/data/work/site"
+   ]
   },
   {
    "name": "uncheck_last_unit",
@@ -2075,7 +2184,9 @@
    "result": null,
    "error": "last_unit",
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "uncheck_already_unchecked",
@@ -2157,7 +2268,9 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "uncheck_not_included",
@@ -2239,7 +2352,9 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "r1_include_to_whole_then_uncheck",
@@ -2313,7 +2428,11 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/todo.md"
+   ]
   },
   {
    "name": "include_check_folder_named_like_file",
@@ -2402,7 +2521,11 @@
      "affected": []
     }
    ],
-   "widens": true
+   "widened": [
+    "/data/notes/todo.md"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "uncheck_folder_named_like_included_file",
@@ -2484,7 +2607,9 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "include_uncheck_folder_keeps_same_named_file",
@@ -2543,7 +2668,338 @@
    },
    "error": null,
    "notices": [],
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/x"
+   ]
+  },
+  {
+   "name": "include_uncheck_file_keeps_same_named_folder_excludes",
+   "note": "include 里同时有文件 x 和文件夹 x/（x/ignored 已取消）：取消文件 x 只移出 x，x/ignored 的排除留着",
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "x",
+       "x/"
+      ],
+      "exclude": [
+       "x/ignored"
+      ]
+     }
+    ]
+   },
+   "path": "/data/notes/x",
+   "is_dir": false,
+   "on": false,
+   "result": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "x/"
+      ],
+      "exclude": [
+       "x/ignored"
+      ]
+     }
+    ]
+   },
+   "error": null,
+   "notices": [],
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/x"
+   ]
+  },
+  {
+   "name": "include_uncheck_folder_drops_its_excludes",
+   "note": "同上，取消的是文件夹 x/：移出 x/，它下面的排除一并删掉",
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "x",
+       "x/"
+      ],
+      "exclude": [
+       "x/ignored"
+      ]
+     }
+    ]
+   },
+   "path": "/data/notes/x",
+   "is_dir": true,
+   "on": false,
+   "result": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "x"
+      ],
+      "exclude": []
+     }
+    ]
+   },
+   "error": null,
+   "notices": [],
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/x"
+   ]
+  },
+  {
+   "name": "uncheck_file_in_unit_over_folder_excludes",
+   "note": "整个文件夹的单元里排除过 x/ignored，现在 x 是文件、取消它：加 x（同名文件夹也排除），x/ignored 随之没用、删掉",
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": null,
+      "exclude": [
+       "x/ignored"
+      ]
+     }
+    ]
+   },
+   "path": "/data/notes/x",
+   "is_dir": false,
+   "on": false,
+   "result": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": null,
+      "exclude": [
+       "x"
+      ]
+     }
+    ]
+   },
+   "error": null,
+   "notices": [],
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/x"
+   ]
+  },
+  {
+   "name": "uncheck_file_where_unit_folder_was",
+   "note": "单元 projects/app 的位置现在是文件：这个文件本来就不备份，取消它不变",
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/projects/app",
+      "include": null,
+      "exclude": [
+       "cache/"
+      ]
+     }
+    ]
+   },
+   "path": "/data/projects/app",
+   "is_dir": false,
+   "on": false,
+   "result": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/projects/app",
+      "include": null,
+      "exclude": [
+       "cache/"
+      ]
+     }
+    ]
+   },
+   "error": null,
+   "notices": [],
+   "widened": [],
+   "widens": false,
+   "narrowed": []
+  },
+  {
+   "name": "check_file_where_unit_folder_was",
+   "note": "同上，勾选这个文件：等于在 projects 里勾选文件，projects 变成 include 模式，app/ 和 app 都选上",
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/projects/app",
+      "include": null,
+      "exclude": [
+       "cache/"
+      ]
+     }
+    ]
+   },
+   "path": "/data/projects/app",
+   "is_dir": false,
+   "on": true,
+   "result": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/projects",
+      "include": [
+       "app",
+       "app/"
+      ],
+      "exclude": [
+       "app/cache/"
+      ]
+     }
+    ]
+   },
+   "error": null,
+   "notices": [
+    {
+     "code": "merge_gitignore",
+     "path": "/data/projects",
+     "affected": [
+      "/data/projects/app"
+     ]
+    }
+   ],
+   "widened": [
+    "/data/projects"
+   ],
+   "widens": true,
+   "narrowed": []
   }
  ],
  "covered": [
@@ -2732,6 +3188,12 @@
     },
     {
      "path": "/data/projects/a[1].log/x",
+     "is_dir": false,
+     "covered": false,
+     "sync_state": "stopped"
+    },
+    {
+     "path": "/data/docs",
      "is_dir": false,
      "covered": false,
      "sync_state": "stopped"
@@ -3089,7 +3551,13 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/notes"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/notes/todo.md"
+   ]
   },
   {
    "name": "uncheck_include_item_only",
@@ -3165,7 +3633,11 @@
      }
     ]
    },
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/todo.md"
+   ]
   },
   {
    "name": "same",
@@ -3242,7 +3714,9 @@
      }
     ]
    },
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": []
   },
   {
    "name": "remove_unit",
@@ -3314,7 +3788,11 @@
      }
     ]
    },
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/docs"
+   ]
   },
   {
    "name": "drop_exclude",
@@ -3390,7 +3868,11 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/projects/old"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "add_exclude",
@@ -3469,7 +3951,11 @@
      }
     ]
    },
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/docs/tmp"
+   ]
   },
   {
    "name": "file_include_to_folder",
@@ -3546,7 +4032,13 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/notes/todo.md"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/notes/todo.md"
+   ]
   },
   {
    "name": "folder_exclude_to_file_exclude",
@@ -3623,11 +4115,15 @@
      }
     ]
    },
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/projects/old"
+   ]
   },
   {
    "name": "whole_unit_to_children",
-   "note": "整个 projects 换成它下面的 app（app/cache 仍排除）：不扩大",
+   "note": "决策 #21：整个 projects 换成它下面的 app（app/cache 仍排除）。结构上是缩小，但单元根变了，projects/.gitignore 和锚定在 projects 上的规则管不到 app：保守算扩大，位置是 app",
    "saved": {
     "globals": {
      "exclude": [
@@ -3698,7 +4194,13 @@
      }
     ]
    },
-   "widens": false
+   "widened": [
+    "/data/projects/app"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/projects"
+   ]
   },
   {
    "name": "child_unit_drops_parent_exclude",
@@ -3771,7 +4273,13 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/projects/app"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/projects"
+   ]
   },
   {
    "name": "merge_children_into_include",
@@ -3833,7 +4341,11 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/work"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "global_exclude_removed",
@@ -3909,7 +4421,13 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/docs",
+    "/data/notes",
+    "/data/projects"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "gitignore_off",
@@ -3986,7 +4504,13 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/docs",
+    "/data/notes",
+    "/data/projects"
+   ],
+   "widens": true,
+   "narrowed": []
   },
   {
    "name": "keep_env_off",
@@ -4063,7 +4587,13 @@
      }
     ]
    },
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/docs",
+    "/data/notes",
+    "/data/projects"
+   ]
   },
   {
    "name": "nothing_saved",
@@ -4086,7 +4616,403 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/docs"
+   ],
+   "widens": true,
+   "narrowed": []
+  },
+  {
+   "name": "s2_two_units_widen",
+   "note": "审查员 S2：notes 从 include 变成整个文件夹再取消 todo.md，同时新勾选 restore：两处扩大，各列一条",
+   "saved": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": [
+       "plan/old/"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "app/cache/",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": null,
+      "exclude": [
+       "todo.md"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "app/cache/",
+       "old/"
+      ]
+     },
+     {
+      "path": "/data/restore",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "widened": [
+    "/data/notes",
+    "/data/restore"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/notes/todo.md"
+   ]
+  },
+  {
+   "name": "include_overrides_filters",
+   "note": "决策 #21：整个 docs 换成只 include README.md。结构上是缩小，但 include 的项越过 .gitignore 和全局排除：README.md 原来若被它们排除，现在会备份，算扩大",
+   "saved": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": [
+       "plan/old/"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "app/cache/",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": [
+       "README.md"
+      ],
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": [
+       "plan/old/"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "app/cache/",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "widened": [
+    "/data/docs/README.md"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/docs"
+   ]
+  },
+  {
+   "name": "include_kept_items_only",
+   "note": "include 模式里保留原有的项、去掉一项：不扩大（原来就 include 的项本来就越过过滤规则）",
+   "saved": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": [
+       "plan/old/"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "app/cache/",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "todo.md"
+      ],
+      "exclude": [
+       "plan/old/"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "app/cache/",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/notes/plan"
+   ]
+  },
+  {
+   "name": "split_unit_into_children",
+   "note": "决策 #21：整个 work 拆成它下面的 api 和 site 两个单元：两个新单元根，各列一条",
+   "saved": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/music",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/work",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/music",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/work/api",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/work/site",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "widened": [
+    "/data/work/api",
+    "/data/work/site"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/work"
+   ]
+  },
+  {
+   "name": "restore_two_excludes",
+   "note": "同一单元里恢复两处排除：各列一条（不会合并成单元本身）",
+   "saved": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": [
+       "plan/old/"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "app/cache/",
+       "old/"
+      ]
+     }
+    ]
+   },
+   "selection": {
+    "globals": {
+     "exclude": [
+      "*.tmp",
+      "node_modules/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": [
+       "plan/",
+       "todo.md"
+      ],
+      "exclude": [
+       "plan/old/"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log"
+      ]
+     }
+    ]
+   },
+   "widened": [
+    "/data/projects/app/cache",
+    "/data/projects/old"
+   ],
+   "widens": true,
+   "narrowed": []
   }
  ]
 }

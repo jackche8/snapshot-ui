@@ -90,7 +90,11 @@
      }
     ]
    },
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/data/docs"
+   ]
   }
  }
 }

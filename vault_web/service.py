@@ -73,9 +73,11 @@ def usage_view(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict) or not all(isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool)
                                             for k in ("used", "quota", "stop_percent")) or raw["quota"] <= 0:
         return None
-    percent = round(raw["used"] * 100.0 / raw["quota"], 1)
-    return {"used": int(raw["used"]), "quota": int(raw["quota"]), "percent": percent,
-            "warn": percent >= USAGE_WARN_PERCENT, "stopped": percent >= raw["stop_percent"]}
+    # 和宿主机同一个判断：未舍入的比例对阈值（code-vault-snap），舍入只用于显示；停止了一定也是警告（审查员 S8）
+    exact = raw["used"] * 100.0 / raw["quota"]
+    stopped = exact >= raw["stop_percent"]
+    return {"used": int(raw["used"]), "quota": int(raw["quota"]), "percent": round(exact, 1),
+            "warn": stopped or exact >= USAGE_WARN_PERCENT, "stopped": stopped}
 
 
 class Service:

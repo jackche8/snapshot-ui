@@ -99,7 +99,7 @@ def _mountpoint(source: str) -> str:
 
 def _read_web_json(kind: str, name: str) -> dict[str, Any] | None:
     data, _missing, err = cvc.safe_read_bounded_json(
-        os.path.join(cvc.web_dir(), kind, f"{name}.json"), max_bytes=2 * cvc.MAX_REPORT_BYTES
+        os.path.join(cvc.web_dir(), kind, f"{name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES
     )
     return data if err is None and isinstance(data, dict) else None
 

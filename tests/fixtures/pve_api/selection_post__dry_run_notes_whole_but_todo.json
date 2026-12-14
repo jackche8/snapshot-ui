@@ -97,7 +97,13 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/notes"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/notes/todo.md"
+   ]
   }
  }
 }

@@ -92,7 +92,6 @@ STATS_RECV_BYTES_RE = re.compile(r"^Total bytes received:\s*([0-9,]+)", re.MULTI
 STATS_TOTAL_SIZE_RE = re.compile(r"^Total file size:\s*([0-9,]+)", re.MULTILINE)
 STATS_FILE_KINDS_RE = re.compile(r"^Number of files:\s*[0-9,]+\s*\(([^)]*)\)", re.MULTILINE)
 STATS_REG_RE = re.compile(r"\breg:\s*([0-9,]+)")
-INCLUDE_SIZE_BUDGET_SECONDS = 20
 
 AUTH_OR_PROTO_PATTERNS = (
     "permission denied",
@@ -790,55 +789,42 @@ def unit_filter_sig(filter_args: list[str]) -> str:
     return hashlib.sha256(json.dumps(filter_args, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def _tree_size(top: str, deadline: float) -> dict[str, int] | None:
-    """Regular files under `top` in the mirror, without following links; None when out of time."""
-    st = os.lstat(top)
-    if stat.S_ISREG(st.st_mode):
-        return {"bytes": st.st_size, "files": 1}
-    total, files, todo = 0, 0, [top] if stat.S_ISDIR(st.st_mode) else []
-    while todo:
-        if time.monotonic() > deadline:
-            return None
-        try:
-            with os.scandir(todo.pop()) as it:
-                for entry in it:
-                    if entry.is_dir(follow_symlinks=False):
-                        todo.append(entry.path)
-                    elif entry.is_file(follow_symlinks=False):
-                        total += entry.stat(follow_symlinks=False).st_size
-                        files += 1
-        except OSError:
-            continue
-    return {"bytes": total, "files": files}
-
-
-def measure_include_items(mirror_root: str, units: list[dict[str, Any]], sizes: dict[str, dict[str, int]],
-                          budget: float = INCLUDE_SIZE_BUDGET_SECONDS) -> None:
-    """Design §5: each included top-level item of a unit this round synced cleanly, read from the
-    mirror (a file: lstat; a folder: only that folder is walked).  All of them together get `budget`
-    seconds; what is not reached is left out (the page shows "—") and tried again next round."""
-    deadline = time.monotonic() + budget
+def measure_include_items(mirror_root: str, units: list[dict[str, Any]], sizes: dict[str, dict[str, int]]) -> None:
+    """Design §5 with decision #23: an included file of a unit this round synced cleanly gets its size
+    from the mirror (lstat: the copy this round left there).  An included folder gets none in phase 1
+    (the page shows "—"): the mirror also keeps what was unchecked inside it, so walking it would count
+    content that is no longer backed up; the unit's own total comes from rsync's filtered --stats."""
     for unit in units:
         if unit["include"] is None or unit["path"] not in sizes:
             continue
         for name in unit["include"]:
-            path = f"{unit['path']}/{name.rstrip('/')}"
+            if name.endswith("/"):
+                continue
+            path = f"{unit['path']}/{name}"
             if len(sizes) >= cvc.MAX_SELECTED_SIZES:
                 return
             try:
-                size = _tree_size(os.path.join(mirror_root, path.lstrip("/")), deadline)
+                st = os.lstat(os.path.join(mirror_root, path.lstrip("/")))
             except OSError:
-                continue  # not in the mirror (gone on the computer)
-            if size is None:
-                return
-            sizes[path] = size
+                continue  # not in the mirror (gone on the computer, or not a file any more)
+            if stat.S_ISREG(st.st_mode):
+                sizes[path] = {"bytes": st.st_size, "files": 1}
+
+
+def rrsync_literal_path(rel: str) -> str:
+    """A path as a remote argument that matches only itself: the computer's rrsync (and an older rsync
+    server) expands wildcards in it, so `a[1]` would name a sibling `a1`.  `[[]` means `[` both to
+    glob(3) and to Python's glob.  Browsing and the backup both name paths through this."""
+    return "".join(f"[{ch}]" if ch in "[*?" else ch for ch in rel)
 
 
 def rrsync_remote_spec(pull_target: str, src_dir: str, rrsync_root: str) -> str:
+    """The remote side of a unit's rsync.  Unit paths never hold wildcards (validate_vault_dir), and the
+    path is still written literally, the way browsing writes it (defence in depth)."""
     prefix = f"{rrsync_root}/"
     assert src_dir.startswith(prefix), f"{src_dir!r} must be under {prefix!r}"
     rel_under_root = src_dir[len(prefix) :]
-    return f"{pull_target}:/{rel_under_root}/"
+    return f"{pull_target}:/{rrsync_literal_path(rel_under_root)}/"
 
 
 def sync_directory(
@@ -859,6 +845,9 @@ def sync_directory(
     """Sync one directory into /mirror/<name>/<rel>/.
 
     Returns (dir_result, dir_warnings, structured_anomalies, hard_error_or_none, is_unreachable).
+    `existing_count`: entries in the mirror now (what `--max-delete` is measured against).
+    `prev_files`: the unit's count after the last clean round under the same rules, or None (no such
+    round, or the rules changed: no file-count drop check this round, design §4.5).
     `selection_changed`: the unit's rules differ from the last clean round (design §4.5), so a
     deletion anomaly says it may come from the change.  `include_unit`: the unit backs up only its
     checked items (§4.7), so "empty" and "missing" anomalies get the texts that say what they mean.  `sizes` collects the unit's size (§5) when
@@ -955,7 +944,10 @@ def sync_directory(
 
     dir_warnings: list[str] = []
     anomalies: list[dict[str, Any]] = []
-    base_count = prev_files if prev_files is not None else existing_count
+    # Decision #22: deletions are judged against what the selection backs up now, never against content
+    # that only keeps its last version in the mirror (unchecked, so rsync neither sends nor deletes it).
+    # Without a clean count under the same rules that is this round's own count before its deletions.
+    base_count = prev_files if prev_files is not None else stats["files"] + stats["deleted_files"]
     alert_threshold = max(cfg["delete_alert_min"], int(base_count * cfg["delete_alert_ratio"]))
 
     missing_dir = rc in (12, 23) and (
@@ -1077,6 +1069,11 @@ def _emit_bounded_sync_result(
             "truncated_fields": ["payload"],
         }
 
+    # The sizes for the page are optional: they never make a round fail (review S6).
+    raw_obj = cvc.shed_selected_sizes(
+        raw_obj, set(raw_obj.get("dirs") or {}),
+        lambda obj: len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+        <= cvc.MAX_SYNC_RESULT_BYTES)
     final_obj, payload_bytes, used_fb = cvc.serialize_bounded_json(
         raw_obj,
         max_bytes=cvc.MAX_SYNC_RESULT_BYTES,
@@ -1731,15 +1728,8 @@ def _list_name(raw: bytes) -> str:
     return NAME_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 8)]), raw).decode("utf-8", "replace")
 
 
-def _glob_literal(rel: str) -> str:
-    """A path as a remote argument that matches only itself: the computer's rrsync (and an older rsync
-    server) expands wildcards in it, so `a[1]` would list a sibling `a1`.  `[[]` means `[` both to
-    glob(3) and to Python's glob."""
-    return "".join(f"[{ch}]" if ch in "[*?" else ch for ch in rel)
-
-
 def _remote(src: dict[str, Any], rel: str, *, contents: bool) -> str:
-    path = _glob_literal(rel)
+    path = rrsync_literal_path(rel)
     return f"{src['pull_target']}:/{path}" + ("/" if contents and path else "")
 
 

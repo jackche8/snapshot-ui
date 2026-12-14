@@ -2205,19 +2205,26 @@ def load_host_web_input(source_name: str) -> tuple[bytes | None, str | None]:
 
 
 def publish_web_status(source_name: str, **fields: Any) -> str | None:
-    """Part B: keep a copy of the last report and effective config where the read-only gate can show it."""
+    """Part B: keep a copy of the last report and effective config where the read-only gate can show it.
+
+    The file stays within cvc.MAX_WEB_FILE_BYTES as written (the gate reads it with that bound): the
+    optional sizes for the page give way first (review S6), and what still does not fit is not written.
+    A status that cannot be read is an error and is left as it is, never taken for an empty one."""
     base = os.path.join(cvc.web_dir(), "status")
     if not os.path.isdir(cvc.web_dir()):
         return None  # the PVE page is not installed on this host
     path = os.path.join(base, f"{source_name}.json")
     try:
         os.makedirs(base, mode=0o755, exist_ok=True)
-        current, _missing, _err = cvc.safe_read_bounded_json(path, max_bytes=2 * cvc.MAX_REPORT_BYTES)
-        merged = dict(current) if isinstance(current, dict) else {}
-        merged.update(fields)
-        merged["source"] = source_name
+        current, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=cvc.MAX_WEB_FILE_BYTES)
+        if err:
+            return f"cannot publish status of {source_name} for the PVE page: the current one is unreadable ({err}); left as it is"
+        merged = {**(current or {}), **fields, "source": source_name}
+        eff = merged.get("effective_config")
+        units = {d for d in eff.get("dirs") or [] if isinstance(d, str)} if isinstance(eff, dict) else set()
+        merged = cvc.shed_selected_sizes(merged, units, lambda obj: len(cvc.json_file_bytes(obj)) <= cvc.MAX_WEB_FILE_BYTES)
         if merged != current:
-            cvc.atomic_write_json(path, merged, 0o644)
+            cvc.atomic_write_json(path, merged, 0o644, max_bytes=cvc.MAX_WEB_FILE_BYTES)
     except (OSError, ValueError) as exc:
         return f"cannot publish status of {source_name} for the PVE page: {exc}"
     return None
@@ -2225,27 +2232,28 @@ def publish_web_status(source_name: str, **fields: Any) -> str | None:
 
 def read_web_status(source_name: str) -> dict[str, Any]:
     data, _missing, _err = cvc.safe_read_bounded_json(
-        os.path.join(cvc.web_dir(), "status", f"{source_name}.json"), max_bytes=2 * cvc.MAX_REPORT_BYTES)
+        os.path.join(cvc.web_dir(), "status", f"{source_name}.json"), max_bytes=cvc.MAX_WEB_FILE_BYTES)
     return data if isinstance(data, dict) else {}
 
 
 def merge_selected_sizes(previous: Any, measured: dict[str, dict[str, int]], wanted: set[str],
                          at: str) -> dict[str, dict[str, Any]]:
     """Design §5: the sizes the page shows, each with the round it was counted in.  This round's
-    measurements win; a unit or include item not measured this round (its transfer failed, or the
-    time for include items ran out) keeps its last size while it is still selected."""
+    measurements win; a unit or included file not measured this round (its transfer failed, or the
+    result had no room for it) keeps its last size while it is still selected."""
     out = {p: v for p, v in previous.items() if p in wanted and isinstance(v, dict)} if isinstance(previous, dict) else {}
     out.update({p: {**v, "at": at} for p, v in measured.items() if p in wanted})
     return out
 
 
 def selected_paths(effective_config: Any, host_input: bytes | None) -> set[str]:
-    """The units of the round and, for a PVE selection, its include items: what has a size (§5)."""
+    """The units of the round and, for a PVE selection, its included files: what has a size (§5).
+    An included folder has none in phase 1 (decision #23)."""
     dirs = effective_config.get("dirs") if isinstance(effective_config, dict) else None
     wanted = {d for d in dirs if isinstance(d, str)} if isinstance(dirs, list) else set()
     selection = json.loads(host_input).get("selection") if host_input else None
     for unit in selection["units"] if isinstance(selection, dict) else []:
-        wanted.update(f"{unit['path']}/{name.rstrip('/')}" for name in unit["include"] or [] if unit["path"] in wanted)
+        wanted.update(f"{unit['path']}/{name}" for name in unit["include"] or [] if unit["path"] in wanted and not name.endswith("/"))
     return wanted
 
 
@@ -2994,17 +3002,13 @@ def _process_one_source(
             if sync_res is not None:
                 # A page request counts as served once a round has actually dealt with it (a failed or
                 # unreachable round leaves it pending; the container retries it next round).
+                # What the round ran with (effective_config) and the sizes it measured are published only
+                # with its held snapshot, below (review S5): until then the page keeps the last applied ones.
                 served = json.loads(host_input).get("request_nonce") if host_input else None
-                sizes = ({"selected_sizes": merge_selected_sizes(
-                    read_web_status(source_name).get("selected_sizes"), sync_res.get("selected_sizes") or {},
-                    selected_paths(sync_res.get("effective_config"), host_input), cvc.iso_utc(run_start_ts))}
-                    if sync_res["outcome"] in ("synced", "partial") else {})
                 pub_err = publish_web_status(
                     source_name,
-                    effective_config=sync_res.get("effective_config"),
                     last_round={"at": cvc.iso_utc(run_start_ts), "outcome": sync_res["outcome"]},
                     **({"served_request": served} if served and sync_res["outcome"] in ("synced", "partial", "empty") else {}),
-                    **sizes,
                 )
                 if pub_err:
                     host_warnings.append(pub_err)
@@ -3540,12 +3544,22 @@ def _process_one_source(
             # its snapshot was taken and held (report backed_up or partial; why a part failed is shown from
             # the report).  A failed round, no snapshot or no hold keeps the last applied revision, and the
             # page keeps showing the new one as pending.
-            ran_revision = sync_res.get("applied_revision") if sync_res is not None else None
-            applied = bool(ran_revision) and snapshot_taken and snapshot_held and final_rep["status"] in ("backed_up", "partial")
+            # Review S5: the same holds for what the page shows of the round, page selection or not: the
+            # directories it ran with (effective_config, which history falls back to while no page
+            # selection was applied) and the sizes it measured.  The report carries the attempt.
+            confirmed = sync_res is not None and snapshot_taken and snapshot_held \
+                and final_rep["status"] in ("backed_up", "partial")
+            ran_revision = sync_res.get("applied_revision") if confirmed else None
             # With the revision goes the selection itself: history marks what it no longer covers as
             # stopped (design §4.4), and a newer saved revision must not change that before it runs.
             applied_fields = ({"applied_revision": ran_revision, "applied_selection": json.loads(host_input)["selection"]}
-                              if applied and host_input else {})
+                              if ran_revision and host_input else {})
+            if confirmed:
+                applied_fields["effective_config"] = sync_res.get("effective_config")
+                if sync_res["outcome"] in ("synced", "partial"):
+                    applied_fields["selected_sizes"] = merge_selected_sizes(
+                        read_web_status(source_name).get("selected_sizes"), sync_res.get("selected_sizes") or {},
+                        selected_paths(sync_res.get("effective_config"), host_input), cvc.iso_utc(run_start_ts))
             pub_err = publish_web_status(source_name, report=final_rep, **applied_fields)
             if pub_err:
                 host_warnings.append(pub_err)

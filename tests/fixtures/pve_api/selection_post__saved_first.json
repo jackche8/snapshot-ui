@@ -65,7 +65,11 @@
      }
     ]
    },
-   "widens": true
+   "widened": [
+    "/data/code"
+   ],
+   "widens": true,
+   "narrowed": []
   }
  }
 }

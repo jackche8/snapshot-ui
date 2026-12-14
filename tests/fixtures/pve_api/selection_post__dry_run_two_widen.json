@@ -1,0 +1,122 @@
+{
+ "name": "selection_post__dry_run_two_widen",
+ "states": [
+  "dry_run",
+  "include_mode",
+  "include_to_whole",
+  "add_unit",
+  "two_widen",
+  "widens"
+ ],
+ "note": "试算：notes 变成整个文件夹再取消 todo.md，同时勾选 restore：两处扩大，widened 两条都给",
+ "request": {
+  "method": "POST",
+  "path": "/api/selection",
+  "body": {
+   "source": "desktop",
+   "base_revision": 8,
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": null,
+      "exclude": [
+       "todo.md"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     },
+     {
+      "path": "/data/restore",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "dry_run": true
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "revision": null,
+   "applies_at": null,
+   "notices": [],
+   "selection": {
+    "globals": {
+     "exclude": [
+      ".cache/",
+      ".pp/tmp/",
+      ".pytest_cache/",
+      ".venv*/",
+      "__pycache__/",
+      "node_modules/",
+      "venv/"
+     ],
+     "keep_env": true,
+     "respect_gitignore": true
+    },
+    "units": [
+     {
+      "path": "/data/docs",
+      "include": null,
+      "exclude": []
+     },
+     {
+      "path": "/data/notes",
+      "include": null,
+      "exclude": [
+       "todo.md"
+      ]
+     },
+     {
+      "path": "/data/projects",
+      "include": null,
+      "exclude": [
+       "a[1].log",
+       "old/"
+      ]
+     },
+     {
+      "path": "/data/restore",
+      "include": null,
+      "exclude": []
+     }
+    ]
+   },
+   "widened": [
+    "/data/notes",
+    "/data/restore"
+   ],
+   "widens": true,
+   "narrowed": [
+    "/data/notes/todo.md"
+   ]
+  }
+ }
+}

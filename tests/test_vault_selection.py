@@ -216,6 +216,25 @@ def test_unchecking_adds_one_raw_exclude_or_drops_an_include_item_or_a_unit() ->
     assert all(not v["notices"] for v in VECTORS["toggle"] if not v["on"]), "unchecking never needs a notice"
 
 
+def test_a_file_and_a_folder_of_the_same_name_are_unchecked_separately() -> None:
+    """Reviewer S3: unchecking the file x keeps the excludes of the folder x/ that is still backed up; unchecking the
+    folder takes its excludes along.  A file that took a whole-folder unit's path is not backed up: unchecking it
+    changes nothing, checking it checks a file in the parent folder (which takes the unit in)."""
+    assert _units("include_uncheck_file_keeps_same_named_folder_excludes")[1] == ("/data/notes", ["x/"], ["x/ignored"])
+    assert _units("include_uncheck_folder_drops_its_excludes")[1] == ("/data/notes", ["x"], [])
+    assert _units("uncheck_file_in_unit_over_folder_excludes")[1] == ("/data/notes", None, ["x"])
+    v = TOGGLE["uncheck_file_where_unit_folder_was"]
+    assert v["result"] == v["selection"] and v["widened"] == []
+    assert _units("check_file_where_unit_folder_was")[1] == ("/data/projects", ["app", "app/"], ["app/cache/"])
+    for name in ("include_uncheck_file_keeps_same_named_folder_excludes", "include_uncheck_folder_drops_its_excludes",
+                 "uncheck_file_in_unit_over_folder_excludes", "uncheck_file_where_unit_folder_was"):
+        assert TOGGLE[name]["widened"] == [], name
+    unit_app = TOGGLE["check_file_where_unit_folder_was"]["selection"]["units"]
+    assert cvc.covered("/data/projects/app", unit_app, is_dir=False) is False
+    assert cvc.covered("/data/projects/app", unit_app, is_dir=True) is True
+    assert cvc.live_entry_check(unit_app, "/data", "/data/projects/app", is_dir=False, hit=None) == ("none", None, None)
+
+
 def test_every_result_is_canonical_and_its_notices_point_inside_it() -> None:
     for v in VECTORS["toggle"]:
         if v["result"] is None:
@@ -256,10 +275,16 @@ def test_the_server_reaches_the_notices_the_fixtures_promise() -> None:
         body, answer = fx["request"]["body"], fx["response"]["body"]
         old = saved[body["source"]]
         assert cvc.selection_notices(old or {"units": []}, body["selection"]) == answer["notices"], fx["name"]
-        assert cvc.selection_widens(old, body["selection"]) is answer["widens"], fx["name"]
-    by_name = {fx["name"]: fx["response"]["body"]["widens"] for fx in posts}
-    assert by_name["selection_post__dry_run_notes_whole_but_todo"] is True, "reviewer R1: include -> whole -> uncheck todo.md"
-    assert by_name["selection_post__dry_run_notes_uncheck_todo"] is False, "only unchecking"
+        assert cvc.selection_widened(old, body["selection"]) == answer["widened"], fx["name"]
+        assert answer["widens"] is bool(answer["widened"]), fx["name"]
+        assert cvc.selection_narrowed(old, body["selection"]) == answer["narrowed"], fx["name"]
+    by_name = {fx["name"]: fx["response"]["body"]["widened"] for fx in posts}
+    assert by_name["selection_post__dry_run_notes_whole_but_todo"] == ["/data/notes"], "reviewer R1: include -> whole -> uncheck todo.md"
+    assert by_name["selection_post__dry_run_two_widen"] == ["/data/notes", "/data/restore"], "reviewer S2: each place is listed"
+    assert by_name["selection_post__dry_run_unit_moves_down"] == ["/data/projects/app"], "reviewer S1, decision #21"
+    narrowed = {fx["name"]: fx["response"]["body"]["narrowed"] for fx in posts}
+    assert narrowed["selection_post__dry_run_unit_moves_down"] == ["/data/projects"], "the rest of projects stops"
+    assert by_name["selection_post__dry_run_notes_uncheck_todo"] == [], "only unchecking"
 
 
 def _covers(selection: dict[str, Any] | None, path: str, is_dir: bool) -> bool:
@@ -284,15 +309,55 @@ def test_widens_compares_what_is_backed_up_as_sets() -> None:
     assert cvc.selection_widens(saved, {**saved, "globals": {**GLOBALS, "exclude": [*GLOBALS["exclude"], "x/"]}}) is False
 
 
-def test_widens_agrees_with_checking_every_path() -> None:
-    """The anchor argument of selection_widens, checked by brute force: random selections over a few names, every
-    path up to three levels below the root (plus a name no rule uses), files and folders."""
+def test_widened_lists_every_place_the_backup_grows() -> None:
+    """Reviewer S2: two units widen at once, both are listed (the page shows each).  Reviewer S1 and decision #21:
+    a unit whose root moves (to a child, or split into children) loses the .gitignore above it and the rules anchored
+    at the old root, so the new root counts as widening although its structure is smaller.  An include item lets
+    itself through .gitignore and the global excludes, so a newly included item counts too."""
+    saved = _sel(_unit("/data/docs"), _unit("/data/notes", [], include=["build/", "plan/", "todo.md"]),
+                 _unit("/data/projects", ["old/"]))
+    two = _sel(_unit("/data/docs"), _unit("/data/notes", ["todo.md"]), _unit("/data/projects", ["old/"]), _unit("/data/restore"))
+    assert cvc.selection_widened(saved, two) == ["/data/notes", "/data/restore"]
+    down = _sel(_unit("/data/docs"), _unit("/data/notes", [], include=["build/", "plan/", "todo.md"]), _unit("/data/projects/app"))
+    assert not any(_covers(down, p, d) and not _covers(saved, p, d) for p in ("/data/projects/app", "/data/projects/app/x")
+                   for d in (False, True)), "smaller as a structure"
+    assert cvc.selection_widened(saved, down) == ["/data/projects/app"]
+    only_include = _sel(_unit("/data/docs", include=["README.md"]), _unit("/data/notes", [], include=["build/", "plan/", "todo.md"]),
+                        _unit("/data/projects", ["old/"]))
+    assert cvc.selection_widened(saved, only_include) == ["/data/docs/README.md"]
+    fewer_items = _sel(_unit("/data/docs"), _unit("/data/notes", [], include=["plan/"]), _unit("/data/projects", ["old/"]))
+    assert cvc.selection_widened(saved, fewer_items) == [], "items that were included already"
+    back = _sel(_unit("/data/docs"), _unit("/data/notes", [], include=["build/", "plan/", "todo.md"]), _unit("/data/projects"))
+    assert cvc.selection_widened(saved, back) == ["/data/projects/old"]
+
+
+def test_narrowed_lists_where_the_backup_stops_exactly() -> None:
+    """For the user (not a protection), so exact: unchecking projects and checking projects/app stops the rest of
+    projects (narrowed at projects, widened at projects/app); a global rule that lets less through narrows every unit
+    both selections have; nothing saved, nothing narrows."""
+    saved = _sel(_unit("/data/docs"), _unit("/data/projects", ["old/"]))
+    down = _sel(_unit("/data/docs"), _unit("/data/projects/app"))
+    assert (cvc.selection_narrowed(saved, down), cvc.selection_widened(saved, down)) == (["/data/projects"], ["/data/projects/app"])
+    assert cvc.selection_narrowed(saved, _sel(_unit("/data/docs"), _unit("/data/projects", ["old/", "x.log"]))) == \
+        ["/data/projects/x.log"]
+    assert cvc.selection_narrowed(saved, saved) == [] and cvc.selection_narrowed(None, saved) == []
+    tighter = {**saved, "globals": {**GLOBALS, "exclude": [*GLOBALS["exclude"], "*.log"]}}
+    assert cvc.selection_narrowed(saved, tighter) == ["/data/docs", "/data/projects"]
+    assert cvc.selection_narrowed(saved, {**saved, "globals": {**GLOBALS, "keep_env": False}}) == ["/data/docs", "/data/projects"]
+    assert cvc.selection_narrowed(saved, {**saved, "globals": {**GLOBALS, "exclude": ["*.tmp"]}}) == [], "looser: widened only"
+
+
+def test_widened_agrees_with_checking_every_path() -> None:
+    """selection_widened checked by brute force: random selections over a few names, every path up to four levels
+    below the root (plus a name no rule uses), files and folders.  Every path the new selection covers and the old
+    one does not lies at or under a listed place; every listed place is a new unit root or a newly included item
+    (decision #21) or has such a path at or under it; the places are sorted and none lies inside another."""
     import itertools
     import random
 
     rng = random.Random(20261214)
     names = ["a", "b", "c d"]
-    paths = ["/data/" + "/".join(p) for n in (1, 2, 3) for p in itertools.product(names + ["zz"], repeat=n)]
+    paths = ["/data/" + "/".join(p) for n in (1, 2, 3, 4) for p in itertools.product(names + ["zz"], repeat=n)]
 
     def random_selection() -> dict[str, Any] | None:
         units: list[dict[str, Any]] = []
@@ -311,11 +376,31 @@ def test_widens_agrees_with_checking_every_path() -> None:
         clean = cvc.canonical_selection({"globals": GLOBALS, "units": units}, root="/data")[0]
         return clean
 
-    checked = 0
+    def under(p: str, w: str) -> bool:
+        return p == w or p.startswith(w + "/")
+
+    checked = conservative_only = 0
     while checked < 300:
         old, new = random_selection(), random_selection()
         if old is None or new is None:
             continue
         checked += 1
-        brute = any(_covers(new, p, d) and not _covers(old, p, d) for p in paths for d in (False, True))
-        assert cvc.selection_widens(old, new) is brute, (old, new)
+        widened = cvc.selection_widened(old, new)
+        assert widened == sorted(set(widened)) and not any(under(p, q) and p != q for p in widened for q in widened)
+        brute = [p for p in paths for d in (False, True) if _covers(new, p, d) and not _covers(old, p, d)]
+        assert all(any(under(p, w) for w in widened) for p in brute), (old, new, widened)
+        old_at = {u["path"]: u for u in old["units"]}
+        conservative = {u["path"] for u in new["units"] if u["path"] not in old_at}
+        conservative |= {f"{u['path']}/{n.rstrip('/')}" for u in new["units"] if u["path"] in old_at
+                         for n in u["include"] or [] if n not in (old_at[u["path"]]["include"] or [])}
+        for w in widened:
+            assert w in conservative or any(under(p, w) for p in brute), (old, new, w)
+        conservative_only += bool(widened) and not brute
+        assert cvc.selection_widens(old, new) is bool(widened)
+        # selection_narrowed is exact (same globals here): exactly the places where old covers more
+        narrowed = cvc.selection_narrowed(old, new)
+        assert narrowed == sorted(set(narrowed)) and not any(under(p, q) and p != q for p in narrowed for q in narrowed)
+        lost = [p for p in paths for d in (False, True) if _covers(old, p, d) and not _covers(new, p, d)]
+        assert all(any(under(p, w) for w in narrowed) for p in lost), (old, new, narrowed)
+        assert all(any(under(p, w) for p in lost) for w in narrowed), (old, new, narrowed)
+    assert conservative_only > 0, "the random cases reach decision #21"

@@ -318,10 +318,15 @@ SELECTION_POST_BODY = {"source": "source", "base_revision": "int", "selection": 
 # 保存前要提示的事项：path 是被勾选、恢复或加入的那一项；affected 是被吸收或合并的原单元（只有两种提示带）
 NOTICE = {"code": enum(*NOTICES), "path": "abs_path", "affected": list_of("abs_path", MAX_UNITS)}
 # selection：common.canonical_selection 给出的规范形（试算和正式保存都返回）。页面以它为准，和本地草稿不同时提示用户
-# widens：common.selection_widens(已保存, selection)，按集合判断是否备份了已保存的勾选没有备份的内容（决策 #20）；
-#   页面在电脑离线时拦下 widens=true 的保存（离线只允许缩小范围），试算之后电脑才离线也一样
+# widened：common.selection_widened(已保存, selection)，可能备份已保存的勾选没有备份的内容的位置（决策 #20、#21），
+#   排好序、互不包含、都在 selection 的单元里；页面逐条列出。新的单元路径整个算（父级 .gitignore 和锚定在原单元根上的
+#   规则不再生效），include 新加的顶层项也算（它越过 .gitignore 和全局排除）；全局规则放宽或还没保存过时是每个单元
+# widens：widened 不为空。页面在电脑离线时拦下 widens=true 的保存（离线只允许缩小范围），试算之后电脑才离线也一样
+# narrowed：common.selection_narrowed(已保存, selection)，不再备份内容的位置（只给用户看，按结构精确判断，不保守），
+#   排好序、互不包含；位置是差异开始的地方（取消 projects、改勾 projects/app：narrowed 是 projects，widened 是 projects/app）。
+#   全局规则收紧时是两份都有的每个单元；还没保存过时为空
 SELECTION_POST = {"revision": nullable("int"), "applies_at": nullable("iso"), "notices": list_of(NOTICE), "selection": SELECTION,
-                  "widens": "bool"}
+                  "widened": list_of("abs_path"), "widens": "bool", "narrowed": list_of("abs_path")}
 
 # ---- 历史类接口（A 版原样，ls 每项加 sync_state）
 SOURCE_QUERY = {"source": "source"}
@@ -471,6 +476,16 @@ def _check_selection_post(body: dict[str, Any], request: dict[str, Any] | None) 
             errs.append(f"notices[{i}]: only {list(NOTICES_WITH_AFFECTED)} list the affected units")
         if request is not None and not any(n["path"] == u or n["path"].startswith(u + "/") for u in units):
             errs.append(f"notices[{i}]: {n['path']} is not inside the selection that was sent")
+    widened = body.get("widened") or []
+    if body.get("widens") is not bool(widened):
+        errs.append("widens is true exactly when widened lists a place")
+    for field in ("widened", "narrowed"):
+        places = body.get(field) or []
+        if places != sorted(set(places)) or any(p.startswith(q + "/") for p in places for q in places):
+            errs.append(f"{field} is sorted, without repeats, and no place lies inside another")
+    for i, p in enumerate(widened):
+        if request is not None and not any(p == u or p.startswith(u + "/") for u in units):
+            errs.append(f"widened[{i}]: {p} is not inside the selection that was sent")
     if errs:
         return errs
     dry = bool((request or {}).get("dry_run"))

@@ -1315,8 +1315,9 @@ python3 - "$V2_STATUS" <<'PY'
 import json, sys
 st = json.load(open(sys.argv[1]))
 sizes = st["selected_sizes"]
-for path, files in (("/data/work/README.md", 1), ("/data/work/api", 1), ("/data/work/site", 1)):
-    assert sizes[path]["files"] == files and sizes[path]["bytes"] > 0, (path, sizes)
+assert sizes["/data/work/README.md"]["files"] == 1 and sizes["/data/work/README.md"]["bytes"] > 0, sizes
+# decision #23: an included folder has no size in phase 1 (the page shows "—")
+assert "/data/work/api" not in sizes and "/data/work/site" not in sizes, sizes
 assert sizes["/data/work"]["files"] == 3, sizes
 assert st["applied_selection"]["units"][-1]["path"] == "/data/work", st["applied_selection"]
 assert st["vault_usage"]["quota"] > 0 and st["vault_usage"]["used"] > 0, st["vault_usage"]

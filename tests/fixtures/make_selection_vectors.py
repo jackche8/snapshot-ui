@@ -5,15 +5,20 @@
 
 JSON 结构（schema 1）：
   root       这台示例电脑的根目录（所有用例共用）
-  toggle     [{name, note, selection, path, is_dir, on, result, error, notices, widens}]
+  toggle     [{name, note, selection, path, is_dir, on, result, error, notices, widened, widens, narrowed}]
              在规范形 selection 上勾选（on=true）或取消勾选 path；成功时 result 是新的规范形、error 为 null，
              失败时 result 为 null、error 是错误码；notices 是 selection_notices(selection, result)（失败时为 []）；
-             widens 是 selection_widens(selection, result)：result 是否备份了 selection 没有备份的内容（失败时为 false）
+             widened 是 selection_widened(selection, result)：result 可能备份 selection 没有备份的内容的位置
+             （排好序、互不包含；失败时为 []），widens 是它不为空；narrowed 是 selection_narrowed(selection, result)：
+             result 不再备份 selection 备份的内容的位置（只给用户看，按结构精确判断；失败时为 []）
   covered    [{name, selection, probes: [{path, is_dir, covered, sync_state}]}]
              这份勾选是否备份 path（只看勾选结构）；历史里的 sync_state（active 或 stopped）
   canonical  [{name, input, result, error}]  canonical_selection 的结果：顺序规范化，其余不合规的给错误码
-  widens     [{name, note, saved, selection, widens}]  selection_widens(saved, selection)：两份规范形按集合比较，
-             selection 是否备份了 saved 没有备份的内容（决策 #20）；页面离线时据此拦下扩大范围的保存
+  widens     [{name, note, saved, selection, widened, widens, narrowed}]  selection_widened(saved, selection)：selection 可能备份
+             saved 没有备份的内容的位置（决策 #20、#21）：新的单元路径整个算（父级 .gitignore 和锚定在原单元根上的规则
+             不再生效），include 新加的顶层项也算（它越过 .gitignore 和全局排除），其余按两份规范形的集合比较；
+             widens 是它不为空；narrowed 是 selection_narrowed(saved, selection)。页面逐条列出 widened 和 narrowed，
+             离线时拦下 widens=true 的保存
 用法：python3 -I tests/fixtures/make_selection_vectors.py tests/fixtures/selection_vectors.json
 """
 
@@ -45,6 +50,8 @@ STUDIO = sel(unit("/data/music"), unit("/data/work/api"), unit("/data/work/site"
 DEEP = sel(unit("/data/work/api"), unit("/data/work/x/y"))
 INCLUDE_CHILD = sel(unit("/data/work/api", include=["src/"]))
 ONE = sel(unit("/data/docs"))
+DUAL = sel(unit("/data/docs"), unit("/data/notes", ["x/ignored"], ["x", "x/"]))
+UNIT_APP = sel(unit("/data/docs"), unit("/data/projects/app", ["cache/"]))
 
 TOGGLE = [
     # name, note, selection, path, is_dir, on
@@ -97,6 +104,17 @@ TOGGLE = [
      DESKTOP, "/data/notes/todo.md", True, False),
     ("include_uncheck_folder_keeps_same_named_file", "include 里同时有文件 x 和文件夹 x/：取消文件夹只移出 x/",
      sel(unit("/data/docs"), unit("/data/notes", include=["x", "x/"])), "/data/notes/x", True, False),
+    # 审查员 S3：同名文件和文件夹都选了，只取消文件：文件夹 x/ 还在备份，它下面的排除要留着
+    ("include_uncheck_file_keeps_same_named_folder_excludes", "include 里同时有文件 x 和文件夹 x/（x/ignored 已取消）：取消文件 x "
+     "只移出 x，x/ignored 的排除留着", DUAL, "/data/notes/x", False, False),
+    ("include_uncheck_folder_drops_its_excludes", "同上，取消的是文件夹 x/：移出 x/，它下面的排除一并删掉", DUAL, "/data/notes/x", True, False),
+    ("uncheck_file_in_unit_over_folder_excludes", "整个文件夹的单元里排除过 x/ignored，现在 x 是文件、取消它：加 x（同名文件夹也排除），"
+     "x/ignored 随之没用、删掉", sel(unit("/data/docs"), unit("/data/notes", ["x/ignored"])), "/data/notes/x", False, False),
+    # 审查员 S3：整个文件夹的单元，原位置现在是同名文件（单元按文件夹备份，文件不在备份里）
+    ("uncheck_file_where_unit_folder_was", "单元 projects/app 的位置现在是文件：这个文件本来就不备份，取消它不变",
+     UNIT_APP, "/data/projects/app", False, False),
+    ("check_file_where_unit_folder_was", "同上，勾选这个文件：等于在 projects 里勾选文件，projects 变成 include 模式，app/ 和 app 都选上",
+     UNIT_APP, "/data/projects/app", False, True),
 ]
 
 COVERED = [
@@ -112,6 +130,8 @@ COVERED = [
         # 决策 #19：include 按类型严格区分；exclude 照 rsync：文件名的排除也排除同名文件夹（只会少备份）
         ("/data/notes/todo.md", True), ("/data/notes/todo.md/new.txt", False), ("/data/notes/plan", False),
         ("/data/projects/a[1].log", True), ("/data/projects/a[1].log/x", False),
+        # 审查员 S3：单元按文件夹备份，原位置变成同名文件时不在备份里
+        ("/data/docs", False),
     ]),
     ("studio", STUDIO, [("/data/work", True), ("/data/work/README.md", False), ("/data/work/site/tmp", True),
                         ("/data/work/site/src", True), ("/data/music/a.mp3", False)]),
@@ -135,7 +155,8 @@ WIDENS = [
      sel(unit("/data/docs"), unit("/data/notes", ["plan/old/"], ["plan/", "todo.md/"]), unit("/data/projects", ["a[1].log", "app/cache/", "old/"]))),
     ("folder_exclude_to_file_exclude", "排除 old/ 换成 old：文件名的排除也排除同名文件夹，只会少备份：不扩大", R1_SAVED,
      sel(unit("/data/docs"), unit("/data/notes", ["plan/old/"], ["plan/", "todo.md"]), unit("/data/projects", ["a[1].log", "app/cache/", "old"]))),
-    ("whole_unit_to_children", "整个 projects 换成它下面的 app（app/cache 仍排除）：不扩大", R1_SAVED,
+    ("whole_unit_to_children", "决策 #21：整个 projects 换成它下面的 app（app/cache 仍排除）。结构上是缩小，但单元根变了，"
+     "projects/.gitignore 和锚定在 projects 上的规则管不到 app：保守算扩大，位置是 app", R1_SAVED,
      sel(unit("/data/docs"), unit("/data/notes", ["plan/old/"], ["plan/", "todo.md"]), unit("/data/projects/app", ["cache/"]))),
     ("child_unit_drops_parent_exclude", "整个 projects 换成它下面整个 app：原来排除的 app/cache 会备份，扩大", R1_SAVED,
      sel(unit("/data/docs"), unit("/data/notes", ["plan/old/"], ["plan/", "todo.md"]), unit("/data/projects/app"))),
@@ -146,6 +167,19 @@ WIDENS = [
     ("gitignore_off", "不再遵守 .gitignore：扩大", R1_SAVED, {**R1_SAVED, "globals": {**GLOBALS, "respect_gitignore": False}}),
     ("keep_env_off", "不再保留 .env：不扩大", R1_SAVED, {**R1_SAVED, "globals": {**GLOBALS, "keep_env": False}}),
     ("nothing_saved", "还没保存过勾选（saved 为 null）：扩大", None, ONE),
+    ("s2_two_units_widen", "审查员 S2：notes 从 include 变成整个文件夹再取消 todo.md，同时新勾选 restore：两处扩大，各列一条",
+     R1_SAVED, sel(unit("/data/docs"), unit("/data/notes", ["todo.md"]), unit("/data/projects", ["a[1].log", "app/cache/", "old/"]),
+                   unit("/data/restore"))),
+    ("include_overrides_filters", "决策 #21：整个 docs 换成只 include README.md。结构上是缩小，但 include 的项越过 .gitignore "
+     "和全局排除：README.md 原来若被它们排除，现在会备份，算扩大", R1_SAVED,
+     sel(unit("/data/docs", include=["README.md"]), unit("/data/notes", ["plan/old/"], ["plan/", "todo.md"]),
+         unit("/data/projects", ["a[1].log", "app/cache/", "old/"]))),
+    ("include_kept_items_only", "include 模式里保留原有的项、去掉一项：不扩大（原来就 include 的项本来就越过过滤规则）", R1_SAVED,
+     sel(unit("/data/docs"), unit("/data/notes", ["plan/old/"], ["todo.md"]), unit("/data/projects", ["a[1].log", "app/cache/", "old/"]))),
+    ("split_unit_into_children", "决策 #21：整个 work 拆成它下面的 api 和 site 两个单元：两个新单元根，各列一条",
+     sel(unit("/data/music"), unit("/data/work")), sel(unit("/data/music"), unit("/data/work/api"), unit("/data/work/site"))),
+    ("restore_two_excludes", "同一单元里恢复两处排除：各列一条（不会合并成单元本身）", R1_SAVED,
+     sel(unit("/data/docs"), unit("/data/notes", ["plan/old/"], ["plan/", "todo.md"]), unit("/data/projects", ["a[1].log"]))),
 ]
 
 CANONICAL = [
@@ -161,6 +195,12 @@ CANONICAL = [
 ]
 
 
+def _widened(saved, new):
+    widened = cvc.selection_widened(saved, new) if new is not None else []
+    return {"widened": widened, "widens": bool(widened),
+            "narrowed": cvc.selection_narrowed(saved, new) if new is not None else []}
+
+
 def main() -> None:
     toggle = []
     for name, note, before, path, is_dir, on in TOGGLE:
@@ -168,7 +208,7 @@ def main() -> None:
         toggle.append({"name": name, "note": note, "selection": before, "path": path, "is_dir": is_dir, "on": on,
                        "result": result, "error": error,
                        "notices": cvc.selection_notices(before, result) if result is not None else [],
-                       "widens": cvc.selection_widens(before, result) if result is not None else False})
+                       **_widened(before, result)})
     covered = [{"name": name, "selection": selection, "probes": [
         {"path": path, "is_dir": is_dir, "covered": cvc.covered(path, selection["units"], is_dir=is_dir),
          "sync_state": cvc.sync_state(path, selection["units"], is_dir=is_dir)} for path, is_dir in probes]}
@@ -177,7 +217,7 @@ def main() -> None:
     for name, note, raw in CANONICAL:
         result, error, _msg = cvc.canonical_selection(raw, root=ROOT)
         canonical.append({"name": name, "note": note, "input": raw, "result": result, "error": error})
-    widens = [{"name": name, "note": note, "saved": saved, "selection": new, "widens": cvc.selection_widens(saved, new)}
+    widens = [{"name": name, "note": note, "saved": saved, "selection": new, **_widened(saved, new)}
               for name, note, saved, new in WIDENS]
     names = [v["name"] for v in toggle + covered + canonical + widens]
     assert len(names) == len(set(names)), "vector names are unique"

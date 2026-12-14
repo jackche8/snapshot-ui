@@ -22,8 +22,8 @@ from typing import Any
 
 import pytest
 
-from conftest import base_env
-from test_vault_sync import SYNC_TEST_SHIM_BIN, setup_sync_env
+from conftest import base_env, load_script_module
+from test_vault_sync import CODE_VAULT_SYNC_BIN, SYNC_TEST_SHIM_BIN, setup_sync_env
 
 SELECTION = {
     "globals": {"exclude": ["node_modules/", "*.tmp"], "keep_env": True, "respect_gitignore": True},
@@ -56,15 +56,18 @@ class PC:
         path.write_bytes(data.encode() if isinstance(data, str) else data)
         return path
 
-    def run(self, verb: str, rel: str, *, selection: Any = SELECTION, cursor: str | None = None,
-            argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
-        env = base_env({
+    def env(self) -> dict[str, str]:
+        return base_env({
             "CODE_VAULT_SYNC_CONFIG": str(self.env_ctx["sync_cfg"]), "SSH_BIN": str(self.env_ctx["ssh_wrapper"]),
             "TEST_HOSTS_MAP_JSON": json.dumps(self.env_ctx["hosts_map"]),
             # the computer accepts the browse copy of the pull key on the same rrsync line
             "TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": {"expected_pull_key": str(self.keys / "desktop" / "id_pull"),
                                                                 **self.overrides}}),
             "TEST_BROWSE_KEY_DIR": str(self.keys), "TEST_BROWSE_TMP_DIR": str(self.shm)})
+
+    def run(self, verb: str, rel: str, *, selection: Any = SELECTION, cursor: str | None = None,
+            argv: list[str] | None = None) -> tuple[int, dict[str, Any]]:
+        env = self.env()
         args = argv if argv is not None else ["--source", "desktop", "--verb", verb, "--root-index", "0", "--rel", rel,
                                               *(["--cursor", cursor] if cursor is not None else [])]
         proc = subprocess.run([SYNC_TEST_SHIM_BIN, "browse", *args], input=json.dumps({"selection": selection}).encode(),
@@ -208,6 +211,27 @@ def test_wildcards_in_a_path_never_reach_a_sibling(pc: PC) -> None:
     assert list(pc.ls("restore/st*r")) == ["in_star"]
     rc, out = pc.run("preview", "restore/a[1]/in_bracket")
     assert rc == 0 and out["text"] == "x"
+
+
+def test_the_backup_names_its_unit_path_literally_too(pc: PC) -> None:
+    """The backup's remote path goes through the same function as browsing, checked with the real rrsync: `a[1]/`
+    is `a[1]`, never its sibling `a1`.  Unit paths with wildcards are refused since f3d0b72 (validate_vault_dir),
+    so this is defence in depth."""
+    pc.put("restore/a1/in_a1")
+    pc.put("restore/a[1]/in_bracket")
+    sync = load_script_module(Path(CODE_VAULT_SYNC_BIN), "code_vault_sync_literal_spec")
+    cfg, err = sync.load_sync_config(str(pc.env_ctx["sync_cfg"]))
+    assert err is None and cfg is not None, err
+    src = cfg["sources"]["desktop"]
+    spec = sync.rrsync_remote_spec(src["pull_target"], "/data/restore/a[1]", "/data")
+    ssh_e = sync.build_pull_ssh_e(str(pc.env_ctx["ssh_wrapper"]), str(pc.keys / "desktop" / "id_pull"), src["port"], 8,
+                                  str(pc.keys / "desktop" / "known_hosts"))
+    out = subprocess.run(["rsync", "--list-only", "-r", "--no-protect-args", "-e", ssh_e, spec], env=pc.env(),
+                         capture_output=True, timeout=60, check=False)
+    assert out.returncode == 0, out.stderr.decode()
+    names = {line.split()[-1] for line in out.stdout.decode().splitlines() if line[:1] in "-d"}
+    assert names == {".", "in_bracket"}, names
+    assert spec.endswith(":/restore/a[[]1]/")
 
 
 def test_pages_of_two_hundred_sorted_by_name(pc: PC) -> None:

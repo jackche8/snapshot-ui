@@ -256,15 +256,24 @@ def test_both_a_dry_run_and_a_save_answer_with_the_canonical_selection(host: Hos
 def test_a_dry_run_tells_what_the_saved_selection_would_change(host: Host) -> None:
     """The notices come from common.selection_notices(saved, new): re-checking old/ restores all of it."""
     first = _save(host, 0)
-    assert (first["notices"], first["widens"]) == ([], True), "nothing saved yet: nothing to warn about, all of it is new"
+    assert (first["notices"], first["widened"], first["widens"]) == ([], [u["path"] for u in SELECTION["units"]], True), \
+        "nothing saved yet: nothing to warn about, all of it is new"
     back = {**SELECTION, "units": [SELECTION["units"][0], {**SELECTION["units"][1], "exclude": []}]}
     dry = _save(host, 1, back, dry_run=True)
     assert dry["notices"] == [{"code": "restore_deletes", "path": "/data/projects/build", "affected": []}], dry
-    assert dry["widens"] is True, "decision #20: re-checking build/ backs up more"
+    assert (dry["widened"], dry["widens"]) == (["/data/projects/build"], True), "decision #20: re-checking build/ backs up more"
     saved = _save(host, 1, back)
-    assert (saved["notices"], saved["widens"]) == (dry["notices"], True), "a save returns the same answer"
+    assert {k: saved[k] for k in ("notices", "widened", "widens")} == {k: dry[k] for k in ("notices", "widened", "widens")}, \
+        "a save returns the same answer"
     less = {**back, "units": [back["units"][1]]}
-    assert _save(host, 2, less, dry_run=True)["widens"] is False, "dropping a unit only backs up less"
+    assert {k: v for k, v in _save(host, 2, less, dry_run=True).items() if k in ("widened", "widens")} == \
+        {"widened": [], "widens": False}, "dropping a unit only backs up less"
+    # Decision #21: a unit moved below its old root is a new transfer root; the server cannot tell what the
+    # .gitignore above it hid, so it counts as widening (offline the page refuses it).
+    down = {**back, "units": [back["units"][0], {"path": "/data/projects/app", "include": None, "exclude": []}]}
+    moved = _save(host, 2, down, dry_run=True)
+    assert (moved["widened"], moved["widens"], moved["narrowed"]) == (["/data/projects/app"], True, ["/data/projects"]), moved
+    assert (dry["narrowed"], first["narrowed"]) == ([], []), "re-checking only adds; nothing saved: nothing narrows"
 
 
 @pytest.mark.parametrize("content", [b"{not json", b"[]", b'{"schema": 9, "revision": 4}', b'{"schema": 2}'])

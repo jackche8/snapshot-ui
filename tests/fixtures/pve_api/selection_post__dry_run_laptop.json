@@ -81,7 +81,11 @@
      }
     ]
    },
-   "widens": false
+   "widened": [],
+   "widens": false,
+   "narrowed": [
+    "/home/alice/music"
+   ]
   }
  }
 }

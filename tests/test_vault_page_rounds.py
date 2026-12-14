@@ -11,6 +11,7 @@ Red lines covered here:
 from __future__ import annotations
 
 import os
+import sys
 import shutil
 from pathlib import Path
 from typing import Any
@@ -284,3 +285,105 @@ def test_a_checked_item_that_changes_type_is_not_backed_up_in_its_new_form(tmp_p
     assert not (mirror / "notes" / "plan").is_file(), "folder -> file: the file is not backed up"
     for path, is_dir in (("/data/notes/todo.md", True), ("/data/notes/todo.md/new.txt", False), ("/data/notes/plan", False)):
         assert not cvc.covered(path, units, is_dir=is_dir), path
+
+
+def test_unchecking_a_file_keeps_the_rules_of_its_same_named_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reviewer S3 with real rsync.  An include-mode unit has both the file x and the folder x/ checked, x/ignored
+    unchecked.  Unchecking the file x (the page's operation, common.toggle_selection) only takes the file out: the
+    folder x/ is still backed up, so x/ignored stays out.  Before: the exclude went with the file and ignored was
+    copied.  And a whole-folder unit whose path is now a file: the round does not back the file up, which is what
+    common.covered says (before: covered as a file)."""
+    rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_dual")
+    data, mirror = rig.p["remote_data"], Path(rig.p["mountpoint"]) / "data"
+    for rel in ("notes/x/keep.txt", "notes/x/ignored", "notes/other.txt", "projects/app/main.py"):
+        (data / rel).parent.mkdir(parents=True, exist_ok=True)
+        (data / rel).write_text("v0\n")
+    assert rig.rnd(0).returncode == 0
+    both = {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True},
+            "units": [{"path": "/data/notes", "include": ["x", "x/"], "exclude": ["x/ignored"]},
+                      {"path": "/data/projects/app", "include": None, "exclude": []}]}
+    assert rig.ask({"kind": "selection", "source": "desktop", "base_revision": 0, "selection": both})["revision"] == 1
+    no_file, err = cvc.toggle_selection(both, "/data/notes/x", is_dir=False, on=False, root="/data")
+    assert err is None and no_file["units"][0] == {"path": "/data/notes", "include": ["x/"], "exclude": ["x/ignored"]}
+    res = rig.ask({"kind": "selection", "source": "desktop", "base_revision": 1, "selection": no_file})
+    assert (res["revision"], res["widened"], res["widens"]) == (2, [], False), res
+    assert rig.rnd(1320).returncode == 0
+    assert read_json(rig.web / "status" / "desktop.json")["applied_revision"] == 2
+    assert (mirror / "notes" / "x" / "keep.txt").is_file() and not (mirror / "notes" / "x" / "ignored").exists()
+
+    shutil.rmtree(data / "projects" / "app")
+    (data / "projects" / "app").write_text("a file now\n")
+    assert rig.rnd(2640).returncode in (0, 1)
+    assert not (mirror / "projects" / "app").is_file(), "a unit is a folder: the file at its path is not backed up"
+    assert not cvc.covered("/data/projects/app", no_file["units"], is_dir=False)
+    assert cvc.sync_state("/data/projects/app", no_file["units"], is_dir=False) == "stopped"
+
+
+class _GateView:
+    """What vault_web's history list reads from the gate, served from the rig's own files."""
+
+    def __init__(self, rig: PageRig) -> None:
+        self.rig = rig
+
+    def get(self, url: str, **_query: Any) -> dict[str, Any]:
+        if url == "/v1/sources":
+            cfg = self.rig.web / "config" / "desktop.json"
+            return {"sources": [{"name": "desktop", "status": read_json(self.rig.web / "status" / "desktop.json"),
+                                 "info": {"root": "/data"}, "config": read_json(cfg) if cfg.exists() else None}]}
+        assert url == "/v1/ls"
+        return {"entries": [{"name": n, "type": "dir", "size": None, "mtime": 0} for n in ("docs", "projects")],
+                "truncated": False}
+
+
+def _fail_next(rig: PageRig, cmd: str) -> None:
+    state = fakezfs.load_state(str(rig.p["zfs_state"]))
+    state["fail_rules"].append({"cmd": cmd, "target": rig.p["dataset"], "once": True, "rc": 1, "stderr": "test busy"})
+    fakezfs.save_state(str(rig.p["zfs_state"]), state)
+
+
+def test_what_a_round_ran_with_is_shown_only_with_its_held_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review S5, decision #16: the history list, the directories and the sizes the page shows change only together with
+    a held snapshot.  A first page selection whose snapshot fails, then one whose hold fails, leave history as the
+    computer's own config had it; the round that is held switches it; a later revision whose snapshot fails leaves the
+    applied one.  Before: the attempt's effective_config and sizes were published before the snapshot, so history
+    showed projects as stopped with no snapshot taken."""
+    sys.path.insert(0, str(SYSTEM_DIR.parent))
+    from vault_web import service
+
+    rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_held_only")
+    data = rig.p["remote_data"]
+    for rel in ("projects/app.py", "docs/a.md"):
+        (data / rel).parent.mkdir(parents=True, exist_ok=True)
+        (data / rel).write_text("v0\n")
+    page = service.Service(_GateView(rig), None)
+
+    def seen() -> tuple[dict[str, str], Any, list[str], Any]:
+        st = read_json(rig.web / "status" / "desktop.json")
+        snap = _zfs_snaps(rig.p)[-1]["name"]
+        entries = page.ls({"source": "desktop", "snap": snap, "path": "/data"})["entries"]
+        return ({e["name"]: e["sync_state"] for e in entries}, st.get("applied_revision"),
+                sorted(st.get("selected_sizes") or {}), (st.get("effective_config") or {}).get("dirs"))
+
+    assert rig.rnd(0).returncode == 0
+    own = ({"docs": "stopped", "projects": "active"}, None, ["/data/projects"], ["/data/projects"])
+    assert seen() == own
+    globs = {"exclude": [], "keep_env": True, "respect_gitignore": True}
+    docs = {"globals": globs, "units": [{"path": "/data/docs", "include": None, "exclude": []}]}
+    assert rig.ask({"kind": "selection", "source": "desktop", "base_revision": 0, "selection": docs})["revision"] == 1
+    shots = len(_zfs_snaps(rig.p))
+    _fail_next(rig, "snapshot")
+    assert rig.rnd(1320).returncode != 0
+    assert len(_zfs_snaps(rig.p)) == shots and seen() == own, "no snapshot: nothing the page shows changes"
+    _fail_next(rig, "hold")
+    assert rig.rnd(2640).returncode != 0
+    assert len(_zfs_snaps(rig.p)) == shots + 1 and seen() == own, "a snapshot without its hold: still nothing"
+    assert rig.rnd(3960).returncode == 0
+    applied = ({"docs": "active", "projects": "stopped"}, 1, ["/data/docs"], ["/data/docs"])
+    assert seen() == applied
+    both = {"globals": globs, "units": [*docs["units"], {"path": "/data/projects", "include": None, "exclude": []}]}
+    assert rig.ask({"kind": "selection", "source": "desktop", "base_revision": 1, "selection": both})["revision"] == 2
+    _fail_next(rig, "snapshot")
+    assert rig.rnd(5280).returncode != 0
+    assert seen() == applied, "a later revision that failed leaves the applied one, its sizes included"
+    assert read_json(rig.web / "status" / "desktop.json")["report"]["effective_config"]["dirs"] == \
+        ["/data/docs", "/data/projects"], "the report keeps what the round tried"
