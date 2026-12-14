@@ -94,6 +94,26 @@ def test_live_browse_sizes_and_save(fake: Any, ui: Any) -> None:
     # Include mode: build/ is ticked over .gitignore; other.txt can be ticked; untick shows the computer's retention rule.
     t.tree("notes").locator(".nmb").click()
     pg.wait_for_selector(".rows .trow >> text=other.txt")
+    # Sizes inside an include unit (decision #23): the unit has its total and a single file its size; the folders it
+    # includes (no stats in live_ls__include_mode) show 「—」 in the list and in the details pane, and nothing
+    # promises a later count.
+    pane_size = pg.locator(".pv .meta").locator("xpath=span[.='大小']/following-sibling::b[1]")
+    assert pane_size.inner_text() == "已选部分 约 51.2 KB", "notes is a unit: its total"
+    no_total = "不单独统计：第一期只统计备份单元的总量"
+    for name in ("plan", "build"):
+        sz = t.row(name).locator(".sz")
+        assert (sz.inner_text(), sz.get_attribute("title")) == ("—", no_total), name
+    assert t.row("todo.md").locator(".sz").inner_text() == "812 B"
+    assert "下一轮统计" not in pg.content()
+    t.row("plan").locator(".nmb").click()
+    pg.wait_for_selector(".rows .trow >> text=q1.md")
+    assert (pane_size.inner_text(), pane_size.get_attribute("title")) == ("—", no_total)
+    assert "下一轮统计" not in pg.content()
+    pg.locator(".crumbs button", has_text="notes").click()
+    pg.wait_for_selector(".rows .trow >> text=other.txt")
+    t.row("todo.md").locator(".nmb").click()
+    pg.wait_for_selector(".pv pre")
+    assert pane_size.inner_text() == "812 B"
     assert "已勾选（会盖过 .gitignore 规则 build/）" in t.row("build").inner_text()
     assert t.row("sub.log").locator("input").count() == 0
     t.row("other.txt").locator("input").check()
@@ -586,10 +606,12 @@ def test_refused_dry_runs_keep_the_draft(fake: Any, ui: Any) -> None:
     selection_vectors.json, e.g. invalid, nested_unit, root_level_file, last_unit).  The page's clicks never build
     those, and the page does not re-check them; whatever PVE refuses, the page shows PVE's sentence, keeps the draft,
     sends no real save and opens no dialog.  Each answer is PVE's own refusal (selection_post__error_<code>), injected
-    for the dry run the page really sends: the real service accepts that body, so no fixture holds the pair."""
+    for the dry run the page really sends: the real service accepts that body, so no fixture holds the pair.
+    selection_too_large (413, a selection or an answer too big to pass) comes the same way at the dry run."""
     vectors = json.loads((PROJECT_ROOT / "tests" / "fixtures" / "selection_vectors.json").read_text(encoding="utf-8"))
     codes = sorted({c["error"] for c in vectors["canonical"] if c["error"]})
     assert codes, "selection_vectors.json has refused canonical vectors"
+    codes.append("selection_too_large")
     api = fake()
     t = ui(api.base)
     pg = t.pg
@@ -610,6 +632,29 @@ def test_refused_dry_runs_keep_the_draft(fake: Any, ui: Any) -> None:
     assert api.selection_posts() == [dry] * len(codes), "a refused dry run is never followed by a real save"
 
 
+def test_a_real_save_refused_as_too_large_keeps_the_draft(fake: Any, ui: Any) -> None:
+    """selection_too_large (413) can also come at the real save, after a dry run that passed.  The page shows PVE's
+    sentence and keeps the draft; nothing is saved and no dialog opens.  The dry run is the fixture pair's own (only
+    narrowing, so no confirmation); the refusal is PVE's own (selection_post__error_selection_too_large), injected
+    for the real save the page really sends: the real service saves that body, so no fixture holds the pair."""
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    dry, saved = (fixture(f"selection_post__{k}_notes_uncheck_todo")["request"]["body"] for k in ("dry_run", "saved"))
+    answer = fixture("selection_post__error_selection_too_large")["response"]
+    api.inject("POST", "/api/selection", saved, answer["status"], answer["body"])
+    pg.wait_for_selector(".rows .trow >> text=notes")
+    t.tree("notes").locator(".nmb").click()
+    pg.wait_for_selector(".rows .trow >> text=todo.md")
+    t.row("todo.md").locator("input").uncheck()
+    assert "未保存：取消 1 项" in t.text(".foot.dirty")
+    pg.locator(".foot .btn.pri").click()
+    pg.wait_for_selector(f"#toast >> text=未保存：{answer['body']['error']['message']}")
+    until(lambda: len(api.selection_posts()) == 2, "the dry run, then the refused real save")
+    assert api.selection_posts() == [dry, saved]
+    pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
+    assert "未保存：取消 1 项" in t.text(".foot.dirty") and not t.row("todo.md").locator("input").is_checked(), "the draft is kept"
+    assert pg.locator(".dlg").count() == 0 and "已保存" not in t.text("#toast")
 
 
 def test_the_server_selection_is_what_is_saved(fake: Any, ui: Any) -> None:
