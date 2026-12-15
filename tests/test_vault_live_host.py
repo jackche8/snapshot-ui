@@ -691,3 +691,47 @@ def test_diff_verb_uses_zfs_diff_with_escaping_renames_pagination_truncation_unk
         srv.shutdown()
         srv.server_close()
         os.unlink(sock_path)
+
+
+def test_one_history_request_finishes_inside_code_vault_live_s_own_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review p1 (non-blocking #2): zfs list and every zfs diff of one history page share one budget inside
+    LIVE_HOST_SECONDS, so the gate never cuts off an answer on its way.  A round that the page has no time left for is
+    not marked unknown: the page stops before it and the next page starts at it."""
+    from types import SimpleNamespace
+
+    live = load_script_module(LIVE_PATH, "code_vault_live_diff_budget")
+    assert live.DIFF_TIMEOUT_SECONDS <= live.DIFF_BUDGET_SECONDS < cvc.LIVE_HOST_SECONDS
+    snaps = [(f"code-20261215T{h:02d}0000Z-0000000{h}", 1797300000 + h * 3600) for h in range(1, 6)]
+    clock = [100.0]
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(live, "dataset_of", lambda name: ("tank/vault/desktop", "/mnt/desktop"))
+    monkeypatch.setattr(live.cvc, "web_source_root", lambda name: "/data")
+    monkeypatch.setattr(live, "_list_snapshots", lambda zfs_bin, dataset, timeout: snaps)
+    req = {"source": "desktop", "path": "/data", "before": None, "limit": 20}
+
+    def pairs_taking(seconds: float) -> list[float]:
+        seen: list[float] = []
+
+        def fake_pair(zfs_bin, dataset, mountpoint, prev_snap, cur_snap, cache, timeout):  # noqa: ANN001, ANN202
+            seen.append(timeout)
+            clock[0] += min(timeout, seconds)
+            if timeout < seconds:
+                return "out_of_time", None
+            return "ok", [("mod", "/data/a.txt", None)]
+
+        monkeypatch.setattr(live, "_diff_pair", fake_pair)
+        return seen
+
+    clock[0] = 100.0
+    seen = pairs_taking(9)
+    res = live.run_diff("zfs", req, None)
+    assert clock[0] - 100.0 <= live.DIFF_BUDGET_SECONDS, (clock[0], seen)
+    assert [r["snap"] for r in res["rounds"]] == [snaps[4][0], snaps[3][0]] and res["scanned"] == 2, res
+    assert res["has_more"] is True and res["next_before"] == snaps[3][0], res   # the next page asks for snaps[2] again
+
+    clock[0] = 100.0
+    seen = pairs_taking(60)                     # not even the first round fits: it says why, the page moves on
+    res = live.run_diff("zfs", req, None)
+    assert clock[0] - 100.0 <= cvc.LIVE_HOST_SECONDS, (clock[0], seen)
+    assert [(r["snap"], r["status"]) for r in res["rounds"]] == [(snaps[4][0], "unknown")], res
+    assert res["has_more"] is True and res["next_before"] == snaps[4][0], res

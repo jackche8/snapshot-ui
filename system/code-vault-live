@@ -53,8 +53,8 @@ CONTAINER_CODES = frozenset(cvc.LIVE_ERRORS) | {"invalid"}
 BROWSE_EXIT_REFUSED = 3          # the container's business errors (code-vault-sync browse)
 DIFF_MAX_BYTES = 4 * 1024 * 1024
 DIFF_LIST_MAX_BYTES = 2 * 1024 * 1024
-DIFF_TIMEOUT_SECONDS = 15
-DIFF_BUDGET_SECONDS = 25
+DIFF_TIMEOUT_SECONDS = 15              # one zfs list / zfs diff at most
+DIFF_BUDGET_SECONDS = cvc.LIVE_HOST_SECONDS - 1   # the whole diff request, inside the gate's deadline (st3 N3)
 DIFF_ROUND_CAP = 50
 DIFF_PAGE_LIMIT = 50
 DIFF_DEFAULT_LIMIT = 20
@@ -64,7 +64,6 @@ DIFF_CACHE_MAX_BYTES = 16 * 1024 * 1024
 DIFF_MAX_PATH_BYTES = 4096
 _OCTAL_RE = re.compile(rb"\\0([0-3][0-7]{2})")
 _DIFF_OPS = {b"+": "add", b"-": "del", b"M": "mod", b"R": "rename"}
-_DIFF_DATASET_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
 
 def _default_zfs_bin() -> str:
@@ -275,7 +274,7 @@ def dataset_of(name: str) -> tuple[str, str]:
     if not isinstance(entry, dict):
         raise Refused("not_enrolled")
     dataset, mountpoint = entry.get("dataset"), entry.get("mountpoint")
-    if (not isinstance(dataset, str) or not _DIFF_DATASET_RE.fullmatch(dataset) or "@" in dataset
+    if (not isinstance(dataset, str) or not cvc.DATASET_RE.fullmatch(dataset) or "@" in dataset
             or not isinstance(mountpoint, str) or not mountpoint.startswith("/")):
         raise Refused("host_unavailable", f"snap.json has no valid dataset/mountpoint for {name}")
     return dataset, posixpath.normpath(mountpoint)
@@ -346,11 +345,11 @@ def _parse_zfs_diff(raw: bytes, mountpoint: str) -> list[tuple[str, str, str | N
     return out
 
 
-def _list_snapshots(zfs_bin: str, dataset: str) -> list[tuple[str, int]]:
+def _list_snapshots(zfs_bin: str, dataset: str, timeout: float = DIFF_TIMEOUT_SECONDS) -> list[tuple[str, int]]:
     """All code-vault snapshots of `dataset` in ascending ZFS createtxg order: [(snap_name, creation_epoch)]."""
     cmd = [zfs_bin, "list", "-H", "-p", "-t", "snapshot", "-o", "name,creation,createtxg", "-s", "createtxg", dataset]
     rc, out, err, bound_err = cvc.run_bounded(cmd, max_bytes=DIFF_LIST_MAX_BYTES + MAX_STDERR_BYTES,
-                                              max_stdout_bytes=DIFF_LIST_MAX_BYTES, timeout=DIFF_TIMEOUT_SECONDS)
+                                              max_stdout_bytes=DIFF_LIST_MAX_BYTES, timeout=timeout)
     if bound_err:
         raise Refused("timeout" if "timed out" in bound_err else "host_unavailable", f"zfs list: {bound_err}")
     if rc != 0:
@@ -376,8 +375,9 @@ def _list_snapshots(zfs_bin: str, dataset: str) -> list[tuple[str, int]]:
 
 
 def _diff_pair(zfs_bin: str, dataset: str, mountpoint: str, prev_snap: str, cur_snap: str,
-               cache: DiffCache | None) -> tuple[str, Any]:
-    """Return ('ok', entries) or ('unknown', zh_reason) for one immutable snapshot pair."""
+               cache: DiffCache | None, timeout: float = DIFF_TIMEOUT_SECONDS) -> tuple[str, Any]:
+    """Return ('ok', entries) or ('unknown', zh_reason) for one immutable snapshot pair; ('out_of_time', None)
+    when a run cut short by the request's remaining time did not finish (the next page asks again)."""
     key = (dataset, prev_snap, cur_snap)
     if cache is not None:
         hit = cache.get(key)
@@ -385,9 +385,11 @@ def _diff_pair(zfs_bin: str, dataset: str, mountpoint: str, prev_snap: str, cur_
             return hit
     cmd = [zfs_bin, "diff", "-H", "-F", f"{dataset}@{prev_snap}", f"{dataset}@{cur_snap}"]
     rc, out, err, bound_err = cvc.run_bounded(cmd, max_bytes=DIFF_MAX_BYTES + MAX_STDERR_BYTES,
-                                              max_stdout_bytes=DIFF_MAX_BYTES, timeout=DIFF_TIMEOUT_SECONDS)
+                                              max_stdout_bytes=DIFF_MAX_BYTES, timeout=timeout)
     if bound_err:
         if "timed out" in bound_err:
+            if timeout < DIFF_TIMEOUT_SECONDS:
+                return "out_of_time", None
             _log(f"zfs diff timed out for {dataset}@{prev_snap}..{cur_snap}")
             return "unknown", "这一轮对比超时，暂时无法列出明细"
         _log(f"zfs diff exceeded output cap for {dataset}@{prev_snap}..{cur_snap}")
@@ -444,7 +446,8 @@ def run_diff(zfs_bin: str, req: dict[str, Any], cache: DiffCache | None) -> dict
     target = req["path"]
     if target != root and not target.startswith(root.rstrip("/") + "/"):
         raise Refused("outside_root")
-    snaps = _list_snapshots(zfs_bin, dataset)
+    deadline = time.monotonic() + DIFF_BUDGET_SECONDS
+    snaps = _list_snapshots(zfs_bin, dataset, min(DIFF_TIMEOUT_SECONDS, DIFF_BUDGET_SECONDS))
     pairs = [(snaps[i - 1][0], snaps[i][0], snaps[i][1]) for i in range(len(snaps) - 1, 0, -1)]
     start = 0
     if req["before"] is not None:
@@ -460,17 +463,22 @@ def run_diff(zfs_bin: str, req: dict[str, Any], cache: DiffCache | None) -> dict
     idx = start
     limit = req["limit"]
     last_snap: str | None = None
-    deadline = time.monotonic() + DIFF_BUDGET_SECONDS
     while idx < len(pairs) and scanned < DIFF_SCAN_CAP and len(rounds) < limit:
-        if scanned > 0 and time.monotonic() >= deadline:
+        left = deadline - time.monotonic()
+        if scanned > 0 and left < 1:
             break
         prev_snap, cur_snap, creation = pairs[idx]
+        at_iso = cvc.iso_utc(creation) if creation > 0 else None
+        at_epoch = creation if creation > 0 else None
+        status, payload = _diff_pair(zfs_bin, dataset, mountpoint, prev_snap, cur_snap, cache,
+                                     min(DIFF_TIMEOUT_SECONDS, max(left, 1.0)))
+        if status == "out_of_time":
+            if scanned > 0:
+                break                       # this page is out of time; the next page starts at this round
+            status, payload = "unknown", "这一轮对比超时，暂时无法列出明细"
         idx += 1
         scanned += 1
         last_snap = cur_snap
-        at_iso = cvc.iso_utc(creation) if creation > 0 else None
-        at_epoch = creation if creation > 0 else None
-        status, payload = _diff_pair(zfs_bin, dataset, mountpoint, prev_snap, cur_snap, cache)
         if status == "unknown":
             rounds.append({"snap": cur_snap, "prev_snap": prev_snap, "time": at_epoch, "at": at_iso,
                            "status": "unknown", "reason": payload, "total": None, "truncated": False, "changes": []})
