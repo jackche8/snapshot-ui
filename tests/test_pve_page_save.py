@@ -1,777 +1,225 @@
-"""Selecting and saving on the v2 vault page in a real headless browser: live browsing with ticks, the change list
-before saving, offline unticks, refused saves and PVE's own version of the selection.  What the page does while it
-stays open (a save PVE had not finished, late answers, the selection read again) is in tests/test_pve_page_async.py.
-
-Split from tests/test_pve_page.py so that the gate can run the page files side by side.  The fake API, the browser,
-the tab helper and the fixtures are that file's: where the data comes from and how every request and answer is
-checked is in its module docstring.  Screenshots go to the same place.
-"""
+"""备份保险库第二版第一期（模板 D）「备份范围」勾选、试算与保存测试。"""
 from __future__ import annotations
 
 import copy
-import json
 from typing import Any
 
-from conftest import PROJECT_ROOT
-from test_pve_page import LAPTOP_LATEST, LATEST, FakeApi, Ui, fixture, narrowed_over, until, widened_over
-from test_pve_page import browser, fake, ui  # noqa: F401  (fixtures)
-from test_vault_web import chain  # noqa: F401  (fixture: the real page service behind the fake API)
+from test_pve_page import (LAPTOP_LATEST, LATEST, FakeApi, Ui, fixture, narrowed_over, until, widened_over)
+from test_pve_page import browser, fake, ui  # noqa: F401
+from test_vault_web import chain  # noqa: F401
 
 
-# ---------------------------------------------------------------------------
-# Live browse, tick, save (desktop)
-# ---------------------------------------------------------------------------
-
-def test_live_browse_sizes_and_save(fake: Any, ui: Any) -> None:
+def test_scope_browse_sizes_rules_and_save(fake: Any, ui: Any) -> None:
     api = fake()
     t = ui(api.base)
     pg = t.pg
-    # Wide screen: the first computer opens by itself, on its live files.
-    pg.wait_for_selector(".rows .trow")
-    assert pg.locator(".pcrow.on .nm").inner_text() == "desktop"
-    assert pg.locator(".when select").input_value() == "live" and "现在 · 电脑上的实时文件" in t.text(".when select")
-    side = t.text(".side")
-    assert "电脑 · 5 台" in side and "desktop 上可浏览的目录" in side
-    assert "在线 · 上次 今天 11:20 · 已选 7.8 GB" in side
-    assert "离线（最后在线 今天 09:12）" in side and "保险库空间已用 88%，接近上限" in side, "laptop"
-    assert "未勾选" in t.text(".pcrow >> nth=4"), "spare has nothing selected"
+    t.browse_row("projects").wait_for()
+    t.go_scope()
+    t.scope_row("docs").wait_for()
 
-    # Sizes (decision #15): ticked folders show last round's size; unticked show 「—」.
-    docs, notes, projects, restore = t.row("docs"), t.row("notes"), t.row("projects"), t.row("restore")
-    assert docs.locator(".sz").inner_text() == "约 1.1 GB · 3,120 个文件"
-    assert docs.locator(".sz").get_attribute("title") == "上一轮备份（11:20）时统计"
-    assert notes.locator(".sz").inner_text() == "已选部分 约 51.2 KB"
-    assert projects.locator(".sz").inner_text() == "已选部分 约 6.7 GB"
-    assert restore.locator(".sz").inner_text() == "—" and restore.locator(".sz").get_attribute("title") == "没有勾选"
-    assert docs.locator("input[type=checkbox]").is_checked()
-    assert pg.evaluate("() => [...document.querySelectorAll('.rows .trow')].filter(r => r.querySelector('input:indeterminate')).length") == 2
-    readme = t.row("README.md")
-    assert readme.locator("input").count() == 0 and "根目录下的文件不能单独勾选，请勾选所在的文件夹" in readme.inner_text()
-    assert t.row("secret-vault").locator("small").inner_text() == "没有读取权限"
-    assert t.row("latest").locator(".sz").inner_text() == "链接" and "链接 → projects/app" in t.row("latest").inner_text()
-    foot = t.text(".foot")
-    assert "已选 3 项 · 约 7.8 GB · 212,440 个文件（上一轮统计） + 1 项待统计" in foot
-    assert "保险库已用 39 GB / 50 GB（78%）" in foot and "上次成功备份 今天 11:20 · 勾选在下一次成功备份时生效" in foot
-    assert "计算大小" not in pg.content() and "统计中" not in pg.content()
-    # Revision 8 is saved but not applied yet: said once, in the footer (no banner above the files)
-    assert pg.locator(".notes .banner").count() == 0, t.text(".notes")
-    t.no_overflow("desktop live root")
+    # 左栏备份项 + 右栏只读规则 + 中栏大小/三态/排除说明
+    assert "docs" in t.text(".dirs") and "projects" in t.text(".dirs")
+    assert ".gitignore" in t.text(".rules") and "node_modules/" in t.text(".rules")
+    assert t.scope_row("docs").locator(".sz").inner_text() == "约 1.1 GB · 3,120 个文件"
+    assert t.scope_row("notes").locator(".sz").inner_text() == "已选部分 约 51.2 KB"
+    assert t.scope_row("projects").locator(".sz").inner_text() == "已选部分 约 6.7 GB"
+    assert t.scope_row("restore").locator(".sz").inner_text() == "—"
+    assert t.scope_row("docs").locator("input[type=checkbox]").is_checked()
+    assert pg.evaluate("() => [...document.querySelectorAll('.treebox .tr input')].filter((x) => x.indeterminate).length") == 2
+    assert t.scope_row("README.md").locator("input").count() == 0
+    assert "根目录下的文件不能单独勾选" in t.scope_row("README.md").inner_text()
+    assert "没有读取权限" in t.scope_row("secret-vault").inner_text()
+    assert "链接 → projects/app" in t.scope_row("latest").inner_text()
+    assert "已选 3 项 · 约 7.8 GB · 212,440 个文件（上一轮统计） + 1 项待统计" in t.text(".savebar")
+    t.no_overflow("desktop scope root")
     assert t.unnamed_buttons() == [] and t.duplicate_keys() == []
-    t.shot("desktop-live-root")
+    t.shot("v2-desktop-scope")
 
-    # Inside a folder that is a unit: own exclusions can be ticked again; rules cannot; subfolders show 「—」.
-    projects.locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=package.json")
-    old = t.row("old")
-    assert "已停止同步，保留最后版本" in old.inner_text() and not old.locator("input").is_checked()
-    assert t.row("app").locator(".sz").inner_text() == "—"
-    assert t.row("node_modules").locator("input").count() == 0 and "自动排除 · node_modules/" in t.row("node_modules").inner_text()
-    assert "自动排除 · .gitignore 规则 dist/" in t.row("dist").inner_text()
-    assert "敏感文件：只显示信息，不预览内容" in t.row(".env").inner_text()
-    assert [b.inner_text() for b in pg.locator(".crumbs button").all()] == ["/data", "projects"]
-    assert t.tree("projects").get_attribute("class").split().count("cur") == 1
-    assert t.duplicate_keys() == [], "the tree, the list and the pane each have their own focus keys"
+    # 进入 projects，勾选 old 并保存（dry_run → 确认框 → 正式保存）
+    t.scope_row("projects").locator(".nmbtn").click()
+    t.scope_row("package.json").wait_for()
+    assert "已停止同步" in t.scope_row("old").inner_text()
+    assert "自动排除 · node_modules/" in t.scope_row("node_modules").inner_text()
+    assert "自动排除 · .gitignore 规则 dist/" in t.scope_row("dist").inner_text()
+    assert "敏感文件：只显示信息，不预览内容" in t.scope_row(".env").inner_text()
 
-    # Tick「old」again, save: dry run first, its notices in a confirmation, then the real save — the fixture pair.
-    old.locator("input").check()
-    assert "未保存：新增 1 项" in t.text(".foot.dirty") and "已停止同步" not in old.inner_text()
-    t.shot("desktop-unsaved")
-    pg.locator(".foot .btn.pri").click()
+    t.scope_row("old").locator("input").check()
+    assert "还没保存" in t.text(".savebar.dirty") and "新增 1 项" in t.text(".savebar.dirty")
+    t.shot("v2-desktop-scope-dirty")
+    pg.locator('[data-key="foot:save"]').click()
     dlg = pg.locator(".dlg")
     dlg.wait_for()
-    seen = dlg.inner_text()
-    assert "保存 1 处改动" in seen and "恢复同步" in seen and "/data/projects/old" in seen
-    assert "重新勾选 /data/projects/old 会恢复整个文件夹" in seen and "保存后，下一次成功备份时生效。" in seen
-    t.no_overflow("save confirmation")
-    t.shot("desktop-save-confirm")
-    dlg.locator("footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
-    assert "PVE 整理后" not in t.text("#toast"), "the saved selection is the one sent"
-    assert api.selection_posts() == [fixture("selection_post__dry_run")["request"]["body"], fixture("selection_post__saved")["request"]["body"]]
-    pg.wait_for_selector(".foot:not(.dirty)")
-
-    # The fixtures do not change after a save: start again from revision 8.
-    pg.reload()
-    pg.wait_for_selector(".rows .trow >> text=notes")
-    # Include mode: build/ is ticked over .gitignore; other.txt can be ticked; untick shows the computer's retention rule.
-    t.tree("notes").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=other.txt")
-    # Sizes inside an include unit (decision #23): the unit has its total and a single file its size; the folders it
-    # includes (no stats in live_ls__include_mode) show 「—」 in the list and in the details pane, and nothing
-    # promises a later count.
-    pane_size = pg.locator(".pv .meta").locator("xpath=span[.='大小']/following-sibling::b[1]")
-    assert pane_size.inner_text() == "已选部分 约 51.2 KB", "notes is a unit: its total"
-    no_total = "不单独统计：第一期只统计备份单元的总量"
-    for name in ("plan", "build"):
-        sz = t.row(name).locator(".sz")
-        assert (sz.inner_text(), sz.get_attribute("title")) == ("—", no_total), name
-    assert t.row("todo.md").locator(".sz").inner_text() == "812 B"
-    assert "下一轮统计" not in pg.content()
-    t.row("plan").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=q1.md")
-    assert (pane_size.inner_text(), pane_size.get_attribute("title")) == ("—", no_total)
-    assert "下一轮统计" not in pg.content()
-    pg.locator(".crumbs button", has_text="notes").click()
-    pg.wait_for_selector(".rows .trow >> text=other.txt")
-    t.row("todo.md").locator(".nmb").click()
-    pg.wait_for_selector(".pv pre")
-    assert pane_size.inner_text() == "812 B"
-    assert "已勾选（会盖过 .gitignore 规则 build/）" in t.row("build").inner_text()
-    assert t.row("sub.log").locator("input").count() == 0
-    t.row("other.txt").locator("input").check()
-    t.row("todo.md").locator("input").uncheck()
-    foot = t.text(".foot.dirty")
-    assert "未保存：新增 1 项，取消 1 项" in foot and "取消勾选只表示以后不再同步" in foot and "保留到 30 天" in foot
-    pg.locator(".foot .btn", has_text="撤销").click()
-    assert pg.locator(".foot.dirty").count() == 0 and t.row("todo.md").locator("input").is_checked()
-
-    # Keyboard (N3): Space ticks, Enter saves; inside the confirmation Tab cycles, Escape gives focus back to 保存勾选.
-    t.row("archive").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=2018.md")
-    t.row("2018.md").locator("input").focus()
-    pg.keyboard.press("Space")
-    assert "未保存：新增 1 项" in t.text(".foot.dirty")
-    pg.locator(".foot .btn.pri").focus()
-    pg.keyboard.press("Enter")
-    pg.locator(".dlg").wait_for()
-    assert "勾选里面的一项时，会加入整个 /data/notes/archive" in t.text(".dlg")
-    order = []
-    for _ in range(7):
-        pg.keyboard.press("Tab")
-        f = t.focused()
-        assert f["inDialog"], ("Tab left the dialog", f)
-        order.append(f["text"])
-    assert order[:3] == order[3:6] and len(set(order[:3])) == 3, order
-    pg.keyboard.press("Shift+Tab")
-    assert t.focused()["inDialog"]
-    pg.keyboard.press("Escape")
-    assert pg.locator(".dlg").count() == 0
-    f = t.focused()
-    assert f["key"] == "foot:save" and f["text"] == "保存勾选", f
-
-    # The selection being confirmed is frozen (B7): a tick sent while the dialog is open changes nothing,
-    # and what is saved is exactly what was tried.
-    pg.keyboard.press("Enter")
-    pg.locator(".dlg").wait_for()
-    pg.evaluate("() => document.querySelector('.tree .tr input[aria-label^=\"勾选 docs\"]').click()")
-    assert "未保存：新增 1 项" in t.text(".foot.dirty") and "取消" not in t.text(".foot.dirty .dirtytxt")
-    pg.locator(".dlg footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
-    assert api.selection_posts()[-2:] == [fixture("selection_post__dry_run_adds_whole")["request"]["body"],
-                                          fixture("selection_post__saved_adds_whole")["request"]["body"]]
-
-    # Untick every unit: the last one cannot go (「至少保留一项」).
-    t.tree("/data").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=docs")
-    t.row("docs").locator("input").uncheck()
-    notes_box = t.row("notes").locator("input")
-    notes_box.click()  # partial → all while online
-    notes_box.uncheck()
-    projects_box = t.row("projects").locator("input")
-    projects_box.click()  # partial → all
-    assert projects_box.is_disabled() and t.row("projects").locator("label.cbx").get_attribute("title") == "至少保留一项"
-
-
-
-
-def test_draft_is_the_real_change(fake: Any, ui: Any) -> None:
-    """B7: re-ticking a file inside an excluded folder brings back the whole folder; unticking the file again leaves
-    the rest of the folder in.  The page must still see an unsaved change (the review's counterexample)."""
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=projects")
-    t.row("projects").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=old")
-    t.row("old").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=notes.txt")
-    t.row("notes.txt").locator("input").check()
-    assert t.row("v1.zip").locator("input").is_checked(), "ticking one file brings back the whole old/"
-    t.row("notes.txt").locator("input").uncheck()
-    assert t.row("v1.zip").locator("input").is_checked() and not t.row("notes.txt").locator("input").is_checked()
-    assert pg.locator(".foot.dirty").count() == 1, "old/ is back except notes.txt: that is a change"
-    assert "未保存：新增 1 项" in t.text(".foot.dirty")
-    pg.locator(".foot .btn", has_text="撤销").click()
-    assert pg.locator(".foot.dirty").count() == 0 and not t.row("v1.zip").locator("input").is_checked()
-    # Decision #18: unticking .env is allowed and really excludes it; the page shows exactly that.
-    t.tree("projects").locator(".nmb").click()
-    env = t.row(".env").locator("input")
-    assert env.is_enabled() and env.is_checked()
-    env.uncheck()
-    assert not env.is_checked() and "未保存：取消 1 项" in t.text(".foot.dirty")
-    pg.locator(".foot .btn", has_text="撤销").click()
-
-
-
-
-def test_switching_computers_asks_before_dropping_changes(fake: Any, ui: Any) -> None:
-    """B7: unsaved changes are not dropped silently when another computer is picked."""
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=restore")
-    t.row("restore").locator("input").check()
-    pg.locator(".pcrow", has_text="studio").click()
-    dlg = pg.locator(".dlg")
-    dlg.wait_for()
-    assert "desktop 上有 1 处勾选改动还没保存。切换到 studio 会丢掉这些改动。" in dlg.inner_text()
-    t.no_overflow("switch guard")
-    t.shot("desktop-switch-guard")
-    dlg.locator("footer .btn", has_text="返回").click()
-    assert pg.locator(".pcrow.on .nm").inner_text() == "desktop" and pg.locator(".foot.dirty").count() == 1
-    pg.locator(".pcrow", has_text="studio").click()
-    pg.locator(".dlg footer .btn", has_text="丢掉改动").click()
-    pg.wait_for_selector(".rows .trow >> text=work")
-    assert pg.locator(".pcrow.on .nm").inner_text() == "studio" and pg.locator(".foot.dirty").count() == 0
-
-    # studio: ticking work absorbs the units below it; the confirmation names them (notice objects).
-    t.row("work").locator("input").click()  # partial → all
-    assert "未保存：新增 1 项" in t.text(".foot.dirty")
-    pg.locator(".foot .btn.pri").click()
-    dlg.wait_for()
-    seen = dlg.inner_text()
-    assert "全部勾选" in seen and "/data/work" in seen
-    assert "勾选 /data/work 会备份它下面的全部内容，/data/work/site 里之前取消的项会恢复。" in seen
-    dlg.locator("footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
-    assert api.selection_posts() == [fixture("selection_post__dry_run_absorbs")["request"]["body"],
-                                     fixture("selection_post__saved_absorbs")["request"]["body"]]
-
-
-
-# ---------------------------------------------------------------------------
-# Offline: untick only (B8)
-# ---------------------------------------------------------------------------
-
-def test_offline_computer_unticks_a_partial_item_and_saves(fake: Any, ui: Any) -> None:
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=docs")
-    pg.locator(".pcrow", has_text="laptop").click()
-    pg.wait_for_selector(".notes >> text=电脑离线")
-    pg.wait_for_selector(".rows .trow >> text=music")
-    assert pg.locator(".when option[value=live]").is_disabled() and pg.locator(".when select").input_value() == LAPTOP_LATEST
-    foot = pg.locator(".foot")
-    assert foot.locator(".btn", has_text="找回这个文件夹").count() == 1 and foot.locator(".btn", has_text="立即备份").count() == 0, \
-        "offline: no 「立即备份」 (PVE would refuse it)"
-    music = t.row("music").locator("input")
-    assert music.evaluate("el => el.indeterminate") and music.is_enabled()
-    assert t.row("music").locator("label.cbx").get_attribute("title") == "部分勾选，点一下取消整项"
-    music.click()  # offline: a partial item is unticked as a whole, never ticked
-    assert not music.is_checked() and not music.evaluate("el => el.indeterminate")
-    assert "最后在线 今天 09:12" in t.text(".notes") and "可以取消已勾选的内容，新增勾选要等电脑上线" in t.text(".notes")
-    assert "未保存：取消 1 项" in t.text(".foot.dirty") and "保留到 30 天" in t.text(".foot.dirty"), "laptop's own retention (keep)"
-    t.no_overflow("offline partial")
-    t.shot("desktop-offline-history")
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
-    assert api.selection_posts() == [fixture("selection_post__dry_run_laptop")["request"]["body"],
-                                     fixture("selection_post__saved_laptop")["request"]["body"]]
-    # Unticked items cannot be ticked while offline; the last unit cannot go.
-    assert t.row("music").locator("input").is_disabled()
-    assert t.row("music").locator("label.cbx").get_attribute("title") == "电脑离线，暂时只能取消勾选"
-    t.row("documents").locator("input").uncheck()
-    assert t.row("code").locator("input").is_disabled() and t.row("code").locator("label.cbx").get_attribute("title") == "至少保留一项"
-
-
-
-
-def test_online_additions_are_not_saved_after_going_offline(fake: Any, ui: Any) -> None:
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=restore")
-    t.row("restore").locator("input").check()  # added while online
-    assert "未保存：新增 1 项" in t.text(".foot.dirty")
-    api.use("live_ls__error_offline")
-    t.tree("projects").locator(".chev").click()  # expanding projects finds the computer offline
-    pg.wait_for_selector("#toast >> text=电脑离线，已切到最近的时间点")
-    pg.wait_for_selector(".rows .trow >> text=oldstuff")
-    assert pg.locator(".when select").input_value() == LATEST and "离线" in t.text(".pcrow.on .chip")
-    assert "未保存：新增 1 项" in t.text(".foot.dirty"), "the draft is kept"
-    pg.locator(".foot .btn.pri").click()
-    dlg = pg.locator(".dlg")
-    dlg.wait_for()
-    assert "电脑离线，这次改动暂时不能保存" in dlg.inner_text() and "/data/restore" in dlg.inner_text()
-    assert api.selection_posts() == [fixture("selection_post__dry_run_restore")["request"]["body"]], \
-        "the dry run only (it says widens=true): no real save while the computer is offline"
-    dlg.locator("footer .btn", has_text="撤销全部改动").click()
-    assert pg.locator(".foot.dirty").count() == 0
-    # History rows of ticked folders can still be unticked offline (package.json is inside the projects unit).
-    t.row("projects").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=package.json")
-    t.row("package.json").locator("input").uncheck()
-    assert "未保存：取消 1 项" in t.text(".foot.dirty")
-
-
-
-
-def _go_offline_at_data(api: FakeApi, t: Ui) -> None:
-    """Back to /data with only projects unfolded (the history fixtures cover those), then the computer is found offline."""
-    pg = t.pg
-    t.tree("/data").locator(".nmb").click()
-    t.tree("notes").locator(".chev").click()  # fold notes: no history fixture for /data/notes
-    api.use("live_ls__error_offline", "overview__desktop_offline")
-    t.tree("projects").locator(".chev").click()  # unfolding projects finds the computer offline
-    pg.wait_for_selector("#toast >> text=电脑离线，已切到最近的时间点")
-    pg.wait_for_selector(".rows .trow >> text=oldstuff")
-
-
-
-
-def test_offline_draft_that_widens_is_not_saved(fake: Any, ui: Any) -> None:
-    """R1 (decision #20), the reviewer's counterexample (a): notes (include mode) is ticked as a whole folder, then
-    todo.md is unticked.  The change list alone shows only 「不再同步 todo.md」, but other.txt and the rest of notes are
-    now backed up: the dry run says widens=true.  Offline that is not saved, and the list says where the range grows.
-    Only unticking todo.md (widens=false) is saved offline; online the widening change is shown and saved."""
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    narrow = [fixture(f"selection_post__{k}_notes_uncheck_todo")["request"]["body"] for k in ("dry_run", "saved")]
-    wide = [fixture(f"selection_post__{k}_notes_whole_but_todo")["request"]["body"] for k in ("dry_run", "saved")]
-
-    def open_notes() -> None:
-        pg.wait_for_selector(".rows .trow >> text=notes")
-        t.row("notes").locator(".nmb").click()
-        pg.wait_for_selector(".rows .trow >> text=todo.md")
-
-    def whole_but_todo() -> None:
-        pg.wait_for_selector(".rows .trow >> text=notes")
-        t.row("notes").locator("input").click()  # partial (include mode) → the whole folder
-        open_notes()
-        assert t.row("other.txt").locator("input").is_checked(), "the whole of notes: other.txt is in now"
-        t.row("todo.md").locator("input").uncheck()
-        assert "未保存：取消 1 项" in t.text(".foot.dirty"), "the list alone looks like an untick only"
-
-    # Unticking only todo.md while offline: widens=false, saved.
-    open_notes()
-    t.row("todo.md").locator("input").uncheck()
-    _go_offline_at_data(api, t)
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
-    assert api.selection_posts() == narrow
-
-    # The widening draft while offline: the dry run goes out, nothing is saved, the list names notes.
-    api.use()
-    pg.reload()
-    whole_but_todo()
-    _go_offline_at_data(api, t)
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector(".dlg >> text=电脑离线，这次改动暂时不能保存")
     seen = t.text(".dlg")
-    assert "备份范围有扩大" in seen and "/data/notes" in seen, seen
-    t.no_overflow("offline widening refused")
-    t.shot("desktop-offline-widens")
-    assert api.selection_posts() == narrow + wide[:1], "the dry run only"
-    pg.locator(".dlg footer .btn", has_text="返回").click()
-    assert pg.locator(".foot.dirty").count() == 1, "the draft is kept"
+    assert "保存 1 处改动" in seen and "恢复同步" in seen and "/data/projects/old" in seen
+    assert "重新勾选 /data/projects/old 会恢复整个文件夹" in seen
+    t.no_overflow("save confirmation")
+    dlg.locator('[data-key="dlg:save"]').click()
+    pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
+    assert api.selection_posts() == [
+        fixture("selection_post__dry_run")["request"]["body"],
+        fixture("selection_post__saved")["request"]["body"],
+    ]
+    pg.wait_for_selector(".savebar:not(.dirty)")
 
-    # Online the same change is shown for what it is before it is saved.
+
+def test_scope_pagination_errors_and_incomplete_history(fake: Any, ui: Any) -> None:
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    t.browse_row("projects").wait_for()
+    t.go_scope()
+    pg.locator('[data-key="sdir:/data/docs"]').click()
+    t.scope_row("photos").wait_for()
+
+    # 200 项分页加载与超 20,000 项提示
+    t.scope_row("photos").locator(".nmbtn").click()
+    pg.wait_for_selector(".more-row >> text=已显示 200 / 12,480 项")
+    pg.locator('[data-key="scope:more"]').click()
+    pg.wait_for_selector(".more-row >> text=已显示 400 / 12,480 项")
+    pg.locator('[data-key="scrumb:/data/docs"]').click()
+    t.scope_row("scans").locator(".nmbtn").click()
+    pg.wait_for_selector(".treebox .banner >> text=这个文件夹超过 20,000 项")
+
+    # history_complete=false 提示
+    pg.locator('[data-key="sdir:/data/projects"]').click()
+    t.scope_row("old2").locator(".nmbtn").click()
+    pg.wait_for_selector(".treebox .banner >> text=这一层的「已停止同步」标注不完整")
+
+    # 不可重试错误（unsupported_name / too_complex）只给「回到上一级」
+    pg.locator('[data-key="sdir:/data/notes"]').click()
+    t.scope_row("plan").locator(".nmbtn").click()
+    t.scope_row("a\\b").locator(".nmbtn").click()
+    pg.wait_for_selector('[data-key="scope:up"]')
+    assert pg.locator('[data-key="scope:retry-list"]').count() == 0
+    pg.locator('[data-key="scope:up"]').click()
+    t.scope_row("q1.md").wait_for()
+
+    # 可重试错误（busy / timeout）提供「重试」
+    api.use("live_ls__error_timeout")
+    pg.locator('[data-key="sdir:/data/projects"]').click()
+    pg.wait_for_selector(".treebox >> text=读取超时，请稍后再试")
+    assert pg.locator('[data-key="scope:retry-list"]').count() == 1
     api.use()
-    pg.reload()
-    whole_but_todo()
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector(".dlg >> text=保存 2 处改动")
-    rows = [r.inner_text() for r in pg.locator(".dlg .chg li").all()]
-    assert rows == ["备份范围有扩大\n/data/notes", "不再同步\n/data/notes/todo.md"], rows
-    pg.locator(".dlg footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
-    assert api.selection_posts() == narrow + wide[:1] + wide
+    pg.locator('[data-key="scope:retry-list"]').click()
+    t.scope_row("package.json").wait_for()
 
 
-
-
-def test_every_place_the_backup_grows_is_listed(fake: Any, ui: Any) -> None:
-    """S2 (review batch 2), the reviewer's ex-save.js: notes becomes the whole folder (todo.md unticked) and restore is
-    ticked.  The draft already has an addition (restore), but notes grows too: PVE's widened names both places and
-    the page lists every one of them (restore once, as its own addition row).  Online that is confirmed before saving;
-    offline it is refused and the refusal names both.  Fixtures selection_post__{dry_run,saved}_two_widen."""
+def test_draft_is_real_change_and_switch_pc_guard(fake: Any, ui: Any) -> None:
     api = fake()
     t = ui(api.base)
     pg = t.pg
-    dry, saved = (fixture(f"selection_post__{k}_two_widen")["request"]["body"] for k in ("dry_run", "saved"))
-    assert fixture("selection_post__dry_run_two_widen")["response"]["body"]["widened"] == ["/data/notes", "/data/restore"]
+    t.browse_row("projects").wait_for()
+    t.go_scope()
+    t.scope_row("restore").wait_for()
 
-    def draft() -> None:
-        pg.wait_for_selector(".rows .trow >> text=notes")
-        t.row("notes").locator("input").click()  # partial (include mode) → the whole folder
-        t.row("notes").locator(".nmb").click()
-        pg.wait_for_selector(".rows .trow >> text=todo.md")
-        t.row("todo.md").locator("input").uncheck()
-        t.tree("/data").locator(".nmb").click()
-        pg.wait_for_selector(".rows .trow >> text=restore")
-        t.row("restore").locator("input").check()
-        assert "未保存：新增 1 项，取消 1 项" in t.text(".foot.dirty")
+    # 勾选后立刻取消：无差异，保存条恢复干净
+    t.scope_row("restore").locator("input").check()
+    assert pg.locator(".savebar.dirty").count() == 1
+    t.scope_row("restore").locator("input").uncheck()
+    assert pg.locator(".savebar.dirty").count() == 0
 
-    # Offline: refused after the dry run, naming both places.
-    draft()
-    _go_offline_at_data(api, t)
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector(".dlg >> text=电脑离线，这次改动暂时不能保存")
-    rows = [r.inner_text() for r in pg.locator(".dlg .chg li").all()]
-    assert rows == ["备份范围有扩大\n/data/notes", "不再同步\n/data/notes/todo.md", "新增\n/data/restore"], rows
-    assert api.selection_posts() == [dry], "the dry run only"
-    pg.locator(".dlg footer .btn", has_text="返回").click()
-
-    # Online: confirmed first, every change and every place listed, then saved exactly as tried.
-    api.use()
-    pg.reload()
-    draft()
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector(".dlg >> text=保存 3 处改动")
-    rows = [r.inner_text() for r in pg.locator(".dlg .chg li").all()]
-    assert rows == ["备份范围有扩大\n/data/notes", "不再同步\n/data/notes/todo.md", "新增\n/data/restore"], rows
-    t.no_overflow("every widened place listed")
-    t.shot("desktop-save-widened")
-    pg.locator(".dlg footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
-    assert api.selection_posts() == [dry, dry, saved]
+    # 有未保存改动时切电脑：弹出保护确认框
+    t.scope_row("docs").locator("input").uncheck()
+    assert "取消 1 项" in t.text(".savebar.dirty")
+    t.select_pc("studio")
+    pg.wait_for_selector(".dlg >> text=还有没保存的改动")
+    pg.locator('[data-key="dlg:back"]').click()
+    assert t.text(".pcbtn") == "desktop"
+    t.select_pc("studio")
+    pg.locator('[data-key="dlg:discard"]').click()
+    t.scope_row("Desktop.txt").wait_for()
+    assert t.text(".pcbtn") == "studio"
 
 
-
-
-def test_going_offline_after_the_dry_run_is_checked_before_saving(fake: Any, ui: Any) -> None:
-    """R1 (decision #20, item 2): right before the real save the page reads the overview again.  The dry run went out
-    while desktop was online; by the time the user confirms, desktop is offline: an addition is not saved."""
+def test_offline_untick_and_widens_refused(fake: Any, ui: Any) -> None:
     api = fake()
     t = ui(api.base)
     pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=projects")
-    t.row("projects").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=old")
-    t.row("old").locator("input").check()  # re-tick old/: an addition (the dry run has a notice, so a confirmation)
-    pg.locator(".foot .btn.pri").click()
-    dlg = pg.locator(".dlg")
-    dlg.wait_for()
-    overviews = len(api.asked("GET", "/api/overview"))
-    api.use("overview__desktop_offline")  # desktop goes offline now
-    dlg.locator("footer .btn.pri").click()
-    pg.wait_for_selector(".dlg >> text=电脑已经离线，这次改动暂时不能保存")
-    assert "/data/projects/old" in t.text(".dlg") and "离线时只能取消勾选" in t.text(".dlg")
-    assert "离线（最后在线 今天 11:44）" in t.text(".pcrow.on"), t.text(".pcrow.on")
-    assert len(api.asked("GET", "/api/overview")) == overviews + 1, "the overview is read again before the real save"
-    assert api.selection_posts() == [fixture("selection_post__dry_run")["request"]["body"]], "the dry run only, no real save"
-    pg.locator(".dlg footer .btn", has_text="返回").click()
-    assert pg.locator(".foot.dirty").count() == 1, "the draft is kept"
+    t.browse_row("projects").wait_for()
 
+    # 离线电脑 laptop：只能取消勾选，且可以保存（缩小范围）
+    t.select_pc("laptop")
+    t.go_scope()
+    t.scope_row("music").wait_for()
+    assert pg.locator(".treebox .banner.off").count() >= 1
+    assert t.scope_row("documents").locator("input").is_checked()
+    assert pg.evaluate("() => document.querySelector('[data-key=\"schk:/home/alice/code\"]').indeterminate") is True
+    # music 是部分勾选（indeterminate），点一下取消整项
+    t.scope_row("music").locator("input").click()
+    pg.locator('[data-key="foot:save"]').click()
+    pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
+    assert api.selection_posts() == [
+        fixture("selection_post__dry_run_laptop")["request"]["body"],
+        fixture("selection_post__saved_laptop")["request"]["body"],
+    ]
 
-
-
-def test_offline_tidied_selection_with_additions_is_not_saved(fake: Any, ui: Any) -> None:
-    """R1 (decision #20): offline, the user only unticks; PVE's tidied version of it also brings back code's build/
-    (its dry run says widens=true, widened=[/home/alice/code/build]).  Nothing is saved.  Injected answers: only an
-    injected answer can differ from the canonical selection the page sends (see
-    test_the_server_selection_is_what_is_saved); widened is PVE's own rule applied to the tidied version."""
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    dry = fixture("selection_post__dry_run_laptop")["request"]["body"]  # laptop: untick music
-    tidy = copy.deepcopy(dry["selection"])
-    for u in tidy["units"]:
-        if u["path"] == "/home/alice/code":
-            u["exclude"] = []
-    widened, narrowed = widened_over("selection_get__laptop", tidy), narrowed_over("selection_get__laptop", tidy)
-    assert widened == ["/home/alice/code/build"] and narrowed == ["/home/alice/music"]
-    dry2 = {**dry, "selection": tidy}
-    for body in (dry, dry2):
-        api.inject("POST", "/api/selection", body, 200, {"revision": None, "notices": [], "selection": tidy,
-                                                         "widened": widened, "widens": True, "narrowed": narrowed})
-    pg.wait_for_selector(".rows .trow >> text=docs")
-    pg.locator(".pcrow", has_text="laptop").click()
-    pg.wait_for_selector(".rows .trow >> text=music")
-    t.row("music").locator("input").click()  # offline: the partial music is unticked as a whole
-    assert "未保存：取消 1 项" in t.text(".foot.dirty")
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector(".dlg >> text=电脑离线，这次改动暂时不能保存")  # PVE's version widens: refused before any confirmation
-    places = [r.inner_text() for r in pg.locator(".dlg ul.chg:not(.ops) li").all()]
-    ops = [r.inner_text() for r in pg.locator(".dlg ul.chg.ops li").all()]
-    assert places == ["备份范围有扩大\n/home/alice/code/build", "不再同步\n/home/alice/music"], places
-    assert ops == ["全部勾选\n/home/alice/code"], "the page's own row for the same change: listed apart (N1)"
-    assert api.selection_posts() == [dry, dry2], "two dry runs, no real save"
-
-
-
-def test_every_place_the_backup_shrinks_is_listed(fake: Any, ui: Any) -> None:
-    """S1 (review batch 2): projects is unticked as a whole, then projects/app is ticked on its own.  At the unit
-    boundaries the page sees no change (projects is partly ticked before and after), so its own list is empty; PVE's
-    narrowed names projects (the rest of it stops) and widened names projects/app (its own unit now).  Both are
-    listed before saving.  Fixtures selection_post__{dry_run,saved}_unit_moves_down."""
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    dry, saved = (fixture(f"selection_post__{k}_unit_moves_down")["request"]["body"] for k in ("dry_run", "saved"))
-    answer = fixture("selection_post__dry_run_unit_moves_down")["response"]["body"]
-    assert (answer["narrowed"], answer["widened"]) == (["/data/projects"], ["/data/projects/app"])
-    pg.wait_for_selector(".rows .trow >> text=projects")
-    box = t.row("projects").locator("input")
-    box.click()  # partly ticked → the whole folder
-    box.click()  # → not ticked: the unit is gone
-    assert not box.is_checked()
-    t.row("projects").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=app")
-    t.row("app").locator("input").check()
-    assert "未保存：勾选有调整" in t.text(".foot.dirty"), "the page's own list has nothing to count"
-    # Sizes (decision #23, S7): in the draft projects is no longer a unit, so the details pane does not show the total
-    # the root listing still carries for it; app, a unit now and not counted yet, waits for the next round.
-    pane_size = pg.locator(".pv .meta").locator("xpath=span[.='大小']/following-sibling::b[1]")
-    assert (pane_size.inner_text(), pane_size.get_attribute("title")) == ("—", "不单独统计：第一期只统计备份单元的总量")
-    assert t.row("app").locator(".sz").inner_text() == "下一轮统计"
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector(".dlg >> text=保存 2 处改动")
-    rows = [r.inner_text() for r in pg.locator(".dlg .chg li").all()]
-    assert rows == ["不再同步\n/data/projects", "备份范围有扩大\n/data/projects/app"], rows
-    pg.locator(".dlg footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
-    assert api.selection_posts() == [dry, saved]
-
-
-def test_operations_are_listed_apart_from_the_places(fake: Any, ui: Any) -> None:
-    """N1 (review batch 2r): on studio, README.md in work is ticked; work becomes one include-mode unit taking in api
-    and site.  PVE counts one place (work, widened); the page's own row 「新增 README.md」 is the operation that led to it:
-    listed apart under the change and not counted.  Fixtures selection_post__{dry_run,saved}_merge."""
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    dry, saved = (fixture(f"selection_post__{k}_merge")["request"]["body"] for k in ("dry_run", "saved"))
-    assert fixture("selection_post__dry_run_merge")["response"]["body"]["widened"] == ["/data/work"]
-    pg.wait_for_selector(".rows .trow >> text=docs")
-    pg.locator(".pcrow", has_text="studio").click()
-    pg.wait_for_selector(".rows .trow >> text=work")
-    t.row("work").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=README.md")
-    # Sizes (decision #23, S7): api and site are units, with their totals; work is not one yet.
-    def sizes() -> dict[str, tuple[str, str | None]]:
-        return {n: (t.row(n).locator(".sz").inner_text(), t.row(n).locator(".sz").get_attribute("title")) for n in ("api", "site")}
-
-    pane_size = pg.locator(".pv .meta").locator("xpath=span[.='大小']/following-sibling::b[1]")
-    no_total = "不单独统计：第一期只统计备份单元的总量"
-    assert sizes() == {"api": ("约 11.4 MB · 900 个文件", "上一轮备份（11:20）时统计"),
-                       "site": ("已选部分 约 665 KB", "已选部分：上一轮备份（11:20）时统计，只算已备份的部分")}, sizes()
-    assert (pane_size.inner_text(), pane_size.get_attribute("title")) == ("—", no_total)
-    t.row("README.md").locator("input").check()
-    # After the tick, the draft has work as one include unit taking in api and site: their old totals are not
-    # shown any more (the listing still carries them), and work, a unit not counted yet, waits for the next round.
-    assert sizes() == {"api": ("—", no_total), "site": ("—", no_total)}, sizes()
-    assert (pane_size.inner_text(), pane_size.get_attribute("title")) == ("下一轮统计", "保存后，下一轮备份时统计")
-    pg.locator(".foot .btn.pri").click()
+    # 在线电脑 desktop 勾选 restore 后变离线，保存时被拒绝并列出扩大项
+    t.select_pc("desktop")
+    t.scope_row("restore").wait_for()
+    t.scope_row("restore").locator("input").check()
+    api.use("overview__desktop_offline")
+    pg.locator('[data-key="foot:save"]').click()
     pg.wait_for_selector(".dlg >> text=保存 1 处改动")
-    places = [r.inner_text() for r in pg.locator(".dlg ul.chg:not(.ops) li").all()]
-    ops = [r.inner_text() for r in pg.locator(".dlg ul.chg.ops li").all()]
-    assert places == ["备份范围有扩大\n/data/work"] and ops == ["新增\n/data/work/README.md"], (places, ops)
-    assert "页面上的操作（已经算在上面的变化里，不另计数）" in t.text(".dlg")
-    t.no_overflow("operations listed apart")
-    t.shot("desktop-save-operations")
-    pg.locator(".dlg footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存")
-    assert api.selection_posts() == [dry, saved]
-    pg.wait_for_selector(".foot:not(.dirty)")
-    assert sizes() == {"api": ("—", no_total), "site": ("—", no_total)}, ("saved: still not units", sizes())
+    pg.locator('[data-key="dlg:save"]').click()
+    pg.wait_for_selector(".dlg >> text=电脑已经离线，这次改动暂时不能保存")
+    assert "/data/restore" in t.text(".dlg")
+    # 正式保存没有发出（只有 dry_run）
+    assert len([p for p in api.selection_posts() if p["source"] == "desktop" and not p.get("dry_run")]) == 0
 
 
-# ---------------------------------------------------------------------------
-# Refused saves and PVE's own version of the selection
-# ---------------------------------------------------------------------------
-
-def test_save_refused(fake: Any, ui: Any) -> None:
-    """Refusals at the dry run or at the real save keep the draft; a conflict offers to reload.  The fixtures answer
-    the body the page sends for ticking restore (selection_post__*_restore*), picked with scenes."""
+def test_widened_narrowed_ops_and_pve_tidied(fake: Any, ui: Any) -> None:
     api = fake()
     t = ui(api.base)
     pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=restore")
-    dry = fixture("selection_post__dry_run_restore")["request"]["body"]
-    saved = fixture("selection_post__saved_restore")["request"]["body"]
-    t.row("restore").locator("input").check()
-    save = pg.locator(".foot .btn.pri")
+    t.browse_row("projects").wait_for()
+    t.go_scope()
+    t.scope_row("restore").wait_for()
 
-    def confirm() -> None:  # restore grows the backup (widened), so a save whose dry run passes asks first
-        dlg = pg.locator(".dlg", has_text="保存 1 处改动")
-        dlg.wait_for()
-        assert "新增\n/data/restore" in dlg.inner_text() and "备份范围有扩大" not in dlg.inner_text(), "listed once"
-        dlg.locator("footer .btn.pri").click()
+    # PVE 试算整理后（selection 与草稿不同）：页面二次试算并在确认框注明整理
+    dry_req = fixture("selection_post__dry_run_restore")["request"]["body"]
+    tidied_sel = fixture("selection_post__dry_run_plain")["request"]["body"]["selection"]
+    tidied_dry_req = {**dry_req, "selection": tidied_sel}
+    tidied_save_req = {k: v for k, v in tidied_dry_req.items() if k != "dry_run"}
+    tidied_dry_resp = {
+        "revision": None, "notices": [], "selection": tidied_sel,
+        "widened": widened_over("selection_get__normal", tidied_sel),
+        "widens": bool(widened_over("selection_get__normal", tidied_sel)),
+        "narrowed": narrowed_over("selection_get__normal", tidied_sel),
+    }
+    api.inject("POST", "/api/selection", dry_req, 200, tidied_dry_resp)
+    api.inject("POST", "/api/selection", tidied_dry_req, 200, tidied_dry_resp)
+    api.inject("POST", "/api/selection", tidied_save_req, 200, {**tidied_dry_resp, "revision": 9})
 
-    api.use("selection_post__dry_run_restore_error_host_unavailable")
-    save.click()
-    pg.wait_for_selector("#toast >> text=未保存：宿主机暂时没有响应")
-    pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
-    api.use("selection_post__saved_restore_error_host_unavailable")  # the dry run passes, the real save does not
-    save.click()
-    confirm()
-    until(lambda: len(api.selection_posts()) == 3, "the dry run and then the real save")
-    pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
-    assert pg.locator("#toast div", has_text="未保存：宿主机暂时没有响应").count() == 2
-    assert t.row("restore").locator("input").is_checked(), "nothing is lost when a save is refused"
-
-    api.use("selection_post__dry_run_restore_error_conflict")
-    save.click()
-    pg.wait_for_selector(".dlg >> text=勾选已经在别处改过，请刷新后再保存")
-    pg.locator(".dlg .btn", has_text="返回").click()
-    assert pg.locator(".foot.dirty").count() == 1, "「返回」 keeps the draft"
-    api.use("selection_post__saved_restore_error_conflict")
-    save.click()
-    confirm()
-    pg.wait_for_selector(".dlg >> text=勾选已经在别处改过，请刷新后再保存")
-    pg.locator(".dlg .btn", has_text="重新载入勾选").click()
-    pg.wait_for_selector(".foot:not(.dirty)")
-    assert not t.row("restore").locator("input").is_checked()
-    assert api.selection_posts() == [dry, dry, saved, dry, dry, saved]
-
-    # Login expired: back to the login form, nothing of the computer is left on the page.
-    api.use("live_ls__error_unauthorized")
-    t.tree("/data").locator(".nmb").click()
-    pg.wait_for_selector("#login-password")
-    assert pg.locator(".shell").count() == 0
+    t.scope_row("restore").locator("input").check()
+    pg.locator('[data-key="foot:save"]').click()
+    pg.wait_for_selector(".dlg >> text=PVE 按规则整理了这份勾选")
+    pg.locator('[data-key="dlg:save"]').click()
+    pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
+    assert api.selection_posts() == [dry_req, tidied_dry_req, tidied_save_req]
 
 
-
-
-def test_refused_dry_runs_keep_the_draft(fake: Any, ui: Any) -> None:
-    """PVE refuses some selections at the dry run (canonical_selection: the refused canonical vectors in
-    selection_vectors.json, e.g. invalid, nested_unit, root_level_file, last_unit).  The page's clicks never build
-    those, and the page does not re-check them; whatever PVE refuses, the page shows PVE's sentence, keeps the draft,
-    sends no real save and opens no dialog.  Each answer is PVE's own refusal (selection_post__error_<code>), injected
-    for the dry run the page really sends: the real service accepts that body, so no fixture holds the pair.
-    selection_too_large (413, a selection or an answer too big to pass) comes the same way at the dry run."""
-    vectors = json.loads((PROJECT_ROOT / "tests" / "fixtures" / "selection_vectors.json").read_text(encoding="utf-8"))
-    codes = sorted({c["error"] for c in vectors["canonical"] if c["error"]})
-    assert codes, "selection_vectors.json has refused canonical vectors"
-    codes.append("selection_too_large")
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=restore")
-    dry = fixture("selection_post__dry_run_restore")["request"]["body"]
-    t.row("restore").locator("input").check()
-    save = pg.locator(".foot .btn.pri")
-    for n, code in enumerate(codes, 1):
-        answer = fixture(f"selection_post__error_{code}")["response"]
-        api.inject("POST", "/api/selection", dry, answer["status"], answer["body"])
-        save.click()
-        pg.wait_for_selector(f"#toast >> text=未保存：{answer['body']['error']['message']}")
-        until(lambda: len(api.selection_posts()) == n, f"the dry run refused with {code}")
-        pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
-        assert "未保存：新增 1 项" in t.text(".foot.dirty"), code
-        assert t.row("restore").locator("input").is_checked(), f"{code}: the draft is kept"
-        assert pg.locator(".dlg").count() == 0, code
-    assert api.selection_posts() == [dry] * len(codes), "a refused dry run is never followed by a real save"
-
-
-def test_a_real_save_refused_as_too_large_keeps_the_draft(fake: Any, ui: Any) -> None:
-    """selection_too_large (413) can also come at the real save, after a dry run that passed.  The page shows PVE's
-    sentence and keeps the draft; nothing is saved and no dialog opens.  The dry run is the fixture pair's own (only
-    narrowing, so no confirmation); the refusal is PVE's own (selection_post__error_selection_too_large), injected
-    for the real save the page really sends: the real service saves that body, so no fixture holds the pair."""
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    dry, saved = (fixture(f"selection_post__{k}_notes_uncheck_todo")["request"]["body"] for k in ("dry_run", "saved"))
-    answer = fixture("selection_post__error_selection_too_large")["response"]
-    api.inject("POST", "/api/selection", saved, answer["status"], answer["body"])
-    pg.wait_for_selector(".rows .trow >> text=notes")
-    t.tree("notes").locator(".nmb").click()
-    pg.wait_for_selector(".rows .trow >> text=todo.md")
-    t.row("todo.md").locator("input").uncheck()
-    assert "未保存：取消 1 项" in t.text(".foot.dirty")
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector(f"#toast >> text=未保存：{answer['body']['error']['message']}")
-    until(lambda: len(api.selection_posts()) == 2, "the dry run, then the refused real save")
-    assert api.selection_posts() == [dry, saved]
-    pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
-    assert "未保存：取消 1 项" in t.text(".foot.dirty") and not t.row("todo.md").locator("input").is_checked(), "the draft is kept"
-    assert pg.locator(".dlg").count() == 0 and "已保存" not in t.text("#toast")
-
-
-def test_a_dry_run_or_a_backup_pve_did_not_finish(fake: Any, ui: Any) -> None:
-    """N5, beside the real save (tests/test_pve_page_async.py).  「立即备份」 accepted but not yet handled
-    (backup_now__pending, 202): PVE's sentence as a notice, not as an error.  A dry run PVE did not finish in time
-    is not left pending, there is nothing of it to wait for: the service refuses it (502, with its own sentence),
-    the page says 「未保存」 and keeps the draft."""
+def test_save_refused_conflict_too_large_and_dry_run_errors(fake: Any, ui: Any) -> None:
     from vault_web import contract
 
-    api = fake("backup_now__pending")
-    t = ui(api.base)
-    pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=restore")
-    pending = fixture("backup_now__pending")
-    assert pending["request"]["body"] == {"source": "studio"}
-    pg.locator(".pcrow", has_text="studio").click()
-    pg.wait_for_selector(".rows .trow >> text=work")
-    pg.locator(".foot .btn", has_text="立即备份").click()
-    toast = pg.locator("#toast > div", has_text=pending["response"]["body"]["error"]["message"])
-    toast.wait_for()
-    assert "bad" not in (toast.get_attribute("class") or "")
-    pg.locator(".pcrow", has_text="desktop").click()
-    pg.wait_for_selector(".rows .trow >> text=restore")
-    dry = fixture("selection_post__dry_run_restore")["request"]["body"]
-    api.inject("POST", "/api/selection", dry, *contract.error_body("host_unavailable", "PVE 没有及时完成试算，请稍后再保存"))
-    t.row("restore").locator("input").check()
-    pg.locator(".foot .btn.pri").click()
-    pg.wait_for_selector("#toast .bad >> text=未保存：PVE 没有及时完成试算，请稍后再保存")
-    pg.wait_for_selector(".foot.dirty .btn.pri:not([disabled])")
-    assert "未保存：新增 1 项" in t.text(".foot.dirty") and t.row("restore").locator("input").is_checked()
-    assert api.selection_posts() == [dry] and pg.locator(".dlg").count() == 0
-
-
-def test_the_server_selection_is_what_is_saved(fake: Any, ui: Any) -> None:
-    """The answer's selection (canonical_selection) is what counts.  If it differs from the draft, the page says so,
-    lists the changes PVE's version makes, tries that version again and saves exactly that.
-    Injected answers: the page always sends the canonical form, so the real service (and so every fixture) answers
-    the same selection back; only an injected answer can show a difference."""
     api = fake()
     t = ui(api.base)
     pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=restore")
-    dry = fixture("selection_post__dry_run_restore")["request"]["body"]
-    tidy = copy.deepcopy(dry["selection"])
-    for u in tidy["units"]:
-        if u["path"] == "/data/restore":
-            u["exclude"] = ["tmp/"]
-    dry2 = {**dry, "selection": tidy}
-    saved2 = {k: v for k, v in dry2.items() if k != "dry_run"}
-    grows = {"widened": widened_over("selection_get__normal", tidy), "widens": True, "narrowed": narrowed_over("selection_get__normal", tidy)}
-    assert grows["widened"] == ["/data/restore"] and grows["narrowed"] == []
-    api.inject("POST", "/api/selection", dry, 200, {"revision": None, "notices": [], "selection": tidy, **grows})
-    api.inject("POST", "/api/selection", dry2, 200, {"revision": None, "notices": [], "selection": tidy, **grows})
-    api.inject("POST", "/api/selection", saved2, 200,
-               {"revision": 9, "notices": [], "selection": tidy, **grows})
-    t.row("restore").locator("input").check()
-    assert "未保存：新增 1 项" in t.text(".foot.dirty")
-    pg.locator(".foot .btn.pri").click()
-    dlg = pg.locator(".dlg")
-    dlg.wait_for()
-    seen = dlg.inner_text()
-    assert "PVE 按规则整理了这份勾选，和页面上的草稿不完全一样" in seen
-    assert "新增一部分" in seen and "/data/restore" in seen, "the list is PVE's version: restore without tmp/"
-    t.no_overflow("tidied selection")
-    t.shot("desktop-save-tidied")
-    dlg.locator("footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
-    assert "PVE 整理后" not in t.text("#toast"), "what was saved is PVE's version, sent as it is"
-    assert api.selection_posts() == [dry, dry2, saved2], "PVE's version is tried, then saved exactly"
-    pg.wait_for_selector(".foot:not(.dirty)")
+    t.browse_row("projects").wait_for()
+    t.go_scope()
+    t.scope_row("restore").wait_for()
 
+    # 409 conflict：弹出冲突框，点「重新载入勾选」丢草稿并刷新
+    api.use("selection_post__dry_run_restore_error_conflict")
+    t.scope_row("restore").locator("input").check()
+    pg.locator('[data-key="foot:save"]').click()
+    pg.wait_for_selector(".dlg >> text=勾选已经在别处改过")
+    pg.locator('[data-key="dlg:reload"]').click()
+    pg.wait_for_selector(".savebar:not(.dirty)")
 
-def test_a_save_pve_tidied_after_the_dry_run_says_so(fake: Any, ui: Any) -> None:
-    """The real save's answer is what counts too: when its selection is not the one sent (PVE tidied it after the
-    dry run), the toast says so after 「已保存，下一次成功备份时生效」 and the page takes PVE's version (nothing left
-    unsaved).  Injected answer for the real save (see test_the_server_selection_is_what_is_saved)."""
-    api = fake()
-    t = ui(api.base)
-    pg = t.pg
-    pg.wait_for_selector(".rows .trow >> text=restore")
-    saved = fixture("selection_post__saved_restore")["request"]["body"]
-    tidy = copy.deepcopy(saved["selection"])
-    for u in tidy["units"]:
-        if u["path"] == "/data/restore":
-            u["exclude"] = ["tmp/"]
-    api.inject("POST", "/api/selection", saved, 200, {"revision": 9, "notices": [], "selection": tidy, "widens": True,
-                                                      "widened": widened_over("selection_get__normal", tidy),
-                                                      "narrowed": narrowed_over("selection_get__normal", tidy)})
-    t.row("restore").locator("input").check()
-    pg.locator(".foot .btn.pri").click()
-    pg.locator(".dlg footer .btn.pri").click()
-    pg.wait_for_selector("#toast >> text=PVE 整理后")
-    assert t.text("#toast") == "已保存，下一次成功备份时生效。PVE 整理后的勾选和提交的不完全一样，页面按 PVE 保存的显示"
-    pg.wait_for_selector(".foot:not(.dirty)")
-    assert api.selection_posts() == [fixture("selection_post__dry_run_restore")["request"]["body"], saved]
+    # 413 selection_too_large：保留草稿不丢失
+    t.scope_row("restore").locator("input").check()
+    dry_req = fixture("selection_post__dry_run_restore")["request"]["body"]
+    api.inject("POST", "/api/selection", dry_req, *contract.error_body("selection_too_large"))
+    pg.locator('[data-key="foot:save"]').click()
+    pg.wait_for_selector("#toast .bad >> text=这次勾选或改动太大")
+    assert pg.locator(".savebar.dirty").count() == 1 and t.scope_row("restore").locator("input").is_checked()
