@@ -579,6 +579,64 @@ fx("versions__package_json", ["history", "versions"], "同一个文件在各个�
        {"snap": OLDEST, "time": epoch("2026-12-12T23:00:00Z"), "type": "file", "size": 1690,
         "mtime": epoch("2026-12-13T10:41:00Z") - 86_400, "changed": True},
    ]})
+MID_SNAP = SNAPS["desktop"][1][0]
+fx("history__normal", ["history", "folder_history"],
+   "文件夹更改记录（正常）：相邻快照的新增/修改/删除/改名，含敏感标记与翻页游标", "GET", "/api/history",
+   {"source": "desktop", "path": "/data/projects"}, 200, {
+       "path": "/data/projects",
+       "rounds": [
+           {"snap": LATEST, "prev_snap": MID_SNAP, "time": epoch(T_PREV), "at": T_PREV, "status": "ok",
+            "total": 4, "truncated": False, "changes": [
+                {"path": "package.json", "op": "mod", "sensitive": False},
+                {"path": ".env", "op": "mod", "sensitive": True},
+                {"path": "app/main.py", "op": "add", "sensitive": False},
+                {"path": "app/new_name.py", "op": "rename", "old_path": "app/old_name.py", "sensitive": False},
+            ]},
+           {"snap": MID_SNAP, "prev_snap": OLDEST, "time": epoch("2026-12-13T11:00:00Z"), "at": "2026-12-13T11:00:00Z",
+            "status": "ok", "total": 1, "truncated": False, "changes": [
+                {"path": "legacy.txt", "op": "del", "sensitive": False},
+            ]},
+       ],
+       "scanned": 2,
+       "has_more": True,
+       "next_before": MID_SNAP,
+   })
+fx("history__truncated", ["history", "folder_history", "history_truncated"],
+   "文件夹更改记录（单轮截断）：一轮改动超过 50 条，标 truncated=true 并给出总数", "GET", "/api/history",
+   {"source": "desktop", "path": "/data/notes"}, 200, {
+       "path": "/data/notes",
+       "rounds": [
+           {"snap": LATEST, "prev_snap": MID_SNAP, "time": epoch(T_PREV), "at": T_PREV, "status": "ok",
+            "total": 83, "truncated": True, "changes": [
+                {"path": f"batch/file-{i:03d}.md", "op": "add", "sensitive": False}
+                for i in range(50)
+            ]},
+       ],
+       "scanned": 2,
+       "has_more": False,
+       "next_before": None,
+   })
+fx("history__unknown", ["history", "folder_history", "history_unknown"],
+   "文件夹更改记录（未知）：某轮 zfs diff 算不出来，明确标 status=unknown 与原因，不当作没改动", "GET", "/api/history",
+   {"source": "desktop", "path": "/data/docs"}, 200, {
+       "path": "/data/docs",
+       "rounds": [
+           {"snap": LATEST, "prev_snap": MID_SNAP, "time": epoch(T_PREV), "at": T_PREV, "status": "unknown",
+            "reason": "这一轮改动太大或对比失败，无法列出明细", "total": None, "truncated": False, "changes": []},
+       ],
+       "scanned": 2,
+       "has_more": False,
+       "next_before": None,
+   })
+fx("history__empty", ["history", "folder_history", "history_empty"],
+   "文件夹更改记录（空）：检查过的相邻轮次里这个文件夹都没有改动", "GET", "/api/history",
+   {"source": "laptop", "path": "/home/alice/code"}, 200, {
+       "path": "/home/alice/code",
+       "rounds": [],
+       "scanned": 1,
+       "has_more": False,
+       "next_before": None,
+   })
 RC = "/api/restore-command"
 fx("restore_command__file", ["history", "restore_command"], "找回一个文件：一次性命令，15 分钟内有效", "POST", RC,
    {**HQ, "path": "/data/projects/package.json"}, 200,

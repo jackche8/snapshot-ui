@@ -92,8 +92,8 @@ def test_gate_interface_is_read_plus_three_requests_and_nothing_else(rig: Rig) -
     """Red line: no route deletes snapshots, releases holds or changes retention."""
     assert set(rig.gate.ROUTES) == {
         ("GET", "/v1/sources"), ("GET", "/v1/snapshots"), ("GET", "/v1/ls"), ("GET", "/v1/versions"),
-        ("GET", "/v1/join"), ("GET", "/v1/result"), ("GET", "/v1/file"), ("GET", "/v1/tar"),
-        ("POST", "/v1/requests"), ("GET", "/v1/live/ls"), ("GET", "/v1/live/preview"),
+        ("GET", "/v1/history"), ("GET", "/v1/join"), ("GET", "/v1/result"), ("GET", "/v1/file"),
+        ("GET", "/v1/tar"), ("POST", "/v1/requests"), ("GET", "/v1/live/ls"), ("GET", "/v1/live/preview"),
     }
     assert rig.gate.REQUEST_KINDS == ("selection", "backup_now", "join")
     for method in ("DELETE", "PUT", "PATCH"):
@@ -328,3 +328,24 @@ def test_what_code_vault_live_gets_wrong_is_host_unavailable_or_timeout(
 def test_live_browsing_while_code_vault_live_is_down(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CODE_VAULT_LIVE_SOCKET", str(rig.tmp / "no.sock"))
     assert rig.get("/v1/live/ls?source=desktop&root_index=0&rel=") == (200, {"ok": False, "error": "host_unavailable"})
+
+
+def test_history_requests_go_through_code_vault_live_and_invalid_ones_are_refused(rig: Rig, live: FakeLive) -> None:
+    assert rig.get(f"/v1/history?source=desktop&path=%2Fdata%2Fprojects&before={SNAP_A}&limit=10") == (200, {"ok": True, "x": 1})
+    assert rig.get("/v1/history?source=desktop&path=%2Fdata%2Fprojects") == (200, {"ok": True, "x": 1})
+    assert live.lines == [
+        {"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects", "limit": 10, "before": SNAP_A},
+        {"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects", "limit": 20},
+    ]
+    live.lines.clear()
+    for bad in (
+        "/v1/history?source=desktop&path=relative",
+        "/v1/history?source=desktop&path=%2Fdata%2F..%2Fetc",
+        "/v1/history?source=desktop&path=%2Fdata&before=latest",
+        "/v1/history?source=desktop&path=%2Fdata&limit=0",
+        "/v1/history?source=desktop&path=%2Fdata&limit=51",
+        "/v1/history?source=Desk&path=%2Fdata",
+    ):
+        assert rig.get(bad)[0] == 400, bad
+    assert rig.get("/v1/history?source=nobody&path=%2Fdata")[0] == 404
+    assert live.lines == []

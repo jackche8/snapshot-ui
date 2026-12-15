@@ -373,21 +373,9 @@ def _live_socket() -> str:
     return os.environ.get("CODE_VAULT_LIVE_SOCKET", cvc.LIVE_SOCKET)
 
 
-def _live(verb: str, q: dict[str, str]) -> dict[str, Any]:
-    """One request to code-vault-live, checked here as it is checked there, and its one answer line: the
-    container's answer ({"ok": true, ...}) or {"ok": false, "error": <code>} (also when code-vault-live is
-    down or too slow).  Answered with 200 either way; the page service gives the codes their HTTP status."""
-    name, name_err = cvc.validate_source_name(q.get("source"))
-    rel, rel_err = cvc.validate_rel_path(q.get("rel"), allow_root=verb == "ls")
-    cursor = q.get("cursor", "0")
-    if name_err or name is None or rel_err or rel is None or q.get("root_index") != "0" \
-            or not cursor.isdigit() or int(cursor) > cvc.LIVE_LIST_CAP or (verb == "preview" and "cursor" in q):
-        raise GateError(400, "invalid live request")
-    if name not in load_sources():
-        raise GateError(404, "unknown source")
-    line = json.dumps({"v": 1, "verb": verb, "source": name, "root_index": 0, "rel": rel,
-                       **({"cursor": str(int(cursor))} if verb == "ls" else {})}, ensure_ascii=False).encode("utf-8")
-    limit = cvc.LIVE_STDOUT_LIMITS[verb] + 4096
+def _live_exchange(payload: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Send one JSON request line to code-vault-live and read back its single JSON answer line."""
+    line = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     deadline = time.monotonic() + cvc.LIVE_GATE_SECONDS     # for the whole exchange, not each read
     raw = b""
     try:
@@ -421,12 +409,57 @@ def _live(verb: str, q: dict[str, str]) -> dict[str, Any]:
     return {"ok": False, "error": "host_unavailable"}
 
 
+def _live(verb: str, q: dict[str, str]) -> dict[str, Any]:
+    """One request to code-vault-live, checked here as it is checked there, and its one answer line: the
+    container's answer ({"ok": true, ...}) or {"ok": false, "error": <code>} (also when code-vault-live is
+    down or too slow).  Answered with 200 either way; the page service gives the codes their HTTP status."""
+    name, name_err = cvc.validate_source_name(q.get("source"))
+    rel, rel_err = cvc.validate_rel_path(q.get("rel"), allow_root=verb == "ls")
+    cursor = q.get("cursor", "0")
+    if name_err or name is None or rel_err or rel is None or q.get("root_index") != "0" \
+            or not cursor.isdigit() or int(cursor) > cvc.LIVE_LIST_CAP or (verb == "preview" and "cursor" in q):
+        raise GateError(400, "invalid live request")
+    if name not in load_sources():
+        raise GateError(404, "unknown source")
+    payload = {"v": 1, "verb": verb, "source": name, "root_index": 0, "rel": rel,
+               **({"cursor": str(int(cursor))} if verb == "ls" else {})}
+    return _live_exchange(payload, cvc.LIVE_STDOUT_LIMITS[verb] + 4096)
+
+
 def r_live_ls(q: dict[str, str]) -> dict[str, Any]:
     return _live("ls", q)
 
 
 def r_live_preview(q: dict[str, str]) -> dict[str, Any]:
     return _live("preview", q)
+
+
+HISTORY_MAX_ANSWER_BYTES = 4 * 1024 * 1024
+
+
+def r_history(q: dict[str, str]) -> dict[str, Any]:
+    """Folder change history via code-vault-live's read-only `zfs diff` verb."""
+    name, name_err = cvc.validate_source_name(q.get("source"))
+    raw_path = q.get("path", "")
+    before = q.get("before") or None
+    raw_limit = q.get("limit")
+    if (name_err or name is None or not isinstance(raw_path, str) or not raw_path.startswith("/")
+            or "\x00" in raw_path or len(raw_path.encode("utf-8", "surrogateescape")) > MAX_PATH_BYTES
+            or ".." in raw_path.split("/")):
+        raise GateError(400, "invalid path")
+    if before is not None and not is_snapshot_dir_name(before):
+        raise GateError(400, "invalid snapshot name")
+    limit = 20
+    if raw_limit is not None and raw_limit != "":
+        if not raw_limit.isdigit() or not 1 <= int(raw_limit) <= 50:
+            raise GateError(400, "invalid limit")
+        limit = int(raw_limit)
+    if name not in load_sources():
+        raise GateError(404, "unknown source")
+    payload: dict[str, Any] = {"v": 1, "verb": "diff", "source": name, "path": raw_path, "limit": limit}
+    if before is not None:
+        payload["before"] = before
+    return _live_exchange(payload, HISTORY_MAX_ANSWER_BYTES)
 
 
 def tar_stream(root_fd: int, parts: list[str], out: Any) -> None:
@@ -484,6 +517,7 @@ ROUTES: dict[tuple[str, str], Callable[..., Any]] = {
     ("GET", "/v1/snapshots"): r_snapshots,
     ("GET", "/v1/ls"): r_ls,
     ("GET", "/v1/versions"): r_versions,
+    ("GET", "/v1/history"): r_history,
     ("GET", "/v1/join"): r_join,
     ("GET", "/v1/result"): r_result,
     ("GET", "/v1/live/ls"): r_live_ls,

@@ -31,6 +31,8 @@ REQUIRED_STATES = {
     "too_many_requests", "join", "fingerprint", "already_registered", "expired", "done",
     # 正式保存没等到结果（202 带编号）和凭编号问到的四种结果
     "save_result", "save_result_pending", "save_result_saved", "save_result_refused", "save_result_unknown",
+    # 第一期：每个文件夹的更改记录
+    "folder_history", "history_truncated", "history_unknown", "history_empty",
 }
 # 页面上看得到、但样例里故意不给内容的文件夹（点开时假服务回「没有样例数据」）；其余文件夹和文件都能点开
 NOT_OPENED = {
@@ -235,6 +237,14 @@ def test_sensitive_files_follow_the_one_rule_in_common_live_and_history() -> Non
         elif req["path"] == "/api/file":
             sensitive = cvc.is_sensitive_name(req["query"]["path"])
             assert (status, body.get("error", {}).get("code")) == (403, "sensitive") if sensitive else status == 200, name
+        elif req["path"] == "/api/history" and status == 200:
+            base = body["path"].rstrip("/")
+            for r in body["rounds"]:
+                for c in r["changes"]:
+                    want = cvc.is_sensitive_name(f"{base}/{c['path']}") or (
+                        "old_path" in c and cvc.is_sensitive_name(f"{base}/{c['old_path']}")
+                    )
+                    assert c["sensitive"] is want, (name, c)
     assert {"history_preview__sensitive", "file__error_sensitive", "preview__sensitive"} <= set(FIXTURES)
 
 
@@ -369,6 +379,15 @@ BROKEN = {
     "bad time format": ("overview__mixed",
                         lambda fx: fx["response"]["body"]["computers"][0].update(last_backup="2026-12-13 11:20")),
     "bad source in the query": ("live_ls__root", lambda fx: fx["request"]["query"].update(source="Desk Top")),
+    "history unknown round with numeric total": ("history__unknown", lambda fx: fx["response"]["body"]["rounds"][0].update(total=0)),
+    "history unknown round without reason": ("history__unknown", lambda fx: fx["response"]["body"]["rounds"][0].pop("reason")),
+    "history ok round with zero total": ("history__normal", lambda fx: fx["response"]["body"]["rounds"][0].update(total=0, changes=[])),
+    "history rename missing old_path": ("history__normal", lambda fx: fx["response"]["body"]["rounds"][0]["changes"][3].pop("old_path")),
+    "history add with old_path": ("history__normal", lambda fx: fx["response"]["body"]["rounds"][0]["changes"][2].update(old_path="x")),
+    "history truncated flag disagrees with total": ("history__truncated", lambda fx: fx["response"]["body"]["rounds"][0].update(truncated=False)),
+    "history has_more without next_before": ("history__normal", lambda fx: fx["response"]["body"].update(next_before=None)),
+    "history rounds exceeds scanned": ("history__normal", lambda fx: fx["response"]["body"].update(scanned=1)),
+    "history bad limit query": ("history__normal", lambda fx: fx["request"]["query"].update(limit="0")),
 }
 
 

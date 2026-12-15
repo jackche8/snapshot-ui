@@ -151,9 +151,13 @@ def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
         ("GET", "/api/session"), ("POST", "/api/login"), ("POST", "/api/logout"), ("GET", "/api/overview"),
         ("GET", "/api/live/ls"), ("GET", "/api/live/preview"), ("GET", "/api/selection"), ("POST", "/api/selection"),
         ("GET", "/api/selection/result"), ("GET", "/api/snapshots"), ("GET", "/api/ls"), ("GET", "/api/preview"), ("GET", "/api/file"),
-        ("GET", "/api/versions"), ("POST", "/api/backup-now"),
+        ("GET", "/api/versions"), ("GET", "/api/history"), ("POST", "/api/backup-now"),
         ("POST", "/api/restore-command"), ("POST", "/api/join"), ("GET", "/api/join"),
         ("POST", "/api/join/confirm"), ("POST", "/api/join/cancel")}
+    assert {
+        "/app.js", "/logic.js", "/dom.js", "/api.js", "/ui-chrome.js",
+        "/ui-browse.js", "/ui-scope.js", "/ui-dialogs.js", "/app.css", "/favicon.svg",
+    } == set(server.STATIC)
     assert {r for r, (_h, login) in server.ROUTES.items() if not login} == {("GET", "/api/session"), ("POST", "/api/login")}
     assert server.JOIN_ROUTES == {("GET", "install.py"), ("GET", "bundle.tar"), ("POST", "hello"), ("GET", "wait"), ("POST", "done")}
     assert gate_client.REQUEST_KINDS == ("selection", "backup_now", "join")
@@ -1245,3 +1249,65 @@ def test_the_quota_view_judges_like_the_host_and_a_stop_is_a_warning(used: int, 
     body = fx["response"]["body"]
     body["computers"][0]["vault_usage"] = view
     assert contract.validate_response("GET", "/api/overview", 200, body) == []
+
+
+def test_folder_history_endpoint_end_to_end_via_gate_and_live(chain: Chain, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 1 end-to-end: browser -> vault_web (/api/history) -> gate (/v1/history) -> code-vault-live -> fakezfs diff."""
+    import fakezfs
+    from conftest import FAKEZFS_BIN
+
+    live_path = PROJECT_ROOT / "system" / "code-vault-live"
+    live_mod = load_script_module(live_path, f"code_vault_live_e2e_{_SEQ[0]}")
+    live_sock = f"/tmp/cvlive-web-{os.getpid()}-{_SEQ[0]}.sock"
+    monkeypatch.setenv("CODE_VAULT_LIVE_SOCKET", live_sock)
+    monkeypatch.setenv("FAKEZFS_STATE", str(chain.p["zfs_state"]))
+    monkeypatch.setenv("ZFS_BIN", FAKEZFS_BIN)
+    live_srv = live_mod.make_server(live_sock, "/bin/false", FAKEZFS_BIN)
+    threading.Thread(target=live_srv.serve_forever, daemon=True).start()
+    try:
+        # Round 1: initial files
+        (chain.projects / "app.py").write_text("v1\n")
+        (chain.projects / ".env").write_text("SECRET=1\n")
+        snaps1 = chain.round(0)
+        # Round 2: modify app.py, modify .env, add sub/util.py
+        (chain.projects / "app.py").write_text("v2\n")
+        (chain.projects / ".env").write_text("SECRET=2\n")
+        (chain.projects / "sub").mkdir(exist_ok=True)
+        (chain.projects / "sub" / "util.py").write_text("def f(): pass\n")
+        snaps2 = chain.round(1800)
+        # Round 3: delete sub/util.py
+        (chain.projects / "sub" / "util.py").unlink()
+        snaps3 = chain.round(3600)
+
+        b = chain.web.browser().login()
+        # Full history of /data/projects (contract validated automatically by Browser!)
+        st, body = b.get("/api/history?source=desktop&path=/data/projects")
+        assert st == 200 and body["path"] == "/data/projects" and body["scanned"] == 2 and body["has_more"] is False
+        assert [r["snap"] for r in body["rounds"]] == [snaps3[-1], snaps2[-1]]
+        r3, r2 = body["rounds"]
+        assert r3["status"] == "ok" and r3["changes"] == [{"path": "sub/util.py", "op": "del", "sensitive": False}]
+        r2_map = {c["path"]: c for c in r2["changes"]}
+        assert r2_map["app.py"] == {"path": "app.py", "op": "mod", "sensitive": False}
+        assert r2_map[".env"] == {"path": ".env", "op": "mod", "sensitive": True}
+        assert r2_map["sub/util.py"] == {"path": "sub/util.py", "op": "add", "sensitive": False}
+
+        # Pagination: limit=1 returns only latest round + next_before, next call returns the earlier round
+        st1, p1 = b.get("/api/history?source=desktop&path=/data/projects&limit=1")
+        assert st1 == 200 and len(p1["rounds"]) == 1 and p1["has_more"] is True and p1["next_before"] == snaps3[-1]
+        st2, p2 = b.get(f"/api/history?source=desktop&path=/data/projects&before={p1['next_before']}&limit=1")
+        assert st2 == 200 and [r["snap"] for r in p2["rounds"]] == [snaps2[-1]] and p2["has_more"] is False
+
+        # Outside root is refused
+        assert b.get("/api/history?source=desktop&path=/etc")[0] == 400
+        # Unknown failure in zfs diff -> status=unknown (not silently dropped as empty)
+        zst = fakezfs.load_state(str(chain.p["zfs_state"]))
+        zst["fail_rules"].append({"cmd": "diff", "target": snaps1[-1], "rc": 1, "stderr": "io error"})
+        fakezfs.save_state(str(chain.p["zfs_state"]), zst)
+        live_srv.diff_cache._items.clear()
+        st_u, body_u = b.get("/api/history?source=desktop&path=/data/projects")
+        assert st_u == 200 and body_u["rounds"][-1]["status"] == "unknown" and body_u["rounds"][-1]["total"] is None
+    finally:
+        live_srv.shutdown()
+        live_srv.server_close()
+        if os.path.exists(live_sock):
+            os.unlink(live_sock)

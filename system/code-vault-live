@@ -20,13 +20,17 @@ computer and 4 in all run at once, 8 more wait; beyond that, or after waiting to
 
 from __future__ import annotations
 
+import collections
 import json
 import os
+import posixpath
+import re
 import socket
 import socketserver
 import stat
 import sys
 import threading
+import time
 from typing import Any
 
 _SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -47,6 +51,60 @@ WAIT_SECONDS = cvc.LIVE_QUEUE_SECONDS     # counts toward the gate's deadline (c
 MAX_STDERR_BYTES = 64 * 1024
 CONTAINER_CODES = frozenset(cvc.LIVE_ERRORS) | {"invalid"}
 BROWSE_EXIT_REFUSED = 3          # the container's business errors (code-vault-sync browse)
+DIFF_MAX_BYTES = 4 * 1024 * 1024
+DIFF_LIST_MAX_BYTES = 2 * 1024 * 1024
+DIFF_TIMEOUT_SECONDS = 15
+DIFF_BUDGET_SECONDS = 25
+DIFF_ROUND_CAP = 50
+DIFF_PAGE_LIMIT = 50
+DIFF_DEFAULT_LIMIT = 20
+DIFF_SCAN_CAP = 40
+DIFF_CACHE_MAX_ENTRIES = 512
+DIFF_CACHE_MAX_BYTES = 16 * 1024 * 1024
+DIFF_MAX_PATH_BYTES = 4096
+_OCTAL_RE = re.compile(rb"\\0([0-3][0-7]{2})")
+_DIFF_OPS = {b"+": "add", b"-": "del", b"M": "mod", b"R": "rename"}
+_DIFF_DATASET_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def _default_zfs_bin() -> str:
+    return cvc.find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/sbin/zfs", "/usr/bin/zfs"))
+
+
+def _is_snap_name(name: Any) -> bool:
+    return isinstance(name, str) and bool(cvc.SNAP_NAME_UTC_RE.fullmatch(name) or cvc.SNAP_NAME_LEGACY_RE.fullmatch(name))
+
+
+class DiffCache:
+    """Thread-safe bounded LRU cache of immutable (dataset, prev_snap, cur_snap) zfs diff results."""
+
+    def __init__(self, max_entries: int = DIFF_CACHE_MAX_ENTRIES, max_bytes: int = DIFF_CACHE_MAX_BYTES) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._items: collections.OrderedDict[tuple[str, str, str], tuple[Any, int]] = collections.OrderedDict()
+        self._bytes = 0
+
+    def get(self, key: tuple[str, str, str]) -> Any | None:
+        with self._lock:
+            hit = self._items.get(key)
+            if hit is None:
+                return None
+            self._items.move_to_end(key)
+            return hit[0]
+
+    def put(self, key: tuple[str, str, str], value: Any, size: int) -> None:
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= old[1]
+            self._items[key] = (value, size)
+            self._bytes += size
+            while len(self._items) > self._max_entries or self._bytes > self._max_bytes:
+                _, (_, dropped) = self._items.popitem(last=False)
+                self._bytes -= dropped
 
 
 class Refused(Exception):
@@ -69,18 +127,34 @@ def parse_request(raw: bytes) -> dict[str, Any]:
         req = cvc.load_json_no_dup_keys(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise Refused("invalid") from None
-    if not isinstance(req, dict) or not set(req) <= {"v", "verb", "source", "root_index", "rel", "cursor"} \
-            or req.get("v") != 1 or req.get("verb") not in ("ls", "preview"):
+    if not isinstance(req, dict) or req.get("v") != 1:
+        raise Refused("invalid")
+    verb = req.get("verb")
+    if verb == "diff":
+        if not set(req) <= {"v", "verb", "source", "path", "before", "limit"}:
+            raise Refused("invalid")
+        name, name_err = cvc.validate_source_name(req.get("source"))
+        raw_path = req.get("path")
+        before = req.get("before")
+        limit = req.get("limit", DIFF_DEFAULT_LIMIT)
+        if (name_err or name is None or not isinstance(raw_path, str) or not raw_path.startswith("/")
+                or "\x00" in raw_path or len(raw_path.encode("utf-8", "surrogateescape")) > DIFF_MAX_PATH_BYTES
+                or ".." in raw_path.split("/")
+                or (before is not None and not _is_snap_name(before))
+                or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= DIFF_PAGE_LIMIT):
+            raise Refused("invalid")
+        return {"verb": "diff", "source": name, "path": posixpath.normpath(raw_path), "before": before, "limit": limit}
+    if not set(req) <= {"v", "verb", "source", "root_index", "rel", "cursor"} or verb not in ("ls", "preview"):
         raise Refused("invalid")
     name, name_err = cvc.validate_source_name(req.get("source"))
-    rel, rel_err = cvc.validate_rel_path(req.get("rel"), allow_root=req["verb"] == "ls")
+    rel, rel_err = cvc.validate_rel_path(req.get("rel"), allow_root=verb == "ls")
     cursor = req.get("cursor", "0")
     root_index = req.get("root_index")
     if name_err or name is None or rel_err or rel is None or isinstance(root_index, bool) or root_index != 0 \
             or not isinstance(cursor, str) or not cursor.isdigit() or int(cursor) > cvc.LIVE_LIST_CAP \
-            or (req["verb"] == "preview" and "cursor" in req):
+            or (verb == "preview" and "cursor" in req):
         raise Refused("invalid")
-    return {"verb": req["verb"], "source": name, "rel": rel, "cursor": str(int(cursor))}
+    return {"verb": verb, "source": name, "rel": rel, "cursor": str(int(cursor))}
 
 
 # ----------------------------------------------------------- the host's files
@@ -191,12 +265,237 @@ class Limits:
             self.cond.notify_all()
 
 
-def handle(raw: bytes, pct_bin: str, limits: Limits) -> dict[str, Any]:
+def dataset_of(name: str) -> tuple[str, str]:
+    """(dataset, mountpoint) for an enrolled computer, straight from host snap.json."""
+    path = os.environ.get("CODE_VAULT_SNAP_CONFIG", DEFAULT_SNAP_CONFIG)
+    data, _missing, err = cvc.safe_read_bounded_json(path, max_bytes=256 * 1024)
+    if err or not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
+        raise Refused("host_unavailable", f"snap.json is unreadable: {err}")
+    entry = data["sources"].get(name)
+    if not isinstance(entry, dict):
+        raise Refused("not_enrolled")
+    dataset, mountpoint = entry.get("dataset"), entry.get("mountpoint")
+    if (not isinstance(dataset, str) or not _DIFF_DATASET_RE.fullmatch(dataset) or "@" in dataset
+            or not isinstance(mountpoint, str) or not mountpoint.startswith("/")):
+        raise Refused("host_unavailable", f"snap.json has no valid dataset/mountpoint for {name}")
+    return dataset, posixpath.normpath(mountpoint)
+
+
+def _unescape_zfs_path(raw: bytes) -> str:
+    return _OCTAL_RE.sub(lambda m: bytes([int(m.group(1), 8)]), raw).decode("utf-8", "replace")
+
+
+def _to_pc_path(raw: bytes, mp_prefix: str) -> str | None:
+    s = _unescape_zfs_path(raw)
+    if s == mp_prefix or not s.startswith(mp_prefix + "/"):
+        return None
+    rel = s[len(mp_prefix):]
+    if "\x00" in rel or ".." in rel.split("/"):
+        return None
+    return posixpath.normpath(rel)
+
+
+def _parse_zfs_diff(raw: bytes, mountpoint: str) -> list[tuple[str, str, str | None]]:
+    """Parse `zfs diff -H -F` output into [(op, pc_path, old_pc_path_or_none)].
+
+    Because rsync updates files by writing a temp file and atomically renaming it into place,
+    OpenZFS `zfs diff` reports an updated file as both `- <path>` (old inode unlinked) and
+    `+ <path>` (new inode linked).  Folding matching `-` + `+` on the same path into `mod`
+    restores the user-visible modification semantics cleanly.
+    """
+    mp_prefix = mountpoint.rstrip("/")
+    renames: list[tuple[str, str, str | None]] = []
+    ops_by_path: dict[str, set[str]] = {}
+    for line in raw.split(b"\n"):
+        if not line:
+            continue
+        cols = line.split(b"\t")
+        if len(cols) < 3:
+            continue
+        op = _DIFF_OPS.get(cols[0])
+        ftype = cols[1]
+        if op is None:
+            continue
+        # Skip directory mtime/create/remove noise; keep regular files, symlinks, and folder renames.
+        if ftype == b"/" and op != "rename":
+            continue
+        if ftype not in (b"F", b"@", b"/"):
+            continue
+        if op == "rename":
+            if len(cols) < 4:
+                continue
+            old_p = _to_pc_path(cols[2], mp_prefix)
+            new_p = _to_pc_path(cols[3], mp_prefix)
+            if old_p is None and new_p is None:
+                continue
+            renames.append(("rename", new_p or "", old_p))
+        else:
+            p = _to_pc_path(cols[2], mp_prefix)
+            if p is not None:
+                ops_by_path.setdefault(p, set()).add(op)
+    out: list[tuple[str, str, str | None]] = list(renames)
+    for p, ops in ops_by_path.items():
+        if "add" in ops and "del" in ops:
+            out.append(("mod", p, None))
+        elif "add" in ops:
+            out.append(("add", p, None))
+        elif "del" in ops:
+            out.append(("del", p, None))
+        else:
+            out.append(("mod", p, None))
+    return out
+
+
+def _list_snapshots(zfs_bin: str, dataset: str) -> list[tuple[str, int]]:
+    """All code-vault snapshots of `dataset` in ascending ZFS createtxg order: [(snap_name, creation_epoch)]."""
+    cmd = [zfs_bin, "list", "-H", "-p", "-t", "snapshot", "-o", "name,creation,createtxg", "-s", "createtxg", dataset]
+    rc, out, err, bound_err = cvc.run_bounded(cmd, max_bytes=DIFF_LIST_MAX_BYTES + MAX_STDERR_BYTES,
+                                              max_stdout_bytes=DIFF_LIST_MAX_BYTES, timeout=DIFF_TIMEOUT_SECONDS)
+    if bound_err:
+        raise Refused("timeout" if "timed out" in bound_err else "host_unavailable", f"zfs list: {bound_err}")
+    if rc != 0:
+        tail = err.decode("utf-8", "replace").strip()[-300:]
+        raise Refused("host_unavailable", f"zfs list exited {rc}: {tail}")
+    prefix = dataset + "@"
+    snaps: list[tuple[str, int]] = []
+    for line in out.decode("utf-8", "replace").splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[0].startswith(prefix):
+            continue
+        sname = parts[0][len(prefix):]
+        if not _is_snap_name(sname):
+            continue
+        try:
+            creation = int(parts[1])
+        except ValueError:
+            creation = 0
+        snaps.append((sname, creation))
+    return snaps
+
+
+def _diff_pair(zfs_bin: str, dataset: str, mountpoint: str, prev_snap: str, cur_snap: str,
+               cache: DiffCache | None) -> tuple[str, Any]:
+    """Return ('ok', entries) or ('unknown', zh_reason) for one immutable snapshot pair."""
+    key = (dataset, prev_snap, cur_snap)
+    if cache is not None:
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+    cmd = [zfs_bin, "diff", "-H", "-F", f"{dataset}@{prev_snap}", f"{dataset}@{cur_snap}"]
+    rc, out, err, bound_err = cvc.run_bounded(cmd, max_bytes=DIFF_MAX_BYTES + MAX_STDERR_BYTES,
+                                              max_stdout_bytes=DIFF_MAX_BYTES, timeout=DIFF_TIMEOUT_SECONDS)
+    if bound_err:
+        if "timed out" in bound_err:
+            _log(f"zfs diff timed out for {dataset}@{prev_snap}..{cur_snap}")
+            return "unknown", "这一轮对比超时，暂时无法列出明细"
+        _log(f"zfs diff exceeded output cap for {dataset}@{prev_snap}..{cur_snap}")
+        res = ("unknown", "这一轮改动太大，超出单次对比上限，无法列出明细")
+        if cache is not None:
+            cache.put(key, res, 128)
+        return res
+    if rc != 0:
+        tail = err.decode("utf-8", "replace").strip()[-200:]
+        _log(f"zfs diff exited {rc} for {dataset}@{prev_snap}..{cur_snap}: {tail}")
+        return "unknown", "这一轮对比失败，无法列出明细"
+    entries = _parse_zfs_diff(out, mountpoint)
+    res = ("ok", entries)
+    if cache is not None:
+        approx = sum(len(p) + (len(o) if o else 0) + 64 for _, p, o in entries) + 128
+        cache.put(key, res, approx)
+    return res
+
+
+def _filter_changes(entries: list[tuple[str, str, str | None]], target: str) -> list[dict[str, Any]]:
+    """Filter parsed diff entries to `target` (or its subtree), returning sorted unique change objects."""
+    prefix = target.rstrip("/") + "/"
+    seen: dict[tuple[str, str, str | None], dict[str, Any]] = {}
+    for op, pc_path, old_pc_path in entries:
+        if op == "rename":
+            in_new = bool(pc_path) and pc_path.startswith(prefix)
+            in_old = old_pc_path is not None and old_pc_path.startswith(prefix)
+            if in_new and in_old:
+                rel_new, rel_old = pc_path[len(prefix):], old_pc_path[len(prefix):]
+                sens = cvc.is_sensitive_name(pc_path) or cvc.is_sensitive_name(old_pc_path)
+                seen[("rename", rel_new, rel_old)] = {"path": rel_new, "op": "rename", "old_path": rel_old, "sensitive": sens}
+            elif in_new:
+                rel_new = pc_path[len(prefix):]
+                seen[("add", rel_new, None)] = {"path": rel_new, "op": "add", "sensitive": cvc.is_sensitive_name(pc_path)}
+            elif in_old:
+                rel_old = old_pc_path[len(prefix):]
+                seen[("del", rel_old, None)] = {"path": rel_old, "op": "del", "sensitive": cvc.is_sensitive_name(old_pc_path)}
+        else:
+            if pc_path.startswith(prefix):
+                rel = pc_path[len(prefix):]
+                seen[(op, rel, None)] = {"path": rel, "op": op, "sensitive": cvc.is_sensitive_name(pc_path)}
+            elif pc_path == target:
+                rel = posixpath.basename(pc_path)
+                if rel:
+                    seen[(op, rel, None)] = {"path": rel, "op": op, "sensitive": cvc.is_sensitive_name(pc_path)}
+    return [seen[k] for k in sorted(seen, key=lambda k: (k[1], k[0], k[2] or ""))]
+
+
+def run_diff(zfs_bin: str, req: dict[str, Any], cache: DiffCache | None) -> dict[str, Any]:
+    dataset, mountpoint = dataset_of(req["source"])
+    root = cvc.web_source_root(req["source"])
+    if root is None:
+        raise Refused("host_unavailable", f"no root is known for {req['source']}")
+    target = req["path"]
+    if target != root and not target.startswith(root.rstrip("/") + "/"):
+        raise Refused("outside_root")
+    snaps = _list_snapshots(zfs_bin, dataset)
+    pairs = [(snaps[i - 1][0], snaps[i][0], snaps[i][1]) for i in range(len(snaps) - 1, 0, -1)]
+    start = 0
+    if req["before"] is not None:
+        snap_names = {s[0] for s in snaps}
+        if req["before"] not in snap_names:
+            raise Refused("not_found")
+        if snaps and req["before"] == snaps[0][0]:
+            start = len(pairs)
+        else:
+            start = next((idx + 1 for idx, (_p, cur, _t) in enumerate(pairs) if cur == req["before"]), len(pairs))
+    rounds: list[dict[str, Any]] = []
+    scanned = 0
+    idx = start
+    limit = req["limit"]
+    last_snap: str | None = None
+    deadline = time.monotonic() + DIFF_BUDGET_SECONDS
+    while idx < len(pairs) and scanned < DIFF_SCAN_CAP and len(rounds) < limit:
+        if scanned > 0 and time.monotonic() >= deadline:
+            break
+        prev_snap, cur_snap, creation = pairs[idx]
+        idx += 1
+        scanned += 1
+        last_snap = cur_snap
+        at_iso = cvc.iso_utc(creation) if creation > 0 else None
+        at_epoch = creation if creation > 0 else None
+        status, payload = _diff_pair(zfs_bin, dataset, mountpoint, prev_snap, cur_snap, cache)
+        if status == "unknown":
+            rounds.append({"snap": cur_snap, "prev_snap": prev_snap, "time": at_epoch, "at": at_iso,
+                           "status": "unknown", "reason": payload, "total": None, "truncated": False, "changes": []})
+            continue
+        matched = _filter_changes(payload, target)
+        if not matched:
+            continue
+        total = len(matched)
+        capped = matched[:DIFF_ROUND_CAP]
+        rounds.append({"snap": cur_snap, "prev_snap": prev_snap, "time": at_epoch, "at": at_iso,
+                       "status": "ok", "total": total, "truncated": total > len(capped), "changes": capped})
+    has_more = idx < len(pairs) and last_snap is not None
+    return {"ok": True, "path": target, "rounds": rounds, "scanned": scanned,
+            "has_more": has_more, "next_before": last_snap if has_more else None}
+
+
+def handle(raw: bytes, pct_bin: str, limits: Limits, zfs_bin: str | None = None,
+           diff_cache: DiffCache | None = None) -> dict[str, Any]:
     try:
         req = parse_request(raw)
         if not limits.acquire(req["source"]):
             raise Refused("busy")
         try:
+            if req["verb"] == "diff":
+                return run_diff(zfs_bin or _default_zfs_bin(), req, diff_cache)
             return run_browse(pct_bin, req)
         finally:
             limits.release(req["source"])
@@ -224,7 +523,7 @@ class Handler(socketserver.StreamRequestHandler):
         if len(raw) > MAX_REQUEST_BYTES or not raw.endswith(b"\n"):
             answer: dict[str, Any] = {"ok": False, "error": "invalid"}
         else:
-            answer = handle(raw, self.server.pct_bin, self.server.limits)
+            answer = handle(raw, self.server.pct_bin, self.server.limits, self.server.zfs_bin, self.server.diff_cache)
         try:
             self.connection.settimeout(cvc.LIVE_GATE_SECONDS)
             self.wfile.write(json.dumps(answer, ensure_ascii=False).encode("utf-8") + b"\n")
@@ -235,10 +534,12 @@ class Handler(socketserver.StreamRequestHandler):
 class LiveServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     pct_bin: str
+    zfs_bin: str
     limits: Limits
+    diff_cache: DiffCache
 
 
-def make_server(socket_path: str | None, pct_bin: str) -> LiveServer:
+def make_server(socket_path: str | None, pct_bin: str, zfs_bin: str | None = None) -> LiveServer:
     """Listen on the socket systemd passes (code-vault-live.socket), else bind `socket_path` (tests)."""
     if os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1":
         server = LiveServer(socket_path or cvc.LIVE_SOCKET, Handler, bind_and_activate=False)
@@ -256,7 +557,10 @@ def make_server(socket_path: str | None, pct_bin: str) -> LiveServer:
             server = LiveServer(path, Handler)
         finally:
             os.umask(old)
-    server.pct_bin, server.limits = pct_bin, Limits()
+    server.pct_bin = pct_bin
+    server.zfs_bin = zfs_bin or _default_zfs_bin()
+    server.limits = Limits()
+    server.diff_cache = DiffCache()
     return server
 
 
@@ -265,14 +569,15 @@ def main(argv: list[str] | None = None) -> int:
     same checks and command (install.sh lists each computer's root once this way as vb-<name>, design §9; Q2)."""
     args = sys.argv[1:] if argv is None else argv
     pct_bin = cvc.find_bin("PCT_BIN", "pct", ("/usr/sbin/pct", "/sbin/pct", "/usr/bin/pct"))
+    zfs_bin = _default_zfs_bin()
     if args[:1] == ["--once"] and len(args) == 2:
-        answer = handle(args[1].encode("utf-8") + b"\n", pct_bin, Limits())
+        answer = handle(args[1].encode("utf-8") + b"\n", pct_bin, Limits(), zfs_bin, None)
         print(json.dumps(answer, ensure_ascii=False))
         return 0 if answer.get("ok") is True else 1
     if args:
         print("usage: code-vault-live [--once <request line>]", file=sys.stderr)
         return 2
-    server = make_server(os.environ.get("CODE_VAULT_LIVE_SOCKET"), pct_bin)
+    server = make_server(os.environ.get("CODE_VAULT_LIVE_SOCKET"), pct_bin, zfs_bin)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

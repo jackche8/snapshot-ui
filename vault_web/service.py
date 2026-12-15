@@ -506,6 +506,28 @@ class Service:
             cur["changed"] = older is None or (cur["size"], cur["mtime"], cur["type"]) != (older["size"], older["mtime"], older["type"])
         return {"path": path, "versions": out}
 
+    def history(self, q: dict[str, Any]) -> dict[str, Any]:
+        """文件夹更改记录：宿主机用只读 zfs diff 比较相邻快照，返回有改动的轮次以及算不出来的「未知」轮次。"""
+        src = self._source(q.get("source"))
+        path = _abs_path(q.get("path"))
+        self._check_in_root(src, path)
+        params: dict[str, Any] = {"source": src["name"], "path": path}
+        if q.get("before"):
+            params["before"] = q["before"]
+        if q.get("limit"):
+            params["limit"] = q["limit"]
+        answer = self.gate.get("/v1/history", **params)
+        if answer.get("ok") is not True:
+            code = answer.get("error")
+            raise ServiceError(code if code in contract.ERRORS else "host_unavailable")
+        return {
+            "path": answer["path"],
+            "rounds": answer["rounds"],
+            "scanned": answer["scanned"],
+            "has_more": answer["has_more"],
+            "next_before": answer["next_before"],
+        }
+
     def preview(self, q: dict[str, Any]) -> dict[str, Any]:
         """文本和代码直接给出内容（最多 256 KB）；图片给出类型，由页面另行取原图；其余只给出大小。
         敏感文件（common.is_sensitive_name）不读内容，只给出大小和修改时间（取自目录列表）。"""

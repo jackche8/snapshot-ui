@@ -1,0 +1,40 @@
+{
+ "name": "history__unknown",
+ "states": [
+  "history",
+  "folder_history",
+  "history_unknown"
+ ],
+ "note": "文件夹更改记录（未知）：某轮 zfs diff 算不出来，明确标 status=unknown 与原因，不当作没改动",
+ "request": {
+  "method": "GET",
+  "path": "/api/history",
+  "query": {
+   "source": "desktop",
+   "path": "/data/docs"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/docs",
+   "rounds": [
+    {
+     "snap": "code-20261213T112000Z-k3v9d2qa",
+     "prev_snap": "code-20261213T110000Z-p81nz0cw",
+     "time": 1797160800,
+     "at": "2026-12-13T11:20:00Z",
+     "status": "unknown",
+     "reason": "这一轮改动太大或对比失败，无法列出明细",
+     "total": null,
+     "truncated": false,
+     "changes": []
+    }
+   ],
+   "scanned": 2,
+   "has_more": false,
+   "next_before": null
+  }
+ }
+}

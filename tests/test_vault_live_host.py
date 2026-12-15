@@ -578,3 +578,116 @@ def test_systemd_passes_the_socket_and_a_hand_started_one_is_root_only(tmp_path:
     finally:
         server.server_close()
         os.unlink(path)
+
+
+def test_diff_verb_uses_zfs_diff_with_escaping_renames_pagination_truncation_unknown_and_cache(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 1: code-vault-live verb=diff runs read-only zfs list + zfs diff -H -F, handles renames,
+    octal escapes, sensitivity, truncation, unknown rounds, pagination, root bounds and LRU caching."""
+    import fakezfs
+    from conftest import FAKEZFS_BIN
+
+    state_file = tmp_path / "zfs.json"
+    ds = "tank/vault/desktop"
+    mp = "/tank/vault/desktop"
+    st = fakezfs.init_state(str(state_file))
+    fakezfs.add_dataset(st, ds, mountpoint=mp)
+    s1 = "code-20261213T100000Z-aaaa0001"
+    s2 = "code-20261213T102000Z-aaaa0002"
+    s3 = "code-20261213T104000Z-aaaa0003"
+    s4 = "code-20261213T110000Z-aaaa0004"
+    s5 = "code-20261213T112000Z-aaaa0005"
+    # Give s4 a lower creation wallclock than s3 to prove ordering follows createtxg, not wallclock.
+    fakezfs.add_snapshot(st, ds, s1, creation=1765620000, createtxg=101)
+    fakezfs.add_snapshot(st, ds, s2, creation=1765621200, createtxg=102)
+    fakezfs.add_snapshot(st, ds, s3, creation=1765622400, createtxg=103)
+    fakezfs.add_snapshot(st, ds, s4, creation=1765622000, createtxg=104)
+    fakezfs.add_snapshot(st, ds, s5, creation=1765624800, createtxg=105)
+    st["datasets"][ds]["diffs"] = {
+        # s4..s5: normal add/mod/del/rename (including rsync -/+ atomic replacement, Chinese + space, sensitive .env, boundary rename)
+        f"{s4}..{s5}": [
+            {"op": "M", "type": "/", "path": f"{mp}/data/projects"},  # directory noise -> skipped
+            {"op": "+", "type": "F", "path": f"{mp}/data/projects/中文 目录/说明.md"},
+            {"op": "-", "type": "F", "path": f"{mp}/data/projects/.env"},   # rsync temp-and-rename replacement -> folds to mod!
+            {"op": "+", "type": "F", "path": f"{mp}/data/projects/.env"},
+            {"op": "-", "type": "F", "path": f"{mp}/data/projects/old.txt"},
+            {"op": "R", "type": "F", "path": f"{mp}/data/projects/a.py", "new_path": f"{mp}/data/projects/b.py"},
+            {"op": "R", "type": "F", "path": f"{mp}/data/other/in.txt", "new_path": f"{mp}/data/projects/moved_in.txt"},
+            {"op": "R", "type": "F", "path": f"{mp}/data/projects/moved_out.txt", "new_path": f"{mp}/data/other/out.txt"},
+            {"op": "+", "type": "F", "path": f"{mp}/data/unrelated/x.txt"},
+        ],
+        # s3..s4: no change inside /data/projects (only /data/unrelated)
+        f"{s3}..{s4}": [{"op": "+", "type": "F", "path": f"{mp}/data/unrelated/y.txt"}],
+        # s2..s3: truncated (>50 changes)
+        f"{s2}..{s3}": [{"op": "+", "type": "F", "path": f"{mp}/data/projects/batch/f-{i:03d}.txt"} for i in range(65)],
+        # s1..s2: will fail via fail_rule -> unknown
+    }
+    st["fail_rules"].append({"cmd": "diff", "target": f"{ds}@{s1}", "rc": 1, "stderr": "injected diff error"})
+    fakezfs.save_state(str(state_file), st)
+
+    web = tmp_path / "web"
+    (web / "sources").mkdir(parents=True)
+    (web / "sources" / "desktop.json").write_text(json.dumps({"root": "/data", "host": "192.0.2.10", "port": 22}))
+    snap_cfg = tmp_path / "snap.json"
+    snap_cfg.write_text(json.dumps({"ctid": 120, "sources": {"desktop": {"dataset": ds, "mountpoint": mp}}}))
+    monkeypatch.setenv("FAKEZFS_STATE", str(state_file))
+    monkeypatch.setenv("ZFS_BIN", FAKEZFS_BIN)
+    monkeypatch.setenv("CODE_VAULT_SNAP_CONFIG", str(snap_cfg))
+    monkeypatch.setenv("CODE_VAULT_WEB_DIR", str(web))
+
+    live = load_script_module(LIVE_PATH, "code_vault_live_diff_test")
+    SOCK_DIR.mkdir(parents=True, exist_ok=True)
+    sock_path = str(SOCK_DIR / f"diff-{os.getpid()}.sock")
+    srv = live.make_server(sock_path, "/bin/false", FAKEZFS_BIN)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def ask(req: dict[str, Any]) -> dict[str, Any]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(15)
+            s.connect(sock_path)
+            s.sendall(json.dumps(req).encode() + b"\n")
+            s.shutdown(socket.SHUT_WR)
+            return json.loads(s.makefile("rb").readline())
+
+    try:
+        # Page 1 with limit=2: scans s5 (ok, 6 changes), s4 (empty), s3 (ok, 65 truncated to 50) -> has_more=True (s2 left)
+        r1 = ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects", "limit": 2})
+        assert r1["ok"] is True and r1["scanned"] == 3 and r1["has_more"] is True and r1["next_before"] == s3
+        assert len(r1["rounds"]) == 2
+        rd5, rd3 = r1["rounds"]
+        assert (rd5["snap"], rd5["prev_snap"], rd5["status"], rd5["total"], rd5["truncated"]) == (s5, s4, "ok", 6, False)
+        by_path = {c["path"]: c for c in rd5["changes"]}
+        assert by_path[".env"] == {"path": ".env", "op": "mod", "sensitive": True}
+        assert by_path["中文 目录/说明.md"] == {"path": "中文 目录/说明.md", "op": "add", "sensitive": False}
+        assert by_path["b.py"] == {"path": "b.py", "op": "rename", "old_path": "a.py", "sensitive": False}
+        assert by_path["moved_in.txt"] == {"path": "moved_in.txt", "op": "add", "sensitive": False}
+        assert by_path["moved_out.txt"] == {"path": "moved_out.txt", "op": "del", "sensitive": False}
+        assert by_path["old.txt"] == {"path": "old.txt", "op": "del", "sensitive": False}
+        assert (rd3["snap"], rd3["prev_snap"], rd3["total"], rd3["truncated"], len(rd3["changes"])) == (s3, s2, 65, True, 50)
+
+        # Page 2 using next_before=s3: scans s2 -> injected error -> unknown (never treated as empty!)
+        r2 = ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects", "before": s3, "limit": 2})
+        assert r2["ok"] is True and r2["scanned"] == 1 and r2["has_more"] is False and r2["next_before"] is None
+        assert len(r2["rounds"]) == 1
+        assert r2["rounds"][0]["status"] == "unknown" and r2["rounds"][0]["total"] is None and r2["rounds"][0]["reason"]
+
+        # Cache hit test: querying a subfolder under /data/projects for s5..s3 must NOT re-run `zfs diff`!
+        hist_before = [h for h in fakezfs.load_state(str(state_file))["history"] if h and h[0] == "diff"]
+        r_sub = ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects/中文 目录", "limit": 1})
+        hist_after = [h for h in fakezfs.load_state(str(state_file))["history"] if h and h[0] == "diff"]
+        assert r_sub["ok"] is True and len(r_sub["rounds"]) == 1
+        assert r_sub["rounds"][0]["changes"] == [{"path": "说明.md", "op": "add", "sensitive": False}]
+        assert len(hist_after) == len(hist_before), "immutable snapshot pair must hit LRU cache"
+
+        # Empty result for folder with no changes
+        r_empty = ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/nothing", "limit": 2})
+        assert r_empty["ok"] is True and r_empty["rounds"] == [r2["rounds"][0]]  # only the unknown s2 round surfaces!
+
+        # Security: outside_root and invalid requests refused without invoking zfs
+        assert ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/etc/shadow"}) == {"ok": False, "error": "outside_root"}
+        assert ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/../etc"}) == {"ok": False, "error": "invalid"}
+        assert ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects", "before": "code-20260101T000000Z-deadbeef"}) == {"ok": False, "error": "not_found"}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        os.unlink(sock_path)

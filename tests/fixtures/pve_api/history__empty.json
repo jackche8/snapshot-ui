@@ -1,0 +1,28 @@
+{
+ "name": "history__empty",
+ "states": [
+  "history",
+  "folder_history",
+  "history_empty"
+ ],
+ "note": "文件夹更改记录（空）：检查过的相邻轮次里这个文件夹都没有改动",
+ "request": {
+  "method": "GET",
+  "path": "/api/history",
+  "query": {
+   "source": "laptop",
+   "path": "/home/alice/code"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/home/alice/code",
+   "rounds": [],
+   "scanned": 1,
+   "has_more": false,
+   "next_before": null
+  }
+ }
+}

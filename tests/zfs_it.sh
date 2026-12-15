@@ -1325,6 +1325,46 @@ assert st["vault_usage"]["quota"] > 0 and st["vault_usage"]["used"] > 0, st["vau
 PY
 echo "PASS: v2 include-mode merge synced exactly the included items; sizes, applied selection and usage published"
 
+echo "[18a/19] phase-1 folder change history: real zfs diff via code-vault-live (add, mod, del, Chinese UTF-8, sensitive, truncation, pagination)"
+printf '中文内容\n' > "${PROJ_ROOT}/demo/说明 文件.md"
+printf 'SECRET=1\n' > "${PROJ_ROOT}/demo/.env"
+printf 'mod_for_diff\n' > "${PROJ_ROOT}/demo/app.py"
+v2_round
+v2_check 4
+rm -f "${PROJ_ROOT}/demo/说明 文件.md"
+v2_round
+v2_check 4
+CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" python3 - "$SYS_DIR" <<'PY'
+import json, subprocess, sys
+
+live_bin = f"{sys.argv[1]}/code-vault-live"
+
+def ask(req):
+    proc = subprocess.run([sys.executable, "-B", live_bin, "--once", json.dumps(req)],
+                          capture_output=True, text=True, check=False)
+    data = json.loads(proc.stdout)
+    return proc.returncode, data
+
+rc, d1 = ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects", "limit": 2})
+assert rc == 0 and d1["ok"] is True and len(d1["rounds"]) == 2 and d1["has_more"] is True, d1
+r_del, r_add = d1["rounds"]
+assert r_del["status"] == "ok" and any(c == {"path": "demo/说明 文件.md", "op": "del", "sensitive": False} for c in r_del["changes"]), r_del
+add_map = {c["path"]: c for c in r_add["changes"]}
+assert add_map.get("demo/说明 文件.md") == {"path": "demo/说明 文件.md", "op": "add", "sensitive": False}, r_add
+assert add_map.get("demo/.env") == {"path": "demo/.env", "op": "mod", "sensitive": True}, r_add  # demo/.env exists since the start (line 199)
+assert add_map.get("demo/app.py") == {"path": "demo/app.py", "op": "mod", "sensitive": False}, r_add
+
+# Paginate backwards with next_before to reach [17/19]'s 60-file bigv2 round (truncated=True, len==50, total>=60)
+rc2, d2 = ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects", "before": d1["next_before"], "limit": 10})
+assert rc2 == 0 and d2["ok"] is True, d2
+assert any(r["status"] == "ok" and r["truncated"] is True and len(r["changes"]) == 50 and r["total"] >= 60 for r in d2["rounds"]), d2
+
+# Defense in depth: outside_root is refused by code-vault-live directly
+rc_bad, d_bad = ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/etc/shadow"})
+assert rc_bad != 0 and d_bad == {"ok": False, "error": "outside_root"}, (rc_bad, d_bad)
+PY
+echo "PASS: real zfs diff via code-vault-live verified add/mod/del, UTF-8 escapes, sensitive flag, 50-item truncation, pagination and root boundary"
+
 echo "[18b/19] install stopped before the host's code-vault-snap: ${BASELINE_REV} code-vault-snap with the v2 common, the container on v2; one due round"
 # deploy/pve/install.sh puts the host's common, the container's common and sync, and only then the host's
 # code-vault-snap; an install that stops in between resumes the timer.  tests/test_install_order_rounds.py compares

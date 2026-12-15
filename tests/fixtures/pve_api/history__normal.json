@@ -1,0 +1,76 @@
+{
+ "name": "history__normal",
+ "states": [
+  "history",
+  "folder_history"
+ ],
+ "note": "文件夹更改记录（正常）：相邻快照的新增/修改/删除/改名，含敏感标记与翻页游标",
+ "request": {
+  "method": "GET",
+  "path": "/api/history",
+  "query": {
+   "source": "desktop",
+   "path": "/data/projects"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/projects",
+   "rounds": [
+    {
+     "snap": "code-20261213T112000Z-k3v9d2qa",
+     "prev_snap": "code-20261213T110000Z-p81nz0cw",
+     "time": 1797160800,
+     "at": "2026-12-13T11:20:00Z",
+     "status": "ok",
+     "total": 4,
+     "truncated": false,
+     "changes": [
+      {
+       "path": "package.json",
+       "op": "mod",
+       "sensitive": false
+      },
+      {
+       "path": ".env",
+       "op": "mod",
+       "sensitive": true
+      },
+      {
+       "path": "app/main.py",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "app/new_name.py",
+       "op": "rename",
+       "old_path": "app/old_name.py",
+       "sensitive": false
+      }
+     ]
+    },
+    {
+     "snap": "code-20261213T110000Z-p81nz0cw",
+     "prev_snap": "code-20261212T230000Z-w5t2mx7e",
+     "time": 1797159600,
+     "at": "2026-12-13T11:00:00Z",
+     "status": "ok",
+     "total": 1,
+     "truncated": false,
+     "changes": [
+      {
+       "path": "legacy.txt",
+       "op": "del",
+       "sensitive": false
+      }
+     ]
+    }
+   ],
+   "scanned": 2,
+   "has_more": true,
+   "next_before": "code-20261213T110000Z-p81nz0cw"
+  }
+ }
+}

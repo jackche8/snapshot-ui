@@ -1,0 +1,290 @@
+{
+ "name": "history__truncated",
+ "states": [
+  "history",
+  "folder_history",
+  "history_truncated"
+ ],
+ "note": "文件夹更改记录（单轮截断）：一轮改动超过 50 条，标 truncated=true 并给出总数",
+ "request": {
+  "method": "GET",
+  "path": "/api/history",
+  "query": {
+   "source": "desktop",
+   "path": "/data/notes"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "path": "/data/notes",
+   "rounds": [
+    {
+     "snap": "code-20261213T112000Z-k3v9d2qa",
+     "prev_snap": "code-20261213T110000Z-p81nz0cw",
+     "time": 1797160800,
+     "at": "2026-12-13T11:20:00Z",
+     "status": "ok",
+     "total": 83,
+     "truncated": true,
+     "changes": [
+      {
+       "path": "batch/file-000.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-001.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-002.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-003.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-004.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-005.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-006.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-007.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-008.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-009.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-010.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-011.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-012.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-013.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-014.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-015.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-016.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-017.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-018.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-019.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-020.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-021.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-022.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-023.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-024.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-025.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-026.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-027.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-028.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-029.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-030.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-031.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-032.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-033.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-034.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-035.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-036.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-037.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-038.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-039.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-040.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-041.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-042.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-043.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-044.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-045.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-046.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-047.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-048.md",
+       "op": "add",
+       "sensitive": false
+      },
+      {
+       "path": "batch/file-049.md",
+       "op": "add",
+       "sensitive": false
+      }
+     ]
+    }
+   ],
+   "scanned": 2,
+   "has_more": false,
+   "next_before": null
+  }
+ }
+}

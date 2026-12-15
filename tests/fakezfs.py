@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -804,6 +806,156 @@ def _cmd_inherit(state: dict[str, Any], args: list[str]) -> int:
     return 0
 
 
+def _escape_diff_path(path: str, *, escape_non_ascii: bool) -> str:
+    """Mirror OpenZFS `zfs diff -H` `\\0ooo` byte escaping (tab, newline, backslash, control, optional non-ASCII)."""
+    out: list[str] = []
+    for b in path.encode("utf-8", "surrogateescape"):
+        if b < 0x20 or b in (0x5C, 0x7F) or (escape_non_ascii and b >= 0x80):
+            out.append(f"\\0{b:03o}")
+        else:
+            out.append(chr(b))
+    return "".join(out)
+
+
+def _walk_snap_tree(root: str) -> dict[str, tuple[str, bytes]]:
+    """Map relative path -> (ftype, digest_or_target) for a snapshot directory on disk."""
+    out: dict[str, tuple[str, bytes]] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        if rel_dir != ".":
+            out[rel_dir] = ("/", b"")
+        for name in list(dirnames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                rel = os.path.relpath(full, root)
+                out[rel] = ("@", os.readlink(full).encode("utf-8", "surrogateescape"))
+                dirnames.remove(name)
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("@", os.readlink(full).encode("utf-8", "surrogateescape"))
+            elif stat.S_ISREG(st.st_mode):
+                h = hashlib.sha256()
+                with open(full, "rb") as fh:
+                    while chunk := fh.read(65536):
+                        h.update(chunk)
+                out[rel] = ("F", h.digest())
+    return out
+
+
+def _diff_from_disk(mp: str, snap_a: str, snap_b: str) -> list[dict[str, str]]:
+    dir_a = os.path.join(mp, ".zfs", "snapshot", snap_a)
+    dir_b = os.path.join(mp, ".zfs", "snapshot", snap_b)
+    if not (os.path.isdir(dir_a) and os.path.isdir(dir_b)):
+        return []
+    tree_a = _walk_snap_tree(dir_a)
+    tree_b = _walk_snap_tree(dir_b)
+    mp_clean = mp.rstrip("/")
+    items: list[dict[str, str]] = []
+    touched_dirs: set[str] = set()
+    for rel in sorted(set(tree_a) | set(tree_b)):
+        a = tree_a.get(rel)
+        b = tree_b.get(rel)
+        full = f"{mp_clean}/{rel}"
+        parent = os.path.dirname(rel)
+        if a is None and b is not None:
+            items.append({"op": "+", "type": b[0], "path": full})
+            if parent:
+                touched_dirs.add(parent)
+        elif b is None and a is not None:
+            items.append({"op": "-", "type": a[0], "path": full})
+            if parent:
+                touched_dirs.add(parent)
+        elif a is not None and b is not None and a != b:
+            items.append({"op": "M", "type": b[0], "path": full})
+            if parent:
+                touched_dirs.add(parent)
+    for d in sorted(touched_dirs):
+        if d in tree_a and d in tree_b:
+            items.append({"op": "M", "type": "/", "path": f"{mp_clean}/{d}"})
+    return items
+
+
+def _cmd_diff(state: dict[str, Any], args: list[str]) -> int:
+    show_type = False
+    scripted = False
+    show_time = False
+    no_escape = False
+    positional: list[str] = []
+    for tok in args:
+        if tok.startswith("-") and len(tok) > 1:
+            for ch in tok[1:]:
+                if ch == "F":
+                    show_type = True
+                elif ch == "H":
+                    scripted = True
+                elif ch == "t":
+                    show_time = True
+                elif ch == "h":
+                    no_escape = True
+                else:
+                    print(f"invalid option -{ch}", file=sys.stderr)
+                    return 2
+        else:
+            positional.append(tok)
+    if len(positional) != 2 or "@" not in positional[0] or "@" not in positional[1]:
+        print("usage: zfs diff [-FHth] <ds>@<snap1> <ds>@<snap2>", file=sys.stderr)
+        return 2
+    ds_a, snap_a, idx_a = _find_snap(state, positional[0])
+    ds_b, snap_b, idx_b = _find_snap(state, positional[1])
+    if snap_a is None:
+        print(f"cannot open '{positional[0]}': dataset does not exist", file=sys.stderr)
+        return 1
+    if snap_b is None:
+        print(f"cannot open '{positional[1]}': dataset does not exist", file=sys.stderr)
+        return 1
+    if ds_a != ds_b:
+        print("cannot diff snapshots from different datasets", file=sys.stderr)
+        return 1
+    perm_err = _check_delegation(state, ds_a, "diff")
+    if perm_err:
+        print(perm_err, file=sys.stderr)
+        return 1
+    txg_a, txg_b = int(snap_a.get("createtxg", idx_a)), int(snap_b.get("createtxg", idx_b))
+    if (txg_a, idx_a) >= (txg_b, idx_b):
+        print(f"cannot diff '{positional[0]}' and '{positional[1]}': not an earlier snapshot", file=sys.stderr)
+        return 1
+    ds = state["datasets"][ds_a]
+    key = f"{snap_a['name']}..{snap_b['name']}"
+    raw_items = ds.get("diffs", {}).get(key)
+    if raw_items is None:
+        mp = ds.get("mountpoint", "none")
+        raw_items = _diff_from_disk(mp, snap_a["name"], snap_b["name"]) if mp and mp != "none" else []
+    ts = str(int(snap_b["creation"]))
+    for entry in raw_items:
+        if isinstance(entry, str):
+            print(entry)
+            continue
+        op = entry["op"]
+        ftype = entry.get("type", "F")
+        p1 = _escape_diff_path(entry["path"], escape_non_ascii=not no_escape)
+        cols: list[str] = []
+        if show_time:
+            cols.append(ts)
+        cols.append(op)
+        if show_type:
+            cols.append(ftype)
+        if op == "R":
+            p2 = _escape_diff_path(entry["new_path"], escape_non_ascii=not no_escape)
+            if scripted:
+                cols.extend([p1, p2])
+            else:
+                cols.append(f"{p1} -> {p2}")
+        else:
+            cols.append(p1)
+        print("\t".join(cols))
+    return 0
+
+
 def _cmd_rename(state: dict[str, Any], args: list[str]) -> int:
     if len(args) != 2 or "@" not in args[0] or "@" not in args[1]:
         print("usage: zfs rename <ds>@<old> <ds>@<new>", file=sys.stderr)
@@ -864,6 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
             "holds": _cmd_holds,
             "release": _cmd_release,
             "destroy": _cmd_destroy,
+            "diff": _cmd_diff,
             "rename": _cmd_rename,
             "allow": _cmd_allow,
             "send": _cmd_send,

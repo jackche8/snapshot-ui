@@ -115,6 +115,8 @@ NOTICES = ("merge_gitignore", "restore_deletes", "adds_whole", "absorbs_excludes
 NOTICES_WITH_AFFECTED = ("merge_gitignore", "absorbs_excludes")  # 这两种提示还要列出受影响的原单元
 HISTORY_TYPES = ("file", "dir", "link", "other")                  # A 版 code-vault-gate entry_kind
 HISTORY_PREVIEW_KINDS = ("text", "image", "binary", "sensitive")
+HISTORY_CHANGE_OPS = ("add", "mod", "del", "rename")
+HISTORY_ROUND_STATUS = ("ok", "unknown")
 JOIN_STATES = ("new", "hello", "queued", "ready", "done", "failed", "expired")
 
 # 实时浏览的上限只在 common 里定义一次（容器端 browse 用同一份；审查 N3）
@@ -125,10 +127,13 @@ PREVIEW_IMAGE_BYTES = common().LIVE_PREVIEW_IMAGE_BYTES
 MAX_UNITS = common().VAULT_MAX_DIRS
 MAX_UNIT_RULES = common().MAX_UNIT_RULES
 HISTORY_LIST_CAP = 5000    # A 版 code-vault-gate MAX_LIST_ENTRIES，超过时 truncated=true
+HISTORY_ROUND_CAP = 50     # 每轮改动列表最多返回 50 条，超出标 truncated=true 并给 total
+HISTORY_PAGE_LIMIT = 50    # 每页最多返回 50 轮（默认 20）
 
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 JOIN_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")  # 与 vault_web.server.CODE_RE 相同
+HISTORY_LIMIT_RE = re.compile(r"^(?:[1-9]|[1-4][0-9]|50)$")
 
 # ---------------------------------------------------------------- 结构描述
 
@@ -201,6 +206,7 @@ _SCALARS: dict[str, Callable[[Any], bool]] = {
     "abs_path": lambda v: isinstance(v, str) and v.startswith("/") and "\x00" not in v and ".." not in v.split("/"),
     "source": lambda v: isinstance(v, str) and bool(SOURCE_RE.fullmatch(v)),
     "request_id": lambda v: isinstance(v, str) and bool(common().REQUEST_ID_RE.fullmatch(v)),
+    "history_limit": lambda v: isinstance(v, str) and bool(HISTORY_LIMIT_RE.fullmatch(v)),
 }
 
 
@@ -366,6 +372,27 @@ HISTORY_PREVIEW = {"path": "abs_path", "size": "int", "mtime": "epoch", "kind": 
 VERSIONS_QUERY = {"source": "source", "path": "abs_path"}
 VERSIONS = {"path": "abs_path", "versions": list_of({"snap": "snap", "time": nullable("epoch"), "type": enum(*HISTORY_TYPES),
                                                      "size": nullable("int"), "mtime": "epoch", "changed": "bool"})}
+# 文件夹更改记录（zfs diff 比较相邻快照）：只返回有改动的轮次以及算不出来的「未知」轮次，不把失败当成无改动
+FOLDER_HISTORY_QUERY = {"source": "source", "path": "abs_path", "before": opt("snap"), "limit": opt("history_limit")}
+HISTORY_CHANGE = {"path": "str", "op": enum(*HISTORY_CHANGE_OPS), "old_path": opt("str"), "sensitive": "bool"}
+HISTORY_ROUND = {
+    "snap": "snap",
+    "prev_snap": "snap",
+    "time": nullable("epoch"),
+    "at": nullable("iso"),
+    "status": enum(*HISTORY_ROUND_STATUS),
+    "reason": opt("str"),
+    "total": nullable("int"),
+    "truncated": "bool",
+    "changes": list_of(HISTORY_CHANGE, HISTORY_ROUND_CAP),
+}
+FOLDER_HISTORY = {
+    "path": "abs_path",
+    "rounds": list_of(HISTORY_ROUND, HISTORY_PAGE_LIMIT),
+    "scanned": "int",
+    "has_more": "bool",
+    "next_before": nullable("snap"),
+}
 FILE_QUERY = {"source": "source", "snap": "snap", "path": "abs_path", "inline": opt(enum("1"))}
 FILE = {"content_type": "str", "filename": "str", "data_b64": "str"}  # 只在样例里这样写，见模块说明
 RESTORE_COMMAND = {"command": "str", "expires": "epoch", "note": "str"}
@@ -398,6 +425,7 @@ ENDPOINTS: dict[tuple[str, str], tuple[Any, Any]] = {
     ("GET", "/api/ls"): (HISTORY_QUERY, HISTORY_LS),
     ("GET", "/api/preview"): (HISTORY_QUERY, HISTORY_PREVIEW),
     ("GET", "/api/versions"): (VERSIONS_QUERY, VERSIONS),
+    ("GET", "/api/history"): (FOLDER_HISTORY_QUERY, FOLDER_HISTORY),
     ("GET", "/api/file"): (FILE_QUERY, FILE),
     ("POST", "/api/restore-command"): (HISTORY_QUERY, RESTORE_COMMAND),
     ("POST", "/api/backup-now"): (SOURCE_QUERY, BACKUP_NOW),
@@ -474,6 +502,51 @@ def _check_history_preview(body: dict[str, Any]) -> list[str]:
     if (body["kind"] == "text") != ("text" in body) or ("text" in body) != ("truncated" in body):
         return ["text and truncated are present exactly when kind is text"]
     return []
+
+
+def _valid_rel_change_path(p: str) -> bool:
+    return bool(p) and not p.startswith("/") and not p.endswith("/") and "\x00" not in p and ".." not in p.split("/")
+
+
+def _check_folder_history(body: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    rounds = body["rounds"]
+    if len(rounds) > body["scanned"]:
+        errs.append("rounds count exceeds scanned count")
+    if body["has_more"] is not (body["next_before"] is not None):
+        errs.append("next_before is given exactly when has_more is true")
+    snaps = [r["snap"] for r in rounds]
+    if len(set(snaps)) != len(snaps):
+        errs.append("duplicate round snaps")
+    for i, r in enumerate(rounds):
+        at = f"rounds[{i}]"
+        if r["snap"] == r["prev_snap"]:
+            errs.append(f"{at}: snap and prev_snap must differ")
+        if (r["time"] is None) != (r["at"] is None):
+            errs.append(f"{at}: time and at must both be present or both null")
+        if r["status"] == "unknown":
+            if "reason" not in r or not r["reason"]:
+                errs.append(f"{at}: unknown round requires a non-empty reason")
+            if r["total"] is not None or r["changes"] or r["truncated"]:
+                errs.append(f"{at}: unknown round has total=null, changes=[], truncated=false")
+            continue
+        if "reason" in r:
+            errs.append(f"{at}: ok round carries no reason")
+        if r["total"] is None or r["total"] <= 0:
+            errs.append(f"{at}: ok round must report at least one change (total > 0)")
+        elif r["truncated"] is not (len(r["changes"]) < r["total"]):
+            errs.append(f"{at}: truncated must be true iff len(changes) < total")
+        elif r["truncated"] and len(r["changes"]) != HISTORY_ROUND_CAP:
+            errs.append(f"{at}: truncated round must carry exactly {HISTORY_ROUND_CAP} changes")
+        for j, c in enumerate(r["changes"]):
+            cat = f"{at}.changes[{j}]"
+            if not _valid_rel_change_path(c["path"]):
+                errs.append(f"{cat}: invalid relative path {c['path']!r}")
+            if (c["op"] == "rename") != ("old_path" in c):
+                errs.append(f"{cat}: old_path is present exactly when op is rename")
+            elif "old_path" in c and not _valid_rel_change_path(c["old_path"]):
+                errs.append(f"{cat}: invalid old_path {c['old_path']!r}")
+    return errs
 
 
 def _check_preview(body: dict[str, Any]) -> list[str]:
@@ -568,6 +641,7 @@ _RESPONSE_CHECKS: dict[tuple[str, str], Callable[[dict[str, Any], Any], list[str
     ("GET", "/api/selection/result"): lambda body, _req: _check_selection_result(body),
     ("GET", "/api/ls"): lambda body, _req: _check_history_ls(body),
     ("GET", "/api/preview"): lambda body, _req: _check_history_preview(body),
+    ("GET", "/api/history"): lambda body, _req: _check_folder_history(body),
 }
 
 

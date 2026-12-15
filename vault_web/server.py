@@ -29,6 +29,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_ROOT / "web" / "pve"
 STATIC = {
     "/app.js": "application/javascript; charset=utf-8",
+    "/logic.js": "application/javascript; charset=utf-8",
+    "/dom.js": "application/javascript; charset=utf-8",
+    "/api.js": "application/javascript; charset=utf-8",
+    "/ui-chrome.js": "application/javascript; charset=utf-8",
+    "/ui-browse.js": "application/javascript; charset=utf-8",
+    "/ui-scope.js": "application/javascript; charset=utf-8",
+    "/ui-dialogs.js": "application/javascript; charset=utf-8",
     "/app.css": "text/css; charset=utf-8",
     "/favicon.svg": "image/svg+xml",
 }
@@ -70,6 +77,7 @@ ROUTES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/preview"): ("preview", True),
     ("GET", "/api/file"): ("file", True),
     ("GET", "/api/versions"): ("versions", True),
+    ("GET", "/api/history"): ("history", True),
     ("POST", "/api/backup-now"): ("backup_now", True),
     ("POST", "/api/restore-command"): ("restore_command", True),
     ("POST", "/api/join"): ("join_start", True),
@@ -336,6 +344,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_versions(self, q: dict[str, Any]) -> None:
         self._json(200, self.app.service.versions(q))
+
+    def r_history(self, q: dict[str, Any]) -> None:
+        self._json(200, self.app.service.history(q))
 
     def r_file(self, q: dict[str, Any]) -> None:
         """下载单个文件；inline=1 且是图片时按图片给出（用于预览）。内容一律不当作网页执行。"""
