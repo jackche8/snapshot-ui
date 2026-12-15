@@ -637,7 +637,17 @@ def test_browse_at_time_toggle_rounds_and_history_paging_errors(fake: Any, ui: A
         "scanned": 1, "has_more": False, "next_before": None,
     }
     api.inject("GET", "/api/history", page2_q, 200, page2_body)
+    # B5 回归：翻页还没回来就切到 notes，再切回 projects，那一页照样接上，不会一直停在加载
+    api.inject("GET", "/api/ls", {"source": "desktop", "snap": LATEST, "path": "/data/notes"}, 200,
+               {"path": "/data/notes", "entries": [], "truncated": False})
+    page2_gate = api.hold("GET", "/api/history", page2_q, once=True)
     pg.locator('[data-key="hist:older"]').click()
+    until(lambda: api.asked("GET", "/api/history").count(page2_q) == 2, "projects older page held")
+    pg.locator('[data-key="dtree:/data/notes"]').click()
+    pg.wait_for_selector(".recs >> text=本轮共改动 83 项，仅列出前 50 项")
+    page2_gate.set()
+    until(lambda: api.answered("GET", "/api/history").count(page2_q) == 2, "projects older page answered")
+    pg.locator('[data-key="dtree:/data/projects"]').click()
     pg.wait_for_selector(".recs >> text=older_note.md")
     assert pg.locator('[data-key="hist:older"]').count() == 0
 
@@ -698,8 +708,13 @@ def test_browse_at_time_toggle_rounds_and_history_paging_errors(fake: Any, ui: A
     pg.locator('[data-key="dtree:/data/notes"]').click()
     pg.wait_for_selector(".recs >> text=本轮共改动 83 项，仅列出前 50 项")
     gate.set()
-    pg.wait_for_timeout(100)
+    until(lambda: api.answered("GET", "/api/history").count(docs_hist_q) == 2, "docs history retry answered")
     assert "notes 的更改记录" in t.text(".recs") and "明细未知" not in t.text(".recs")
+    # B5 回归：回到 docs，迟到的那次回答存在 docs 自己名下，不再停在「正在读取更改记录」，也不重发
+    pg.locator('[data-key="dtree:/data/docs"]').click()
+    pg.wait_for_selector(".recs >> text=明细未知")
+    assert "正在读取更改记录" not in t.text(".recs")
+    assert api.asked("GET", "/api/history").count(docs_hist_q) == 2
 
 
 # ---------------------------------------------------------------------------

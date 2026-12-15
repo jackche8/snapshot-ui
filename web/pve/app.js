@@ -527,7 +527,8 @@ async function loadBrowseHistory(path, { more = false, force = false } = {}) {
   }
   if (more && (!old || !old.hasMore || !old.nextBefore || old.loadingMore)) return
 
-  const t = ticket('browse-hist')
+  // 每个文件夹各自的票据：切到别的文件夹不作废这一个，回答照样存进它自己的缓存（review p1 B5）
+  const t = ticket('browse-hist:' + key)
   const before = more ? old.nextBefore : undefined
   S.browseHistory.set(
     key,
@@ -558,7 +559,7 @@ async function loadBrowseHistory(path, { more = false, force = false } = {}) {
     if (e.status === 401 || !current(t)) return
     if (more && old) {
       S.browseHistory.set(key, { ...old, loadingMore: false })
-      toast(`加载更早记录失败：${e.message}`, true)
+      if (S.browseCwd === path) toast(`加载更早记录失败：${e.message}`, true)
     } else {
       S.browseHistory.set(key, { path, rounds: null, scanned: 0, hasMore: false, nextBefore: null, loading: false, loadingMore: false, error: e })
     }
