@@ -1,0 +1,1515 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>备份保险库 · 模板 D「目录 + 更改记录式」</title>
+<style>
+/* 三套模板共用：色板沿用 web/pve/app.css，补了「修改」用的蓝色。 */
+:root{--ink:#1e2929;--mute:#5d6b6a;--faint:#98a4a2;--line:#dfe6e4;--line2:#edf1f0;--paper:#f7f9f8;--card:#fff;--teal:#106c5a;--teal-d:#0d5c4d;--teal-bg:#e4f1ed;
+  --ok:#168360;--red:#ab392d;--red-bg:#fbecea;--amber:#8a5100;--amber-bg:#fdf1dc;--grey-bg:#eef2f1;--hover:#f1f5f4;
+  --add:#168360;--add-bg:#e3f3ea;--mod:#2d5f9a;--mod-bg:#e8eff8;--del:#ab392d;--del-bg:#fbecea;
+  --mono:ui-monospace,"DejaVu Sans Mono",Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:13px/1.5 Inter,system-ui,"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper);-webkit-text-size-adjust:100%}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+h1,h2,h3{margin:0;font-weight:600}
+[hidden]{display:none!important}
+:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.i.s{width:15px;height:15px}.i.l{width:22px;height:22px}.i.xl{width:30px;height:30px;stroke-width:1.6}
+.mute{color:var(--mute)}.faint{color:var(--faint)}.c-ok{color:var(--ok)}.c-red{color:var(--red)}.c-amber{color:var(--amber)}.c-teal{color:var(--teal)}.c-mod{color:var(--mod)}
+.mono{font-family:var(--mono);font-size:12px}
+.ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.sp{flex:1;min-width:0}
+.wrap-any{overflow-wrap:anywhere}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);white-space:nowrap;color:var(--ink);text-decoration:none;flex:none}
+.btn:hover:not(:disabled){background:var(--hover)}
+.btn.pri{background:var(--teal);border-color:var(--teal);color:#fff}
+.btn.pri:hover:not(:disabled){background:var(--teal-d)}
+.btn.ico{width:32px;padding:0}
+.btn.plain{border-color:transparent;background:transparent}
+.btn.sm{height:28px;padding:0 8px;font-size:12px}
+.btn.ico.sm{width:28px;padding:0}
+.btn.warn{color:var(--red);border-color:#e9c9c4}
+.btn.ghost-teal{color:var(--teal);border-color:#bcdcd2}
+.btn.ghost-teal:hover:not(:disabled){background:var(--teal-bg)}
+.lnk{border:0;background:transparent;color:var(--teal);padding:0;font:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+
+.chip{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:11px;font-size:12px;white-space:nowrap;background:var(--grey-bg);color:var(--mute)}
+.chip .i{width:14px;height:14px}
+.chip.ok{background:var(--teal-bg);color:var(--ok)}.chip.bad{background:var(--red-bg);color:var(--red)}.chip.off{background:var(--amber-bg);color:var(--amber)}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--faint);display:inline-block}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--red)}.dot.off{background:#c9a15a}
+
+/* 改动标记：文字 + 颜色，不只靠颜色 */
+.tag{display:inline-flex;align-items:center;font-size:11px;padding:0 6px;border-radius:4px;line-height:18px;white-space:nowrap;background:var(--grey-bg);color:var(--mute);flex:none}
+.tag.add{background:var(--add-bg);color:var(--add)}.tag.mod{background:var(--mod-bg);color:var(--mod)}.tag.del{background:var(--del-bg);color:var(--del)}
+.tag.pin{background:var(--teal-bg);color:var(--teal)}
+.cnt{display:inline-flex;gap:8px;white-space:nowrap;font-size:12px}
+.cnt .add{color:var(--add)}.cnt .mod{color:var(--mod)}.cnt .del{color:var(--del)}
+
+.banner{display:flex;align-items:flex-start;gap:8px;padding:8px 12px;border-radius:8px;background:var(--grey-bg);color:var(--mute)}
+.banner .i{margin-top:1px}
+.banner .txt{flex:1;min-width:0;overflow-wrap:anywhere}
+.banner.ok{background:var(--teal-bg);color:var(--teal)}.banner.bad{background:var(--red-bg);color:var(--red)}.banner.off{background:var(--amber-bg);color:var(--amber)}
+.banner b{color:inherit}
+.note{display:flex;gap:6px;align-items:flex-start;font-size:12px;color:var(--mute)}
+.note .i{margin-top:1px}
+
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;background:var(--card);padding:2px;gap:2px;max-width:100%;flex-wrap:wrap}
+.seg button{border:0;background:transparent;height:26px;padding:0 10px;border-radius:6px;color:var(--mute);white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.seg button:hover{background:var(--hover)}
+.seg button[aria-pressed=true],.seg button[aria-selected=true]{background:var(--teal-bg);color:var(--teal);font-weight:600}
+
+input[type=checkbox],input[type=radio]{width:16px;height:16px;margin:0;accent-color:var(--teal);flex:none;cursor:pointer}
+input[type=checkbox]:disabled{cursor:default}
+.field{display:flex;flex-direction:column;gap:4px;margin-bottom:10px;min-width:0}
+.field label{font-weight:600}
+.field small{color:var(--mute)}
+.inp{height:34px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);width:100%;min-width:0}
+.inp:focus{border-color:var(--teal);outline:none;box-shadow:0 0 0 3px var(--teal-bg)}
+.err{color:var(--red);font-size:12px}
+.err:empty{display:none}
+
+.spin{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}}
+
+/* 对比 */
+.diff{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--card);min-width:0}
+.diff-h{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--paper);border-bottom:1px solid var(--line);font-size:12px;color:var(--mute);flex-wrap:wrap}
+.dl{display:grid;grid-template-columns:36px 36px 16px minmax(0,1fr);font:12px/1.65 var(--mono)}
+.dl .n{color:var(--faint);text-align:right;padding-right:6px;user-select:none}
+.dl .s{text-align:center;user-select:none;color:var(--faint)}
+.dl .t{white-space:pre-wrap;overflow-wrap:anywhere;padding-right:10px;min-width:0}
+.dl.add{background:#e9f6ee}.dl.add .s,.dl.add .t{color:#0f5e42}
+.dl.del{background:#fcefed}.dl.del .s,.dl.del .t{color:#8e2d23}
+.dl.hunk{background:var(--mod-bg);color:var(--mod);grid-template-columns:minmax(0,1fr);padding:2px 10px;font-family:inherit;font-size:12px}
+.imgcmp{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:10px}
+.imgcmp figure{margin:0;display:flex;flex-direction:column;gap:6px;min-width:0}
+.imgcmp .pic{display:flex;align-items:center;justify-content:center;height:150px;border-radius:6px;border:1px solid var(--line);background:repeating-conic-gradient(#f1f4f3 0% 25%,#fff 0% 50%) 0 0/16px 16px}
+.imgcmp img{max-width:100%;max-height:130px}
+.imgcmp figcaption{font-size:12px;color:var(--mute);display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.finfo{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;padding:10px 12px;font-size:12px}
+.finfo span{color:var(--mute)}
+.dnone{display:flex;align-items:center;gap:10px;padding:14px 12px;color:var(--mute)}
+.dnone .i{width:26px;height:26px;stroke-width:1.5;color:var(--faint)}
+.dnone b{color:var(--ink);display:block}
+
+/* 弹窗 */
+.shade{position:fixed;inset:0;background:rgba(20,30,30,.45);display:flex;align-items:center;justify-content:center;padding:16px;z-index:30}
+.dlg{width:580px;max-width:100%;max-height:100%;display:flex;flex-direction:column;background:var(--card);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}
+.dlg.wide{width:900px}
+.dlg>header{display:flex;align-items:center;gap:8px;padding:10px 10px 10px 16px;border-bottom:1px solid var(--line);font-weight:600;font-size:15px;min-height:52px}
+.dlg>header .i{color:var(--teal)}
+.dlg>.body{padding:14px 16px;overflow:auto;flex:1;min-height:0}
+.dlg>footer{display:flex;gap:8px;align-items:center;justify-content:flex-end;padding:10px 16px;border-top:1px solid var(--line);flex-wrap:wrap}
+.dlg>footer:empty{display:none}
+.dlg h3{font-size:13px;margin:0 0 8px;display:flex;align-items:center;gap:6px}
+
+/* 分步（添加目录 / 添加电脑） */
+.steps{list-style:none;margin:0;padding:0}
+.steps>li{display:flex;gap:10px;padding:12px 0;border-bottom:1px solid var(--line2)}
+.steps>li:last-child{border:0}
+.steps .n{width:22px;height:22px;border-radius:11px;flex:none;display:flex;align-items:center;justify-content:center;font-size:12px;background:var(--paper);color:var(--mute);border:1px solid var(--line)}
+.steps .done .n{background:var(--ok);border-color:var(--ok);color:#fff}.steps .now .n{background:var(--teal);border-color:var(--teal);color:#fff}
+.steps .n .i{width:14px;height:14px}
+.steps .sb{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
+.steps li:not(.now):not(.done) .sb{color:var(--mute)}
+.waitline{display:flex;align-items:center;gap:6px;color:var(--mute)}
+.fp{font:12px var(--mono);background:var(--paper);border:1px solid var(--line);padding:6px 8px;border-radius:6px;word-break:break-all}
+.more summary{cursor:pointer;color:var(--mute);font-size:12px;padding:2px 0}
+.two{display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:10px}
+
+/* 命令 */
+.cmd{display:flex;gap:6px;align-items:stretch}
+.cmd code{flex:1;min-width:0;padding:9px 10px;border-radius:8px;background:#1e2929;color:#d9f2e8;font:12px/1.55 var(--mono);white-space:pre-wrap;word-break:break-all}
+.cmd.dead code{background:#e8ecec;color:var(--faint);text-decoration:line-through}
+.cmd .btn{height:auto;min-height:36px}
+
+/* 恢复弹窗 */
+.rs{display:flex;flex-direction:column;gap:14px}
+.rs-what{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--paper)}
+.rs-what>.i{grid-row:1/4;margin-top:2px;color:var(--mute)}
+.rs-what b{font-size:14px;overflow-wrap:anywhere}
+.rs-what .mono{color:var(--mute);overflow-wrap:anywhere}
+.rs-what .from{font-size:12px;color:var(--mute)}
+.rs-what ul{grid-column:2;margin:6px 0 0;padding:0;list-style:none;font-size:12px;max-height:142px;overflow:auto}
+.rs-what li{display:flex;gap:6px;align-items:center;padding:2px 0;min-width:0}
+.rs-sec>.lbl{font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.rs-sec>.lbl small{font-weight:400;color:var(--mute)}
+.opts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.opt{display:flex;gap:8px;align-items:flex-start;padding:9px 10px;border:1px solid var(--line);border-radius:10px;cursor:pointer;min-width:0}
+.opt:hover{background:var(--hover)}
+.opt.on{border-color:var(--teal);background:var(--teal-bg)}
+.opt input{margin-top:2px}
+.opt b{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.opt small{display:block;color:var(--mute);font-size:12px}
+.after{margin:0;padding:0 0 0 2px;list-style:none;font-size:12px;color:var(--mute);display:flex;flex-direction:column;gap:3px}
+.after li{display:flex;gap:6px;align-items:flex-start;min-width:0}
+.after li .i{margin-top:1px;color:var(--teal)}
+.after .mono{overflow-wrap:anywhere;color:var(--ink)}
+.after .mono.nw{white-space:nowrap}
+.pth{color:var(--ink)}
+.pth .nw{white-space:nowrap}
+.opt.dis{opacity:.5;cursor:default}
+.rs-pick{height:28px;margin:0 2px;padding:0 6px;border:1px solid var(--teal);border-radius:6px;background:var(--card);color:var(--teal);font-weight:600}
+.track{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.track .st{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:15px;background:var(--grey-bg);color:var(--mute);font-size:12px;white-space:nowrap}
+.track .st.now{background:var(--teal-bg);color:var(--teal);font-weight:600}
+.track .st.done{background:var(--add-bg);color:var(--ok)}
+.track .st.bad{background:var(--red-bg);color:var(--red)}
+.track .ar{width:14px;height:14px;color:var(--faint)}
+.rs-result{display:flex;gap:10px;align-items:flex-start;padding:12px;border-radius:10px;background:var(--add-bg);color:#0f5e42}
+.rs-result .i{width:26px;height:26px;color:var(--ok)}
+.rs-result b{font-size:15px;display:block}
+.rs-result .mono{overflow-wrap:anywhere}
+.demo-lnk{font-size:11px;color:var(--faint);border:1px dashed var(--line);border-radius:4px;background:transparent;padding:1px 6px;margin-right:auto}
+
+/* 设置 */
+.set-sec{padding:4px 0 16px;border-bottom:1px solid var(--line2);margin-bottom:14px}
+.set-sec:last-child{border:0;margin:0;padding-bottom:0}
+.set-sec h3{font-size:14px}
+.pw{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:end}
+.freq{display:flex;flex-wrap:wrap;gap:6px}
+.freq button{height:30px;padding:0 10px;border:1px solid var(--line);border-radius:15px;background:var(--card);color:var(--ink)}
+.freq button[aria-pressed=true]{border-color:var(--teal);background:var(--teal-bg);color:var(--teal);font-weight:600}
+.keep{display:flex;align-items:center;gap:8px;padding:6px 0;flex-wrap:wrap}
+.keep .lbl{min-width:150px}
+.stepper{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.stepper button{width:32px;height:32px;border:0;background:var(--card);display:flex;align-items:center;justify-content:center}
+.stepper button:hover:not(:disabled){background:var(--hover)}
+.stepper input{width:64px;height:32px;border:0;border-left:1px solid var(--line);border-right:1px solid var(--line);text-align:center;-moz-appearance:textfield}
+.stepper input::-webkit-inner-spin-button{-webkit-appearance:none}
+
+/* 勾选树（A、C 用） */
+.tree{padding:4px 0}
+.tr{display:flex;align-items:center;min-height:32px;padding-left:calc(var(--d)*18px + 4px);padding-right:10px;border-radius:6px;gap:2px;min-width:0}
+.tr:hover{background:var(--hover)}
+.tr .chev{width:24px;height:24px;border:0;background:transparent;padding:0;display:inline-flex;align-items:center;justify-content:center;color:var(--mute);border-radius:4px;flex:none}
+.tr .chev .i{width:14px;height:14px}
+.tr .cbx{width:30px;height:30px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.tr .nm{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
+.tr .nm .i{color:var(--mute)}
+.tr .sz{font-size:12px;color:var(--mute);white-space:nowrap;text-align:right;min-width:64px}
+.tr .why{font-size:12px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%}
+.tr.ex{color:var(--faint)}.tr.ex .nm .i{color:var(--faint)}
+.tr.dirty{background:#f3faf7}
+.tr.dirty .sz{color:var(--teal);font-weight:600}
+
+/* 演示切换 */
+.demo{position:fixed;left:10px;bottom:10px;z-index:25;display:flex;align-items:center;gap:6px;padding:4px 4px 4px 10px;border:1px dashed #b7c3c0;border-radius:10px;background:rgba(255,255,255,.94);font-size:11px;color:var(--mute);box-shadow:0 2px 10px rgba(0,0,0,.06)}
+.demo .seg{border:0;padding:0;background:transparent}
+.demo .seg button{height:24px;padding:0 8px;font-size:11px}
+
+#toast{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);z-index:50;display:flex;flex-direction:column;gap:6px;align-items:center;pointer-events:none}
+#toast div{background:var(--ink);color:#fff;padding:8px 12px;border-radius:8px;max-width:90vw;box-shadow:0 6px 20px rgba(0,0,0,.2);overflow-wrap:anywhere}
+
+.menu{position:absolute;z-index:20;min-width:220px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.14);padding:4px}
+.menu button{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:4px 10px;border:0;background:transparent;border-radius:6px;text-align:left;white-space:nowrap}
+.menu button:hover{background:var(--hover)}
+.menu hr{border:0;border-top:1px solid var(--line);margin:4px 0}
+.menu small{color:var(--mute);margin-left:auto;padding-left:12px}
+
+@media (max-width:760px){
+  .shade{padding:0;align-items:flex-end}
+  .dlg,.dlg.wide{width:100%;max-height:92%;border-radius:14px 14px 0 0}
+  .dlg>footer .btn{flex:1}
+  .dlg>footer .demo-lnk{flex:none}
+  .btn{height:36px}.btn.ico{width:36px}.btn.sm{height:32px}.btn.ico.sm{width:32px}
+  .opts{grid-template-columns:1fr}
+  .pw{grid-template-columns:1fr}
+  .imgcmp{grid-template-columns:1fr 1fr;gap:6px;padding:8px}
+  .imgcmp .pic{height:110px}
+  .dl{grid-template-columns:30px 30px 14px minmax(0,1fr)}
+  .tr{min-height:40px}
+  .tr .cbx{width:36px;height:36px}
+  .tr .chev{width:30px;height:30px}
+  .tr .why{display:none}
+  .demo{left:auto;right:8px;bottom:8px}
+  #toast{top:12px;bottom:auto}
+  input[type=checkbox],input[type=radio]{width:18px;height:18px}
+}
+
+/* ===== 模板 D：按文件夹逐层打开，每个文件夹有自己的更改记录，可以单独恢复 ===== */
+/* ---- 以下沿用模板 A：顶栏、状态行、轮次、文件行、版本、备份范围 ---- */
+.shell{display:flex;flex-direction:column;height:100vh;height:100dvh}
+.top{position:relative;display:flex;align-items:center;gap:10px;height:52px;padding:0 12px 0 14px;background:var(--card);border-bottom:1px solid var(--line);flex:none;min-width:0;z-index:5}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600;font-size:15px;white-space:nowrap}
+.logo{width:26px;height:26px;border-radius:7px;background:var(--teal);display:inline-flex;align-items:center;justify-content:center;color:#fff;flex:none}
+.logo .i{width:16px;height:16px}
+.pcwrap{position:relative}
+.pcbtn{display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);font-weight:600}
+.pcbtn:hover{background:var(--hover)}
+.pcwrap .menu{top:40px;left:0}
+.menu .pcm{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 8px;align-items:center}
+.menu .pcm small{grid-column:2;margin:0;padding:0;font-size:12px}
+.menu .pcm.on{background:var(--teal-bg)}
+.tabs{display:flex;gap:2px;align-self:stretch;margin-left:6px}
+.tabs button{display:inline-flex;align-items:center;gap:6px;border:0;border-bottom:2px solid transparent;background:transparent;padding:2px 12px 0;color:var(--mute);font-weight:500;white-space:nowrap}
+.tabs button:hover{color:var(--ink)}
+.tabs button[aria-selected=true]{color:var(--teal);border-bottom-color:var(--teal);font-weight:600}
+.statusbar{display:flex;align-items:center;gap:6px 18px;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line);flex-wrap:wrap;flex:none;min-width:0}
+.statusbar .kv{display:inline-flex;align-items:center;gap:5px;color:var(--mute);white-space:nowrap}
+.statusbar .kv b{color:var(--ink);font-weight:600}
+.statusbar .why{flex:1 1 100%;display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;flex-wrap:wrap}
+.statusbar .why .txt{flex:1;min-width:220px}
+.statusbar.bad .why{background:var(--red-bg);color:var(--red)}
+.statusbar.off .why{background:var(--amber-bg);color:var(--amber)}
+.main{flex:1;min-height:0;display:flex}
+.main>*{flex:1;min-width:0}
+
+.day{position:sticky;top:0;z-index:2;background:var(--card);padding:10px 16px 6px;font-size:12px;color:var(--mute);font-weight:600;border-bottom:1px solid var(--line2)}
+.rd,.fold,.rd0{position:relative;display:grid;grid-template-columns:22px 46px minmax(0,1fr);gap:1px 8px;align-items:center;width:100%;border:0;background:transparent;text-align:left;padding:9px 14px 9px 12px;color:inherit}
+.rd::before,.fold::before,.rd0::before{content:'';position:absolute;left:22px;top:0;bottom:0;width:2px;background:var(--line)}
+.fold::before{background:repeating-linear-gradient(to bottom,var(--line) 0 3px,transparent 3px 6px)}
+.rd:hover,.fold:hover,.rd0:hover{background:var(--hover)}
+.rd.on,.rd0.on{background:var(--teal-bg)}
+.rd.on::after,.rd0.on::after{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--teal)}
+.node{position:relative;z-index:1;width:12px;height:12px;border-radius:50%;background:var(--card);border:2px solid var(--teal);margin-left:5px}
+.rd .tm,.rd0 .tm{font-weight:600;font-variant-numeric:tabular-nums}
+.rd .names{grid-column:3;color:var(--mute);font-size:12px}
+.fold{padding-top:5px;padding-bottom:5px;color:var(--faint);font-size:12px}
+.fold .lbl{grid-column:2/4}
+.rd0{padding-top:4px;padding-bottom:4px;color:var(--mute);font-size:12px}
+.rd0 .node{width:8px;height:8px;border-width:2px;border-color:var(--faint);margin-left:7px}
+.rd.fail .node{border-color:var(--red);background:var(--red-bg)}
+.rd.fail{color:var(--red)}
+.older{display:flex;align-items:center;gap:8px;width:100%;padding:9px 16px;border:0;border-top:1px solid var(--line2);background:transparent;color:var(--mute);text-align:left}
+.older:hover{background:var(--hover)}
+.szc{font-size:12px;color:var(--mute);white-space:nowrap;font-variant-numeric:tabular-nums}
+.chb{padding:0 12px 14px 40px}
+.acts{display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap}
+.empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:48px 20px;color:var(--mute);text-align:center}
+.empty .i{width:36px;height:36px;color:var(--faint);stroke-width:1.4}
+.empty b{color:var(--ink);font-size:15px}
+
+.crumbs{display:flex;align-items:center;gap:1px;min-width:0;flex-wrap:wrap}
+.crumbs button{border:0;background:transparent;padding:2px 6px;border-radius:6px;color:var(--teal);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.crumbs button:hover{background:var(--hover)}
+.crumbs button:last-child{color:var(--ink);font-weight:600}
+.crumbs .i{width:13px;height:13px;color:var(--faint)}
+.frow{min-height:40px;border-bottom:1px solid var(--line2)}
+.frow:hover{background:var(--hover)}
+.frow.on{background:var(--teal-bg)}
+.frow.gone .fname span{text-decoration:line-through;color:var(--mute)}
+.fname{display:flex;align-items:center;gap:8px;min-width:0;border:0;background:transparent;padding:8px 0;text-align:left;color:inherit}
+.fname .i{color:var(--mute)}
+.frow .sm{font-size:12px;color:var(--mute);white-space:nowrap}
+.fnote{padding:10px 16px;color:var(--faint);font-size:12px;display:flex;gap:6px;align-items:center}
+.fs-sec{display:flex;align-items:center;gap:6px;padding:12px 14px 6px;font-weight:600}
+.fs-sec small{font-weight:400;color:var(--mute)}
+.vers{list-style:none;margin:0;padding:0 0 40px}
+.vers>li{border-bottom:1px solid var(--line2)}
+.vers .vb{position:relative;display:grid;grid-template-columns:22px minmax(0,1fr) auto auto;gap:8px;align-items:center;width:100%;border:0;background:transparent;padding:9px 14px 9px 12px;text-align:left}
+.vers .vb::before{content:'';position:absolute;left:22px;top:0;bottom:0;width:2px;background:var(--line)}
+.vers .vb:hover{background:var(--hover)}
+.vers li.on .vb{background:var(--teal-bg)}
+.vers .vbody{padding:4px 14px 14px 14px}
+/* 备份范围 */
+.scope{display:grid;grid-template-columns:260px minmax(0,1fr) 300px;grid-template-rows:minmax(0,1fr) auto;min-height:0}
+.dirs{grid-row:1/3;border-right:1px solid var(--line);background:var(--card);padding:12px 10px;overflow:auto;display:flex;flex-direction:column;gap:4px}
+.sh{padding:2px 6px 6px;font-size:12px;color:var(--mute);font-weight:600}
+.dirrow{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 8px;align-items:center;width:100%;padding:8px;border:0;border-radius:8px;background:transparent;text-align:left}
+.dirrow:hover{background:var(--hover)}
+.dirrow.on{background:var(--teal-bg)}
+.dirrow .i{color:var(--teal)}
+.dirrow small{grid-column:2;color:var(--mute);font-size:12px}
+.dirrow small.new{color:var(--amber)}
+.adddir{margin:6px 0 0;justify-content:flex-start}
+.hint{font-size:12px;color:var(--mute);margin:6px 4px 0}
+.treebox{overflow:auto;padding:12px 16px 24px;min-width:0}
+.tb-h{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding:0 4px 8px;border-bottom:1px solid var(--line2);margin-bottom:4px}
+.tb-h b{font-size:15px}
+.rules{border-left:1px solid var(--line);padding:14px 16px;overflow:auto;background:var(--card);display:flex;flex-direction:column;gap:6px}
+.rules h3{font-size:13px;display:flex;align-items:center;gap:6px;margin-top:6px}
+.rules p{margin:0;font-size:12px;color:var(--mute)}
+.rl{list-style:none;margin:0 0 6px;padding:0}
+.rl li{display:flex;align-items:center;gap:8px;min-height:30px;border-bottom:1px solid var(--line2);font-size:12px}
+.rl li .mono{flex:none}
+.rl li .mute{flex:1;text-align:right}
+.savebar{grid-column:2/4;display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--line);background:var(--card);flex-wrap:wrap;min-width:0}
+.savebar.dirty{background:#f3faf7;box-shadow:inset 0 2px 0 var(--teal)}
+.savebar .dt{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1}
+.savebar .plus{color:var(--teal);font-weight:600}
+.savebar .minus{color:var(--red);font-weight:600}
+
+.only-m{display:none!important}
+@media (max-width:760px){
+  .top{flex-wrap:wrap;height:auto;padding:6px 8px 0 10px;gap:6px}
+  .brand .bt,.top .lbl{display:none}
+  .top>.btn:not(.ico){width:36px;padding:0}
+  .tabs{order:9;flex:1 1 100%;margin:4px -8px 0 -10px;border-top:1px solid var(--line2);height:44px}
+  .tabs button{flex:1;justify-content:center}
+  .statusbar{gap:2px 12px;padding:8px 12px;font-size:12px}
+  .statusbar .hide-m{display:none}
+  .statusbar .why .txt{min-width:0;flex-basis:100%}
+  .only-m{display:inline-flex!important}
+  .hide-m{display:none!important}
+  .scope{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto auto}
+  .dirs{grid-row:auto;flex-direction:row;overflow-x:auto;border:0;border-bottom:1px solid var(--line);padding:8px}
+  .dirs .sh,.dirs .hint{display:none}
+  .dirrow{width:auto;flex:none;padding:6px 10px}
+  .adddir{margin:0}
+  .rules{border:0;border-top:1px solid var(--line)}
+  .savebar{grid-column:1;position:sticky;bottom:0}
+  .savebar .btn{flex:1}
+}
+/* ---- 沿用结束 ---- */
+/* 浏览：左目录树 · 中文件列表 · 右更改记录 */
+.browse{display:grid;grid-template-columns:250px minmax(0,1fr) 500px;min-height:0}
+.dtree{border-right:1px solid var(--line);background:var(--card);overflow:auto;padding:10px 6px 40px}
+.dtree .sh{padding:2px 8px 6px;font-size:12px;color:var(--mute);font-weight:600}
+.dtr{display:flex;align-items:center;gap:0;padding-left:calc(var(--d, 0) * 14px);border-radius:6px;min-width:0}
+.dtr:hover{background:var(--hover)}
+.dtr.on{background:var(--teal-bg)}
+.dtr .chev{width:24px;height:28px;border:0;background:transparent;padding:0;display:inline-flex;align-items:center;justify-content:center;color:var(--mute);border-radius:4px;flex:none}
+.dtr .chev .i{width:14px;height:14px}
+.dtn{flex:1;min-width:0;display:flex;align-items:center;gap:6px;border:0;background:transparent;padding:6px 6px 6px 2px;text-align:left;color:inherit;border-radius:6px}
+.dtn .i{color:var(--teal);flex:none}
+.dtr.on .dtn{color:var(--teal);font-weight:600}
+.dtr.home{margin-bottom:4px}
+.dtr.home .dtn .i{color:var(--mute)}
+.mid{display:flex;flex-direction:column;min-width:0;min-height:0}
+.mh{display:flex;flex-direction:column;gap:4px;padding:10px 18px 10px;background:var(--card);border-bottom:1px solid var(--line);flex:none;min-width:0}
+.mh .crumbs{margin-left:-6px}
+.mh .crumbs button:first-child{display:inline-flex;align-items:center;color:var(--mute)}
+.mh .crumbs button:first-child .i{width:15px;height:15px;color:inherit}
+.mh-t{display:flex;align-items:center;gap:10px;min-width:0;min-height:34px}
+.mh-t h2{font-size:18px;flex:1;min-width:0}
+.loc{display:flex;align-items:center;gap:6px;color:var(--mute);font-size:12px;min-width:0;min-height:28px}
+.loc .lk{white-space:nowrap}
+.loc .lp{min-width:0}
+.loc .btn{flex:none}
+.atbar{display:flex;align-items:center;gap:8px;padding:7px 12px 7px 18px;background:var(--teal-bg);color:var(--teal);border-bottom:1px solid var(--line);flex:none;flex-wrap:wrap}
+.atbar .mute{color:var(--mute)}
+.ftab{flex:1;overflow:auto;background:var(--card);min-height:0}
+.fhead,.frow{display:grid;grid-template-columns:minmax(0,1fr) 90px 120px;align-items:center;gap:0 10px;padding:0 16px 0 18px}
+.ftab.at .fhead,.ftab.at .frow{grid-template-columns:minmax(0,1fr) 64px 90px 120px}
+.fhead{height:34px;font-size:12px;color:var(--mute);border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--card);z-index:1}
+.fhead .r,.frow .r{text-align:right}
+.fname{display:flex;align-items:center;gap:8px;min-width:0;border:0;background:transparent;padding:9px 0;text-align:left;color:inherit}
+.fname .i{color:var(--mute);flex:none}
+.fname .i.c-dir{color:var(--teal)}
+.fname small{color:var(--mute);margin-left:4px}
+.frow.hit .fname>span{font-weight:600}
+.frow.gone .fname>span{text-decoration:line-through;color:var(--mute)}
+.recs{border-left:1px solid var(--line);background:var(--card);display:flex;flex-direction:column;min-width:0;min-height:0}
+.rh{display:flex;align-items:center;gap:8px;padding:10px 12px 10px 16px;border-bottom:1px solid var(--line);flex:none;flex-wrap:wrap;min-width:0}
+.rh-t{flex:1;min-width:0;display:flex;flex-direction:column}
+.rh-t b{font-size:15px}
+.rh-t small{color:var(--mute);font-size:12px}
+.rh .back{max-width:100%}
+.rlist{flex:1;overflow:auto;padding-bottom:72px;min-height:0}
+.rec .rd.on{background:var(--teal-bg)}
+.rbody{position:relative;padding:2px 14px 14px 44px}
+.rbody::before{content:'';position:absolute;left:22px;top:0;bottom:0;width:2px;background:var(--line)}
+.cfl{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.cf{border-bottom:1px solid var(--line2)}
+.cf:last-child{border:0}
+.cfr{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:0 6px;align-items:center;padding:6px 6px 6px 10px}
+.cfr>.tag,.cfr>.btn{grid-row:1/3}
+.cfr .p{grid-column:2}
+.cfr .szc{grid-column:2;grid-row:2;font-size:11px}
+.cfr .btn{padding:0 8px}
+.cfd{padding:0 10px 10px}
+.rbody .acts{justify-content:flex-start}
+.fold.only{color:var(--faint)}
+.fp-t{display:flex;align-items:center;gap:8px;padding:14px 16px 0;font-size:15px;min-width:0}
+.fp-loc{padding:0 16px 8px;border-bottom:1px solid var(--line2)}
+.vers .vbody .acts{justify-content:flex-start}
+/* 备份范围：备份项写名字 + 电脑上的位置 */
+.dirrow b{font-weight:600}
+.dirrow small.mono{color:var(--mute)}
+.tb-h .mono{color:var(--mute)}
+.tb-note{margin:6px 4px 8px}
+@media (max-width:760px){
+  .browse{grid-template-columns:minmax(0,1fr)}
+  .dtree{display:none}
+  .shell[data-mview=list] .recs,.shell:not([data-mview=list]) .mid{display:none}
+  .recs{border:0}
+  .mh{padding:8px 12px 6px}
+  .mh-t h2{font-size:17px}
+  .atbar{padding:6px 10px 6px 12px}
+  .fhead,.frow,.ftab.at .fhead,.ftab.at .frow{grid-template-columns:minmax(0,1fr) 72px;padding:0 12px}
+  .ftab.at .fhead,.ftab.at .frow{grid-template-columns:minmax(0,1fr) 52px 72px}
+  .frow .tmc,.fhead .tmc{display:none}
+  .fname small{display:none}
+  .rh{padding:8px 10px}
+  .rh>.btn:not(.ico):not(.back){flex:1 1 100%}
+  .rbody{padding:2px 10px 12px 12px}
+  .rbody::before{display:none}
+  .cfr .btn .i{display:none}
+  .dirrow{max-width:240px}
+}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+(() => {
+'use strict'
+/* 三套模板共用：图标、假数据、时间和大小格式、演示状态、弹窗（恢复 / 添加目录 / 添加电脑）、设置、对比。
+   只是模板：所有数据都是写死的，「等待 → 已恢复」用定时器模拟。 */
+
+// ---------- 小工具 ----------
+const $ = (s, r = document) => r.querySelector(s)
+const $$ = (s, r = document) => [...r.querySelectorAll(s)]
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const pad = (n) => String(n).padStart(2, '0')
+const kb = (x) => Math.round(x * 1024), mb = (x) => Math.round(x * 1048576), gb = (x) => Math.round(x * 1073741824)
+function fmtSize(n) {
+  if (n == null) return '—'
+  if (n < 1024) return n + ' B'
+  const u = ['KB', 'MB', 'GB', 'TB']; let i = -1
+  do { n /= 1024; i++ } while (n >= 1024 && i < 3)
+  return (n >= 100 ? Math.round(n) : n.toFixed(1).replace(/\.0$/, '')) + ' ' + u[i]
+}
+const baseName = (p) => p.slice(p.lastIndexOf('/') + 1) || p
+const dirName = (p) => p.slice(0, p.lastIndexOf('/') + 1)
+// 长路径只在 / 后面断行
+const pathHtml = (p) => `<span class="mono pth">${p.split('/').map((x) => `<span class="nw">${esc(x)}</span>`).join('/<wbr>')}</span>`
+const shortPath = (p, max = 20) => { if (p.length <= max) return p; const parts = p.split('/'); return '…/' + parts.slice(-2).join('/') }
+
+// ---------- 图标（沿用 web/pve/index.html 的线条风格，补了几个） ----------
+const ICONS = {
+  shield: '<path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/>',
+  pc: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  'folder-plus': '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13h6"/>',
+  file: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>',
+  text: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
+  code: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M10.5 12l-2 2 2 2M13.5 12l2 2-2 2"/>',
+  image: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M4 17l5-4 4 3 3-2 4 3"/>',
+  box: '<path d="M4 7l8-4 8 4v10l-8 4-8-4z"/><path d="M4 7l8 4 8-4M12 11v10"/>',
+  ok: '<circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/>',
+  bad: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/>',
+  alert: '<path d="M12 3.5l9 16H3z"/><path d="M12 10v4.5M12 17v.5"/>',
+  wait: '<circle cx="12" cy="12" r="9"/><path d="M8 12h.01M12 12h.01M16 12h.01"/>',
+  loader: '<path d="M12 3a9 9 0 1 0 9 9"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  upload: '<path d="M12 15V4M7.5 8.5L12 4l4.5 4.5"/><path d="M5 14v5h14v-5"/>',
+  restore: '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/>',
+  undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  commit: '<circle cx="12" cy="12" r="3.5"/><path d="M3 12h5.5M15.5 12H21"/>',
+  term: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>',
+  layers: '<path d="M12 4l9 5-9 5-9-5zM3 14l9 5 9-5"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  check: '<path d="M5 12l5 5 9-10"/>',
+  out: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  ban: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
+  left: '<path d="M15 5l-7 7 7 7"/>', right: '<path d="M9 5l7 7-7 7"/>', down: '<path d="M6 9l6 6 6-6"/>', up: '<path d="M6 15l6-6 6 6"/>',
+  back: '<path d="M19 12H5M11 6l-6 6 6 6"/>', arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  disk: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+  pin: '<path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/>',
+  more: '<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>',
+  home: '<path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/>',
+  diff: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M5.5 12h4M7.5 10v4M14.5 12h4"/>',
+  list: '<path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/>',
+}
+function mountIcons() {
+  document.body.insertAdjacentHTML('afterbegin', '<svg style="display:none" aria-hidden="true">' +
+    Object.entries(ICONS).map(([k, v]) => `<symbol id="i-${k}" viewBox="0 0 24 24">${v}</symbol>`).join('') + '</svg>')
+}
+const ic = (n, cls = '') => `<svg class="i ${cls}" aria-hidden="true"><use href="#i-${n}"/></svg>`
+
+// ---------- 时间：以「今天 00:00」为 0 的分钟数 ----------
+const T = (d, h, m) => d * 1440 + h * 60 + m
+const NOW = T(0, 20, 5)
+const EVERY = 20
+const dayOf = (t) => Math.floor(t / 1440)
+const hm = (t) => { const m = ((t % 1440) + 1440) % 1440; return pad(Math.floor(m / 60)) + ':' + pad(m % 60) }
+const dateOf = (t) => `12月${14 + dayOf(t)}日`
+const dayWord = (t) => (dayOf(t) === 0 ? '今天' : dayOf(t) === -1 ? '昨天' : dateOf(t))
+const when = (t) => `${dayWord(t)} ${hm(t)}`
+const shortWhen = (t) => (dayOf(t) === 0 ? hm(t) : when(t))
+const stamp = (t) => `2026-12-${14 + dayOf(t)}_${hm(t).replace(':', '')}`
+function ago(t) {
+  const m = NOW - t
+  if (m < 60) return `${m} 分钟前`
+  if (m < 24 * 60 && dayOf(t) === 0) return `${Math.floor(m / 60)} 小时前`
+  return when(t)
+}
+
+// 「（5 分钟前）」只给今天的时间加；更早的时间本身已经写了哪天
+const agoParen = (t) => (dayOf(t) === 0 ? `（${ago(t)}）` : '')
+
+// ---------- 电脑和状态 ----------
+const DEMO = { state: 'ok', pc: 'desktop' }
+const ROOTS = { desktop: ['/data', '/home/alice'], laptop: ['/home/alice'] }
+const NEW_ROOTS = new Set()
+const USAGE = '2.1 GB'
+const LAST_OK = { desktop: T(0, 20, 0), laptop: T(-1, 18, 40) }
+function status(pc = DEMO.pc) {
+  if (pc === 'laptop') return { tone: 'off', word: '离线', head: 'laptop 离线', why: '从昨天 18:42 起没联系上，备份暂停。已有的时间点照常能看、能恢复。', last: T(-1, 18, 40), next: '等电脑上线' }
+  if (DEMO.state === 'offline') return { tone: 'off', word: '离线', head: 'desktop 离线', why: '从 20:02 起没联系上，备份暂停。已有的时间点照常能看、能恢复，恢复命令等电脑开机后再运行。', last: T(0, 20, 0), next: '等电脑上线' }
+  if (DEMO.state === 'error') return { tone: 'bad', word: '出错', head: '20:00 这一轮没备份成功', why: '电脑上读不到 /home/alice/Documents（没有权限）。在 desktop 上检查这个目录的权限，再点「立即重试」。', last: T(0, 19, 40), next: '约 20:20 自动重试', retry: true }
+  return { tone: 'ok', word: '正常', head: '一切正常', last: T(0, 20, 0), next: '约 20:20' }
+}
+const toneIcon = (tone) => ({ ok: 'ok', off: 'plug', bad: 'alert' }[tone] || 'info')
+ICONS.plug = '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0zM12 17v4"/><path d="M3 3l18 18"/>'
+const latestT = (pc = DEMO.pc) => (pc === 'laptop' ? T(-1, 18, 40) : DEMO.state === 'error' ? T(0, 19, 40) : T(0, 20, 0))
+
+// ---------- 每一轮的改动 ----------
+const CH = {}
+const ch = (t, rows) => { CH[t] = rows.map(([op, path, before, after]) => ({ op, path, before, after })) }
+ch(T(0, 20, 0), [['mod', '/data/projects/api-server/config.yaml', kb(2.1), kb(2.2)], ['mod', '/data/projects/snapshot-ui/docs/deploy.md', kb(6.4), kb(6.9)]])
+ch(T(0, 18, 40), [['mod', '/data/projects/snapshot-ui/web/pve/app.css', kb(9.6), kb(9.8)], ['mod', '/data/projects/snapshot-ui/web/pve/app.js', kb(64.8), kb(66.1)],
+  ['add', '/data/projects/ai-notes/notes/2026-12-14.md', 0, kb(1.2)], ['mod', '/home/alice/Pictures/logo.png', kb(24), kb(26)],
+  ['del', '/data/projects/finance/report-draft.docx', kb(320), 0], ['mod', '/data/projects/web-shop/.env', 412, 436]])
+ch(T(0, 16, 20), [['add', '/data/projects/android-lab/devices.json', 0, kb(3)], ['add', '/data/projects/android-lab/scripts/reboot-all.sh', 0, 812],
+  ['mod', '/data/projects/android-lab/scripts/farm.py', kb(14.2), kb(15)], ['mod', '/data/projects/android-lab/README.md', kb(3.3), kb(3.6)], ['mod', '/home/alice/Documents/todo.txt', 640, 702]])
+ch(T(0, 11, 0), [['mod', '/data/projects/finance/report-draft.docx', kb(318), kb(320)], ['mod', '/data/projects/ai-notes/app/settings.json', kb(1.8), kb(1.9)]])
+ch(T(0, 9, 40), [['add', '/data/projects/web-shop/src/limits.py', 0, kb(2.4)], ['mod', '/data/projects/web-shop/src/relay.py', kb(22), kb(23.1)],
+  ['del', '/data/projects/web-shop/src/old_limits.py', kb(1.9), 0], ['mod', '/data/projects/web-shop/README.md', kb(2.7), kb(2.9)]])
+ch(T(-1, 23, 40), [['mod', '/data/projects/snapshot-ui/web/pve/app.js', kb(63.9), kb(64.8)]])
+ch(T(-1, 22, 20), [['mod', '/data/projects/ai-notes/app/settings.json', kb(1.8), kb(1.8)], ['add', '/home/alice/Documents/receipt-1213.pdf', 0, mb(1.4)]])
+ch(T(-1, 17, 0), [['mod', '/data/projects/snapshot-ui/web/pve/app.js', kb(62.1), kb(63.9)], ['mod', '/data/projects/snapshot-ui/web/pve/index.html', kb(5.1), kb(5.3)], ['mod', '/data/projects/snapshot-ui/web/pve/app.css', kb(9.2), kb(9.6)]])
+ch(T(-1, 15, 20), [['mod', '/data/projects/finance/report-draft.docx', kb(301), kb(318)]])
+ch(T(-1, 10, 40), [['mod', '/data/projects/api-server/config.yaml', kb(2), kb(2.1)], ['mod', '/home/alice/Pictures/logo.png', kb(23), kb(24)]])
+const OLDER = [{ date: '12月12日', n: 7 }, { date: '12月11日', n: 4 }, { date: '12月10日', n: 9 }]
+
+const inRoots = (path, pc) => ROOTS[pc].some((r) => path === r || path.startsWith(r + '/'))
+function changesAt(t, pc = DEMO.pc) {
+  if (t > latestT(pc)) return []
+  return (CH[t] || []).filter((c) => inRoots(c.path, pc))
+}
+const changeOf = (t, path, pc) => changesAt(t, pc).find((c) => c.path === path) || null
+const countOf = (rows) => ({ add: rows.filter((c) => c.op === 'add').length, mod: rows.filter((c) => c.op === 'mod').length, del: rows.filter((c) => c.op === 'del').length })
+function cntHtml(rows) {
+  const n = countOf(rows)
+  return `<span class="cnt">${n.add ? `<span class="add">新增 ${n.add}</span>` : ''}${n.mod ? `<span class="mod">修改 ${n.mod}</span>` : ''}${n.del ? `<span class="del">删除 ${n.del}</span>` : ''}</span>`
+}
+const OPW = { add: '新增', mod: '修改', del: '删除' }
+const tagHtml = (op) => `<span class="tag ${op}">${OPW[op]}</span>`
+function sizeChange(c) {
+  if (c.op === 'add') return fmtSize(c.after)
+  if (c.op === 'del') return fmtSize(c.before)
+  return `${fmtSize(c.before)} → ${fmtSize(c.after)}`
+}
+const roundNames = (rows, max = 2) => rows.slice(0, max).map((c) => baseName(c.path)).join('、') + (rows.length > max ? ` 等 ${rows.length} 个` : '')
+
+// 按天分组的轮次：有改动的一轮一行，没变化的连续几轮折成一行
+function roundDays(pc = DEMO.pc, keep = null) {
+  const days = [], top = pc === 'laptop' ? T(-1, 18, 40) : T(0, 20, 0)
+  for (let t = top; t >= T(-1, 0, 0); t -= EVERY) {
+    const d = dayOf(t)
+    if (!days.length || days[days.length - 1].d !== d) days.push({ d, title: dayWord(t), date: dateOf(t), items: [] })
+    const items = days[days.length - 1].items
+    if (pc === 'desktop' && DEMO.state === 'error' && t === T(0, 20, 0)) { items.push({ fail: true, t }); continue }
+    const rows = keep ? changesAt(t, pc).filter(keep) : changesAt(t, pc)
+    if (rows.length) { items.push({ t, rows }); continue }
+    const last = items[items.length - 1]
+    if (last && last.fold) { last.from = t; last.n++ } else items.push({ fold: true, to: t, from: t, n: 1 })
+  }
+  return days
+}
+const changedTimes = (pc = DEMO.pc) => Object.keys(CH).map(Number).filter((t) => changesAt(t, pc).length).sort((a, b) => b - a)
+function prevChangeT(path, t, pc) { return changedTimes(pc).find((x) => x < t && changeOf(x, path, pc)) ?? null }
+// 这一轮改之前的那一版：用那一版自己的时间点（找不到就用上一个时间点）
+const prevVerT = (path, t, pc) => prevChangeT(path, t, pc) ?? (t - EVERY)
+
+// 某个文件的各个版本（新的在前）。最后补一条「最早的备份」
+function versionsOf(path, pc = DEMO.pc) {
+  const out = changedTimes(pc).map((t) => ({ t, c: changeOf(t, path, pc) })).filter((x) => x.c)
+  const first = out.length ? out[out.length - 1] : null
+  if (!first || first.c.op === 'mod') out.push({ t: T(-5, 9, 0), c: { op: 'first', path, before: 0, after: first ? first.c.before : (nodeAt(path) || {}).size } })
+  return out
+}
+
+// ---------- 文件内容（对比用） ----------
+const kindOf = (p) => (/(^|\/)\.env$|id_ed25519|\.pem$|\.key$/.test(p) ? 'secret' : /\.(png|jpe?g|gif|webp)$/i.test(p) ? 'image'
+  : /\.(js|css|html|md|txt|ya?ml|json|py|sh|toml|conf)$/i.test(p) ? 'text' : 'other')
+const fileIcon = (p) => ({ secret: 'lock', image: 'image', text: /\.(js|css|html|py|sh|json|ya?ml)$/i.test(p) ? 'code' : 'text', other: 'file' }[kindOf(p)])
+const DIFFS = {}
+const df = (t, path, hunks) => { DIFFS[`${t}|${path}`] = hunks }
+df(T(0, 20, 0), '/data/projects/api-server/config.yaml', [{ o: 1, n: 1, l: [' # api-server 配置', ' listen: localhost:7300', ' workers: 4', '-timeout: 30s', '+timeout: 60s', ' log_level: info', '+retry: 3'] }])
+df(T(0, 20, 0), '/data/projects/snapshot-ui/docs/deploy.md', [{ o: 12, n: 12, l: [' ## 升级', ' ', '-1. 停掉旧版本，再拷新文件。', '+1. 先备份，再停掉旧版本，拷新文件。', '+2. 打开 pve.local:8080，确认页面正常。', ' ', ' ## 回滚'] }])
+df(T(0, 18, 40), '/data/projects/snapshot-ui/web/pve/app.css', [{ o: 17, n: 17, l: [' .btn{display:inline-flex;align-items:center;gap:6px;height:32px}', '-.btn.pri{background:#0f6b5a;color:#fff}', '+.btn.pri{background:var(--teal);border-color:var(--teal);color:#fff}', '+.btn.pri:hover{background:#0d5c4d}', ' .btn.ico{width:32px;padding:0}'] },
+  { o: 88, n: 89, l: [' .dlg{width:560px;max-width:100%}', '-.dlg header{padding:10px 16px}', '+.dlg header{padding:10px 12px 10px 16px;min-height:48px}'] }])
+df(T(0, 18, 40), '/data/projects/snapshot-ui/web/pve/app.js', [{ o: 1515, n: 1515, l: ['   async function restoreDialog(path) {', "-    const close = dialog('找回命令', 'i-term', body)", "+    const close = dialog('恢复', 'i-restore', body)", '+    watchRestore(ticket, close)', '     return close', '   }'] }])
+df(T(0, 18, 40), '/data/projects/ai-notes/notes/2026-12-14.md', [{ o: 0, n: 1, l: ['+# 12月14日', '+', '+- 备份页面要像 Git 一样，能看每一轮改了什么', '+- 恢复要能直接放回原位置', '+- 一台电脑可以加多个目录'] }])
+df(T(0, 16, 20), '/data/projects/android-lab/devices.json', [{ o: 0, n: 1, l: ['+{', '+  "devices": [', '+    {"name": "phone-01", "model": "Pixel 6"},', '+    {"name": "phone-02", "model": "Pixel 7"}', '+  ]', '+}'] }])
+df(T(0, 16, 20), '/data/projects/android-lab/scripts/reboot-all.sh', [{ o: 0, n: 1, l: ['+#!/bin/sh', '+# 依次重启所有手机', '+for d in $(farm list); do farm reboot "$d"; done'] }])
+df(T(0, 16, 20), '/data/projects/android-lab/scripts/farm.py', [{ o: 40, n: 40, l: [' def reboot(device):', '-    run(["adb", "reboot"], device)', '+    run(["adb", "-s", device, "reboot"])', '+    wait_online(device, timeout=120)'] }])
+df(T(0, 16, 20), '/data/projects/android-lab/README.md', [{ o: 8, n: 8, l: [' ## 常用命令', ' ', ' - farm list', '+- farm reboot <设备名>', '+- ./scripts/reboot-all.sh'] }])
+df(T(0, 16, 20), '/home/alice/Documents/todo.txt', [{ o: 1, n: 1, l: ['-[ ] 换备份方案', '+[x] 换备份方案', ' [ ] 整理照片', '+[ ] 给 laptop 加 /home/alice 目录'] }])
+df(T(0, 11, 0), '/data/projects/ai-notes/app/settings.json', [{ o: 1, n: 1, l: [' {', '-  "theme": "light",', '+  "theme": "auto",', '   "lang": "zh"', ' }'] }])
+df(T(0, 9, 40), '/data/projects/web-shop/src/limits.py', [{ o: 0, n: 1, l: ['+MAX_PER_MINUTE = 60', '+MAX_BODY = 4 * 1024 * 1024', '+', '+def allowed(count):', '+    return count < MAX_PER_MINUTE'] }])
+df(T(0, 9, 40), '/data/projects/web-shop/src/old_limits.py', [{ o: 1, n: 0, l: ['-LIMIT = 30', '-', '-def check(n):', '-    return n < LIMIT'] }])
+df(T(0, 9, 40), '/data/projects/web-shop/src/relay.py', [{ o: 3, n: 3, l: [' import json', '-from old_limits import check', '+from limits import allowed', ' ', ' def handle(req):', '-    if not check(req.count):', '+    if not allowed(req.count):'] }])
+function genericDiff(c) {
+  return [{ o: 1, n: 1, l: [` # ${baseName(c.path)}`, '-（演示数据）原来的一行', '+（演示数据）改过的一行'] }]
+}
+const svgUri = (s) => 'data:image/svg+xml,' + encodeURIComponent(s)
+const IMG = {
+  before: svgUri("<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160'><rect x='18' y='18' width='124' height='124' rx='26' fill='#4f9c8a'/><path d='M80 46l30 13v21c0 19-13 32-30 40-17-8-30-21-30-40V59z' fill='none' stroke='#fff' stroke-width='8' stroke-linejoin='round'/></svg>"),
+  after: svgUri("<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160'><rect x='18' y='18' width='124' height='124' rx='26' fill='#106c5a'/><path d='M80 46l30 13v21c0 19-13 32-30 40-17-8-30-21-30-40V59z' fill='none' stroke='#fff' stroke-width='8' stroke-linejoin='round'/><path d='M66 82l10 10 19-21' fill='none' stroke='#fff' stroke-width='8' stroke-linecap='round' stroke-linejoin='round'/></svg>"),
+}
+
+// 一个文件在某一轮的对比。c 是这一轮的改动；没有 c 时（这一轮没改）只给文件信息
+function diffHtml(c, t, pc = DEMO.pc) {
+  const k = kindOf(c.path), pt = prevChangeT(c.path, t, pc)
+  const prevWord = pt == null ? '更早的版本' : `${shortWhen(pt)} 的版本`
+  const info = () => `<div class="finfo">${c.op !== 'add' ? `<span>改之前</span><b>${fmtSize(c.before)} · ${prevWord}</b>` : ''}${c.op !== 'del' ? `<span>${c.op === 'add' ? '新增' : '改之后'}</span><b>${fmtSize(c.after)} · ${shortWhen(t)} 的版本</b>` : `<span>这一轮</span><b>被删除了，可以恢复删除前的版本</b>`}</div>`
+  if (k === 'secret') return `<div class="diff"><div class="dnone">${ic('lock')}<div><b>敏感文件，不显示内容</b>密码、密钥一类的文件只显示大小和时间，可以照常恢复。</div></div>${info()}</div>`
+  if (k === 'other') return `<div class="diff"><div class="dnone">${ic('box')}<div><b>这种文件不能对比内容</b>只显示大小和时间。</div></div>${info()}</div>`
+  if (k === 'image') {
+    const fig = (src, label, cls, sub) => `<figure><div class="pic">${src ? `<img src="${src}" alt="${esc(label)}">` : '<span class="faint">没有</span>'}</div><figcaption><span class="tag ${cls}">${label}</span>${sub}</figcaption></figure>`
+    return `<div class="diff"><div class="imgcmp">${fig(c.op === 'add' ? '' : IMG.before, '改之前', 'del', `${pt == null ? '更早' : shortWhen(pt)} · ${fmtSize(c.before)}`)}${fig(c.op === 'del' ? '' : IMG.after, '改之后', 'add', `${shortWhen(t)} · ${fmtSize(c.after)}`)}</div></div>`
+  }
+  const hunks = DIFFS[`${t}|${c.path}`] || genericDiff(c)
+  let rows = ''
+  for (const h of hunks) {
+    let o = h.o, n = h.n
+    if (c.op === 'mod') rows += `<div class="dl hunk">第 ${h.n} 行附近</div>`
+    for (const line of h.l) {
+      const s = line[0], txt = esc(line.slice(1))
+      if (s === '-') rows += `<div class="dl del"><span class="n">${o++}</span><span class="n"></span><span class="s">−</span><span class="t">${txt}</span></div>`
+      else if (s === '+') rows += `<div class="dl add"><span class="n"></span><span class="n">${n++}</span><span class="s">+</span><span class="t">${txt}</span></div>`
+      else rows += `<div class="dl"><span class="n">${o++}</span><span class="n">${n++}</span><span class="s"></span><span class="t">${txt}</span></div>`
+    }
+  }
+  const head = c.op === 'add' ? '新文件，全部是新增的行' : c.op === 'del' ? `这一轮被删除了，下面是删除前（${prevWord}）的内容` : `和${prevWord}比`
+  return `<div class="diff"><div class="diff-h">${ic('diff', 's')}<span>${head}</span></div>${rows}</div>`
+}
+
+// ---------- 目录（文件浏览和备份范围共用） ----------
+const f = (size, x) => ({ t: 'f', size, ...x })
+const d = (kids, x) => ({ t: 'd', kids, ...x })
+const ex = (why, size) => ({ t: 'd', kids: null, ex: why, size })
+const TREE = {
+  '/data': d({
+    projects: d({
+      'api-server': d({ 'config.yaml': f(kb(2.2)), 'README.md': f(kb(4.1)), src: d(null, { size: mb(3.2), n: 86 }), '.venv': ex('Python 环境，可以重建', mb(412)), logs: ex('写在 .gitignore 里', mb(52)) }),
+      'android-lab': d({ 'README.md': f(kb(3.6)), 'devices.json': f(kb(3), { born: T(0, 16, 20) }), scripts: d({ 'farm.py': f(kb(15)), 'reboot-all.sh': f(812, { born: T(0, 16, 20) }) }), apks: ex('写在 .gitignore 里', mb(1840)) }),
+      'web-shop': d({ '.env': f(436), 'README.md': f(kb(2.9)), src: d({ 'relay.py': f(kb(23.1)), 'limits.py': f(kb(2.4), { born: T(0, 9, 40) }), 'old_limits.py': f(kb(1.9), { gone: T(0, 9, 40) }) }), node_modules: ex('缓存，可以重新安装', mb(268)) }),
+      'ai-notes': d({ app: d({ 'main.py': f(kb(31)), 'settings.json': f(kb(1.9)) }), notes: d({ '2026-12-13.md': f(kb(2.6)), '2026-12-14.md': f(kb(1.2), { born: T(0, 18, 40) }) }), '.venv': ex('Python 环境，可以重建', mb(530)) }),
+      'snapshot-ui': d({ '.pp': d({ 'decisions.db': f(kb(220), { pin: true }), tmp: ex('临时文件', mb(96)), wiki: d(null, { pin: true, size: mb(1.1), n: 42 }) }), docs: d({ 'deploy.md': f(kb(6.9)) }), web: d({ pve: d({ 'app.css': f(kb(9.8)), 'app.js': f(kb(66.1)), 'index.html': f(kb(5.3)) }) }), 'README.md': f(kb(3.4)) }),
+      finance: d({ exports: d(null, { size: mb(35), n: 14 }), 'report-draft.docx': f(kb(320), { gone: T(0, 18, 40) }), 'report-final.pdf': f(mb(2.4)) }),
+    }),
+    restore: ex('恢复出来的文件放这里，不再备份', mb(12)),
+  }),
+  '/home/alice': d({
+    '.cache': ex('缓存，可以重建', gb(1.3)),
+    '.ssh': d({ config: f(312), id_ed25519: f(411) }),
+    Documents: d({ 'receipt-1213.pdf': f(mb(1.4), { born: T(-1, 22, 20) }), scans: d(null, { size: mb(120), n: 23 }), 'taxes-2025.xlsx': f(kb(88)), 'todo.txt': f(702) }),
+    Downloads: d(null, { size: mb(860), n: 57 }),
+    Pictures: d({ 'logo.png': f(kb(26)), screenshots: d(null, { size: mb(310), n: 412 }) }),
+  }),
+  '/srv/media': d({ music: d(null, { size: gb(2.6), n: 640 }), photos: d(null, { size: gb(4.2), n: 1830 }), 'README.txt': f(400) }),
+}
+const rootOf = (path) => Object.keys(TREE).find((r) => path === r || path.startsWith(r + '/')) || null
+function nodeAt(path) {
+  const r = rootOf(path)
+  if (!r) return null
+  let n = TREE[r]
+  for (const part of path.slice(r.length).split('/').filter(Boolean)) { n = n && n.kids ? n.kids[part] : null }
+  return n
+}
+const existsAt = (n, t) => !(n.born > t) && !(n.gone <= t)
+function kidsOf(path, t) {
+  const n = nodeAt(path)
+  if (!n || !n.kids) return []
+  return Object.entries(n.kids).filter(([, k]) => t == null || existsAt(k, t))
+    .map(([name, k]) => ({ name, node: k, path: path + '/' + name }))
+    .sort((a, b) => (a.node.t === b.node.t ? a.name.localeCompare(b.name) : a.node.t === 'd' ? -1 : 1))
+}
+function sizeOf(n) { return n.size != null ? n.size : n.kids ? Object.values(n.kids).reduce((s, k) => s + (k.ex ? 0 : sizeOf(k)), 0) : 0 }
+function filesIn(n) { return n.t === 'f' ? 1 : n.n != null ? n.n : n.kids ? Object.values(n.kids).reduce((s, k) => s + (k.ex ? 0 : filesIn(k)), 0) : 0 }
+// 时间点 t 时这个文件夹里有几个文件（不算自动排除的）
+function filesAt(n, t) { if (n.ex) return 0; if (n.t === 'f') return existsAt(n, t) ? 1 : 0; if (n.n != null) return n.n; return Object.values(n.kids || {}).reduce((s, k) => s + filesAt(k, t), 0) }
+// 把文件夹恢复到 t：和最新备份比，要替换的、要放回的、t 之后新增的
+function folderDelta(path, t, pc = DEMO.pc) {
+  const ops = new Map()
+  for (const x of changedTimes(pc).slice().reverse()) {
+    if (x <= t) continue
+    for (const c of changesAt(x, pc)) if (c.path.startsWith(path + '/')) { if (!ops.has(c.path)) ops.set(c.path, []); ops.get(c.path).push(c.op) }
+  }
+  const replace = [], back = [], newer = []
+  for (const [p, os] of ops) {
+    const first = os[0], last = os[os.length - 1]
+    if (first === 'add') { if (last !== 'del') newer.push(p) } else if (last === 'del') back.push(p); else replace.push(p)
+  }
+  const n = nodeAt(path)
+  return { replace, back, newer, same: Math.max(0, (n ? filesAt(n, t) : 0) - replace.length - back.length) }
+}
+function changedUnder(path, t, pc) { return changesAt(t, pc).filter((c) => c.path.startsWith(path + '/')) }
+function allFiles(pc = DEMO.pc) {
+  const out = []
+  const walk = (path, n) => { if (n.ex) return; if (n.t === 'f') { out.push(path); return } for (const [k, v] of Object.entries(n.kids || {})) walk(path + '/' + k, v) }
+  for (const r of ROOTS[pc]) walk(r, TREE[r])
+  return out
+}
+const lastChangeT = (path, pc) => changedTimes(pc).find((t) => changeOf(t, path, pc)) ?? null
+
+// ---------- 备份范围：只记最底层能勾的项（文件，或者没再展开的文件夹） ----------
+const SCOPE = { saved: new Set(), draft: new Set() }
+function leavesUnder(path) {
+  const n = nodeAt(path), out = []
+  const walk = (p, x) => { if (x.ex || x.pin) return; if (x.t === 'f' || !x.kids) { out.push(p); return } for (const [k, v] of Object.entries(x.kids)) walk(p + '/' + k, v) }
+  if (n) walk(path, n)
+  return out
+}
+;(function initScope() {
+  const off = ['/home/alice/Downloads', '/home/alice/Documents/scans', '/home/alice/Pictures/screenshots']
+  for (const r of ['/data', '/home/alice']) for (const p of leavesUnder(r)) if (!off.includes(p)) SCOPE.saved.add(p)
+  SCOPE.draft = new Set(SCOPE.saved)
+})()
+function scopeState(path) {
+  const n = nodeAt(path)
+  if (n.ex) return 'ex'
+  if (n.pin) return 'pin'
+  const ls = leavesUnder(path)
+  if (!ls.length) return pinsIn(n) ? 'pin' : 'none'
+  const on = ls.filter((p) => SCOPE.draft.has(p)).length
+  return on === 0 ? 'none' : on === ls.length ? 'all' : 'part'
+}
+function toggleScope(path) {
+  const on = scopeState(path) !== 'all'
+  for (const p of leavesUnder(path)) on ? SCOPE.draft.add(p) : SCOPE.draft.delete(p)
+}
+const isDirtyPath = (path) => leavesUnder(path).some((p) => SCOPE.draft.has(p) !== SCOPE.saved.has(p))
+function scopeDiff() {
+  const add = [], del = []
+  const all = new Set([...SCOPE.saved, ...SCOPE.draft])
+  for (const p of all) if (SCOPE.draft.has(p) !== SCOPE.saved.has(p)) (SCOPE.draft.has(p) ? add : del).push({ path: p, size: sizeOf(nodeAt(p)) })
+  const sum = (xs) => xs.reduce((s, x) => s + x.size, 0)
+  return { add, del, plus: sum(add), minus: sum(del), dirty: add.length + del.length > 0 }
+}
+const scopeUndo = () => { SCOPE.draft = new Set(SCOPE.saved) }
+const scopeSave = () => { SCOPE.saved = new Set(SCOPE.draft) }
+const pinsIn = (n) => { let s = 0; const walk = (x) => { if (x.ex) return; if (x.pin) { s += sizeOf(x); return } for (const v of Object.values(x.kids || {})) walk(v) }; walk(n); return s }
+const chosenSize = (root) => leavesUnder(root).filter((p) => SCOPE.draft.has(p)).reduce((s, p) => s + sizeOf(nodeAt(p)), 0) + pinsIn(nodeAt(root))
+const diffLine = (x) => [x.plus ? `多备份 +${fmtSize(x.plus)}` : '', x.minus ? `少备份 −${fmtSize(x.minus)}` : ''].filter(Boolean).join(' · ')
+function checkboxHtml(path, attrs = '') {
+  const st = scopeState(path), name = baseName(path)
+  if (st === 'ex') return `<span class="cbx" title="${esc(nodeAt(path).ex)}">${ic('ban', 's faint')}</span>`
+  if (st === 'pin') return `<span class="cbx" title="${nodeAt(path).pin ? '始终备份' : '里面要备份的都是「始终备份」'}">${ic('pin', 's c-teal')}</span>`
+  const lbl = { all: '已勾选', part: '部分勾选', none: '未勾选' }[st]
+  return `<label class="cbx" title="${lbl}"><input type="checkbox" ${st === 'all' ? 'checked' : ''} data-part="${st === 'part' ? 1 : ''}" aria-label="勾选 ${esc(name)}（${lbl}）" ${attrs}></label>`
+}
+const fixIndeterminate = (root) => $$('input[data-part="1"]', root).forEach((x) => { x.indeterminate = true })
+const RULES = { pins: ['.pp/wiki/', '.pp/decisions.db'], auto: [['node_modules', '缓存，可以重新安装'], ['.venv', 'Python 环境，可以重建'], ['.pp/tmp', '临时文件'], ['.gitignore 里写的', '项目自己说不用存的'], ['/data/restore', '恢复出来的文件']] }
+
+// ---------- 演示切换 ----------
+const demoListeners = []
+const onDemo = (fn) => demoListeners.push(fn)
+function mountDemo() {
+  const el = document.createElement('div')
+  el.className = 'demo'
+  const draw = () => {
+    el.innerHTML = `<span>演示</span><div class="seg" role="group" aria-label="演示状态">${[['ok', '正常'], ['offline', '离线'], ['error', '出错']].map(([k, v]) =>
+      `<button type="button" data-demo="${k}" aria-pressed="${DEMO.state === k}">${v}</button>`).join('')}</div>`
+  }
+  el.addEventListener('click', (e) => { const b = e.target.closest('[data-demo]'); if (!b) return; DEMO.state = b.dataset.demo; draw(); demoListeners.forEach((fn) => fn()) })
+  draw()
+  document.body.appendChild(el)
+}
+
+// ---------- 提示和复制 ----------
+function toast(text) {
+  let box = $('#toast')
+  if (!box) { box = document.createElement('div'); box.id = 'toast'; box.setAttribute('role', 'status'); box.setAttribute('aria-live', 'polite'); document.body.appendChild(box) }
+  const el = document.createElement('div'); el.textContent = text; box.appendChild(el)
+  setTimeout(() => el.remove(), 2600)
+}
+function copyText(text, quiet) {
+  try { navigator.clipboard && navigator.clipboard.writeText(text).catch(() => {}) } catch (_) { /* 双击打开的文件可能没有剪贴板接口，演示里不管 */ }
+  if (!quiet) toast('已复制')
+}
+const cmdHtml = (text, dead) => `<div class="cmd${dead ? ' dead' : ''}"><code tabindex="0">${esc(text)}</code><button type="button" class="btn" data-copy="${esc(text)}" ${dead ? 'disabled' : ''} aria-label="复制命令" title="复制命令">${ic('copy')}<span>复制</span></button></div>`
+
+// ---------- 弹窗 ----------
+const openDialogs = []
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && openDialogs.length) openDialogs[openDialogs.length - 1].close() })
+function openDialog({ title, icon, cls, onClose }) {
+  const back = document.activeElement
+  const shade = document.createElement('div')
+  shade.className = 'shade'
+  shade.innerHTML = `<div class="dlg ${cls || ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><header>${ic(icon)}<span class="sp ell" data-title>${esc(title)}</span><button type="button" class="btn ico plain" data-x aria-label="关闭" title="关闭">${ic('x')}</button></header><div class="body"></div><footer></footer></div>`
+  document.body.appendChild(shade)
+  const el = $('.dlg', shade)
+  const api = {
+    el, body: $('.body', el), foot: $('footer', el),
+    set(body, foot) { if (body != null) api.body.innerHTML = body; api.foot.innerHTML = foot || ''; fixIndeterminate(el) },
+    title(t) { $('[data-title]', el).textContent = t },
+    close() { const i = openDialogs.indexOf(api); if (i < 0) return; openDialogs.splice(i, 1); shade.remove(); onClose && onClose(); if (back && back.focus) back.focus() },
+  }
+  shade.addEventListener('click', (e) => {
+    if (e.target === shade || e.target.closest('[data-x]')) { api.close(); return }
+    const cp = e.target.closest('[data-copy]'); if (cp) copyText(cp.dataset.copy, api.quietCopy)
+  })
+  openDialogs.push(api)
+  setTimeout(() => { const x = $('[data-focus]', el) || $('header [data-x]', el); x && x.focus() }, 0)
+  return api
+}
+
+// ---------- S4 恢复弹窗 ----------
+// o.kind: file | folder | round。file/folder 用 o.path + o.t（哪个时间点的版本）；round 用 o.t（这一轮）。
+let tokenN = 0
+const TOKENS = ['7KQ2', '9WFM', '3HXR', 'P4ZD']
+function openRestore(o) {
+  const pc = DEMO.pc
+  const st = { how: 'in', side: 'after', span: 'full', t: o.t, phase: 'ready', token: TOKENS[tokenN++ % TOKENS.length], left: 15 * 60, timers: [] }
+  const disp = o.show || o.path, tipAttr = o.tip ? ` title="${esc(o.tip)}"` : ''
+  const rows = o.kind === 'round' ? changesAt(o.t, pc) : []
+  const verT = () => (o.kind === 'round' ? (st.side === 'before' ? o.t - EVERY : o.t) : st.t)
+  const label = o.label || (o.path ? baseName(o.path) : '')
+  const name = o.kind === 'round' ? `这一轮改过的 ${rows.length} 个文件` : label + (o.kind === 'folder' ? '/' : '')
+  const delta = () => folderDelta(o.path, st.t, pc)
+  const dlg = openDialog({ title: o.kind === 'round' ? `恢复 ${shortWhen(o.t)} 这一轮的改动` : `恢复 ${label}`, icon: 'restore', onClose: () => st.timers.forEach(clearInterval) })
+  dlg.quietCopy = true
+  // 倒计时只改数字，不重画整个弹窗（否则打开的下拉框和键盘焦点每秒都会丢）
+  const tick = setInterval(() => {
+    if (st.phase !== 'ready' && st.phase !== 'waiting') return
+    st.left = Math.max(0, st.left - 1)
+    if (!st.left) { st.phase = 'expired'; draw(); return }
+    const el = $('[data-left]', dlg.el); if (el) el.textContent = mmss()
+  }, 1000)
+  st.timers.push(tick)
+  const offline = () => status(pc).tone === 'off'
+  const cmd = () => `code-vault-restore 'http://pve.local:8080/r/${st.token}…'${st.how === 'in' ? ' --in-place' : ''}${o.exact && st.how === 'in' && st.span === 'full' ? ' --exact' : ''}`
+  const mmss = () => `${Math.floor(st.left / 60)}:${pad(st.left % 60)}`
+  const secret = o.kind === 'file' && kindOf(o.path) === 'secret'
+  function whatHtml() {
+    let icon = o.kind === 'folder' ? 'folder' : o.kind === 'round' ? 'layers' : fileIcon(o.path)
+    let sub = '', extra = ''
+    if (o.kind === 'file') {
+      const n = nodeAt(o.path), v = versionsOf(o.path, pc).find((x) => x.t === st.t)
+      const size = v ? (v.c.op === 'del' ? v.c.before : v.c.after) : n ? n.size : null
+      sub = `<div class="from">${o.deleted ? '删除前的版本，' : ''}来自 ${when(st.t)} 的时间点 · ${fmtSize(size)}</div>`
+      if (secret) extra = `<div class="note" style="grid-column:2;margin-top:4px">${ic('lock', 's')}<span>敏感文件，内容不在页面上显示，可以照常恢复。</span></div>`
+    } else if (o.kind === 'folder') {
+      const n = nodeAt(o.path)
+      const at = o.times && (st.phase === 'ready' || st.phase === 'waiting') ? `<select class="rs-pick" data-rs="t" aria-label="恢复到哪个时间点">${o.times.map((x) => `<option value="${x}" ${x === st.t ? 'selected' : ''}>${when(x)}</option>`).join('')}</select>` : when(st.t)
+      sub = `<div class="from">来自 ${at} 的时间点 · ${o.exact ? `那时有 ${filesAt(n, st.t)} 个文件` : `${filesIn(n)} 个文件 · ${fmtSize(sizeOf(n))}`}</div>`
+    } else {
+      sub = `<div class="from">回到 ${when(verT())} 的样子</div>`
+      extra = `<ul>${rows.map((c) => `<li>${tagHtml(c.op)}<span class="ell" title="${esc(c.path)}">${esc(c.path)}</span></li>`).join('')}</ul>`
+    }
+    return `<div class="rs-what">${ic(icon)}<b>${esc(name)}</b>${o.kind !== 'round' ? `<div class="mono"${tipAttr}>${esc(disp)}</div>` : ''}${sub}${extra}</div>`
+  }
+  function sideHtml() {
+    if (o.kind !== 'round') return ''
+    const n = countOf(rows)
+    return `<div class="rs-sec"><div class="lbl">回到哪一版</div><div class="opts">
+      <label class="opt ${st.side === 'before' ? 'on' : ''}"><input type="radio" name="side" value="before" ${st.side === 'before' ? 'checked' : ''}><span><b>这一轮之前（${hm(o.t - EVERY)}）</b><small>撤销这一轮：改过的变回原样${n.del ? '，删掉的找回来' : ''}${n.add ? `；新增的 ${n.add} 个不动` : ''}</small></span></label>
+      <label class="opt ${st.side === 'after' ? 'on' : ''}"><input type="radio" name="side" value="after" ${st.side === 'after' ? 'checked' : ''}><span><b>这一轮之后（${hm(o.t)}）</b><small>把这些文件恢复成 ${hm(o.t)} 时的内容${n.del ? `；删掉的 ${n.del} 个不动` : ''}</small></span></label></div></div>`
+  }
+  function spanHtml() {
+    if (!o.exact) return ''
+    const dis = st.how === 'copy', opt = (v, b, s) => `<label class="opt ${st.span === v && !dis ? 'on' : ''} ${dis ? 'dis' : ''}"><input type="radio" name="span" value="${v}" ${st.span === v ? 'checked' : ''} ${dis ? 'disabled' : ''}><span><b>${b}</b><small>${s}</small></span></label>`
+    return `<div class="rs-sec"><div class="lbl">范围${dis ? ' <small>另存一份时，放出来的就是那时的完整样子</small>' : ''}</div><div class="opts">${opt('full', '完全回到那时的样子', '之后新增的文件也挪走')}${opt('keep', '只放回那时有的文件', '之后新增的文件留着不动')}</div></div>`
+  }
+  function howHtml() {
+    return `<div class="rs-sec"><div class="lbl">恢复到哪里</div><div class="opts">
+      <label class="opt ${st.how === 'in' ? 'on' : ''}"><input type="radio" name="how" value="in" ${st.how === 'in' ? 'checked' : ''}><span><b>原位置 <span class="tag pin">推荐</span></b><small>替换电脑上现在的，替换前先留一份</small></span></label>
+      <label class="opt ${st.how === 'copy' ? 'on' : ''}"><input type="radio" name="how" value="copy" ${st.how === 'copy' ? 'checked' : ''}><span><b>另存一份</b><small>放到 /data/restore/，不动现在的</small></span></label></div></div>`
+  }
+  function afterHtml() {
+    const vt = verT()
+    const li = (t) => `<li>${ic('check', 's')}<span>${t}</span></li>`
+    if (o.exact) {
+      const d = delta(), rel = (p) => esc(p.slice(o.path.length + 1)), few = (xs) => `：${xs.slice(0, 3).map(rel).join('、')}${xs.length > 3 ? ' 等' : ''}`
+      let rows2
+      if (st.how === 'copy') rows2 = [li(`把 ${shortWhen(vt)} 时的 ${esc(name)} 完整放到 ${pathHtml(`/data/restore/${stamp(vt)}${disp}/`)}`), li('电脑上现在的文件一个都不动')]
+      else if (!d.replace.length && !d.back.length && !d.newer.length) rows2 = [li(`从 ${shortWhen(vt)} 到最新备份，这里没有改动。运行后只会撤掉电脑上之后还没备份的改动`)]
+      else rows2 = [d.replace.length ? li(`替换 ${d.replace.length} 个之后改过的文件${few(d.replace)}`) : '', d.back.length ? li(`放回 ${d.back.length} 个之后删掉的文件${few(d.back)}`) : '',
+        d.newer.length ? li(`之后新增的 ${d.newer.length} 个${st.span === 'full' ? '挪走' : '留着不动'}${few(d.newer)}`) : '',
+        li(`被替换${st.span === 'full' && d.newer.length ? '和挪走' : ''}的先放到 ${pathHtml(`/data/restore/替换前/${stamp(NOW)}${disp}/`)}，可以撤回`), d.same ? li(`其余 ${d.same} 个没变，不动`) : '']
+      return `<div class="rs-sec"><div class="lbl">运行后会发生什么 <small>按最新备份（${shortWhen(latestT(pc))}）估算，运行时以电脑报告的为准</small></div><ul class="after">${rows2.join('')}</ul></div>`
+    }
+    if (o.fullPath) {
+      const rows3 = st.how === 'in'
+        ? [li(`电脑上现在的 ${esc(name)} 先挪到 ${pathHtml(`/data/restore/替换前/${stamp(NOW)}${disp}`)}，可以撤回`), li(`把 ${shortWhen(vt)} 的版本放回原位置`)]
+        : [li(`${shortWhen(vt)} 的版本放到 ${pathHtml(`/data/restore/${stamp(vt)}${disp}`)}`), li('电脑上现在的文件一个都不动')]
+      return `<div class="rs-sec"><div class="lbl">运行后会发生什么</div><ul class="after">${rows3.join('')}</ul></div>`
+    }
+    const items = st.how === 'in'
+      ? [li(`电脑上现在的${o.kind === 'round' ? '这些文件' : ` ${esc(name)} `}先挪到 <span class="mono nw">/data/restore/替换前/${stamp(NOW)}/</span>，按原来的路径存放；想撤回就从这里拷回去`),
+        li(`把 ${shortWhen(vt)} 的版本放回原位置`)]
+      : [li(`${shortWhen(vt)} 的版本放到 <span class="mono nw">/data/restore/${stamp(vt)}/</span>，按原来的路径存放`), li('电脑上现在的文件一个都不动')]
+    return `<div class="rs-sec"><div class="lbl">运行后会发生什么</div><ul class="after">${items.join('')}</ul></div>`
+  }
+  function trackHtml() {
+    const p = st.phase
+    const s1 = p === 'ready' ? ['now', '1', '复制命令'] : p === 'expired' ? ['bad', '', '命令过期了'] : ['done', 'check', '已复制']
+    const s2 = p === 'waiting' ? ['now', 'loader', `等待在 ${pc} 上运行…`] : p === 'running' ? ['now', 'loader', `正在恢复… ${st.k}/${st.total}`] : p === 'done' ? ['done', 'check', '已运行'] : ['', '2', '在电脑上运行']
+    const s3 = p === 'done' ? ['done', 'check', '已恢复'] : ['', '3', '完成']
+    const one = ([cls, icn, txt]) => `<span class="st ${cls}">${icn === '' ? ic('x', 's') : /^\d$/.test(icn) ? `<b>${icn}</b>` : ic(icn, 's' + (icn === 'loader' ? ' spin' : ''))}${esc(txt)}</span>`
+    return `<div class="track" role="status" aria-live="polite">${one(s1)}${ic('arrow', 'ar')}${one(s2)}${ic('arrow', 'ar')}${one(s3)}</div>`
+  }
+  function resultHtml() {
+    if (o.fullPath) {
+      if (st.how === 'copy') return `<div class="rs-result">${ic('ok')}<div><b>已另存</b>${shortWhen(verT())} 时的 ${esc(name)} 放在 ${pathHtml(`/data/restore/${stamp(verT())}${disp}${o.kind === 'folder' ? '/' : ''}`)}。电脑上的文件没动，不用撤回。</div></div>`
+      const d = o.exact ? delta() : null
+      const did = d ? `替换 ${d.replace.length} 个，放回 ${d.back.length} 个，${st.span === 'full' ? `挪走 ${d.newer.length} 个` : `新增的 ${d.newer.length} 个留着`}。` : ''
+      return `<div class="rs-result">${ic('ok')}<div><b>已恢复</b>${esc(name)} 已经是 ${shortWhen(verT())} 的样子。${did}${d && st.span === 'full' && d.newer.length ? '替换和挪走的' : '替换下来的'}在 ${pathHtml(`/data/restore/替换前/${stamp(NOW)}${disp}${o.kind === 'folder' ? '/' : ''}`)}。</div></div>` +
+        (o.undo ? `<div class="rs-sec"><div class="lbl">想撤回？在 ${pc} 的终端里运行</div>${cmdHtml(`code-vault-restore --undo '${stamp(NOW)}'`)}<div class="note" style="margin-top:6px">${ic('info', 's')}<span>回到这次恢复之前的样子：换下来的放回原处，这次放回来的挪到「替换前」，不会真正删除文件。</span></div></div>` : '')
+    }
+    const count = o.kind === 'round' ? rows.length : o.kind === 'folder' ? filesIn(nodeAt(o.path)) : 1
+    const where = st.how === 'in' ? `替换下来的在 <span class="mono">/data/restore/替换前/${stamp(NOW)}/</span>，想撤回就拷回去。` : `放在 <span class="mono">/data/restore/${stamp(verT())}/</span>。`
+    return `<div class="rs-result">${ic('ok')}<div><b>已恢复 ${count} 个文件</b>${esc(name)} 已经是 ${shortWhen(verT())} 的样子。${where}</div></div>`
+  }
+  function draw() {
+    const p = st.phase
+    const cmdSec = p === 'done' ? '' : `<div class="rs-sec"><div class="lbl">在 ${pc} 的终端里粘贴运行 <small>${p === 'expired' ? '命令已过期，请重新生成' : `15 分钟内有效，只能用一次 · 还剩 <span data-left>${mmss()}</span>`}</small></div>${cmdHtml(cmd(), p === 'expired')}</div>`
+    const off = offline() && p !== 'done' ? `<div class="banner off">${ic('plug', 's')}<span class="txt">${pc} 现在离线。开机后 15 分钟内运行这条命令；过期了就点「重新生成」。</span></div>` : ''
+    const body = `<div class="rs">${whatHtml()}${sideHtml()}${p === 'done' ? '' : spanHtml() + howHtml() + afterHtml()}${cmdSec}${off}${trackHtml()}${p === 'done' ? resultHtml() : ''}</div>`
+    const demo = p === 'ready' || p === 'waiting' ? '<button type="button" class="demo-lnk" data-a="expire">演示：命令过期</button>' : ''
+    const foot = p === 'done' ? '<button type="button" class="btn pri" data-x data-focus>完成</button>'
+      : p === 'expired' ? '<button type="button" class="btn" data-x>关闭</button><button type="button" class="btn pri" data-a="regen" data-focus>' + ic('restore') + '重新生成</button>'
+      : `${demo}<button type="button" class="btn" data-x>关闭</button><button type="button" class="btn pri" data-a="copy" data-focus>${ic('copy')}${p === 'ready' ? '复制命令' : '再复制一次'}</button>`
+    const focusedCopy = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.a
+    dlg.set(body, foot)
+    if (focusedCopy) { const b = $(`[data-a="${focusedCopy}"]`, dlg.el) || $('[data-focus]', dlg.el); b && b.focus() }
+  }
+  function startWaiting() {
+    if (st.phase !== 'ready') return
+    st.phase = 'waiting'; draw()
+    if (offline()) return
+    const go = setTimeout(() => {
+      if (st.phase !== 'waiting') return
+      const d = o.exact ? delta() : null
+      st.phase = 'running'; st.total = o.kind === 'round' ? rows.length : d ? Math.max(1, st.how === 'copy' ? filesAt(nodeAt(o.path), st.t) : d.replace.length + d.back.length + (st.span === 'full' ? d.newer.length : 0)) : o.kind === 'folder' ? filesIn(nodeAt(o.path)) : 1; st.k = 0; draw()
+      const step = setInterval(() => {
+        st.k = Math.min(st.total, st.k + Math.max(1, Math.ceil(st.total / 4)))
+        if (st.k >= st.total) { clearInterval(step); st.phase = 'done' }
+        draw()
+      }, 450)
+      st.timers.push(step)
+    }, 2600)
+    st.timers.push(go)
+  }
+  dlg.el.addEventListener('change', (e) => {
+    if (e.target.name === 'how') st.how = e.target.value
+    else if (e.target.name === 'side') st.side = e.target.value
+    else if (e.target.name === 'span') st.span = e.target.value
+    else if (e.target.dataset.rs === 't') st.t = +e.target.value
+    else return
+    if (st.phase === 'waiting') { st.phase = 'ready'; st.token = TOKENS[tokenN++ % TOKENS.length]; st.left = 15 * 60 }
+    draw()
+  })
+  dlg.el.addEventListener('click', (e) => {
+    const a = e.target.closest('[data-a]'); if (!a) return
+    if (a.dataset.a === 'copy') { copyText(cmd(), true); startWaiting() }
+    if (a.dataset.a === 'expire') { st.phase = 'expired'; st.left = 0; draw() }
+    if (a.dataset.a === 'regen') { st.phase = 'ready'; st.token = TOKENS[tokenN++ % TOKENS.length]; st.left = 15 * 60; draw() }
+  })
+  // 命令框旁边的「复制」也算复制
+  dlg.el.addEventListener('click', (e) => { if (!e.target.closest('.cmd [data-copy]')) return; if (st.phase === 'done') toast('已复制撤回命令'); else startWaiting() })
+  draw()
+  return dlg
+}
+
+// ---------- S6 添加目录 / S7 添加电脑：同一种分步样式 ----------
+function stepsHtml(cur, list) {
+  return `<ol class="steps">${list.map((s, i) => {
+    const cls = i < cur ? 'done' : i === cur ? 'now' : ''
+    return `<li class="${cls}" ${i === cur ? 'aria-current="step"' : ''}><span class="n">${i < cur ? ic('check') : i + 1}</span><div class="sb"><b>${s.title}</b>${s.body || ''}</div></li>`
+  }).join('')}</ol>`
+}
+function openAddDir(onDone) {
+  const pc = DEMO.pc
+  const st = { step: 0, path: '/srv/media', err: '', timers: [] }
+  const dlg = openDialog({ title: `给 ${pc} 添加目录`, icon: 'folder-plus', onClose: () => st.timers.forEach(clearTimeout) })
+  const cmd = `code-vault-allow 'http://pve.local:8080/d/3MZP…'`
+  function draw() {
+    const intro = `<div class="note" style="margin-bottom:6px">${ic('info', 's')}<span>同一台电脑加目录，不用重新添加电脑，以前的历史照常保留。</span></div>`
+    const s1 = st.step === 0
+      ? `<div class="field" style="margin:0"><input class="inp mono" id="dir-path" value="${esc(st.path)}" spellcheck="false" autocomplete="off" aria-label="目录路径" data-focus><small>电脑上的完整路径，例如 /home/alice 或 /srv/media</small><div class="err" role="alert">${esc(st.err)}</div></div><div><button type="button" class="btn pri" data-a="gen">${ic('term')}生成命令</button></div>`
+      : `<div class="mono">${esc(st.path)}</div>`
+    const s2 = st.step === 1
+      ? `${cmdHtml(cmd)}<div class="mute">在 ${pc} 的终端里运行一次。命令 15 分钟内有效，只能用一次。</div><div class="waitline">${status(pc).tone === 'off' ? ic('plug', 's c-amber') + `${pc} 离线，开机后再运行` : st.copied ? ic('loader', 's spin') + `等待 ${pc} 授权这个目录…` : ic('wait', 's') + '复制后到电脑上运行'}</div>`
+      : st.step > 1 ? `<div class="mute">${pc} 已授权，页面可以浏览这个目录了</div>` : ''
+    const s3 = st.step === 2 ? `<div>${esc(st.path)} 已加到 ${pc}。下一步勾选里面要备份的内容。</div><div><button type="button" class="btn pri" data-a="done" data-focus>${ic('check')}去勾选</button></div>` : ''
+    dlg.set(intro + stepsHtml(st.step, [{ title: '填写目录', body: s1 }, { title: `在 ${pc} 上运行一次命令`, body: s2 }, { title: '完成', body: s3 }]), st.step < 2 ? '<button type="button" class="btn" data-x>取消</button>' : '')
+  }
+  dlg.el.addEventListener('input', (e) => { if (e.target.id === 'dir-path') st.path = e.target.value.trim() })
+  dlg.el.addEventListener('click', (e) => {
+    const a = e.target.closest('[data-a],[data-copy]'); if (!a) return
+    if (a.dataset.a === 'gen') {
+      const p = st.path.replace(/(.)\/+$/, '$1')
+      const roots = ROOTS[pc]
+      st.err = !p.startsWith('/') ? '请填完整路径，以 / 开头' : roots.includes(p) ? '这个目录已经在列表里了' : roots.find((r) => p.startsWith(r + '/')) ? `已经在 ${roots.find((r) => p.startsWith(r + '/'))} 里面，不用再加` : ''
+      if (!st.err) { st.path = p; st.step = 1 }
+      draw()
+    }
+    if (a.dataset.copy && st.step === 1 && !st.copied) {
+      st.copied = true; draw()
+      if (status(pc).tone !== 'off') st.timers.push(setTimeout(() => { st.step = 2; draw() }, 2400))
+    }
+    if (a.dataset.a === 'done') {
+      if (!TREE[st.path]) TREE[st.path] = d({ 'README.txt': f(400) })
+      ROOTS[pc].push(st.path); NEW_ROOTS.add(st.path)
+      dlg.close(); onDone && onDone(st.path)
+    }
+  })
+  draw()
+}
+function openAddPc() {
+  const st = { step: 0, name: 'laptop2', root: '/home/alice', copied: false, timers: [] }
+  const dlg = openDialog({ title: '添加电脑', icon: 'pc', onClose: () => st.timers.forEach(clearTimeout) })
+  const cmd = `curl -fsS 'http://pve.local:8080/j/9TQX…' -o /tmp/vault-join.py && sudo python3 /tmp/vault-join.py`
+  function draw() {
+    const intro = `<div class="note" style="margin-bottom:6px">${ic('info', 's')}<span>同一台电脑要备份别的目录，不用在这里重新添加，去「备份范围 › 添加备份项」。</span></div>`
+    const s1 = st.step === 0
+      ? `<div class="field"><label for="pc-name">电脑名</label><input class="inp" id="pc-name" value="${esc(st.name)}" spellcheck="false" data-focus><small>小写字母、数字和连字符</small></div>
+         <div class="field"><label for="pc-root">第一个备份项</label><input class="inp mono" id="pc-root" value="${esc(st.root)}" spellcheck="false"><small>电脑上的位置，可以是快捷方式；以后还能再加</small></div>
+         <details class="more"><summary>更多选项</summary><div class="two" style="margin-top:8px"><div class="field"><label for="pc-host">电脑地址</label><input class="inp" id="pc-host" placeholder="留空自动识别"></div><div class="field"><label for="pc-port">端口</label><input class="inp" id="pc-port" value="22"></div></div></details>
+         <div><button type="button" class="btn pri" data-a="gen">${ic('term')}生成命令</button></div>`
+      : `<div class="mute">${esc(st.name)} · ${esc(st.root)}</div>`
+    const s2 = st.step === 1 ? `${cmdHtml(cmd)}<div class="mute">在新电脑的终端里运行一次。15 分钟内有效，只能用一次。</div><div class="waitline">${st.copied ? ic('loader', 's spin') + '等待这台电脑报到…' : ic('wait', 's') + '复制后到电脑上运行'}</div>`
+      : st.step > 1 ? '<div class="mute">电脑已报到</div>' : ''
+    const s3 = st.step === 2 ? `<div class="fp">SHA256:Qm3v…demo…x8Ta</div><div class="mute">和终端里显示的一样，再点「一致」。确认之前不会登记这台电脑。</div><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn pri" data-a="match" data-focus>${ic('check')}一致，继续</button><button type="button" class="btn" data-x>${ic('x')}不一致</button></div>`
+      : st.step > 2 ? '<div class="mute">已核对</div>' : ''
+    const s4 = st.step === 3 ? `<div>${esc(st.name)} 已加入，${esc(st.root)} 可以勾选了。</div><div><button type="button" class="btn pri" data-x data-focus>${ic('check')}去勾选</button></div>` : ''
+    dlg.set(intro + stepsHtml(st.step, [{ title: '填写电脑', body: s1 }, { title: '在这台电脑上运行一次命令', body: s2 }, { title: '核对电脑指纹', body: s3 }, { title: '完成', body: s4 }]), st.step < 3 ? '<button type="button" class="btn" data-x>取消</button>' : '')
+  }
+  dlg.el.addEventListener('input', (e) => { if (e.target.id === 'pc-name') st.name = e.target.value.trim(); if (e.target.id === 'pc-root') st.root = e.target.value.trim() })
+  dlg.el.addEventListener('click', (e) => {
+    const a = e.target.closest('[data-a],[data-copy]'); if (!a) return
+    if (a.dataset.a === 'gen') { st.step = 1; draw() }
+    if (a.dataset.copy && st.step === 1 && !st.copied) { st.copied = true; draw(); st.timers.push(setTimeout(() => { st.step = 2; draw() }, 2400)) }
+    if (a.dataset.a === 'match') { st.step = 3; draw() }
+  })
+  draw()
+}
+
+// ---------- S8 设置 ----------
+const SETTINGS = { every: 20, keepAll: 30, keepDaily: 365 }
+const FREQ = [[10, '10 分钟'], [20, '20 分钟'], [30, '30 分钟'], [60, '1 小时'], [180, '3 小时'], [360, '6 小时'], [720, '12 小时'], [1440, '1 天']]
+function settingsHtml(draft) {
+  const k = (key, label, unit) => `<div class="keep"><span class="lbl">${label}</span><span class="stepper"><button type="button" data-k="${key}" data-d="-1" aria-label="减少" title="${draft[key] <= SETTINGS[key] ? '只能改长' : '减少'}" ${draft[key] <= SETTINGS[key] ? 'disabled' : ''}>${ic('minus', 's')}</button><input type="number" inputmode="numeric" data-kin="${key}" value="${draft[key]}" min="${SETTINGS[key]}" aria-label="${label}"><button type="button" data-k="${key}" data-d="1" aria-label="增加" title="增加">${ic('plus', 's')}</button></span><span>${unit}</span></div>`
+  return `<section class="set-sec"><h3>${ic('lock', 's')}密码</h3><div class="pw">
+      <div class="field" style="margin:0"><label for="pw0">现在的密码</label><input class="inp" id="pw0" type="password" autocomplete="current-password"></div>
+      <div class="field" style="margin:0"><label for="pw1">新密码</label><input class="inp" id="pw1" type="password" autocomplete="new-password"></div>
+      <div class="field" style="margin:0"><label for="pw2">再输一次</label><input class="inp" id="pw2" type="password" autocomplete="new-password"></div></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px"><button type="button" class="btn" data-a="pw">改密码</button><span class="err" data-pwerr role="alert"></span></div></section>
+    <section class="set-sec"><h3>${ic('clock', 's')}备份频率</h3><div class="freq" role="group" aria-label="备份频率">${FREQ.map(([v, l]) => `<button type="button" data-every="${v}" aria-pressed="${draft.every === v}">每 ${l}</button>`).join('')}</div>
+      <div class="note" style="margin-top:8px">${ic('info', 's')}<span>越频繁，能找回的时间点越多。没变化的一轮几乎不占空间。</span></div></section>
+    <section class="set-sec"><h3>${ic('layers', 's')}保留期</h3>${k('keepAll', '全部时间点保留', '天')}${k('keepDaily', '之后每天留一份，保留', '天')}
+      <div class="banner" style="margin-top:8px">${ic('info', 's')}<span class="txt"><b>只能改长。</b>改短会马上删掉更早的历史，删了就找不回。为防误删，页面上不提供改短。</span></div></section>`
+}
+ICONS.minus = '<path d="M5 12h14"/>'
+function bindSettings(root, draft, redraw) {
+  root.addEventListener('click', (e) => {
+    const ev = e.target.closest('[data-every]'); if (ev) { draft.every = +ev.dataset.every; redraw() }
+    const kk = e.target.closest('[data-k]'); if (kk) { draft[kk.dataset.k] = Math.max(SETTINGS[kk.dataset.k], draft[kk.dataset.k] + +kk.dataset.d); redraw() }
+    const pw = e.target.closest('[data-a="pw"]')
+    if (pw) {
+      const [a, b, c] = ['#pw0', '#pw1', '#pw2'].map((s) => $(s, root).value), err = $('[data-pwerr]', root)
+      err.textContent = !a ? '请填现在的密码' : b.length < 8 ? '新密码至少 8 位' : b !== c ? '两次输入的新密码不一样' : ''
+      if (!err.textContent) { ['#pw0', '#pw1', '#pw2'].forEach((s) => { $(s, root).value = '' }); toast('密码已修改') }
+    }
+  })
+  root.addEventListener('change', (e) => {
+    const k = e.target.dataset && e.target.dataset.kin; if (!k) return
+    const v = parseInt(e.target.value, 10)
+    if (!(v >= SETTINGS[k])) toast(`只能改长：最少 ${SETTINGS[k]} 天`)
+    draft[k] = Math.max(SETTINGS[k], v || SETTINGS[k]); redraw()
+  })
+}
+const settingsDirty = (draft) => draft.every !== SETTINGS.every || draft.keepAll !== SETTINGS.keepAll || draft.keepDaily !== SETTINGS.keepDaily
+function settingsSummary(draft) {
+  const parts = []
+  if (draft.every !== SETTINGS.every) parts.push(`频率改为每 ${FREQ.find((x) => x[0] === draft.every)[1]}`)
+  if (draft.keepAll !== SETTINGS.keepAll) parts.push(`全部保留 ${SETTINGS.keepAll} → ${draft.keepAll} 天`)
+  if (draft.keepDaily !== SETTINGS.keepDaily) parts.push(`每天一份 ${SETTINGS.keepDaily} → ${draft.keepDaily} 天`)
+  return parts.join('；')
+}
+function openSettings() {
+  const draft = { ...SETTINGS }
+  const dlg = openDialog({ title: '设置', icon: 'gear' })
+  const redraw = () => {
+    const dirty = settingsDirty(draft)
+    dlg.set(settingsHtml(draft), `${dirty ? `<span class="mute sp ell" title="${esc(settingsSummary(draft))}">${esc(settingsSummary(draft))}</span>` : '<span class="mute sp">对所有电脑生效</span>'}<button type="button" class="btn" data-x>关闭</button><button type="button" class="btn pri" data-a="save" ${dirty ? '' : 'disabled'}>${ic('check')}保存</button>`)
+  }
+  bindSettings(dlg.el, draft, redraw)
+  dlg.el.addEventListener('click', (e) => { if (e.target.closest('[data-a="save"]')) { Object.assign(SETTINGS, draft); toast('设置已保存'); redraw() } })
+  redraw()
+}
+
+// ---------- 立即备份 ----------
+function backupNow(btn) {
+  if (!btn || btn.disabled) return
+  const was = btn.innerHTML
+  btn.disabled = true
+  btn.innerHTML = ic('loader', 'spin') + '<span class="lbl">正在备份…</span>'
+  setTimeout(() => { btn.disabled = false; btn.innerHTML = was; toast('备份完成：20:06 这一轮没有新的改动') }, 2200)
+}
+
+function startCore() { mountIcons(); mountDemo() }
+
+// ===== 模板 D =====
+// 备份项：名字 + 用户添加时写的路径（页面上一律显示这个）+ 实际目录（只在悬停提示里出现）
+const ITEMS = {
+  desktop: [{ name: '项目', show: '/data/desktop/项目', real: '/data/projects' }, { name: 'Documents', show: '/home/alice/Documents', real: '/home/alice/Documents' }],
+  laptop: [{ name: '主目录', show: '/home/alice', real: '/home/alice' }],
+}
+const LINKS = { '/data/desktop/项目': '/data/projects', '/data/desktop/媒体': '/srv/media' } // 演示：电脑上的快捷方式
+for (const pc in ITEMS) ROOTS[pc] = ITEMS[pc].map((x) => x.real)
+// 演示补充：web/pve 在 16:20 新增一个、删掉一个，恢复文件夹时能看到「放回」和「之后新增」
+CH[T(0, 16, 20)].push({ op: 'add', path: '/data/projects/snapshot-ui/web/pve/folder.js', before: 0, after: kb(7.4) }, { op: 'del', path: '/data/projects/snapshot-ui/web/pve/old-tree.js', before: kb(5.2), after: 0 })
+Object.assign(nodeAt('/data/projects/snapshot-ui/web/pve').kids, { 'folder.js': f(kb(7.4), { born: T(0, 16, 20) }), 'old-tree.js': f(kb(5.2), { gone: T(0, 16, 20) }) })
+
+const items = () => ITEMS[DEMO.pc]
+const itemOf = (p) => items().find((x) => p === x.real || p.startsWith(x.real + '/')) || null
+const showOf = (p) => { const it = itemOf(p); return it ? it.show + p.slice(it.real.length) : p }
+const tipOf = (p, file) => { const it = itemOf(p); return it && it.show !== it.real ? `${file ? '实际位置' : '实际目录'} ${p}` : '' }
+const nameOf = (p) => { if (!p) return '全部备份项'; const it = itemOf(p); return it && p === it.real ? it.name : baseName(p) }
+const relOf = (p, base) => { if (base) return p.slice(base.length + 1); const it = itemOf(p); return it.name + p.slice(it.real.length) }
+const rowsAt = (t, base) => (base ? changedUnder(base, t) : changesAt(t))
+const recTimes = (base) => changedTimes().filter((t) => rowsAt(t, base).length)
+const viewT = () => (S.at && S.sel != null ? S.sel : null)
+// 浏览只列备份里有的：自动排除的和没勾选的都不列（按已保存的范围）
+function inBackup(p) { const n = nodeAt(p); if (n.ex) return false; if (n.pin) return true; const ls = leavesUnder(p); return ls.length ? ls.some((x) => SCOPE.saved.has(x)) : !!pinsIn(n) }
+
+const S = {
+  tab: 'browse', menu: false, mview: 'list', cwd: '', sel: null, at: false, file: null, ver: null, cmp: new Set(),
+  texp: new Set(['/data/projects']), sroot: '/data/projects',
+  exp: new Set(['/data/projects', '/data/projects/snapshot-ui', '/data/projects/snapshot-ui/.pp', '/data/projects/finance']),
+}
+const btnA = (a, arg, extra = '') => `data-a="${a}"${arg != null ? ` data-arg="${esc(arg)}"` : ''} ${extra}`
+
+// ---------- 顶栏和状态行（同 A，标签只剩「浏览 | 备份范围」） ----------
+function top() {
+  const s = status()
+  const pcRow = (p) => { const x = status(p); return `<button type="button" class="pcm ${p === DEMO.pc ? 'on' : ''}" ${btnA('pc', p)} role="menuitem"><span class="dot ${x.tone}"></span><span>${p}</span><small>${x.word} · 上次 ${shortWhen(x.last)}</small></button>` }
+  return `<header class="top">
+    <div class="brand"><span class="logo">${ic('shield')}</span><span class="bt">备份保险库</span></div>
+    <div class="pcwrap"><button type="button" class="pcbtn" ${btnA('menu')} aria-haspopup="menu" aria-expanded="${S.menu}" title="切换电脑">${ic('pc', 's')}<span>${DEMO.pc}</span><span class="dot ${s.tone}" title="${s.word}"></span>${ic('down', 's')}</button>
+      ${S.menu ? `<div class="menu" role="menu">${pcRow('desktop')}${pcRow('laptop')}<hr><button type="button" ${btnA('addpc')} role="menuitem">${ic('plus', 's')}添加电脑</button></div>` : ''}</div>
+    <nav class="tabs" role="tablist" aria-label="页面">${[['browse', 'folder', '浏览'], ['scope', 'layers', '备份范围']].map(([k, i, l]) =>
+      `<button type="button" role="tab" aria-selected="${S.tab === k}" ${btnA('tab', k)}>${ic(i, 's')}${l}</button>`).join('')}</nav>
+    <span class="sp"></span>
+    <button type="button" class="btn" ${btnA('backup')} ${s.tone === 'off' ? 'disabled title="电脑离线，不能立即备份"' : 'title="立即备份"'} aria-label="立即备份">${ic('upload')}<span class="lbl">立即备份</span></button>
+    <button type="button" class="btn ico" ${btnA('settings')} title="设置" aria-label="设置">${ic('gear')}</button>
+    <button type="button" class="btn ico plain hide-m" ${btnA('logout')} title="退出登录" aria-label="退出登录">${ic('out')}</button>
+  </header>`
+}
+function statusBar() {
+  const s = status()
+  return `<div class="statusbar ${s.tone}" role="status">
+    <span class="chip ${s.tone}">${ic(toneIcon(s.tone))}${s.word}</span>
+    <span class="kv">上次备份 <b>${shortWhen(s.last)}</b><span>${agoParen(s.last)}</span></span>
+    <span class="kv">下一轮 <b>${s.next}</b></span>
+    <span class="kv hide-m">备份项 <b>${items().map((x) => esc(x.name)).join('、')}</b></span>
+    <span class="kv">${ic('disk', 's')}保险库已用 <b>${USAGE}</b></span>
+    ${s.tone !== 'ok' ? `<div class="why">${ic(toneIcon(s.tone), 's')}<span class="txt"><b>${s.head}。</b>${s.why}</span>${s.retry ? `<button type="button" class="btn sm warn" ${btnA('backup')}>${ic('upload', 's')}立即重试</button>` : ''}</div>` : ''}
+  </div>`
+}
+
+// ---------- 浏览 ----------
+function browse() {
+  return `<div class="browse">
+    <aside class="dtree" data-scroll="dtree" aria-label="目录树">${treeNav()}</aside>
+    <section class="mid" aria-label="文件夹内容">${midHead()}<div class="ftab ${viewT() != null ? 'at' : ''}" data-scroll="ftab:${esc(S.cwd)}">${table()}</div></section>
+    <aside class="recs" aria-label="${S.file ? '文件的各个版本' : '更改记录'}">${S.file ? filePanel() : recPanel()}</aside></div>`
+}
+function treeNav() {
+  let h = `<div class="sh">${DEMO.pc} 的备份项</div>
+    <div class="dtr home ${S.cwd === '' ? 'on' : ''}"><span class="chev"></span><button type="button" class="dtn" ${btnA('cd', '')}>${ic('home', 's')}<span class="ell">全部备份项</span></button></div>`
+  for (const it of items()) h += treeNode(it.real, it.name, 0)
+  return `<div role="tree" aria-label="备份项">${h}</div>`
+}
+function treeNode(p, name, depth) {
+  const n = nodeAt(p), kids = n && n.kids ? kidsOf(p, latestT()).filter((k) => k.node.t === 'd' && inBackup(k.path)) : []
+  const open = S.texp.has(p)
+  let h = `<div class="dtr ${S.cwd === p ? 'on' : ''}" style="--d:${depth}" role="treeitem" ${kids.length ? `aria-expanded="${open}"` : ''}>
+    ${kids.length ? `<button type="button" class="chev" ${btnA('texp', p)} aria-label="${open ? '收起' : '展开'} ${esc(name)}">${ic(open ? 'down' : 'right')}</button>` : '<span class="chev"></span>'}
+    <button type="button" class="dtn" ${btnA('cd', p)} title="${esc(showOf(p))}">${ic('folder', 's')}<span class="ell">${esc(name)}</span></button></div>`
+  if (open) for (const k of kids) h += treeNode(k.path, k.name, depth + 1)
+  return h
+}
+function crumbsHtml() {
+  let h = `<button type="button" ${btnA('cd', '')} title="全部备份项" aria-label="全部备份项">${ic('home', 's')}</button>`
+  if (S.cwd) {
+    const it = itemOf(S.cwd)
+    let acc = it.real
+    h += `${ic('right')}<button type="button" ${btnA('cd', acc)}>${esc(it.name)}</button>`
+    for (const part of S.cwd.slice(it.real.length).split('/').filter(Boolean)) { acc += '/' + part; h += `${ic('right')}<button type="button" ${btnA('cd', acc)}>${esc(part)}</button>` }
+  }
+  return `<nav class="crumbs" aria-label="当前位置">${h}</nav>`
+}
+function locHtml(p, file) {
+  const show = showOf(p), tip = tipOf(p, file)
+  return `<div class="loc"><span class="lk">电脑上的位置</span><span class="lp" ${tip ? `title="${esc(tip)}"` : ''}>${pathHtml(show)}</span><button type="button" class="btn ico sm plain" ${btnA('copyloc', show)} title="复制路径" aria-label="复制路径">${ic('copy', 's')}</button></div>`
+}
+function midHead() {
+  const n = recTimes(S.cwd).length, vt = viewT()
+  const seg = S.sel != null ? `<div class="seg hide-m" role="group" aria-label="看哪个时间"><button type="button" ${btnA('now')} aria-pressed="${vt == null}">现在</button><button type="button" ${btnA('attime', S.sel)} aria-pressed="${vt != null}">${ic('clock', 's')}${shortWhen(S.sel)} 的样子</button></div>` : ''
+  const title = S.cwd ? nameOf(S.cwd) : `${DEMO.pc} 的备份项`
+  const sub = S.cwd ? locHtml(S.cwd) : `<div class="loc">${items().length} 个备份项 · 点名字进入</div>`
+  const bar = vt != null ? `<div class="atbar" role="status">${ic('clock', 's')}<span>正在看 <b>${shortWhen(vt)}</b> 的样子</span><span class="mute hide-m">· 标出的是这一轮改过的</span><span class="sp"></span><button type="button" class="btn sm" ${btnA('now')}>${ic('undo', 's')}回到现在</button></div>` : ''
+  return `<div class="mh">${crumbsHtml()}<div class="mh-t"><h2 class="ell">${esc(title)}</h2>${seg}<button type="button" class="btn only-m" ${btnA('hist')}>${ic('clock')}更改记录（${n}）</button></div>${sub}</div>${bar}`
+}
+// t 时这个文件的大小：t 之后第一次改动前的大小，没改过就是现在的
+function sizeAt(k, t) {
+  if (k.node.t === 'd') return sizeOf(k.node)
+  const later = changedTimes().filter((x) => x > t).reverse().map((x) => changeOf(x, k.path)).find(Boolean)
+  return later ? later.before : k.node.size
+}
+function lastWhen(path, t, dir) {
+  const x = changedTimes().find((y) => y <= t && (dir ? changedUnder(path, y).length : changeOf(y, path)))
+  return x != null ? shortWhen(x) : '更早'
+}
+function table() {
+  const vt = viewT(), t = vt ?? latestT()
+  const head = `<div class="fhead"><span>名称</span>${vt != null ? '<span>这一轮</span>' : ''}<span class="r">大小</span><span class="tmc">最后改动</span></div>`
+  const node = S.cwd ? nodeAt(S.cwd) : null
+  const rows = S.cwd ? kidsOf(S.cwd, t).filter((k) => inBackup(k.path)) : items().map((it) => ({ name: it.name, node: nodeAt(it.real), path: it.real, show: it.show }))
+  let html = head
+  for (const k of rows) {
+    const dir = k.node.t === 'd', c = !dir && vt != null ? changeOf(vt, k.path) : null, under = dir && vt != null ? changedUnder(k.path, vt) : []
+    const mark = vt != null ? `<span>${c ? tagHtml(c.op) : under.length ? `<span class="tag">${under.length} 处</span>` : ''}</span>` : ''
+    html += `<div class="frow ${S.file === k.path ? 'on' : ''} ${c || under.length ? 'hit' : ''}"><button type="button" class="fname" ${btnA(dir ? 'cd' : 'file', k.path)}>${ic(dir ? 'folder' : fileIcon(k.path), 's' + (dir ? ' c-dir' : ''))}<span class="ell">${esc(k.name)}</span>${k.show ? `<small class="mono ell">${esc(k.show)}</small>` : ''}</button>
+      ${mark}<span class="sm r">${fmtSize(sizeAt(k, t))}</span><span class="sm tmc">${lastWhen(k.path, t, dir)}</span></div>`
+  }
+  const gone = vt != null && S.cwd ? changesAt(vt).filter((c) => c.op === 'del' && dirName(c.path) === S.cwd + '/') : []
+  for (const c of gone) html += `<div class="frow gone ${S.file === c.path ? 'on' : ''}"><button type="button" class="fname" ${btnA('file', c.path)}>${ic(fileIcon(c.path), 's')}<span class="ell">${esc(baseName(c.path))}</span></button><span>${tagHtml('del')}</span><span class="sm r">${fmtSize(c.before)}</span><span class="sm tmc">${shortWhen(vt)}</span></div>`
+  if (!rows.length && !gone.length) html += node && !node.kids ? `<div class="empty">${ic('folder')}<b>演示里没有列出这个文件夹的内容</b></div>` : `<div class="empty">${ic('folder')}<b>这个文件夹是空的</b></div>`
+  const skipped = S.cwd ? kidsOf(S.cwd, null).filter((k) => !inBackup(k.path)).map((k) => k.name) : []
+  if (skipped.length) html += `<div class="fnote">${ic('ban', 's')}没备份：${skipped.map(esc).join('、')}（在「备份范围」里能看原因）</div>`
+  return html
+}
+
+// ---------- 右边：这个文件夹的更改记录 ----------
+function recPanel() {
+  const base = S.cwd, times = recTimes(base)
+  const head = `<div class="rh"><button type="button" class="btn ico plain only-m" ${btnA('back')} aria-label="返回文件列表" title="返回">${ic('back')}</button>
+    <div class="rh-t"><b class="ell">${base ? `${esc(nameOf(base))} 的更改记录` : '全部更改记录'}</b><small>${base ? '包括里面的子文件夹' : '所有备份项'} · 只列有改动的轮次</small></div>
+    ${base ? `<button type="button" class="btn" ${btnA('restore-dir')} ${times.length ? '' : 'disabled title="保留期内这里没有改动"'}>${ic('restore')}恢复这个文件夹…</button>` : ''}</div>`
+  let list = ''
+  for (const day of roundDays(DEMO.pc, base ? (c) => c.path.startsWith(base + '/') : null)) {
+    list += `<div class="day">${day.title} · ${day.date}</div>`
+    for (const it of day.items) {
+      if (it.fail) { list += `<div class="rd fail"><span class="node"></span><span class="tm">${hm(it.t)}</span><span>没备份成功</span><span class="names" style="color:var(--red)">这一轮的改动下一轮再记</span></div>`; continue }
+      if (it.fold) { list += `<div class="fold"><span></span><span class="lbl">${it.n === 1 ? hm(it.to) : `${hm(it.from)} – ${hm(it.to)}`} · ${it.n} 轮没有变化</span></div>`; continue }
+      list += recItem(it, base)
+    }
+  }
+  list += `<button type="button" class="older" ${btnA('older')}>${ic('right', 's')}<span class="sp">更早的记录</span><span>12月12日及以前</span></button>`
+  return head + `<div class="rlist" data-scroll="recs:${esc(base)}">${list}</div>`
+}
+function recItem(it, base) {
+  const on = S.sel === it.t
+  const names = it.rows.slice(0, 3).map((c) => baseName(c.path)).join('、') + (it.rows.length > 3 ? ` 等 ${it.rows.length} 个` : '')
+  let h = `<div class="rec"><button type="button" class="rd ${on ? 'on' : ''}" ${btnA('sel', it.t)} aria-expanded="${on}"><span class="node"></span><span class="tm">${hm(it.t)}</span>${cntHtml(it.rows)}<span class="names ell">${esc(names)}</span></button>`
+  if (on) {
+    h += `<div class="rbody"><ul class="cfl">${it.rows.map((c) => cfRow(c, it.t, base)).join('')}</ul><div class="acts">
+      <button type="button" class="btn sm" ${btnA('attime', it.t)}>${ic('eye', 's')}看这时的样子</button>
+      ${base ? `<button type="button" class="btn sm ghost-teal" ${btnA('restore-dir', it.t)}>${ic('restore', 's')}把这个文件夹恢复到这时</button>` : ''}</div></div>`
+  }
+  return h + '</div>'
+}
+function cfRow(c, t, base) {
+  const rel = relOf(c.path, base), i = rel.lastIndexOf('/'), key = `${t}|${c.path}`, open = S.cmp.has(key)
+  const name = esc(baseName(c.path))
+  return `<li class="cf"><div class="cfr">${tagHtml(c.op)}<span class="p ell" title="${esc(showOf(c.path))}">${i >= 0 ? `<span class="mute">${esc(rel.slice(0, i + 1))}</span>` : ''}${esc(rel.slice(i + 1))}</span><span class="szc">${sizeChange(c)}</span>
+    <button type="button" class="btn sm plain" ${btnA('cmp', key)} aria-expanded="${open}" aria-label="对比 ${name}" title="和上一版对比">${ic('diff', 's')}对比</button>
+    <button type="button" class="btn sm plain" ${btnA('rfile', c.path, `data-t="${t}"`)} aria-label="恢复 ${name}" title="${c.op === 'del' ? '恢复删除前的版本' : '恢复这一版'}">${ic('restore', 's')}恢复</button></div>
+    ${open ? `<div class="cfd">${diffHtml(c, t)}</div>` : ''}</li>`
+}
+function filePanel() {
+  const p = S.file, vs = versionsOf(p), vt = viewT()
+  const cur = S.ver != null ? S.ver : (vs.find((v) => vt == null || v.t <= vt) || vs[0]).t
+  return `<div class="rh"><button type="button" class="btn sm plain back" ${btnA('closefile')}>${ic('back', 's')}<span class="ell hide-m">${esc(S.cwd ? nameOf(S.cwd) : '全部')} 的更改记录</span><span class="only-m">返回 ${esc(S.cwd ? nameOf(S.cwd) : '全部备份项')}</span></button></div>
+    <div class="rlist" data-scroll="vers:${esc(p)}">
+    <div class="fp-t">${ic(fileIcon(p), 'mute')}<b class="ell">${esc(baseName(p))}</b></div><div class="fp-loc">${locHtml(p, true)}</div>
+    <div class="fs-sec">${ic('commit', 's')}各个版本<small>${vs.length} 个，新的在上面</small></div>
+    <ol class="vers">${vs.map((v) => {
+      const on = v.t === cur, size = v.c.op === 'del' ? v.c.before : v.c.after
+      return `<li class="${on ? 'on' : ''}"><button type="button" class="vb" ${btnA('ver', v.t)} aria-expanded="${on}"><span class="node"></span><span class="ell"><b>${when(v.t)}</b></span>${v.c.op === 'first' ? '<span class="tag">最早的备份</span>' : tagHtml(v.c.op)}<span class="szc">${fmtSize(size)}</span></button>
+        ${on ? `<div class="vbody">${v.c.op === 'first' ? `<div class="note">${ic('info', 's')}<span>这是最早的一份备份，之前没有可对比的。</span></div>` : diffHtml(v.c, v.t)}
+          <div class="acts"><button type="button" class="btn pri" ${btnA('rfile', p, `data-t="${v.t}"`)}>${ic('restore')}${v.c.op === 'del' ? '恢复删除前的版本' : '恢复这一版'}</button></div></div>` : ''}</li>`
+    }).join('')}</ol></div>`
+}
+
+// ---------- 恢复：路径一律写电脑上的位置 ----------
+function restoreFile(p, t) {
+  const c = changeOf(t, p), del = !!(c && c.op === 'del')
+  openRestore({ kind: 'file', path: p, t: del ? prevVerT(p, t) : t, deleted: del, show: showOf(p), tip: tipOf(p, true), fullPath: true, undo: true })
+}
+function restoreDir(t) {
+  // 下拉只列这个文件夹有改动的轮次。默认：点的那一轮 > 选中的那一轮 > 倒数第二轮（最新一轮就是现在的样子）
+  const times = recTimes(S.cwd), pick = [t, S.sel].find((x) => times.includes(x)) ?? times[1] ?? times[0]
+  openRestore({ kind: 'folder', path: S.cwd, t: pick, times, show: showOf(S.cwd), tip: tipOf(S.cwd), label: nameOf(S.cwd), exact: true, fullPath: true, undo: true })
+}
+
+// ---------- 备份范围（同 A，左边每个备份项写名字 + 电脑上的位置） ----------
+function scope() {
+  const pc = DEMO.pc, off = status(pc).tone === 'off'
+  if (!ROOTS[pc].includes(S.sroot)) S.sroot = ROOTS[pc][0]
+  const it = itemOf(S.sroot), link = it.show !== it.real, x = scopeDiff()
+  const names = (xs) => xs.slice(0, 2).map((y) => baseName(y.path)).join('、') + (xs.length > 2 ? ` 等 ${xs.length} 项` : '')
+  return `<div class="scope">
+    <aside class="dirs" aria-label="备份项"><div class="sh">${pc} 的备份项</div>
+      ${items().map((y) => `<button type="button" class="dirrow ${S.sroot === y.real ? 'on' : ''}" ${btnA('sroot', y.real)}>${ic('folder')}<b class="ell">${esc(y.name)}</b><small class="mono ell" ${y.show !== y.real ? `title="实际目录 ${esc(y.real)}"` : ''}>${esc(y.show)}</small>${NEW_ROOTS.has(y.real) && chosenSize(y.real) === 0 ? '<small class="new">新加的，还没勾选</small>' : `<small>已选 ${fmtSize(chosenSize(y.real))}</small>`}</button>`).join('')}
+      <button type="button" class="btn adddir" ${btnA('additem')} ${off ? 'disabled title="电脑离线，上线后再加"' : ''}>${ic('folder-plus')}添加备份项</button>
+      <p class="hint">可以填桌面快捷方式的路径。快捷方式会按它指向的实际文件夹备份。</p></aside>
+    <section class="treebox" data-scroll="tree">
+      <div class="tb-h"><b>${esc(it.name)}</b><span class="mono" ${link ? `title="实际目录 ${esc(it.real)}"` : ''}>${esc(it.show)}</span>${link ? '<span class="tag">快捷方式</span>' : ''}<span class="mute">勾选要备份的内容</span></div>
+      ${link ? `<div class="note tb-note">${ic('info', 's')}<span>快捷方式会按它指向的实际文件夹（<span class="mono">${esc(it.real)}</span>）备份。页面上的路径照常写 <span class="mono">${esc(it.show)}</span>。</span></div>` : ''}
+      ${off ? `<div class="banner off" style="margin:6px 0">${ic('plug', 's')}<span class="txt">${pc} 离线：下面是上次看到的目录。现在只能取消勾选，要加新的内容等电脑上线。</span></div>` : ''}
+      <div class="tree" role="tree" aria-label="${esc(it.name)} 的目录">${treeRows(S.sroot, 0, off)}</div></section>
+    <aside class="rules"><h3>${ic('pin', 's c-teal')}始终备份</h3><p>即使写在 .gitignore 里也会备份</p>
+      <ul class="rl">${RULES.pins.map((p) => `<li><span class="mono">${p}</span><span class="mute"></span><button type="button" class="btn ico sm plain" title="删除规则 ${p}" aria-label="删除规则 ${p}">${ic('x', 's')}</button></li>`).join('')}</ul>
+      <div><button type="button" class="btn sm" ${btnA('addrule')}>${ic('plus', 's')}添加规则</button></div>
+      <h3>${ic('ban', 's faint')}自动排除</h3><p>这些不备份，目录树里灰色显示</p>
+      <ul class="rl">${RULES.auto.map(([n, w]) => `<li><span class="mono">${n}</span><span class="mute">${w}</span></li>`).join('')}</ul></aside>
+    <div class="savebar ${x.dirty ? 'dirty' : ''}" role="status">${x.dirty
+      ? `<div class="dt">${ic('info', 's c-teal')}<b>还没保存</b>${x.plus ? `<span class="plus">多备份 +${fmtSize(x.plus)}</span><span class="mute">（${esc(names(x.add))}）</span>` : ''}${x.minus ? `<span class="minus">少备份 −${fmtSize(x.minus)}</span><span class="mute">（${esc(names(x.del))}）</span>` : ''}</div>`
+      : `<div class="dt">${ic('ok', 's c-ok')}<span class="mute">已保存 · 下一轮（约 20:20）按这个范围备份</span></div>`}
+      <button type="button" class="btn" ${btnA('undo')} ${x.dirty ? '' : 'disabled'}>${ic('undo')}撤销</button><button type="button" class="btn pri" ${btnA('save')} ${x.dirty ? '' : 'disabled'}>${ic('check')}保存</button></div>
+  </div>`
+}
+function treeRows(path, depth, off) {
+  let html = ''
+  for (const k of kidsOf(path, NOW)) {
+    const n = k.node, dir = n.t === 'd', canExp = dir && n.kids && !n.ex, open = canExp && S.exp.has(k.path)
+    const dirty = !n.ex && !n.pin && isDirtyPath(k.path)
+    html += `<div class="tr ${n.ex ? 'ex' : ''} ${dirty ? 'dirty' : ''}" style="--d:${depth}" role="treeitem" ${canExp ? `aria-expanded="${open}"` : ''}>
+      ${canExp ? `<button type="button" class="chev" ${btnA('exp', k.path)} aria-label="${open ? '收起' : '展开'} ${esc(k.name)}">${ic(open ? 'down' : 'right')}</button>` : '<span class="chev"></span>'}
+      ${checkboxHtml(k.path, `data-a="chk" data-arg="${esc(k.path)}" ${off && scopeState(k.path) === 'none' ? 'disabled title="电脑离线时只能取消勾选"' : ''}`)}
+      <span class="nm">${ic(dir ? 'folder' : fileIcon(k.path), 's')}<span class="ell">${esc(k.name)}</span>${n.pin ? '<span class="tag pin">始终备份</span>' : ''}${kindOf(k.path) === 'secret' ? '<span class="tag">敏感</span>' : ''}</span>
+      ${n.ex ? `<span class="why">${esc(n.ex)}</span>` : ''}<span class="sz">${fmtSize(sizeOf(n))}</span></div>`
+    if (open) html += treeRows(k.path, depth + 1, off)
+  }
+  return html
+}
+// 添加备份项：路径可以是快捷方式，名字默认取最后一级，可以改
+function openAddItem(onDone) {
+  const pc = DEMO.pc
+  const st = { step: 0, path: '/data/desktop/媒体', name: '媒体', named: false, err: '', copied: false, timers: [] }
+  const dlg = openDialog({ title: `给 ${pc} 添加备份项`, icon: 'folder-plus', onClose: () => st.timers.forEach(clearTimeout) })
+  const cmd = `code-vault-allow 'http://pve.local:8080/d/3MZP…'`
+  const real = () => LINKS[st.path] || st.path
+  function draw() {
+    const intro = `<div class="note" style="margin-bottom:6px">${ic('info', 's')}<span>同一台电脑加文件夹，不用重新添加电脑。快捷方式会按它指向的实际文件夹备份。</span></div>`
+    const s1 = st.step === 0
+      ? `<div class="field"><label for="it-path">电脑上的位置</label><input class="inp mono" id="it-path" value="${esc(st.path)}" spellcheck="false" autocomplete="off" data-focus><small>完整路径，也可以填快捷方式，例如 /data/desktop/项目</small></div>
+        <div class="field"><label for="it-name">名字</label><input class="inp" id="it-name" value="${esc(st.name)}" autocomplete="off"><small>浏览时第一层显示这个名字，默认取路径最后一级</small></div>
+        <div class="err" role="alert">${esc(st.err)}</div><div><button type="button" class="btn pri" data-a="gen">${ic('term')}生成命令</button></div>`
+      : `<div><b>${esc(st.name)}</b> · <span class="mono">${esc(st.path)}</span></div>`
+    const s2 = st.step === 1
+      ? `${cmdHtml(cmd)}<div class="mute">在 ${pc} 的终端里运行一次。命令 15 分钟内有效，只能用一次。</div><div class="waitline">${status(pc).tone === 'off' ? ic('plug', 's c-amber') + `${pc} 离线，开机后再运行` : st.copied ? ic('loader', 's spin') + `等待 ${pc} 确认这个文件夹…` : ic('wait', 's') + '复制后到电脑上运行'}</div>`
+      : st.step > 1 ? `<div class="mute">${pc} 已确认</div>` : ''
+    const s3 = st.step === 2
+      ? `<div>「${esc(st.name)}」已加到 ${pc}，下一步勾选里面要备份的内容。</div>${real() !== st.path ? `<div class="note">${ic('info', 's')}<span>${pc} 说这是快捷方式，指向 <span class="mono">${esc(real())}</span>，会按这个实际文件夹备份。页面上照常写 <span class="mono">${esc(st.path)}</span>。</span></div>` : ''}<div><button type="button" class="btn pri" data-a="done" data-focus>${ic('check')}去勾选</button></div>`
+      : ''
+    dlg.set(intro + stepsHtml(st.step, [{ title: '填位置和名字', body: s1 }, { title: `在 ${pc} 上运行一次命令`, body: s2 }, { title: '完成', body: s3 }]), st.step < 2 ? '<button type="button" class="btn" data-x>取消</button>' : '')
+  }
+  dlg.el.addEventListener('input', (e) => {
+    if (e.target.id === 'it-path') { st.path = e.target.value.trim(); if (!st.named) { st.name = baseName(st.path.replace(/(.)\/+$/, '$1')); const n = $('#it-name', dlg.el); if (n) n.value = st.name } }
+    if (e.target.id === 'it-name') { st.name = e.target.value.trim(); st.named = true }
+  })
+  dlg.el.addEventListener('click', (e) => {
+    const a = e.target.closest('[data-a],[data-copy]'); if (!a) return
+    if (a.dataset.a === 'gen') {
+      const p = st.path.replace(/(.)\/+$/, '$1'), r = LINKS[p] || p
+      const inside = items().find((y) => r.startsWith(y.real + '/') || p.startsWith(y.show + '/'))
+      st.err = !p.startsWith('/') ? '请填完整路径，以 / 开头' : !st.name ? '请填一个名字'
+        : items().some((y) => y.show === p || y.real === r) ? '这个文件夹已经是备份项了' : inside ? `已经在「${inside.name}」里面，不用再加`
+        : items().some((y) => y.name === st.name) ? '已经有同名的备份项，换个名字' : ''
+      if (!st.err) { st.path = p; st.step = 1 }
+      draw()
+    }
+    if (a.dataset.copy && st.step === 1 && !st.copied) {
+      st.copied = true; draw()
+      if (status(pc).tone !== 'off') st.timers.push(setTimeout(() => { st.step = 2; draw() }, 2400))
+    }
+    if (a.dataset.a === 'done') {
+      const r = real()
+      if (!nodeAt(r)) TREE[r] = d({ 'README.txt': f(400) })
+      items().push({ name: st.name, show: st.path, real: r }); ROOTS[pc].push(r); NEW_ROOTS.add(r)
+      dlg.close(); onDone && onDone(r)
+    }
+  })
+  draw()
+}
+
+// ---------- 画面 ----------
+function render() {
+  const app = $('#app'), scroll = {}
+  $$('[data-scroll]', app).forEach((el) => { scroll[el.dataset.scroll] = el.scrollTop })
+  const fa = document.activeElement, fkey = fa && fa.dataset && fa.dataset.a ? [fa.dataset.a, fa.dataset.arg] : null
+  app.innerHTML = `<div class="shell" data-mview="${S.mview}">${top()}${statusBar()}<main class="main">${S.tab === 'browse' ? browse() : scope()}</main></div>`
+  $$('[data-scroll]', app).forEach((el) => { if (scroll[el.dataset.scroll]) el.scrollTop = scroll[el.dataset.scroll] })
+  fixIndeterminate(app)
+  if (fkey) { const el = $$('[data-a]', app).find((x) => x.dataset.a === fkey[0] && x.dataset.arg === fkey[1]); el && el.focus() }
+}
+function openPath(p) {
+  if (!p) return
+  let x = itemOf(p).real
+  S.texp.add(x)
+  for (const part of p.slice(x.length).split('/').filter(Boolean)) { x += '/' + part; S.texp.add(x) }
+}
+function fitState() {
+  if (S.sel != null && S.sel > latestT()) { S.sel = null; S.at = false }
+  if (S.cwd && !itemOf(S.cwd)) { S.cwd = ''; S.file = null }
+}
+const ACT = {
+  menu: () => { S.menu = !S.menu },
+  pc: (p) => { DEMO.pc = p; S.menu = false; S.cwd = ''; S.sel = null; S.at = false; S.file = null; S.ver = null; S.sroot = ROOTS[p][0]; S.mview = 'list' },
+  addpc: () => { S.menu = false; openAddPc() },
+  tab: (k) => { S.tab = k; S.mview = 'list'; S.menu = false },
+  settings: () => openSettings(),
+  logout: () => toast('演示：这里会退出登录'),
+  backup: (_, el) => { backupNow(el); return false },
+  cd: (p) => { S.cwd = p; S.file = null; S.ver = null; S.mview = 'list'; openPath(p) },
+  texp: (p) => { S.texp.has(p) ? S.texp.delete(p) : S.texp.add(p) },
+  file: (p) => { S.file = p; S.ver = null; S.mview = 'file' },
+  closefile: () => { S.file = null; S.ver = null; S.mview = 'list' },
+  ver: (t) => { S.ver = +t },
+  sel: (t) => { if (S.sel === +t) { S.sel = null; S.at = false } else S.sel = +t },
+  attime: (t) => { S.sel = +t; S.at = true; S.mview = 'list' },
+  now: () => { S.at = false },
+  hist: () => { S.mview = 'hist'; S.file = null },
+  back: () => { S.mview = 'list' },
+  cmp: (k) => { S.cmp.has(k) ? S.cmp.delete(k) : S.cmp.add(k) },
+  rfile: (p, el) => { restoreFile(p, +el.dataset.t); return false },
+  'restore-dir': (t) => { restoreDir(t ? +t : null); return false },
+  copyloc: (p) => { copyText(p); return false },
+  older: () => toast('演示里只有今天和昨天的数据'),
+  sroot: (r) => { S.sroot = r },
+  exp: (p) => { S.exp.has(p) ? S.exp.delete(p) : S.exp.add(p) },
+  additem: () => { openAddItem((r) => { S.sroot = r; S.tab = 'scope'; render() }); return false },
+  addrule: () => toast('演示：这里输入一条规则，例如 .pp/notes/'),
+  undo: () => { scopeUndo(); toast('已撤销') },
+  save: () => { scopeSave(); toast('已保存，下一轮按新的范围备份') },
+}
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-a]')
+  if (!el || el.closest('.dlg') || el.tagName === 'INPUT' || el.tagName === 'SELECT') { if (S.menu && !e.target.closest('.pcwrap')) { S.menu = false; render() } return }
+  const fn = ACT[el.dataset.a]; if (!fn) return
+  if (S.menu && el.dataset.a !== 'menu' && el.dataset.a !== 'pc' && el.dataset.a !== 'addpc') S.menu = false
+  if (fn(el.dataset.arg, el) !== false) render()
+})
+document.addEventListener('change', (e) => {
+  const a = e.target.dataset && e.target.dataset.a
+  if (!a || e.target.closest('.dlg')) return
+  if (a === 'chk') { const p = e.target.dataset.arg; if (status().tone === 'off') leavesUnder(p).forEach((x) => SCOPE.draft.delete(x)); else toggleScope(p) }
+  render()
+})
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.menu && !openDialogs.length) { S.menu = false; render() } })
+startCore()
+onDemo(() => { fitState(); render() })
+render()
+})()
+</script>
+</body>
+</html>
