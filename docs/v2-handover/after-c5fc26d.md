@@ -27,17 +27,20 @@
 - `sudo bash tests/zfs_it.sh`：19/19 通过。新增的 `[18a/19]` 在真实 ZFS 上核对：新增、修改、删除、中文路径和转义、敏感文件、单轮 50 条截断、翻页、越界路径。
 - 审查：Gemini 审查员（AGY `gemini-4-neon-xhigh`）做了终审和定向复审，报告在本地 `.pp/tmp/v2d/review-p1.md`（不入库）。
 
-## 4. 在 PVE 上升级（root）
+## 4. 在 PVE 上升级（root；2026-12-15 已升级）
 
 只换宿主机的 `code-vault-gate`、`code-vault-live` 和网页容器里的页面服务、页面。备份程序、同步容器、电脑上都不用动。电脑上的 `code-vault-restore` 已由「添加电脑」装好。
 
+PVE 上没有 git：下载这个提交的源码包，核对校验值（和 git 里的版本逐个文件一致），在解开的目录里运行。
+
 ```bash
-cd /root/snapshot-ui
-git fetch origin
-git checkout --detach <发布的提交号>
-bash deploy/pve/install.sh --check
-bash deploy/pve/install.sh
-bash deploy/pve/verify.sh
+mkdir -p /root/snapshot-ui-v2 && cd /root/snapshot-ui-v2 \
+ && curl -fsSL -o d0c8e6b.tar.gz https://github.com/jackche8/snapshot-ui/archive/d0c8e6b2103b169e3633a063677a5f51b5dca8f4.tar.gz \
+ && echo 'd09ea8299d5a575bee554caa1da47fe2d8b2433f28daba605cee9532227d0555  d0c8e6b.tar.gz' | sha256sum -c - \
+ && tar -xzf d0c8e6b.tar.gz && cd snapshot-ui-d0c8e6b2103b169e3633a063677a5f51b5dca8f4 \
+ && bash deploy/pve/install.sh --check \
+ && bash deploy/pve/install.sh \
+ && bash deploy/pve/verify.sh
 ```
 
 `--check` 只读。网页容器编号等参数从第一次安装记下的 `/etc/code-vault/web.json` 取，不用再给。升级后打开页面，核对以下几项：
@@ -49,11 +52,10 @@ bash deploy/pve/verify.sh
 
 ## 5. 回退
 
+在上次安装 `c5fc26d` 时解开的目录里重新运行：
+
 ```bash
-cd /root/snapshot-ui
-git checkout --detach c5fc26d
-bash deploy/pve/install.sh
-bash deploy/pve/verify.sh
+cd /root/snapshot-ui-v2/snapshot-ui-c5fc26dd10165e8062b00dcf1aa41e3fe1bd35b9 && bash deploy/pve/install.sh && bash deploy/pve/verify.sh
 ```
 
 `install.sh` 把宿主机的小接口、实时浏览程序和网页容器里的 `/opt/snapshot-ui` 整体换回 `c5fc26d`。已有的时间点和页面上保存的勾选都不受影响。
