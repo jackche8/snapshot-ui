@@ -145,7 +145,7 @@ const browseKey = (path, snap = activeBrowseSnap()) => `${S.pc}\n${snap || ''}\n
 const browseListOf = (path, snap = activeBrowseSnap()) => {
   if (!snap) return null
   const L = S.browseLists.get(browseKey(path, snap))
-  return L && L.stamp.root === S.root ? L : null
+  return L && L.stamp.root === S.root && L.stamp.applied === appliedRev() ? L : null
 }
 const browseEntryAt = (path) => {
   const L = browseListOf(parentPath(path))
@@ -184,10 +184,17 @@ function applyOverview(data) {
   }
   if (c && !c.online && S.scopeLive) {
     goScopeOffline('电脑离线，已切到最近的时间点')
+  } else if (c && c.online && !S.scopeLive) {
+    S.scopeLive = true
+    toast(`${c.name} 已上线，已切回实时目录`)
+    if (S.tab === 'scope' && S.scopeCwd) loadScopeDir(S.scopeCwd, { force: true })
   }
   if (c) {
     noteBase(c)
-    if (appliedRev() !== prevApplied) refreshScope()
+    if (appliedRev() !== prevApplied) {
+      refreshScope()
+      refreshBrowse()
+    }
     settle(false)
   }
   render()
@@ -468,6 +475,11 @@ function toggleBrowseExpand(path) {
   else render()
 }
 
+function refreshBrowse() {
+  if (S.tab !== 'browse' || !S.root || !S.browseCwd) return
+  if (!browseListOf(S.browseCwd)) loadBrowseDir(S.browseCwd)
+}
+
 async function loadBrowseDir(path, { force = false } = {}) {
   const c = comp()
   const snap = activeBrowseSnap()
@@ -482,7 +494,7 @@ async function loadBrowseDir(path, { force = false } = {}) {
     return
   }
   const t = ticket(`browse-ls:${key}`)
-  const stamp = { root: t.root }
+  const stamp = { root: t.root, applied: t.applied }
   S.browseLists.set(key, { entries: existing && existing.entries ? existing.entries : null, stamp, loading: true, error: null })
   render()
   let next
@@ -515,7 +527,7 @@ async function loadBrowseHistory(path, { more = false, force = false } = {}) {
   }
   if (more && (!old || !old.hasMore || !old.nextBefore || old.loadingMore)) return
 
-  const t = ticket(`browse-hist:${key}`)
+  const t = ticket('browse-hist')
   const before = more ? old.nextBefore : undefined
   S.browseHistory.set(
     key,
@@ -632,8 +644,25 @@ function viewAtRound(snapName) {
 }
 
 function toggleRound(snapName) {
-  if (S.browseSelectedSnap === snapName && !S.browseAtTime) S.browseSelectedSnap = null
-  else S.browseSelectedSnap = snapName
+  if (S.browseSelectedSnap === snapName) {
+    S.browseSelectedSnap = null
+    if (S.browseAtTime) {
+      S.browseAtTime = false
+      if (S.browseCwd) loadBrowseDir(S.browseCwd)
+      if (S.browseFile) openBrowseFile(S.browseFile, { keepVersions: true })
+      else render()
+      return
+    }
+    render()
+    return
+  }
+  S.browseSelectedSnap = snapName
+  if (S.browseAtTime) {
+    if (S.browseCwd) loadBrowseDir(S.browseCwd)
+    if (S.browseFile) openBrowseFile(S.browseFile, { keepVersions: true })
+    else render()
+    return
+  }
   render()
 }
 

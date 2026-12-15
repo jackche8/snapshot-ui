@@ -5,7 +5,7 @@ const PAD = (n) => String(n).padStart(2, '0')
 
 // ---------- 状态、大小、时间 ----------
 
-export const STATES = {
+const STATES = {
   ok: { label: '正常', icon: 'i-ok', tone: 'ok' },
   partial: { label: '部分异常', icon: 'i-alert', tone: 'off' },
   failed: { label: '出错', icon: 'i-alert', tone: 'bad' },
@@ -58,7 +58,7 @@ function localDayStart(d) {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
 }
 
-export function dayDiff(t, now) {
+function dayDiff(t, now) {
   const s = toSec(t)
   const ns = toSec(now)
   if (s === null || ns === null) return null
@@ -72,7 +72,7 @@ export function fmtHm(t) {
   return `${PAD(d.getHours())}:${PAD(d.getMinutes())}`
 }
 
-export function fmtDate(t, now) {
+function fmtDate(t, now) {
   const s = toSec(t)
   if (s === null) return ''
   const d = new Date(s * 1000)
@@ -83,7 +83,7 @@ export function fmtDate(t, now) {
   return d.getFullYear() === n.getFullYear() ? md : `${d.getFullYear()}年${md}`
 }
 
-export function fmtDay(t, now) {
+function fmtDay(t, now) {
   const diff = dayDiff(t, now)
   if (diff === 0) return '今天'
   if (diff === 1) return '昨天'
@@ -145,13 +145,6 @@ export function snapLabel(snap, now) {
   return snap && snap.complete === false ? `${base}（不完整）` : base
 }
 
-export function snapStamp(snap) {
-  const sec = snapSeconds(snap)
-  if (sec === null) return (snap && snap.name) || ''
-  const d = new Date(sec * 1000)
-  return `${d.getFullYear()}-${PAD(d.getMonth() + 1)}-${PAD(d.getDate())}_${PAD(d.getHours())}${PAD(d.getMinutes())}`
-}
-
 // ---------- 路径与浏览项 ----------
 
 export const joinPath = (dir, name) => (dir === '/' ? '' : dir) + '/' + name
@@ -162,7 +155,6 @@ export const parentPath = (p) => {
 export const baseName = (p) => p.slice(p.lastIndexOf('/') + 1) || '/'
 export const isUnder = (p, root) => p === root || p.startsWith(root === '/' ? '/' : root + '/')
 export const relOf = (root, abs) => (abs === root ? '' : abs.slice(root === '/' ? 1 : root.length + 1))
-export const absOf = (root, rel) => (rel ? joinPath(root, rel) : root)
 
 export function pathSegments(p) {
   const s = String(p ?? '')
@@ -211,28 +203,17 @@ export function browseBreadcrumbs(items, cwd) {
   return out
 }
 
-export function relInFolder(items, basePath, fullPath) {
-  if (basePath && isUnder(fullPath, basePath) && fullPath !== basePath) {
-    return relOf(basePath, fullPath)
-  }
-  const it = backupItemOf(items, fullPath)
-  if (it) {
-    const r = relOf(it.path, fullPath)
-    return r ? `${it.name}/${r}` : it.name
-  }
-  return fullPath
-}
-
 export function splitRelDirFile(rel) {
   if (!rel) return { dir: '', name: '' }
   const i = rel.lastIndexOf('/')
   return i < 0 ? { dir: '', name: rel } : { dir: rel.slice(0, i + 1), name: rel.slice(i + 1) }
 }
 
+// 与 vault_web/server.py（X-Restore-Snapshot）和 system/code-vault-restore 写入位置保持一致：/data/restore/<snap>/<原路径>
 export function restoreTargetPath(snap, absPath) {
-  const stamp = snapStamp(snap)
+  const name = typeof snap === 'string' ? snap : snap && snap.name ? snap.name : ''
   const clean = absPath.startsWith('/') ? absPath : `/${absPath}`
-  return `/data/restore/${stamp}${clean}`
+  return name ? `/data/restore/${name}${clean}` : `/data/restore${clean}`
 }
 
 export function apiUrl(path, params) {
@@ -256,8 +237,8 @@ export function wizardSteps(join) {
   return [0, 1, 2, 3].map((i) => (i < nowAt ? 'done' : i === nowAt ? 'now' : 'todo'))
 }
 
-export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|svg)$/i
-export const CODE_EXT = /\.(js|ts|jsx|tsx|css|html?|py|sh|json|ya?ml|toml|rs|go|c|h|cpp|java|sql)$/i
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|svg)$/i
+const CODE_EXT = /\.(js|ts|jsx|tsx|css|html?|py|sh|json|ya?ml|toml|rs|go|c|h|cpp|java|sql)$/i
 export const TEXT_EXT = /\.(md|txt|json|ya?ml|toml|ini|cfg|conf|log|csv|py|js|ts|jsx|tsx|sh|css|html?|rs|go|c|h|cpp|java|sql)$/i
 
 export function entryIcon(e) {
@@ -470,7 +451,7 @@ export function toggleSel(sel, root, path, isDir, on) {
 
 // ---------- 显示文案辅助（不硬编码保留天数/频率/有效期） ----------
 
-const NO_TOTAL = '不单独统计：第一期只统计备份单元的总量'
+const NO_TOTAL = '不单独统计：只统计备份项的总量'
 
 export function sizeCell(e, chk, unit) {
   if (e.type === 'file') return { text: fmtSize(e.size) }
@@ -562,11 +543,6 @@ export function keepText(keep, short = false) {
     : '取消勾选只表示以后不再同步。已有的备份按这台电脑的保留规则照常保留，页面上不能删除备份。'
 }
 
-export const historyKeep = (keep) =>
-  keep ? `最近 ${keep.keep_all_days} 天的时间点全部保留，之后每天一份保留到 ${keep.keep_daily_days} 天` : '时间点按这台电脑的保留规则保留'
-
-export const reportedEvery = (keep) => (keep ? `上次报告的备份频率：${fmtEvery(keep.every_minutes)}` : '')
-
 export function appliedText(sel) {
   if (!sel || !sel.revision) return ''
   if (sel.pending_revision !== null && sel.pending_revision !== undefined) return '勾选在下一次成功备份时生效'
@@ -589,5 +565,3 @@ export function joinedInfo(c) {
     ? { text: `PVE 上已经保存了这台电脑的勾选：${items} 项，按原来的勾选继续备份`, items }
     : { text: '还没有勾选任何内容，什么都不会备份', items: 0 }
 }
-
-export const sameView = (a, b) => a.pc === b.pc && a.gen === b.gen && a.path === b.path && a.live === b.live && (a.live || a.snap === b.snap)

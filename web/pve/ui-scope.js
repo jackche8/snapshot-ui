@@ -293,7 +293,7 @@ export function ScopeRulesPanel(props) {
 
   return [
     h('h3', null, icon('i-shield', 's c-teal'), '备份规则（只读）'),
-    h('p', null, '第一期按现有全局规则执行，规则在树中自动生效。'),
+    h('p', null, '按当前全局规则执行，规则在目录树中自动生效。'),
     h(
       'ul',
       { class: 'rl' },

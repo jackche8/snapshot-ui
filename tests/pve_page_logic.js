@@ -23,8 +23,8 @@ async function main() {
   eq(P.fmtCount(212440), '212,440'); eq(P.fmtCount(3), '3'); eq(P.fmtCount(null), '')
   eq(P.fmtHm('2026-12-13T11:20:00Z'), '11:20'); eq(P.fmtHm(null), ''); eq(P.fmtHm('nonsense'), '')
   const NOW = '2026-12-13T12:00:00Z'
-  eq(P.fmtDay('2026-12-13T01:00:00Z', NOW), '今天'); eq(P.fmtDay('2026-12-12T23:00:00Z', NOW), '昨天')
-  eq(P.fmtDay('2026-12-01T10:00:00Z', NOW), '12月1日'); eq(P.fmtDay('2025-01-02T10:00:00Z', NOW), '2025年1月2日')
+  eq(P.fmtWhen('2026-12-13T01:00:00Z', NOW), '今天 01:00'); eq(P.fmtWhen('2026-12-12T23:00:00Z', NOW), '昨天 23:00')
+  eq(P.fmtWhen('2026-12-01T10:00:00Z', NOW), '12月1日 10:00'); eq(P.fmtWhen('2025-01-02T10:00:00Z', NOW), '2025年1月2日 10:00')
   eq(P.fmtShortWhen('2026-12-13T11:20:00Z', NOW), '11:20')
   eq(P.fmtShortWhen('2026-12-12T23:00:00Z', NOW), '昨天 23:00')
   eq(P.fmtAgoParen('2026-12-13T11:55:00Z', NOW), '（5 分钟前）')
@@ -35,16 +35,15 @@ async function main() {
   eq(P.snapSeconds({ name: 'x', time: 5 }), 5); eq(P.snapSeconds({ name: 'manual' }), null)
   eq(P.snapLabel({ name: 'manual', complete: false }), 'manual（不完整）')
 
-  // Paths: relative, absolute, breadcrumbs, break segments, restore target
+  // Paths: relative, breadcrumbs, break segments, restore target (matches code-vault-restore: /data/restore/<snap>/<path>)
   eq(P.relOf('/data', '/data'), ''); eq(P.relOf('/data', '/data/projects/a b'), 'projects/a b'); eq(P.relOf('/', '/etc'), 'etc')
-  eq(P.absOf('/data', ''), '/data'); eq(P.absOf('/data', 'docs/x'), '/data/docs/x')
   eq(P.joinPath('/', 'a'), '/a'); eq(P.parentPath('/data/a'), '/data'); eq(P.parentPath('/data'), '/'); eq(P.baseName('/data/a[1].log'), 'a[1].log')
   assert(P.isUnder('/data/projects', '/data') && !P.isUnder('/database', '/data') && P.isUnder('/x', '/'))
   eq(P.crumbs('/data', '/data/projects/app').map((c) => c.label), ['/data', 'projects', 'app'])
   eq(P.crumbs('/data', '/etc').map((c) => c.path), ['/data'], 'never outside the root')
   eq(P.pathSegments('/data/projects/app/main.py').map((s) => s.text + (s.slashAfter ? '/' : '')), ['/', 'data/', 'projects/', 'app/', 'main.py'])
   eq(P.restoreTargetPath({ name: 'code-20261213T112000Z-k3v9d2qa' }, '/data/projects/package.json'),
-    '/data/restore/2026-12-13_1120/data/projects/package.json')
+    '/data/restore/code-20261213T112000Z-k3v9d2qa/data/projects/package.json')
   eq(P.apiUrl('/api/live/ls', { source: 'desktop', root: '0', path: '', cursor: undefined }), '/api/live/ls?source=desktop&root=0&path=')
   eq(P.apiUrl('/api/live/ls', { path: 'a b&c' }), '/api/live/ls?path=a%20b%26c')
 
@@ -199,7 +198,7 @@ async function main() {
   eq(P.sizeCell(byName(rootLs, 'restore'), 'none', false), { text: '—', title: '没有勾选' })
   eq(P.sizeCell(byName(rootLs, 'restore'), 'all', true), { text: '下一轮统计', title: '保存后，下一轮备份时统计', faint: true })
   eq(P.sizeCell(byName(FX('live_ls__unit_excludes').entries, 'app'), 'all', false).text, '—')
-  eq(P.sizeCell({ type: 'dir', stats: null }, 'all', false), { text: '—', title: '不单独统计：第一期只统计备份单元的总量' })
+  eq(P.sizeCell({ type: 'dir', stats: null }, 'all', false), { text: '—', title: '不单独统计：只统计备份项的总量' })
   eq(P.sizeCell({ type: 'dir', stats: null }, 'partial', true).text, '下一轮统计')
   eq(P.sizeCell(byName(rootLs, 'README.md'), 'blocked', false).text, '2 KB')
   eq(P.sizeCell(byName(rootLs, 'latest'), 'none', false).text, '链接')
@@ -235,8 +234,7 @@ async function main() {
   eq(P.stateInfo(spare.state).label, '未勾选')
 
   assert(P.keepText(desk.keep).includes('7 天') && P.keepText(desk.keep).includes('30 天') && P.keepText(desk.keep).includes('不能删除'))
-  eq(P.reportedEvery(desk.keep), '上次报告的备份频率：每 20 分钟')
-  for (const text of [P.keepText(newpc.keep), P.keepText(newpc.keep, true), P.reportedEvery(newpc.keep), P.historyKeep(newpc.keep)]) {
+  for (const text of [P.keepText(newpc.keep), P.keepText(newpc.keep, true)]) {
     assert(!/\d/.test(text), `no number without report: ${text}`)
   }
 
@@ -252,10 +250,6 @@ async function main() {
   eq(P.pcRoot(desk), '/data'); eq(P.pcRoot({ ...desk, roots: [] }), null); eq(P.pcRoot({ ...desk, roots: ['/a', '/b'] }), null)
   eq(P.truncatedText(true, FX('live_ls__too_many').total), '这个文件夹超过 20,000 项，只列出按名称排序的前 20,000 项。')
   eq(P.truncatedText(false, 5000), '这个文件夹在这个时间点里超过 5,000 项，只列出按名称排序的前 5,000 项。')
-
-  const v = { pc: 'desktop', gen: 1, path: '/data/README.md', live: true, snap: null }
-  assert(P.sameView(v, { ...v }) && P.sameView(v, { ...v, snap: 'x' }))
-  assert(!P.sameView(v, { ...v, pc: 'studio' }) && !P.sameView(v, { ...v, gen: 2 }))
 
   for (const code of ['merge_gitignore', 'restore_deletes', 'adds_whole', 'absorbs_excludes']) {
     const t = P.noticeText({ code, path: '/data/x', affected: ['/data/x/a', '/data/x/b'] })

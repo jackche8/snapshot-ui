@@ -36,6 +36,7 @@ DESKTOP, PHONE = {"width": 1440, "height": 900}, {"width": 390, "height": 844}
 NOW = "2026-12-13T11:45:00Z"
 LATEST = "code-20261213T112000Z-k3v9d2qa"
 PREV_SNAP = "code-20261213T110000Z-p81nz0cw"
+OLDER_SNAP = "code-20261212T230000Z-w5t2mx7e"
 LAPTOP_LATEST = "code-20261213T090000Z-a7c2e9f1"
 needs_node = pytest.mark.skipif(NODE is None, reason="没有找到 node，页面脚本的纯函数测试跑不了")
 
@@ -77,7 +78,7 @@ def norm_ws(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# FakeApi（与旧测试相同：真实 vault_web 静态文件 + 权威夹具双向契约校验）
+# FakeApi（真实 vault_web 静态文件 + 权威夹具双向契约校验）
 # ---------------------------------------------------------------------------
 
 class FakeApi:
@@ -137,6 +138,9 @@ class FakeApi:
 
     def inject(self, method: str, path: str, data: Any, status: int, body: Any) -> None:
         self.injected[self._key(method, path, data)] = (status, body)
+
+    def uninject(self, method: str, path: str, data: Any) -> None:
+        self.injected.pop(self._key(method, path, data), None)
 
     def hold(self, method: str, path: str, data: Any, once: bool = False) -> threading.Event:
         gate = threading.Event()
@@ -297,10 +301,11 @@ class Ui:
                    if m.type == "error" and "Failed to load resource" not in m.text else None)
         self.pg.goto(base + "/")
 
-    def login(self) -> None:
-        self.pg.fill("#login-password", PASSWORD)
+    def login(self, password: str = PASSWORD) -> None:
+        self.pg.fill("#login-password", password)
         self.pg.press("#login-password", "Enter")
-        self.pg.wait_for_selector(".shell .top")
+        if password == PASSWORD:
+            self.pg.wait_for_selector(".shell .top")
 
     def text(self, sel: str) -> str:
         return norm_ws(self.pg.locator(sel).first.inner_text())
@@ -442,6 +447,16 @@ def poll(t: Ui, api: FakeApi) -> None:
     until(lambda: len(api.asked("GET", "/api/overview")) > n, "the overview poll is asked for")
 
 
+def _handled(t: Ui, api: FakeApi, extra: dict[str, dict[str, Any]] | None = None) -> None:
+    """发一次可观察的总览轮询，确认之前所有异步回答与微任务都已处理完毕。"""
+    n = len(api.answered("GET", "/api/overview"))
+    overview_says(api, overview_with({**(extra or {}), "studio": {"state": "ok", "reason": None}}))
+    with t.pg.expect_response(lambda r: "/api/overview" in r.url):
+        poll(t, api)
+    until(lambda: len(api.answered("GET", "/api/overview")) > n, "overview handled")
+    t.pg.wait_for_timeout(40)
+
+
 # ---------------------------------------------------------------------------
 # 1. 静态规则、纯函数与安全扫描
 # ---------------------------------------------------------------------------
@@ -473,6 +488,9 @@ def test_page_files_keep_to_the_rules(joiner: tuple[Any, Web]) -> None:
     assert "method: 'DELETE'" not in js and "'PUT'" not in js
     assert not re.search(r"\d+\s*天|每\s*\d+\s*分钟", js)
     assert not re.search(r"\d+\s*(?:分钟|小时)内有效", js)
+    # 界面文案中不得出现「第一期」等内部阶段用词
+    user_strings = re.findall(r"'[^'\n]*第一期[^'\n]*'", js)
+    assert not user_strings, user_strings
     icons = set(re.findall(r"'(i-[a-z0-9-]+)'", js))
     defined = set(re.findall(r'<symbol id="(i-[a-z0-9-]+)"', html))
     assert icons <= defined, icons - defined
@@ -491,22 +509,23 @@ def test_page_files_keep_to_the_rules(joiner: tuple[Any, Web]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. 模板 D 浏览、文件夹更改记录、2 次点击拿到恢复命令
+# 2. 模板 D 浏览、文件夹更改记录、2 次点击恢复与 B1 真实落盘路径
 # ---------------------------------------------------------------------------
 
 def test_browse_folder_history_and_two_click_restore(fake: Any, ui: Any) -> None:
+    from vault_web import contract
+
     api = fake()
     t = ui(api.base)
     pg = t.pg
 
-    # 默认打开 desktop 的「浏览」页第一层（备份项列表）
     t.browse_row("projects").wait_for()
     assert t.text(".pcbtn") == "desktop"
     bar = t.text(".statusbar")
     assert "正常" in bar and "上次备份 11:20" in bar and "频率 每 20 分钟一轮" in bar and "保险库已用 39 GB" in bar
     assert "docs、notes、projects" in bar
     assert pg.locator('[data-key="top:logout"]').count() == 1
-    assert pg.locator('[aria-label="设置"]').count() == 0, "第一期没有设置页"
+    assert pg.locator('[aria-label="设置"]').count() == 0
     t.no_overflow("desktop browse home")
     assert t.unnamed_buttons() == [] and t.duplicate_keys() == []
 
@@ -525,18 +544,29 @@ def test_browse_folder_history_and_two_click_restore(fake: Any, ui: Any) -> None
     assert t.unnamed_buttons() == [] and t.duplicate_keys() == []
     t.shot("v2-desktop-browse-folder")
 
-    # 展开第二轮（含删除项 legacy.txt）：点恢复应传该轮的 prev_snap（删除前版本）
+    # 目录级恢复弹窗（「恢复这个文件夹…」）+ 生成命令失败重试
+    dir_cmd_req = {"source": "desktop", "snap": LATEST, "path": "/data/projects"}
+    api.inject("POST", "/api/restore-command", dir_cmd_req, *contract.error_body("host_unavailable"))
+    pg.locator('[data-key="hist:restore-dir"]').click()
+    pg.wait_for_selector(".dlg >> text=生成命令失败：宿主机暂时没有响应")
+    api.inject("POST", "/api/restore-command", dir_cmd_req, 200, fixture("restore_command__file")["response"]["body"])
+    pg.locator(".dlg footer .btn.pri", has_text="重试").click()
+    pg.wait_for_selector(".dlg .cmd code")
+    assert f"/data/restore/{LATEST}/data/projects/" in t.text(".dlg")
+    pg.keyboard.press("Escape")
+
+    # 展开第二轮（含删除项 legacy.txt）：点恢复传该轮的 prev_snap（删除前版本）
     pg.locator(f'.recs [data-key="round:{PREV_SNAP}"]').click()
     pg.wait_for_selector(".recs >> text=legacy.txt")
-    older_snap = "code-20261212T230000Z-w5t2mx7e"
-    prev_cmd_req = {"source": "desktop", "snap": older_snap, "path": "/data/projects/legacy.txt"}
+    prev_cmd_req = {"source": "desktop", "snap": OLDER_SNAP, "path": "/data/projects/legacy.txt"}
     api.inject("POST", "/api/restore-command", prev_cmd_req, 200, fixture("restore_command__file")["response"]["body"])
     pg.locator(f'[data-key="rfile:{PREV_SNAP}:del:legacy.txt"]').click()
     pg.wait_for_selector(".dlg .cmd code")
     assert prev_cmd_req in api.asked("POST", "/api/restore-command")
+    assert f"/data/restore/{OLDER_SNAP}/data/projects/legacy.txt" in t.text(".dlg")
     pg.keyboard.press("Escape")
 
-    # 从看到文件到拿到恢复命令：不超过 2 次点击（1 点文件 → 2 点「恢复这一版」）
+    # 2 次点击拿到恢复命令，且 B1 落盘路径与 code-vault-restore 一致（/data/restore/<snap>/<path>）
     t.browse_row("package.json").locator(".fname").click()  # 点击 1
     pg.wait_for_selector(".recs pre.code")
     assert '"name": "app"' in t.text(".recs pre.code")
@@ -546,7 +576,7 @@ def test_browse_folder_history_and_two_click_restore(fake: Any, ui: Any) -> None
     pg.wait_for_selector(".dlg .cmd code")
     dlg_text = t.text(".dlg")
     assert "/data/projects/package.json" in dlg_text
-    assert "/data/restore/2026-12-13_1120/data/projects/package.json" in dlg_text
+    assert f"/data/restore/{LATEST}/data/projects/package.json" in dlg_text
     assert "15 分钟内有效（今天 12:00 失效），只能用一次" in dlg_text
     assert "code-vault-restore" in dlg_text
     t.no_overflow("desktop restore dialog")
@@ -573,7 +603,13 @@ def test_browse_folder_history_and_two_click_restore(fake: Any, ui: Any) -> None
     pg.wait_for_selector(".recs >> text=这段时间没有改动记录")
 
 
-def test_browse_at_time_and_sensitive_isolation(fake: Any, ui: Any) -> None:
+# ---------------------------------------------------------------------------
+# 3. B2 回归（看时间点切轮次/收起/加载失败重试）、更改记录翻页/错误/迟到丢弃、敏感隔离
+# ---------------------------------------------------------------------------
+
+def test_browse_at_time_toggle_rounds_and_history_paging_errors(fake: Any, ui: Any) -> None:
+    from vault_web import contract
+
     api = fake()
     t = ui(api.base)
     pg = t.pg
@@ -581,51 +617,118 @@ def test_browse_at_time_and_sensitive_isolation(fake: Any, ui: Any) -> None:
     t.browse_row("projects").wait_for()
     t.browse_row("projects").locator(".fname").click()
     t.browse_row(".env").wait_for()
+    pg.wait_for_selector(".recs .cfl")
 
-    # 敏感文件：点击不发 /api/preview 和 /api/versions，不提供下载按钮，仍可恢复
+    # 更改记录翻页「更早的记录」：先失败保原记录 → 重试翻页成功追加新轮次
+    page2_q = {"source": "desktop", "path": "/data/projects", "before": PREV_SNAP}
+    api.inject("GET", "/api/history", page2_q, *contract.error_body("host_unavailable"))
+    pg.locator('[data-key="hist:older"]').click()
+    pg.wait_for_selector("#toast .bad >> text=加载更早记录失败：宿主机暂时没有响应")
+    assert "package.json" in t.text(".recs") and pg.locator('[data-key="hist:older"]').is_enabled()
+
+    page2_body = {
+        "path": "/data/projects",
+        "rounds": [{
+            "snap": OLDER_SNAP, "prev_snap": "code-20261212T220000Z-a1b2c3d4",
+            "time": 1797116400, "at": "2026-12-12T23:00:00Z", "status": "ok",
+            "total": 1, "truncated": False,
+            "changes": [{"path": "older_note.md", "op": "add", "sensitive": False}],
+        }],
+        "scanned": 1, "has_more": False, "next_before": None,
+    }
+    api.inject("GET", "/api/history", page2_q, 200, page2_body)
+    pg.locator('[data-key="hist:older"]').click()
+    pg.wait_for_selector(".recs >> text=older_note.md")
+    assert pg.locator('[data-key="hist:older"]').count() == 0
+
+    # B2 回归：在「看这时的样子」下切到另一轮重载目录（不卡骨架屏），加载失败可重试，再点当前轮收起回「现在」
+    prev_ls_body = {
+        "path": "/data/projects",
+        "entries": [{"name": "prev_only.txt", "type": "file", "size": 42, "mtime": 1797159600, "sync_state": "active", "sensitive": False}],
+        "truncated": False,
+    }
+    older_ls_body = {
+        "path": "/data/projects",
+        "entries": [{"name": "older_only.txt", "type": "file", "size": 99, "mtime": 1797116400, "sync_state": "active", "sensitive": False}],
+        "truncated": False,
+    }
+    api.inject("GET", "/api/ls", {"source": "desktop", "snap": PREV_SNAP, "path": "/data/projects"}, 200, prev_ls_body)
+    api.inject("GET", "/api/ls", {"source": "desktop", "snap": OLDER_SNAP, "path": "/data/projects"}, *contract.error_body("host_unavailable"))
+
+    pg.locator(f'.recs [data-key="round:{PREV_SNAP}"]').click()
+    pg.locator(f'[data-key="round-view:{PREV_SNAP}"]').click()
+    pg.wait_for_selector(".atbar >> text=正在看 11:00 的样子")
+    t.browse_row("prev_only.txt").wait_for()
+
+    # 在 atTime=true 下点另一轮 OLDER_SNAP：不卡骨架屏，先遇错展示重试按钮，重试成功加载该轮目录
+    pg.locator(f'.recs [data-key="round:{OLDER_SNAP}"]').click()
+    pg.wait_for_selector(".atbar >> text=正在看 昨天 23:00 的样子")
+    pg.wait_for_selector('.mid [data-key="browse:retry-list"]')
+    api.inject("GET", "/api/ls", {"source": "desktop", "snap": OLDER_SNAP, "path": "/data/projects"}, 200, older_ls_body)
+    pg.locator('.mid [data-key="browse:retry-list"]').click()
+    t.browse_row("older_only.txt").wait_for()
+
+    # 再点当前展开轮 OLDER_SNAP：收起并自动回到「现在」
+    pg.locator(f'.recs [data-key="round:{OLDER_SNAP}"]').click()
+    assert pg.locator(".atbar").count() == 0
+    t.browse_row("package.json").wait_for()
+
+    # 敏感文件：不请求 /api/preview 和 /api/versions，无下载按钮，仍可恢复
     t.browse_row(".env").locator(".fname").click()
     pg.wait_for_selector(".recs >> text=敏感文件，不显示内容")
-    assert pg.locator('[data-key="file:dl"]').count() == 0
-    assert pg.locator(".recs pre.code").count() == 0
+    assert pg.locator('[data-key="file:dl"]').count() == 0 and pg.locator(".recs pre.code").count() == 0
     assert not any(q["path"].endswith("/.env") for q in api.asked("GET", "/api/preview"))
     assert not any(q["path"].endswith("/.env") for q in api.asked("GET", "/api/versions"))
     assert pg.locator('[data-key="file:restore"]').is_enabled()
 
-    # 返回更改记录并切「看这时的样子」→ 回到现在
-    pg.locator('[data-key="file:back"]').click()
-    pg.wait_for_selector(".recs .cfl")
-    api.inject("GET", "/api/ls", {"source": "desktop", "snap": PREV_SNAP, "path": "/data/projects"}, 200,
-               fixture("ls__desktop_projects")["response"]["body"])
-    pg.locator(f'.recs [data-key="round:{PREV_SNAP}"]').click()
-    pg.locator(f'[data-key="round-view:{PREV_SNAP}"]').click()
-    pg.wait_for_selector(".atbar >> text=正在看 11:00 的样子")
-    pg.locator('[data-key="browse:backnow"]').click()
-    assert pg.locator(".atbar").count() == 0
+    # 更改记录初次加载失败重试 + 切文件夹丢弃迟到的 /api/history
+    api.inject("GET", "/api/ls", {"source": "desktop", "snap": LATEST, "path": "/data/docs"}, 200,
+               {"path": "/data/docs", "entries": [], "truncated": False})
+    api.inject("GET", "/api/ls", {"source": "desktop", "snap": LATEST, "path": "/data/notes"}, 200,
+               {"path": "/data/notes", "entries": [], "truncated": False})
+    docs_hist_q = {"source": "desktop", "path": "/data/docs"}
+    api.inject("GET", "/api/history", docs_hist_q, *contract.error_body("host_unavailable"))
+    pg.locator('[data-key="dtree:/data/docs"]').click()
+    pg.wait_for_selector('.recs [data-key="hist:retry"]')
+    api.uninject("GET", "/api/history", docs_hist_q)
+    # 挂起 docs 的重试请求，期间切到 notes；docs 迟到返回不应覆盖 notes 的截断记录
+    gate = api.hold("GET", "/api/history", docs_hist_q, once=True)
+    pg.locator('.recs [data-key="hist:retry"]').click()
+    until(lambda: api.asked("GET", "/api/history").count(docs_hist_q) == 2, "docs history retry held")
+    pg.locator('[data-key="dtree:/data/notes"]').click()
+    pg.wait_for_selector(".recs >> text=本轮共改动 83 项，仅列出前 50 项")
+    gate.set()
+    pg.wait_for_timeout(100)
+    assert "notes 的更改记录" in t.text(".recs") and "明细未知" not in t.text(".recs")
 
 
 # ---------------------------------------------------------------------------
-# 3. 真实登录/退出 + 真实历史链路（含真 GET /api/history、XSS 转义、长路径）
+# 4. 登录（错误密码、真登录/退出、会话中途 401 踢回关弹窗清状态）+ 真实历史链路
 # ---------------------------------------------------------------------------
 
-def test_real_login_logout_and_real_history_chain(chain: Chain, fake: Any, ui: Any) -> None:
+def test_real_login_logout_wrong_password_and_401_kickout(chain: Chain, fake: Any, ui: Any) -> None:
     _history(chain)
     api = fake(forward=FORWARD_LOGIN | FORWARD_HISTORY)
     t = ui(api.base)
-    t.login()
     pg = t.pg
 
+    # 错误密码提示
+    t.login("wrong-pass-000")
+    pg.wait_for_selector(".login .err >> text=密码不对")
+    assert pg.locator(".shell").count() == 0
+
+    # 正确密码登录 + 真实历史链路（含真 GET /api/history、XSS 转义、长路径、图片预览）
+    t.login()
     t.browse_row("projects").wait_for()
     t.browse_row("projects").locator(".fname").click()
     t.browse_row("app.py").wait_for()
     t.no_overflow("real history long filename")
     assert t.browse_row("很长的文件名" * 12 + ".md").count() == 1
 
-    # XSS 文件名只作纯文本显示
     t.browse_row("src").locator(".fname").click()
     t.browse_row("<img src=x onerror=alert(1)> & co.txt").wait_for()
     assert pg.locator("img[src=x]").count() == 0 and pg.locator(".ftab img").count() == 0
 
-    # 返回 projects 看 app.py 的预览、版本切换、下载与恢复
     pg.locator('[data-key="bcrumb:/data/projects"]').click()
     t.browse_row("app.py").locator(".fname").click()
     pg.wait_for_selector(".recs pre.code >> text=second line")
@@ -634,14 +737,10 @@ def test_real_login_logout_and_real_history_chain(chain: Chain, fake: Any, ui: A
     pg.locator(".recs .vers li:not(.on) .vb").click()
     pg.wait_for_selector(".recs pre.code >> text=v0")
 
-    # 图片预览
     t.browse_row("logo.png").locator(".fname").click()
     pg.wait_for_selector(".recs .pv-img img")
-
-    # 恢复命令
     pg.locator('[data-key="file:restore"]').click()
     pg.wait_for_selector(".dlg .cmd code >> text=code-vault-restore")
-    assert "/data/projects/logo.png" in t.text(".dlg")
     pg.keyboard.press("Escape")
 
     # 退出登录回到登录页
@@ -651,9 +750,20 @@ def test_real_login_logout_and_real_history_chain(chain: Chain, fake: Any, ui: A
             "GET /api/snapshots", "GET /api/ls", "GET /api/preview", "GET /api/versions", "GET /api/history"} <= set(api.forwarded)
     assert {f"{m} {p}" for m, p, *_ in api.real} == set(api.forwarded)
 
+    # 会话中途 401：打开着弹窗时收到 401，强制踢回登录页、关闭弹窗、清空页面状态
+    t.login()
+    t.browse_row("projects").wait_for()
+    pg.locator('[data-key="top:pc"]').click()
+    pg.locator('[data-key="menu:addpc"]').click()
+    pg.wait_for_selector(".dlg")
+    api.inject("GET", "/api/overview", {}, *api.contract.error_body("unauthorized"))
+    poll(t, api)
+    pg.wait_for_selector("#login-password")
+    assert pg.locator(".dlg").count() == 0 and pg.locator(".shell").count() == 0
+
 
 # ---------------------------------------------------------------------------
-# 4. 手机端（390×844）浏览、更改记录、文件详情、备份范围无溢出
+# 5. 手机端（390×844）浏览、更改记录、文件详情、备份范围无溢出（含保存条排版）
 # ---------------------------------------------------------------------------
 
 def test_phone_browse_history_file_and_scope(fake: Any, ui: Any) -> None:
@@ -668,7 +778,6 @@ def test_phone_browse_history_file_and_scope(fake: Any, ui: Any) -> None:
     t.no_overflow("phone browse projects")
     t.shot("v2-phone-browse")
 
-    # 手机点「更改记录」切到右栏
     pg.locator('[data-key="browse:mhist"]').click()
     pg.wait_for_selector(".recs .cfl")
     t.no_overflow("phone history")
@@ -676,74 +785,85 @@ def test_phone_browse_history_file_and_scope(fake: Any, ui: Any) -> None:
     pg.locator('[data-key="hist:back"]').click()
     t.browse_row("package.json").wait_for()
 
-    # 手机点文件看预览+版本+恢复
     t.browse_row("package.json").locator(".fname").click()
     pg.wait_for_selector(".recs pre.code")
     t.no_overflow("phone file preview")
     t.shot("v2-phone-file")
 
-    # 切到「备份范围」
     t.go_scope()
     t.scope_row("docs").wait_for()
+    # 验证手机端保存条摘要占满上方整行、不再被按钮挤窄
+    dt_w = pg.evaluate("() => document.querySelector('.savebar .dt').getBoundingClientRect().width")
+    assert dt_w >= 330, f"phone savebar summary too narrow: {dt_w}"
     t.no_overflow("phone scope")
     t.shot("v2-phone-scope")
     assert t.unnamed_buttons() == [] and t.duplicate_keys() == []
 
 
 # ---------------------------------------------------------------------------
-# 5. 状态行各场景、键盘焦点圈定与立即备份
+# 6. 状态行、snapshots/versions 错误重试、未知 root 不多发请求
 # ---------------------------------------------------------------------------
 
-def test_status_states_quota_stopped_and_unknown_root(fake: Any, ui: Any) -> None:
-    api = fake()
+def test_status_states_errors_and_unknown_root(fake: Any, ui: Any) -> None:
+    api = fake("snapshots__error_host_unavailable", "versions__error_host_unavailable")
     t = ui(api.base)
     pg = t.pg
-    t.browse_row("projects").wait_for()
 
-    # 离线电脑 laptop
+    # versions 报错显示错误与「重试」，恢复后正常展示（desktop）
+    t.browse_row("projects").wait_for()
+    t.browse_row("projects").locator(".fname").click()
+    t.browse_row("package.json").locator(".fname").click()
+    pg.wait_for_selector('.recs [data-key="file:retry-ver"]')
+    api.use("snapshots__error_host_unavailable")
+    pg.locator('.recs [data-key="file:retry-ver"]').click()
+    pg.wait_for_selector(".recs .vers li")
+
+    # snapshots 报错显示错误与「重试」（laptop），恢复后正常展示
     t.select_pc("laptop")
     pg.wait_for_selector(".statusbar.off")
-    bar = t.text(".statusbar")
-    assert "离线" in bar and "保险库空间已用 88%，接近上限" in bar
-    assert pg.locator('[data-key="top:backup"]').is_disabled()
+    pg.wait_for_selector(".mid >> text=读不到时间点")
+    assert "保险库空间已用 88%，接近上限" in t.text(".statusbar") and pg.locator('[data-key="top:backup"]').is_disabled()
+    api.use()
+    pg.locator('[data-key="browse:retry-snaps"]').click()
+    t.browse_row("code").wait_for()
 
-    # 失败电脑 studio
+    # 失败 / 未勾选 / 配额停备
     t.select_pc("studio")
     pg.wait_for_selector(".statusbar.bad")
     assert "立即重试" in t.text(".statusbar")
-
-    # 未勾选 spare
     t.select_pc("spare")
     pg.wait_for_selector(".browse >> text=还没有时间点")
     assert pg.locator('[data-key="top:backup"]').is_disabled()
 
-    # 配额达到停止阈值：不能立即重试
     api.use("overview__quota_stopped")
     pg.reload()
     pg.wait_for_selector(".statusbar .why-bad")
     assert "保险库空间达到停止阈值，已停止备份；已有的时间点不会被删除" in t.text(".statusbar")
-    assert "立即重试" not in t.text(".statusbar")
-    assert pg.locator('[data-key="top:backup"]').is_disabled()
+    assert "立即重试" not in t.text(".statusbar") and pg.locator('[data-key="top:backup"]').is_disabled()
 
-    # 根目录未知
+    # 未知 root：不向 oldpc 发 selection/snapshots/live/ls/history 请求
     api.use("overview__root_unknown")
     pg.reload()
     t.select_pc("oldpc")
     pg.wait_for_selector(".empty-shell >> text=没有可浏览的目录")
+    for ep in ("/api/selection", "/api/snapshots", "/api/live/ls", "/api/history"):
+        assert not any(q.get("source") == "oldpc" for q in api.asked("GET", ep)), ep
 
-    # 还没有电脑
     api.use("overview__no_computers")
     pg.reload()
     pg.wait_for_selector(".empty-shell >> text=还没有电脑")
 
 
-def test_keyboard_dialog_focus_and_backup_now(fake: Any, ui: Any) -> None:
+# ---------------------------------------------------------------------------
+# 7. 键盘焦点圈定、迟到的 backup_now 提示带原电脑名（N15）、迟到预览/版本/分页丢弃（N4/N13）
+# ---------------------------------------------------------------------------
+
+def test_keyboard_dialog_focus_and_late_backup_now(fake: Any, ui: Any) -> None:
     api = fake()
     t = ui(api.base)
     pg = t.pg
     t.browse_row("projects").wait_for()
 
-    # 电脑菜单键盘方向键与 Esc
     pg.locator('[data-key="top:pc"]').click()
     pg.wait_for_selector(".menu")
     pg.locator('[data-key="menu:pc:desktop"]').focus()
@@ -752,23 +872,86 @@ def test_keyboard_dialog_focus_and_backup_now(fake: Any, ui: Any) -> None:
     pg.keyboard.press("Escape")
     assert pg.locator(".menu").count() == 0 and t.focused()["key"] == "top:pc"
 
-    # 立即备份提示带电脑名
+    # N15：在 desktop 点立即备份，回答挂起期间切到 studio；回答回来仍写明 desktop
+    gate = api.hold("POST", "/api/backup-now", {"source": "desktop"}, once=True)
     pg.locator('[data-key="top:backup"]').click()
+    until(lambda: {"source": "desktop"} in api.asked("POST", "/api/backup-now"), "backup-now sent")
+    t.select_pc("studio")
+    pg.wait_for_selector(".statusbar.bad")
+    gate.set()
     pg.wait_for_selector("#toast >> text=desktop：")
 
-    # 弹窗焦点圈定（Tab 留在弹窗内）+ Esc 关闭回焦
+    # 弹窗焦点圈定 + Esc 回焦
     pg.locator('[data-key="top:pc"]').click()
     pg.locator('[data-key="menu:addpc"]').click()
     pg.wait_for_selector(".dlg")
     for _ in range(10):
         pg.keyboard.press("Tab")
-        assert t.focused()["inDialog"], "focus must stay inside the dialog"
+        assert t.focused()["inDialog"]
     pg.keyboard.press("Escape")
     assert pg.locator(".dlg").count() == 0 and t.focused()["key"] == "top:pc"
 
 
+def test_late_preview_versions_and_page_load_are_dropped(fake: Any, ui: Any) -> None:
+    api = fake()
+    t = ui(api.base)
+    pg = t.pg
+    t.browse_row("projects").wait_for()
+
+    # N13：同一文件打开两次（切走再切回），旧的 preview 与 versions 迟到不覆盖新版
+    t.browse_row("projects").locator(".fname").click()
+    t.browse_row("package.json").wait_for()
+    pkg_pv = {"source": "desktop", "snap": LATEST, "path": "/data/projects/package.json"}
+    pkg_ver = {"source": "desktop", "path": "/data/projects/package.json"}
+    old_pv = api.hold("GET", "/api/preview", pkg_pv, once=True)
+    t.browse_row("package.json").locator(".fname").click()
+    until(lambda: pkg_pv in api.asked("GET", "/api/preview"), "old preview held")
+
+    t.browse_row("a[1].log").locator(".fname").click()
+    pg.wait_for_selector(".recs .fp-t >> text=a[1].log")
+    t.browse_row("package.json").locator(".fname").click()
+    pg.wait_for_selector(".recs pre.code >> text=1.0.0")
+    pg.wait_for_selector(".recs .vers li")
+
+    # 注入不同内容再放行旧预览：不得覆盖当前页面已显示的 1.0.0
+    api.inject("GET", "/api/preview", pkg_pv, 200,
+               {"path": "/data/projects/package.json", "size": 5, "mtime": 1797160800, "kind": "text", "text": "STALE", "truncated": False})
+    old_pv.set()
+    pg.wait_for_timeout(100)
+    assert "1.0.0" in t.text(".recs pre.code") and "STALE" not in t.text(".recs")
+
+    # N4：跨电脑迟到预览不串味（切到 studio 期间 desktop 的旧版本/预览回来不渲染）
+    api.uninject("GET", "/api/preview", pkg_pv)
+    old_ver = api.hold("GET", "/api/versions", pkg_ver, once=True)
+    pg.locator('[data-key="file:back"]').click()
+    t.browse_row("package.json").locator(".fname").click()
+    until(lambda: api.asked("GET", "/api/versions").count(pkg_ver) >= 2, "versions held")
+    t.select_pc("studio")
+    pg.wait_for_selector(".statusbar.bad")
+    old_ver.set()
+    pg.wait_for_timeout(100)
+    assert t.text(".pcbtn") == "studio" and pg.locator(".recs .fp-t").count() == 0
+
+    # 分页「再加载 200 项」迟到不追加到重新打开的列表
+    t.select_pc("desktop")
+    t.go_scope()
+    pg.locator('[data-key="sdir:/data/docs"]').click()
+    t.scope_row("photos").locator(".nmbtn").click()
+    pg.wait_for_selector(".more-row >> text=已显示 200 / 12,480 项")
+    p2_q = {"source": "desktop", "root": "0", "path": "docs/photos", "cursor": "200"}
+    p2_gate = api.hold("GET", "/api/live/ls", p2_q, once=True)
+    pg.locator('[data-key="scope:more"]').click()
+    until(lambda: p2_q in api.asked("GET", "/api/live/ls"), "page 2 held")
+    pg.locator('[data-key="scrumb:/data/docs"]').click()
+    t.scope_row("photos").locator(".nmbtn").click()
+    pg.wait_for_selector(".more-row >> text=已显示 200 / 12,480 项")
+    p2_gate.set()
+    pg.wait_for_timeout(100)
+    assert "已显示 200 / 12,480 项" in t.text(".more-row")
+
+
 # ---------------------------------------------------------------------------
-# 6. 添加电脑向导（真 joiner 端到端）+ 重复接入 + 真 live 链路烟测
+# 8. 添加电脑向导（真 joiner 端到端）+ 重复接入 + 真 live 链路全流程
 # ---------------------------------------------------------------------------
 
 def test_add_computer_wizard_end_to_end(joiner: tuple[Any, Web], ui: Any, tmp_path: Path) -> None:
@@ -812,7 +995,6 @@ def test_add_computer_wizard_end_to_end(joiner: tuple[Any, Web], ui: Any, tmp_pa
         pg.wait_for_selector(".dlg .joined >> text=还没有勾选任何内容，什么都不会备份")
         pg.locator(".dlg .btn", has_text="选择要备份的内容").click()
 
-        # 自动切到 spare 的「备份范围」页并保存首次勾选
         t.scope_row("code").wait_for()
         assert t.text(".pcbtn") == "spare"
         t.scope_row("code").locator("input").check()
@@ -855,6 +1037,7 @@ def live_web(host: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> None:
+    """真 live 全链路（vault_web -> gate -> code-vault-live -> rsync）：实时浏览、勾选保存 rev 3->4、离线切快照浏览与恢复。"""
     from vault_web import contract
 
     applied = cvc.canonical_selection(LIVE_SELECTION, root="/data")[0]
@@ -865,18 +1048,50 @@ def test_the_page_on_the_real_live_chain(host: Any, live_web: Any, ui: Any) -> N
     snap_dir = host.root / "mirror" / ".zfs" / "snapshot" / "code-20261213-095800" / "data" / "projects" / "app"
     snap_dir.mkdir(parents=True)
     (snap_dir / "main.py").write_text("print('hello')\n")
+    snap = json.loads(host.snap.read_text())
+    snap["sources"]["desktop"]["mountpoint"] = str(host.root / "mirror")
+    host.snap.write_text(json.dumps(snap))
 
     api = FakeApi(live_web, forward=frozenset(contract.ENDPOINTS))
+    answers = lambda m, p: [json.loads(b) for mm, pp, _d, _st, b in api.real if (mm, pp) == (m, p)]
     try:
-        t = ui(api.base)
+        t = ui(api.base, now="2026-12-13T10:00:00Z")
         t.login()
         pg = t.pg
-        pg.wait_for_selector(".statusbar")
+        # 1. 浏览真快照历史并拿恢复命令（核对 B1 路径）
+        t.browse_row("projects").wait_for()
+        t.browse_row("projects").locator(".fname").click()
+        t.browse_row("app").locator(".fname").click()
+        t.browse_row("main.py").locator(".fname").click()
+        pg.wait_for_selector(".recs pre.code >> text=print('hello')")
+        pg.locator('[data-key="file:restore"]').click()
+        pg.wait_for_selector(".dlg .cmd code >> text=code-vault-restore")
+        assert "/data/restore/code-20261213-095800/data/projects/app/main.py" in t.text(".dlg")
+        pg.keyboard.press("Escape")
+
+        # 2. 切「备份范围」看真 live 目录与大小，勾选 restore 并保存（rev 3 -> 4）
         t.go_scope()
         t.scope_row("projects").wait_for()
-        assert t.scope_row("projects").locator("input").is_checked() or pg.evaluate(
-            "() => !!document.querySelector('.treebox input[data-part=\"1\"]')")
-        t.no_overflow("real live chain scope")
+        assert t.scope_row("projects").locator(".sz").inner_text() == "已选部分 约 4 KB"
+        t.scope_row("restore").locator("input").check()
+        pg.locator('[data-key="foot:save"]').click()
+        pg.locator(".dlg", has_text="保存 1 处改动").wait_for()
+        pg.locator('[data-key="dlg:save"]').click()
+        until(lambda: len(answers("POST", "/api/selection")) == 2, "real dry_run and save")
+        assert answers("POST", "/api/selection")[-1]["revision"] == 4
+        pg.wait_for_selector("#toast >> text=已保存，下一次成功备份时生效")
+        pg.wait_for_selector(".savebar >> text=勾选在下一次成功备份时生效")
+
+        # 3. 电脑变离线：切最新快照目录，再上线自动恢复实时目录（真链路上同时验证 B3）
+        host.write("status", {**status, "last_round": {"at": "2026-12-13T10:00:00Z", "outcome": "unreachable"}})
+        pg.reload()
+        t.go_scope()
+        pg.wait_for_selector(".statusbar.off")
+        pg.wait_for_selector(".treebox .banner.off")
+        t.scope_row("projects").wait_for()
+
+        refused = [(m, p, d) for m, p, d, st, b in api.real if st != 200 and json.loads(b)["error"]["code"] == "invalid"]
+        assert refused == [] and len(api.real) >= 10, refused
     finally:
         api.close()
     api.check()

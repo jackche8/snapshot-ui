@@ -375,6 +375,7 @@ pre.code span::before{counter-increment:ln;content:counter(ln);display:inline-bl
   .tr .cbx{width:36px;height:36px}
   .tr .why{display:none}
   .savebar{margin-top:auto;position:sticky;bottom:0}
+  .savebar .dt{flex:1 1 100%}
   .savebar .btn{flex:1}
 
   .shade{padding:0;align-items:flex-end}
