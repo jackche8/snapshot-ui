@@ -38,16 +38,11 @@ from conftest import (
     read_json,
     write_json,
 )
-from test_vault_snap import _build_snap_env, setup_single_snap_env
-from test_vault_sync import DEFAULT_VAULT_CFG, make_v2_report
+from test_vault_snap import _build_snap_env, _run_routed_snap, _setup_routed_env, _sys_dir, setup_single_snap_env
+from test_vault_sync import DEFAULT_VAULT_CFG, make_round_record
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
-
-def _sys_dir() -> Path:
-    override = os.environ.get("TEST_SYSTEM_DIR_OVERRIDE")
-    return Path(override) if override else SYSTEM_DIR
 
 
 def _load_agent_compile_exec(agent_path: Path) -> dict[str, Any]:
@@ -56,39 +51,6 @@ def _load_agent_compile_exec(agent_path: Path) -> dict[str, Any]:
     ns: dict[str, Any] = {"__name__": "zfs_vault_agent_r17_p3", "__file__": str(agent_path)}
     exec(compile(source, str(agent_path), "exec"), ns)
     return ns
-
-
-def _setup_routed_env(tmp_path: Path, **kwargs: Any) -> dict[str, Any]:
-    p = setup_single_snap_env(tmp_path, **kwargs)
-    sdir = _sys_dir()
-    cfg = read_json(p["snap_cfg"])
-    cfg["container_sync_bin"] = str(sdir / "code-vault-sync")
-    write_json(p["snap_cfg"], cfg)
-    return p
-
-
-def _run_routed_snap(
-    p: dict[str, Any],
-    *,
-    now_ts: int,
-    args: list[str] | None = None,
-    pct_faults: dict[str, dict[str, Any]] | None = None,
-    extra_env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    sdir = _sys_dir()
-    merged = {"TEST_AGENT_BIN": str(sdir / "zfs-vault-agent")}
-    if extra_env:
-        merged.update(extra_env)
-    env = _build_snap_env(p, now_ts=now_ts, pct_faults=pct_faults, extra_env=merged)
-    snap_bin = str(sdir / "code-vault-snap") if os.environ.get("TEST_SYSTEM_DIR_OVERRIDE") else CODE_VAULT_SNAP_BIN
-    return subprocess.run(
-        [sys.executable, snap_bin, *(args or [])],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
 
 
 def _bind_ui_agent(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -290,12 +252,12 @@ def test_r17_agent_host_seq_ordering_retry_and_state_loss_catchup(tmp_path: Path
         )
 
     # 1) schema_version=2 rejected
-    v2_rep = {**make_v2_report(run_id="run_v2_old", host_seq=100), "schema_version": 2}
+    v2_rep = {**make_round_record(run_id="run_v2_old", host_seq=100), "schema_version": 2}
     assert send(v2_rep).returncode == 2
     assert not report_path.exists()
 
     # 2) Initial v3 report with host_seq=1000 (future year 2126 host_time)
-    r_fut = make_v2_report(
+    r_fut = make_round_record(
         run_id="run_seq_1000",
         host_time="2126-12-13T10:00:00Z",
         host_seq=1000,
@@ -310,17 +272,17 @@ def test_r17_agent_host_seq_ordering_retry_and_state_loss_catchup(tmp_path: Path
     assert send(r_fut).returncode == 0
 
     # 4) Equal host_seq + DIFFERENT run_id -> rejected
-    r_eq_diff = make_v2_report(run_id="run_seq_1000_diff", host_time="2126-12-13T11:00:00Z", host_seq=1000)
+    r_eq_diff = make_round_record(run_id="run_seq_1000_diff", host_time="2126-12-13T11:00:00Z", host_seq=1000)
     assert send(r_eq_diff).returncode == 2
 
     # 5) Lower host_seq (e.g., state lost & rebuilt to 600 < 1000) -> rejected temporarily
-    r_lower = make_v2_report(run_id="run_seq_600", host_time="2126-12-14T10:00:00Z", host_seq=600)
+    r_lower = make_round_record(run_id="run_seq_600", host_time="2126-12-14T10:00:00Z", host_seq=600)
     assert send(r_lower).returncode == 2
     assert read_json(report_path)["run_id"] == "run_seq_1000"
 
     # 6) host_seq catches up to 1200 > 1000, WITH 2026 host_time (100 years earlier!) and 2026 snap first in list ->
     #    ACCEPTED, while passing list-order first-complete rule!
-    r_catchup = make_v2_report(
+    r_catchup = make_round_record(
         run_id="run_seq_1200",
         host_time="2026-12-13T10:30:00Z",
         host_seq=1200,

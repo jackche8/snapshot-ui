@@ -25,9 +25,10 @@ import pytest
 import fakezfs
 from conftest import FAKEZFS_BIN, PROJECT_ROOT, load_script_module, read_json, write_json
 from test_vault_day_uncertain import _Rig, _zfs_snaps
-from test_vault_report_order import _bind_ui_agent, _run_routed_snap, _setup_routed_env, _sys_dir
+from test_vault_report_order import _bind_ui_agent
+from test_vault_snap import _run_routed_snap, _setup_routed_env, _sys_dir
 from test_vault_snap import run_snap, setup_single_snap_env
-from test_vault_sync import make_v2_report
+from test_vault_sync import make_round_record
 
 DATASET = "vault/sources/desktop"
 EMPTY_TEXT = "保险库为空，拖入文件夹开始备份"
@@ -95,16 +96,16 @@ def test_a2_contract_accepts_empty_dirs_and_rejects_success_without_dirs() -> No
         "dirs": [],
         "using_fallback_config": False,
     }
-    empty = make_v2_report(status="empty", effective_config=eff)
+    empty = make_round_record(status="empty", effective_config=eff)
     rep, why = cvc.validate_vault_report(empty)
     assert why is None and rep is not None and rep["ok"] is False, why
 
     # "empty" must really be empty, and a success can never be claimed for zero directories.
-    assert cvc.validate_vault_report(make_v2_report(status="empty"))[1] is not None
-    assert cvc.validate_vault_report(make_v2_report(status="empty", effective_config=eff, errors=["x"]))[1] is not None
-    assert cvc.validate_vault_report(make_v2_report(status="empty", effective_config=eff, ok=True))[1] is not None
+    assert cvc.validate_vault_report(make_round_record(status="empty"))[1] is not None
+    assert cvc.validate_vault_report(make_round_record(status="empty", effective_config=eff, errors=["x"]))[1] is not None
+    assert cvc.validate_vault_report(make_round_record(status="empty", effective_config=eff, ok=True))[1] is not None
     for claimed in ("backed_up", "partial"):
-        _r, why_ok = cvc.validate_vault_report(make_v2_report(status=claimed, effective_config=eff))
+        _r, why_ok = cvc.validate_vault_report(make_round_record(status=claimed, effective_config=eff))
         assert why_ok is not None and "non-empty" in why_ok, (claimed, why_ok)
 
 
@@ -390,7 +391,7 @@ def test_a4_ui_keeps_report_order_and_shows_no_wall_clock_deadline(monkeypatch: 
         "last_snapshot_before": "2026-12-12T10:00:00Z",
         "recoverable_until": "2026-12-19T10:00:00Z",
     }
-    raw = make_v2_report(
+    raw = make_round_record(
         status="partial",
         last_success="2026-12-01T09:00:00Z",
         last_snapshot="2026-12-01T09:00:00Z",
@@ -435,7 +436,7 @@ def test_a4_durations_reasons_and_single_contract_copy(monkeypatch: pytest.Monke
         assert getattr(agent, fn).__module__ == "code_vault_common", fn
 
     # Every English reason the validators can return for a report has a Chinese wording.
-    bad = make_v2_report()
+    bad = make_round_record()
     bad["schema_version"] = 2
     _r, why = cvc.validate_vault_report(bad)
     assert why and cvc.reason_zh(why) != why and not cvc.reason_zh(why).isascii(), why

@@ -434,7 +434,7 @@ def test_agent_loader_writes_no_bytecode(tmp_path: Path) -> None:
 # 契约补充（第十轮）的一致性规则：直接复用 tests/test_vault_report_consistency.py 的样例，
 # 界面的 invalid() 与 code_vault_common / zfs-vault-agent 两个系统校验器结论必须一致
 import test_vault_report_consistency as consistency  # noqa: E402  只导入模块，不会重复收集其中的测试
-from test_vault_sync import make_v2_report  # noqa: E402
+from test_vault_sync import make_round_record  # noqa: E402
 
 T_NEW, T_OLD = consistency.T_NEW, consistency.T_OLD
 
@@ -478,7 +478,7 @@ def system_validators():
 
 @pytest.mark.parametrize("kw, accepted", _system_cases() + EXTRA_CASES)
 def test_vault_ui_agrees_with_system_validators(kw: dict, accepted: bool, system_validators) -> None:
-    rep = make_v2_report(**kw)
+    rep = make_round_record(**kw)
     for name, validate in system_validators.items():
         assert (validate(rep) is None) is accepted, f"系统校验器 {name} 的结论与样例不符：{validate(rep)}"
     why = vault.invalid(rep, "desktop")

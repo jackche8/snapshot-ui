@@ -10,8 +10,8 @@ import pytest
 
 import fakezfs
 from conftest import CODE_VAULT_COMMON_PATH, load_script_module, read_json
-from test_vault_snap import make_v2_sync_result, run_snap_multi, setup_host_driven_env
-from test_vault_sync import make_v2_report
+from test_vault_snap import make_sync_result, run_snap_multi, setup_host_driven_env
+from test_vault_sync import make_round_record
 
 
 def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
@@ -53,13 +53,13 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
     }
     valid_sync = [
         (
-            make_v2_sync_result("run_ok_000001", source="desktop", outcome="synced", vault_root="/data", rsync_rc=0),
+            make_sync_result("run_ok_000001", source="desktop", outcome="synced", vault_root="/data", rsync_rc=0),
             "desktop",
             "run_ok_000001",
             "/data",
         ),
         (
-            make_v2_sync_result(
+            make_sync_result(
                 "run_v24_00002",
                 source="laptop-1",
                 outcome="synced",
@@ -73,7 +73,7 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
             "/home/alice",
         ),
         (
-            make_v2_sync_result(
+            make_sync_result(
                 "run_part_0003",
                 source="desktop",
                 outcome="partial",
@@ -86,13 +86,13 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
             "/data",
         ),
         (
-            make_v2_sync_result("run_skip_0004", source="desktop", outcome="skipped_not_due"),
+            make_sync_result("run_skip_0004", source="desktop", outcome="skipped_not_due"),
             "desktop",
             "run_skip_0004",
             "/data",
         ),
         (
-            make_v2_sync_result(
+            make_sync_result(
                 "run_unreach_5",
                 source="laptop",
                 outcome="unreachable",
@@ -110,7 +110,7 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
             "/home/alice",
         ),
         (
-            make_v2_sync_result(
+            make_sync_result(
                 "run_fail_0006",
                 source="desktop",
                 outcome="failed",
@@ -132,23 +132,23 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
     # 2) sync-result negative cases (incl. all review-snap6 counterexamples!)
     invalid_sync = [
         ("not-a-dict", None, None, None),
-        ({**make_v2_sync_result("run_bad_01"), "schema_version": 2}, "desktop", "run_bad_01", None),
-        (make_v2_sync_result("run_forge_a", source="desktop"), "laptop", "run_forge_a", None),
-        (make_v2_sync_result("run_wrong_id", source="desktop"), "desktop", "run_expected_id", None),
+        ({**make_sync_result("run_bad_01"), "schema_version": 2}, "desktop", "run_bad_01", None),
+        (make_sync_result("run_forge_a", source="desktop"), "laptop", "run_forge_a", None),
+        (make_sync_result("run_wrong_id", source="desktop"), "desktop", "run_expected_id", None),
         # Nested effective_config.source_name != top-level source!
-        (make_v2_sync_result("run_eff_mm", source="desktop", eff_source_name="laptop"), "desktop", "run_eff_mm", "/data"),
+        (make_sync_result("run_eff_mm", source="desktop", eff_source_name="laptop"), "desktop", "run_eff_mm", "/data"),
         # Legacy outcome name rejected!
-        ({**make_v2_sync_result("run_old_out"), "outcome": "synced_partial"}, "desktop", "run_old_out", "/data"),
+        ({**make_sync_result("run_old_out"), "outcome": "synced_partial"}, "desktop", "run_old_out", "/data"),
         # Sole dir rc=255 claiming partial -> REJECTED!
         (
-            make_v2_sync_result("run_p255", outcome="partial", rsync_rc=255, dir_error="ssh failed", errors=["ssh failed"]),
+            make_sync_result("run_p255", outcome="partial", rsync_rc=255, dir_error="ssh failed", errors=["ssh failed"]),
             "desktop",
             "run_p255",
             "/data",
         ),
         # Partial with failed dir missing explicit `error` -> REJECTED!
         (
-            make_v2_sync_result(
+            make_sync_result(
                 "run_p_noerr",
                 outcome="partial",
                 dirs_override={
@@ -164,18 +164,18 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
         ),
         # Missing required stat fields (only rsync_rc=0) -> REJECTED!
         (
-            make_v2_sync_result("run_miss_stat", dirs_override={"/data/projects": {"rsync_rc": 0}}),
+            make_sync_result("run_miss_stat", dirs_override={"/data/projects": {"rsync_rc": 0}}),
             "desktop",
             "run_miss_stat",
             "/data",
         ),
         # synced with rc=23 -> REJECTED!
-        (make_v2_sync_result("run_b2_rc23", rsync_rc=23), "desktop", "run_b2_rc23", "/data"),
+        (make_sync_result("run_b2_rc23", rsync_rc=23), "desktop", "run_b2_rc23", "/data"),
         # Lone surrogate -> REJECTED!
-        (make_v2_sync_result("run_b7_surr", warnings=["bad\ud800char"]), "desktop", "run_b7_surr", "/data"),
+        (make_sync_result("run_b7_surr", warnings=["bad\ud800char"]), "desktop", "run_b7_surr", "/data"),
         # Round 10 Group 3: free-text-only anomaly (no code/params) -> REJECTED!
         (
-            make_v2_sync_result(
+            make_sync_result(
                 "run_r10_an1",
                 outcome="partial",
                 dirs_override=two_dir_partial_dirs,
@@ -188,7 +188,7 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
         ),
         # Round 10 Group 3: anomaly dir NOT in effective_config.dirs -> REJECTED!
         (
-            make_v2_sync_result(
+            make_sync_result(
                 "run_r10_an2",
                 outcome="partial",
                 dirs_override=two_dir_partial_dirs,
@@ -201,7 +201,7 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
         ),
         # Round 10 Group 3: truncated_fields outside fixed enum -> REJECTED!
         (
-            make_v2_sync_result(
+            make_sync_result(
                 "run_r10_tf1",
                 outcome="partial",
                 dirs_override=two_dir_partial_dirs,
@@ -222,7 +222,7 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
 
     # Round 10 Group 3: structured anomaly with extraneous `reason` is accepted AND `reason` is stripped!
     val_strip, err_strip = cvc.validate_sync_result(
-        make_v2_sync_result(
+        make_sync_result(
             "run_r10_strip",
             outcome="partial",
             dirs_override=two_dir_partial_dirs,
@@ -256,28 +256,28 @@ def test_sync_result_and_v2_report_contract_positive_and_negative() -> None:
 
     # 3) vault-contract-r9.md v2 report contract positive & negative cases
     for st in ("backed_up", "partial", "failed"):
-        rep = make_v2_report(status=st)
+        rep = make_round_record(status=st)
         assert cvc.validate_vault_report(rep, expected_source="desktop")[1] is None
 
     for bad_rep in (
-        make_v2_report(status="failed", ok=True),
-        make_v2_report(status="partial", ok=True),
-        make_v2_report(status="backed_up", ok=False),
-        make_v2_report(status="synced_awaiting_snapshot", ok=False),
-        make_v2_report(status="unreachable", ok=False),
-        make_v2_report(status="skipped_not_due", ok=False),
-        make_v2_report(source="laptop"),
-        {**make_v2_report(), "schema_version": 1},
-        {**make_v2_report(), "schema_version": 2},
-        {**make_v2_report(), "host_seq": -1},
-        {**make_v2_report(), "host_seq": True},
-        {**make_v2_report(), "extra": True},
-        {k: v for k, v in make_v2_report().items() if k != "last_success"},
-        make_v2_report(unreachable_since_last_report={"count": 2, "first": None, "last": None}),
-        make_v2_report(unreachable_since_last_report={"count": 0, "first": "2026-12-13T10:00:00Z", "last": None}),
-        make_v2_report(truncated=True, truncated_fields=["vault/sources/laptop"]),
-        make_v2_report(truncated=True, truncated_fields=["warnings"]),
-        make_v2_report(
+        make_round_record(status="failed", ok=True),
+        make_round_record(status="partial", ok=True),
+        make_round_record(status="backed_up", ok=False),
+        make_round_record(status="synced_awaiting_snapshot", ok=False),
+        make_round_record(status="unreachable", ok=False),
+        make_round_record(status="skipped_not_due", ok=False),
+        make_round_record(source="laptop"),
+        {**make_round_record(), "schema_version": 1},
+        {**make_round_record(), "schema_version": 2},
+        {**make_round_record(), "host_seq": -1},
+        {**make_round_record(), "host_seq": True},
+        {**make_round_record(), "extra": True},
+        {k: v for k, v in make_round_record().items() if k != "last_success"},
+        make_round_record(unreachable_since_last_report={"count": 2, "first": None, "last": None}),
+        make_round_record(unreachable_since_last_report={"count": 0, "first": "2026-12-13T10:00:00Z", "last": None}),
+        make_round_record(truncated=True, truncated_fields=["vault/sources/laptop"]),
+        make_round_record(truncated=True, truncated_fields=["warnings"]),
+        make_round_record(
             status="partial",
             anomalies=[
                 {
@@ -303,7 +303,7 @@ def test_optional_anomaly_params_only_pick_another_fixed_template() -> None:
                             "bytes_received": 0, "rsync_rc": 0}}
 
     def check(code: str, params: dict[str, int]) -> str | None:
-        res = make_v2_sync_result("run_opt_00001", outcome="partial", dirs_override=dirs, eff_override=eff,
+        res = make_sync_result("run_opt_00001", outcome="partial", dirs_override=dirs, eff_override=eff,
                                   anomalies=[{"dir": "/data/notes", "code": code, "params": params}])
         return cvc.validate_sync_result(res, expected_source="desktop", expected_run_id="run_opt_00001",
                                         expected_root="/data")[1]
@@ -454,7 +454,7 @@ def test_e2e_r9_host_driven_two_hosts_v2_contract_partial_throttle_offline_and_p
     assert read_json(lap["host_state"])["unreachable_since_last_report"]["count"] == 0
 
 
-ROUND_SHAPES = {   # what make_v2_sync_result needs for each outcome to be a valid result
+ROUND_SHAPES = {   # what make_sync_result needs for each outcome to be a valid result
     "synced": {}, "skipped_not_due": {},
     "partial": {"rsync_rc": 24, "errors": ["some files vanished"]},
     "empty": {"ok": True, "dirs_override": {}},
@@ -476,7 +476,7 @@ def test_a_round_reached_the_computer_only_when_it_ran_with_the_config_the_compu
     Each result is first checked with the container contract, as the host does."""
     cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_round_reached")
     kept = config != "none" and outcome != "unreachable"
-    raw = make_v2_sync_result("run_reach_0001", outcome=outcome, keep_all_days=7 if kept else None,
+    raw = make_sync_result("run_reach_0001", outcome=outcome, keep_all_days=7 if kept else None,
                               keep_daily_days=30 if kept else None, omit_eff=not kept, **ROUND_SHAPES[outcome])
     if kept:
         raw["effective_config"]["using_fallback_config"] = config == "cached"

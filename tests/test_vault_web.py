@@ -32,7 +32,7 @@ from conftest import PROJECT_ROOT, SYSTEM_DIR, load_script_module, read_json, wr
 from test_vault_day_uncertain import _zfs_snaps
 from test_vault_intake import HOST_KEY, OTHER_KEY, Host
 from test_vault_known_issues import T0
-from test_vault_report_order import _run_routed_snap, _setup_routed_env
+from test_vault_snap import _run_routed_snap, _setup_routed_env
 
 GATE_PATH = SYSTEM_DIR / "code-vault-gate"
 

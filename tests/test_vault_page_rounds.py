@@ -22,7 +22,7 @@ import fakezfs
 from conftest import CODE_VAULT_COMMON_PATH, SYSTEM_DIR, load_script_module, read_json, write_json
 from test_vault_known_issues import T0
 from test_vault_day_uncertain import _zfs_snaps
-from test_vault_report_order import _run_routed_snap, _setup_routed_env
+from test_vault_snap import _run_routed_snap, _setup_routed_env
 
 INTAKE_PATH = SYSTEM_DIR / "code-vault-intake"
 cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_page_rounds_test")

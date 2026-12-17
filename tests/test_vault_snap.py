@@ -9,6 +9,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ from conftest import (
 from test_vault_sync import setup_multi_sync_env
 
 
-def make_v2_sync_result(
+def make_sync_result(
     run_id: str,
     *,
     source: str = "desktop",
@@ -50,8 +51,6 @@ def make_v2_sync_result(
     anomalies: list[dict[str, Any]] | None = None,
     warnings: list[str] | None = None,
     errors: list[str] | None = None,
-    keep_all_days: int | None = 7,
-    keep_daily_days: int | None = 30,
     dirs_override: dict[str, Any] | None = None,
     eff_source_name: str | None = None,
     eff_override: dict[str, Any] | None = None,
@@ -59,7 +58,7 @@ def make_v2_sync_result(
     truncated: bool = False,
     truncated_fields: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build a schema_version=1 sync-result JSON object matching Round 9 code-vault-sync stdout."""
+    """A sync result (schema SYNC_RESULT_SCHEMA_VERSION) as code-vault-sync prints it."""
     ts_iso = datetime.datetime.fromtimestamp(int(now_ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     vdir = vault_dir or f"{vault_root}/projects"
     if synced is None:
@@ -74,7 +73,7 @@ def make_v2_sync_result(
         eff = None
     elif eff_override is not None:
         eff = eff_override
-    elif keep_all_days is not None and keep_daily_days is not None:
+    else:
         eff = {
             "root": vault_root,
             "source_name": eff_source_name if eff_source_name is not None else source,
@@ -84,12 +83,8 @@ def make_v2_sync_result(
             "keep_env": True,
             "respect_gitignore": True,
             "every_minutes": 20,
-            "keep_all_days": keep_all_days,
-            "keep_daily_days": keep_daily_days,
             "using_fallback_config": False,
         }
-    else:
-        eff = None
 
     if dirs_override is not None:
         dirs_map = dirs_override
@@ -109,7 +104,7 @@ def make_v2_sync_result(
         dirs_map = {}
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "source": source,
         "run_id": run_id,
         "outcome": outcome,
@@ -121,9 +116,6 @@ def make_v2_sync_result(
         "dirs": dirs_map,
         "anomalies": anoms,
         "stale_subtrees": [],
-        "triggered_by_nonce": None,
-        "keep_all_days": keep_all_days,
-        "keep_daily_days": keep_daily_days,
         "effective_config": eff,
         "warnings": warns,
         "errors": errs,
@@ -508,6 +500,45 @@ def run_snap(
     )
 
 
+# Routed rounds: the real code-vault-sync runs in the fake container (not the shim).
+def _sys_dir() -> Path:
+    override = os.environ.get("TEST_SYSTEM_DIR_OVERRIDE")
+    return Path(override) if override else SYSTEM_DIR
+
+
+def _setup_routed_env(tmp_path: Path, **kwargs: Any) -> dict[str, Any]:
+    p = setup_single_snap_env(tmp_path, **kwargs)
+    sdir = _sys_dir()
+    cfg = read_json(p["snap_cfg"])
+    cfg["container_sync_bin"] = str(sdir / "code-vault-sync")
+    write_json(p["snap_cfg"], cfg)
+    return p
+
+
+def _run_routed_snap(
+    p: dict[str, Any],
+    *,
+    now_ts: int,
+    args: list[str] | None = None,
+    pct_faults: dict[str, dict[str, Any]] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    sdir = _sys_dir()
+    merged = {"TEST_AGENT_BIN": str(sdir / "zfs-vault-agent")}
+    if extra_env:
+        merged.update(extra_env)
+    env = _build_snap_env(p, now_ts=now_ts, pct_faults=pct_faults, extra_env=merged)
+    snap_bin = str(sdir / "code-vault-snap") if os.environ.get("TEST_SYSTEM_DIR_OVERRIDE") else CODE_VAULT_SNAP_BIN
+    return subprocess.run(
+        [sys.executable, snap_bin, *(args or [])],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
 def run_snap_multi(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -566,7 +597,7 @@ def test_r9_item1_pct_nonzero_rc42_all_fail_partial_and_missing_stats(tmp_path: 
     r42 = run_snap(
         p,
         now_ts=t0,
-        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0), "sync_rc": 42}},
+        pct_faults={"desktop": {"sync_json": make_sync_result("__RUN_ID__", now_ts=t0), "sync_rc": 42}},
     )
     assert r42.returncode != 0 and "rc=42" in r42.stderr
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
@@ -575,7 +606,7 @@ def test_r9_item1_pct_nonzero_rc42_all_fail_partial_and_missing_stats(tmp_path: 
     assert rep42["status"] == "failed" and rep42["ok"] is False
 
     # Counterexample 2: sole directory has rsync_rc=255 while claiming outcome="partial" -> MUST be rejected & failed!
-    sole255 = make_v2_sync_result(
+    sole255 = make_sync_result(
         "__RUN_ID__",
         outcome="partial",
         rsync_rc=255,
@@ -589,7 +620,7 @@ def test_r9_item1_pct_nonzero_rc42_all_fail_partial_and_missing_stats(tmp_path: 
     assert read_json(p["report_path"])["status"] == "failed"
 
     # Counterexample 3: missing required stat fields (only {"rsync_rc": 0}) -> MUST be rejected & failed!
-    missing_stats = make_v2_sync_result(
+    missing_stats = make_sync_result(
         "__RUN_ID__",
         outcome="synced",
         dirs_override={"/data/projects": {"rsync_rc": 0}},
@@ -776,7 +807,7 @@ def test_r9_item4_effective_config_source_name_mismatch_and_b5_no_cross_host_lea
     t0 = 1797150000
 
     # desktop returns top-level source="desktop", BUT nested effective_config.source_name="laptop"!
-    nested_forged = make_v2_sync_result(
+    nested_forged = make_sync_result(
         "__RUN_ID__", source="desktop", eff_source_name="laptop", vault_root="/data", now_ts=t0
     )
     rc, _out, stderr = run_snap_multi(
@@ -1378,7 +1409,7 @@ def test_r10_group2_wrong_mirror_or_missing_run_marker_fails_zero_snaps(tmp_path
     r_stale = run_snap(
         p,
         now_ts=t0 + 1800,
-        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0 + 1800), "sync_rc": 0}},
+        pct_faults={"desktop": {"sync_json": make_sync_result("__RUN_ID__", now_ts=t0 + 1800), "sync_rc": 0}},
     )
     assert r_stale.returncode != 0
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
@@ -1392,7 +1423,7 @@ def test_r10_group2_wrong_mirror_or_missing_run_marker_fails_zero_snaps(tmp_path
     r_sym = run_snap(
         p,
         now_ts=t0 + 3600,
-        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0 + 3600), "sync_rc": 0}},
+        pct_faults={"desktop": {"sync_json": make_sync_result("__RUN_ID__", now_ts=t0 + 3600), "sync_rc": 0}},
     )
     assert r_sym.returncode != 0
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
@@ -1439,7 +1470,7 @@ def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(t
     }
 
     # Case 1: Malicious partial sync-result puts "vault/sources/laptop" into truncated_fields -> REJECTED outright, 0 snaps, ZERO leak!
-    bad_tf_sync = make_v2_sync_result(
+    bad_tf_sync = make_sync_result(
         "__RUN_ID__",
         source="desktop",
         outcome="partial",
@@ -1474,7 +1505,7 @@ def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(t
     # Case 2: Valid structured partial carrying poisoned free-text `reason`, poisoned `errors`, poisoned dir `error`,
     #         and sync-only `"warnings"` in `truncated_fields` -> host renders fixed Chinese template, strips free text,
     #         filters `truncated_fields` to report enum, and ZERO `"vault/sources/laptop"` appears anywhere in vault.json!
-    poisoned_partial = make_v2_sync_result(
+    poisoned_partial = make_sync_result(
         "__RUN_ID__",
         source="desktop",
         outcome="partial",

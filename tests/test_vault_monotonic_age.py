@@ -44,7 +44,7 @@ from conftest import (
 )
 from test_vault_snap import (
     _build_snap_env,
-    make_v2_sync_result,
+    make_sync_result,
     run_snap,
     setup_single_snap_env,
 )
@@ -999,9 +999,9 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
                 "/data/projects": {"files": 10, "deleted_files": 0, "files_transferred": 1, "bytes_transferred": 10, "bytes_received": 10, "rsync_rc": 0},
                 "/data/backup": {"files": 5, "deleted_files": 0, "files_transferred": 0, "bytes_transferred": 0, "bytes_received": 0, "rsync_rc": 23, "error": "rc=23"},
             }
-            res = make_v2_sync_result(run_id, outcome="partial", dirs_override=dirs, eff_override=eff, errors=["rc=23"], now_ts=int(sim["wall"]))
+            res = make_sync_result(run_id, outcome="partial", dirs_override=dirs, eff_override=eff, errors=["rc=23"], now_ts=int(sim["wall"]))
         else:
-            res = make_v2_sync_result(run_id, outcome="synced", now_ts=int(sim["wall"]))
+            res = make_sync_result(run_id, outcome="synced", now_ts=int(sim["wall"]))
         return res, None, None
 
     def _inproc_send_report(*, pct_bin: str, cfg: dict[str, Any], src_cfg: dict[str, Any], run_id: str, payload_bytes: bytes) -> str | None:
