@@ -182,8 +182,8 @@ TXT
 if [[ $PROGRAMS -eq 1 ]]; then
   cat <<'TXT'
 
-程序换回了 f3d0b72，保留规则也回到旧版：每台电脑按它自己设置里的 keep_all_days、keep_daily_days 清理（不少于最近 7 天全部保留、
-每天一份保留 30 天）。新版本里永久保留的每天一份，超过这个天数的会在之后的几轮里被删掉。
+程序换回了 f3d0b72，保留规则也回到旧版：每台电脑按它自己设置里的 keep_all_days、keep_daily_days 清理（不少于 /etc/code-vault/snap.json
+里的 keep_all_days、keep_daily_days_floor）。新版本里永久保留的每天一份，超过这个天数的会在之后的几轮里被删掉。
 已经运行过 deploy/pc/upgrade.py 的电脑也要换回旧版本：它的设置里已经没有 keep_all_days、keep_daily_days，f3d0b72 的程序
 读不懂，这台电脑的每一轮都会失败（不删任何时间点），直到电脑上换回旧版本、设置里加回这两项。现在没有把电脑换回旧版本的工具。
 TXT
