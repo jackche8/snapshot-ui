@@ -15,6 +15,7 @@
   "delay_ms": 0,
   "body": {
    "now": "2026-12-13T11:45:00Z",
+   "retention": "最近 7 天的时间点全部保留，更早的每天留一份，永久保留。备份只能在 PVE 上用命令删除。",
    "computers": [
     {
      "name": "desktop",
@@ -43,11 +44,7 @@
       "stopped": false
      },
      "last_seen": "2026-12-13T11:40:00Z",
-     "keep": {
-      "every_minutes": 20,
-      "keep_all_days": 7,
-      "keep_daily_days": 30
-     },
+     "every_minutes": 20,
      "backup_requested": false
     },
     {
@@ -75,7 +72,7 @@
       "stopped": false
      },
      "last_seen": null,
-     "keep": null,
+     "every_minutes": null,
      "backup_requested": false
     }
    ]

@@ -68,9 +68,9 @@ def test_fixtures_cover_every_required_state() -> None:
 
 
 def test_every_error_code_has_a_status_and_live_codes_come_from_common() -> None:
-    from snapshot_ui.contract import common
+    from vault_web.common import cvc
 
-    assert set(common().LIVE_ERRORS) <= set(contract.ERROR_STATUS)
+    assert set(cvc.LIVE_ERRORS) <= set(contract.ERROR_STATUS)
     for code in contract.ERROR_STATUS:
         status, body = contract.error_body(code)
         assert status == contract.ERROR_STATUS[code] and body["error"]["code"] == code and body["ok"] is False
@@ -149,7 +149,7 @@ def _roots() -> dict[str, str]:
 def _selection_errors(fx: dict) -> list[str]:
     """B10：勾选是否合法只由 common.canonical_selection 判断（契约只管结构）。成功的样例必须原样通过
     （已是规范形）；故意出错的样例得到的错误码必须就是 common 给的那个；revision 0 表示还没有保存过。"""
-    cvc, roots = contract.common(), _roots()
+    cvc, roots = contract.cvc, _roots()
     req, status, body = fx["request"], fx["response"]["status"], fx["response"]["body"]
     if req["method"] == "GET":
         sel = body["selection"]
@@ -175,7 +175,7 @@ def test_every_selection_in_the_fixtures_is_judged_by_common_alone() -> None:
 
 
 def test_history_entries_say_sensitive_by_the_rule_in_common() -> None:
-    cvc, seen = contract.common(), set()
+    cvc, seen = contract.cvc, set()
     for fx in FIXTURES.values():
         if fx["request"]["path"] == "/api/ls" and fx["response"]["status"] == 200:
             for e in fx["response"]["body"]["entries"]:
@@ -212,7 +212,7 @@ def test_two_computers_have_a_file_at_the_same_path_with_different_previews() ->
 
 
 def test_the_contract_takes_its_limits_from_common_and_judges_no_names() -> None:
-    cvc = contract.common()
+    cvc = contract.cvc
     assert (contract.MAX_UNITS, contract.MAX_UNIT_RULES) == (cvc.VAULT_MAX_DIRS, cvc.MAX_UNIT_RULES)
     # A request with names common refuses still has the right structure: the contract lets it through,
     # common decides (and the server answers with common's code).
@@ -225,7 +225,7 @@ def test_the_contract_takes_its_limits_from_common_and_judges_no_names() -> None
 
 def test_sensitive_files_follow_the_one_rule_in_common_live_and_history() -> None:
     """决定 #17：名单只在 common 里；实时和历史一样不给内容，也不能经浏览器下载。"""
-    cvc = contract.common()
+    cvc = contract.cvc
     for name, fx in FIXTURES.items():
         req, status, body = fx["request"], fx["response"]["status"], fx["response"]["body"]
         if status == 200 and req["path"] == "/api/live/ls":
@@ -328,6 +328,12 @@ BROKEN = {
     "empty computer with items": ("overview__mixed",
                                   lambda fx: fx["response"]["body"]["computers"][4]["selection"].update(items=2)),
     "overview without the server time": ("overview__mixed", lambda fx: fx["response"]["body"].pop("now")),
+    # 保留规则只有宿主机程序里的那一条：总览照抄，不能缺、不能改写，也不再有每台电脑的保留天数
+    "overview without the retention rule": ("overview__mixed", lambda fx: fx["response"]["body"].pop("retention")),
+    "overview with a retention rule of its own": ("overview__mixed",
+                                                  lambda fx: fx["response"]["body"].update(retention="保留 30 天")),
+    "retention days per computer": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0].update(
+        keep={"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30})),
     "history text preview without truncated": ("history_preview__text", lambda fx: fx["response"]["body"].pop("truncated")),
     "history directory with a size": ("ls__desktop_root", lambda fx: _root_entries(fx)[0].update(size=5)),
     "history time as ISO (A uses Unix seconds)": ("ls__desktop_root",
@@ -435,11 +441,11 @@ def test_phase_1_has_one_root_or_none_only_when_failed_because_it_is_not_known()
         assert [e for e in roots([], state=state) if "roots may be empty" in e], state
     assert roots(["/data", "/home/x"]) and roots(["data"])
     unknown = [c for c in FIXTURES["overview__root_unknown"]["response"]["body"]["computers"] if not c["roots"]]
-    assert [(c["state"], c["reason"]) for c in unknown] == [("failed", contract.common().NO_ROOT_TEXT)]
+    assert [(c["state"], c["reason"]) for c in unknown] == [("failed", contract.cvc.NO_ROOT_TEXT)]
     refused = FIXTURES["live_ls__root_unknown"]["response"]
     assert FIXTURES["live_ls__root_unknown"]["request"]["query"]["source"] == unknown[0]["name"]
     assert refused == {"status": 422, "delay_ms": 0, "body": {"ok": False, "error": {
-        "code": "host_refused", "message": contract.common().NO_ROOT_TEXT}}}
+        "code": "host_refused", "message": contract.cvc.NO_ROOT_TEXT}}}
 
 
 def test_fixtures_are_plain_json_with_stable_formatting() -> None:

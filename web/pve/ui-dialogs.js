@@ -4,7 +4,7 @@ import {
   baseName,
   expiryText,
   joinedInfo,
-  keepText,
+  retentionText,
   noticeText,
   restoreTargetPath,
   snapLabel,
@@ -141,7 +141,7 @@ function changeBlock(L) {
   ]
 }
 
-export function openConfirmSaveDialog({ dialogs, computer, flow, lists, notices, onConfirm, onCancel }) {
+export function openConfirmSaveDialog({ dialogs, retention, flow, lists, notices, onConfirm, onCancel }) {
   const removes = [...lists.places, ...lists.ops].some((r) => !r.add)
   let confirmed = false
   const dlg = dialogs.open({
@@ -165,7 +165,7 @@ export function openConfirmSaveDialog({ dialogs, computer, flow, lists, notices,
             notices.map((n) => h('li', null, icon('i-info', 's c-teal'), h('span', null, noticeText(n) || n.code))),
           )
         : null,
-      removes ? h('div', { class: 'keep-box' }, icon('i-shield', 's c-teal'), h('span', null, keepText(computer.keep))) : null,
+      removes ? h('div', { class: 'keep-box' }, icon('i-shield', 's c-teal'), h('span', null, retentionText(retention))) : null,
       h('p', { class: 'mute' }, '保存后，下一次成功备份时生效。'),
     ),
     footer: [

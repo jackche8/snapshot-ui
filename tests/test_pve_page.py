@@ -55,15 +55,15 @@ def fixture(name: str) -> dict[str, Any]:
 
 
 def widened_over(saved: str, selection: dict[str, Any]) -> list[str]:
-    from snapshot_ui.contract import common
+    from vault_web.common import cvc
 
-    return common().selection_widened(fixture(saved)["response"]["body"]["selection"], selection)
+    return cvc.selection_widened(fixture(saved)["response"]["body"]["selection"], selection)
 
 
 def narrowed_over(saved: str, selection: dict[str, Any]) -> list[str]:
-    from snapshot_ui.contract import common
+    from vault_web.common import cvc
 
-    return common().selection_narrowed(fixture(saved)["response"]["body"]["selection"], selection)
+    return cvc.selection_narrowed(fixture(saved)["response"]["body"]["selection"], selection)
 
 
 def until(cond: Any, what: str, timeout: float = 8.0) -> None:
@@ -484,7 +484,7 @@ def test_page_files_keep_to_the_rules(joiner: tuple[Any, Web]) -> None:
     called = set(re.findall(r"'(/api/[a-z/-]+)'", js))
     assert called and called <= {path for _m, path in contract.ENDPOINTS}, called - {path for _m, path in contract.ENDPOINTS}
     assert "/api/dirs" not in called
-    assert not re.search(r"/api/[a-z/-]*(delete|destroy|release|rollback|prune|hold|retention)|keep_all_days\s*:|keep_daily_days\s*:", js, re.I)
+    assert not re.search(r"/api/[a-z/-]*(delete|destroy|release|rollback|prune|hold|retention)|keep_all_days|keep_daily_days|keepText", js, re.I)
     assert "method: 'DELETE'" not in js and "'PUT'" not in js
     assert not re.search(r"\d+\s*天|每\s*\d+\s*分钟", js)
     assert not re.search(r"\d+\s*(?:分钟|小时)内有效", js)

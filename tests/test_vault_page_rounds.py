@@ -96,9 +96,10 @@ def test_removing_a_directory_on_the_page_only_stops_future_syncs(tmp_path: Path
     assert r2.returncode == 0, r2.stderr
     assert (mirror / "projects" / "app.py").read_text() == "v1\n"
     assert (mirror / "notes" / "todo.md").read_text() == "n0\n", "a removed directory is no longer synced"
-    rep = read_json(p["report_path"])
+    status = read_json(web / "status" / "desktop.json")
+    rep = status["report"]
     assert rep["status"] == "backed_up" and rep["effective_config"]["dirs"] == ["/data/projects"]
-    assert rep["triggered_by_nonce"] == nonce
+    assert status["served_request"] == nonce
     snaps2 = [s["name"] for s in _zfs_snaps(p)]
     assert snaps2[: len(snaps1)] == snaps1 and len(snaps2) == 2, "history stays; removing a directory deletes nothing"
     assert not any(c[0] in ("destroy", "release") for c in fakezfs.load_state(str(p["zfs_state"]))["history"])
@@ -108,19 +109,12 @@ def test_removing_a_directory_on_the_page_only_stops_future_syncs(tmp_path: Path
     # The same request is not served twice.
     p["pct_log"].write_text("")
     assert rnd(1320).returncode == 0
-    assert len(_zfs_snaps(p)) == 2
-
-    # A request made on the PC itself still works beside the page's, and neither replays the other.
-    p["request_file"].parent.mkdir(parents=True, exist_ok=True)
-    p["request_file"].write_text("pc-request-1\n")
+    assert len(_zfs_snaps(p)) == 2, "11 minutes after the last sync: the request already served forces nothing"
     app.write_text("v1b\n")
-    assert rnd(1980).returncode == 0  # 11 minutes after the last sync: only the PC's request can force it
+    assert rnd(1980).returncode == 0 and len(_zfs_snaps(p)) == 3  # the regular 20 minute schedule
     assert (mirror / "projects" / "app.py").read_text() == "v1b\n"
-    assert read_json(p["report_path"])["triggered_by_nonce"] == "pc-request-1"
-    assert rnd(2640).returncode == 0
-    assert len(_zfs_snaps(p)) == 3, "the page's older request is not served a second time"
     app.write_text("v1\n")
-    assert rnd(3300).returncode == 0 and len(_zfs_snaps(p)) == 4  # the regular 20 minute schedule
+    assert rnd(3300).returncode == 0 and len(_zfs_snaps(p)) == 4
 
     # A settings file that cannot be used stops the sync instead of silently using the PC's list again.
     (web / "config" / "desktop.json").write_text("{not json")

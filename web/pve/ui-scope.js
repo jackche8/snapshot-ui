@@ -14,7 +14,7 @@ import {
   footSummary,
   isUnitDir,
   joinPath,
-  keepText,
+  retentionText,
   shownCheck,
   sizeCell,
   toggleSel,
@@ -313,7 +313,7 @@ export function ScopeRulesPanel(props) {
 }
 
 export function ScopeSaveBar(props, callbacks) {
-  const { current, dirty = false, pending = [], submitted = false, busyText = '', freezing = null, reading = false, baseMoved = false } = props
+  const { current, retention = '', dirty = false, pending = [], submitted = false, busyText = '', freezing = null, reading = false, baseMoved = false } = props
   const { onUndo, onSave, onRecheck } = callbacks
 
   if (!current) return h('div', { class: 'savebar', role: 'status' })
@@ -342,7 +342,7 @@ export function ScopeSaveBar(props, callbacks) {
         adds.length ? [h('span', { class: 'plus' }, `新增 ${adds.length} 项`), h('span', { class: 'mute' }, `（${fmtNames(adds)}）`)] : null,
         dels.length ? [h('span', { class: 'minus' }, `取消 ${dels.length} 项`), h('span', { class: 'mute' }, `（${fmtNames(dels)}）`)] : null,
         !adds.length && !dels.length ? h('span', { class: 'mute' }, '勾选有调整') : null,
-        dels.length ? h('span', { class: 'keepline' }, keepText(current.keep, true)) : null,
+        dels.length ? h('span', { class: 'keepline' }, retentionText(retention, true)) : null,
       ),
       btn('', 'i-undo', '撤销', () => onUndo(), { disabled: !!busyText, key: 'foot:undo' }),
       btn('pri', 'i-check', !freezing ? '保存' : freezing.sending ? '正在保存…' : '正在确认…', () => onSave(), {

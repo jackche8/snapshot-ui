@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # never leave system/__pycache__ behind (tests assert the agent is loaded without one)
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "system"))
-import code_vault_common as cvc  # noqa: E402  (the one sensitive-name rule, decision #17)
+import code_vault_common as cvc  # noqa: E402  (the one sensitive-name rule, decision #17; the retention text)
 
 OUT = Path(sys.argv[1])
 MADE: dict[str, str] = {}  # 样例名 → JSON 文本；全部生成完、核对过目录之后才写
@@ -48,7 +48,6 @@ def sel(*units):
 
 DOCS, NOTES, PROJECTS = unit("/data/docs"), unit("/data/notes", ["todo.md", "plan/", "build/"]), unit("/data/projects", None, ["old/", "a[1].log"])
 SELECTION = sel(PROJECTS, DOCS, NOTES)
-KEEP = {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
 
 
 def computer(name, **kw):
@@ -58,7 +57,7 @@ def computer(name, **kw):
         "selection": {"revision": 7, "applied_revision": 7, "pending_revision": None, "items": 3,
                       "bytes": 8_412_331_008, "files": 212_440, "stats_at": T_PREV, "pending_items": 0},
         "vault_usage": {"used": 41_875_931_136, "quota": 53_687_091_200, "percent": 78.0, "warn": False, "stopped": False},
-        "last_seen": T, "keep": KEEP, "backup_requested": False,
+        "last_seen": T, "every_minutes": 20, "backup_requested": False,
     }
     for k, v in kw.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):
@@ -116,11 +115,11 @@ def others():
                 vault_usage={"used": 47_244_640_256, "quota": 53_687_091_200, "percent": 88.0, "warn": True}),
        computer("studio", state="failed", reason="同步容器执行失败（退出码 1）：PVE 上保存的目录设置无效",
                 selection={"revision": 3, "applied_revision": 3, "items": 3, "bytes": 912_680_550, "files": 7_310}),
-       computer("newpc", state="waiting", reason="已加入，等待第一轮备份", last_backup=None, keep=None, backup_requested=True,
+       computer("newpc", state="waiting", reason="已加入，等待第一轮备份", last_backup=None, every_minutes=None, backup_requested=True,
                 selection={"revision": 1, "applied_revision": None, "pending_revision": 1, "items": 1, "bytes": None,
                            "files": None, "stats_at": None, "pending_items": 1},
                 vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0}),
-       computer("spare", state="empty", reason="还没有勾选要备份的内容", last_backup=None, keep=None,
+       computer("spare", state="empty", reason="还没有勾选要备份的内容", last_backup=None, every_minutes=None,
                 selection=EMPTY_SEL, vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0}),
     ]
 
@@ -130,28 +129,28 @@ fx("overview__mixed", ["normal", "offline", "failed", "waiting", "quota_warn", "
    "五台电脑：desktop 正常（有未生效的新勾选）；laptop 离线（最后在线 09:12，用量接近配额）；studio 失败；"
    "newpc 刚加入、等第一轮、已请求立即备份；spare 什么都没选。now 是服务器当前时间",
    "GET", "/api/overview", {}, 200,
-   {"now": NOW, "computers": [computer("desktop", selection=DESKTOP_PENDING), *others()]})
+   {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [computer("desktop", selection=DESKTOP_PENDING), *others()]})
 fx("overview__desktop_offline", ["offline", "offline_after_dry_run"],
    "和 overview__mixed 相同，只是 desktop 在 11:44 离线了（晚于 11:20 的最后一次备份）：用来测「试算之后电脑才离线」，"
    "这时 widens=true 的保存要拦下",
    "GET", "/api/overview", {}, 200,
-   {"now": NOW, "computers": [computer("desktop", online=False, state="offline", reason=OFFLINE_MSG,
+   {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [computer("desktop", online=False, state="offline", reason=OFFLINE_MSG,
                                        last_seen="2026-12-13T11:44:00Z", selection=DESKTOP_PENDING), *others()]})
 fx("overview__quota_stopped", ["quota_stopped"], "数据集用量达到上限，已停止备份（不会删除快照）",
-   "GET", "/api/overview", {}, 200, {"now": NOW, "computers": [
+   "GET", "/api/overview", {}, 200, {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [
        computer("desktop", state="failed", reason="保险库数据集用量超过配额上限，已停止备份（不会删除快照）",
                 vault_usage={"used": 51_539_607_552, "quota": 53_687_091_200, "percent": 96.0, "warn": True, "stopped": True})]})
 fx("overview__no_computers", ["no_computers"], "还没有加入任何电脑", "GET", "/api/overview", {}, 200,
-   {"now": NOW, "computers": []})
+   {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": []})
 # 主管裁决：不知道根目录时不拿 / 顶替（服务端 Service._computer）
 ROOT_UNKNOWN = computer("oldpc", state="failed", reason=cvc.NO_ROOT_TEXT, roots=[], last_backup=None, last_seen=None,
-                        keep=None, selection=EMPTY_SEL,
+                        every_minutes=None, selection=EMPTY_SEL,
                         vault_usage={"used": None, "quota": None, "percent": None, "warn": False, "stopped": False})
 fx("overview__root_unknown", ["root_unknown", "failed"],
    "oldpc 不知道根目录（没有加入记录，也还没有一轮连上过它）：roots 为空、state failed，说明请重新加入。"
    "页面不能拿 / 当根目录：实时浏览、预览、读取和保存勾选、立即备份都会被拒绝（live_ls__root_unknown）。"
    "离线的电脑优先显示 offline，那时 roots 也可能为空",
-   "GET", "/api/overview", {}, 200, {"now": NOW, "computers": [computer("desktop"), ROOT_UNKNOWN]})
+   "GET", "/api/overview", {}, 200, {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [computer("desktop"), ROOT_UNKNOWN]})
 
 # ======================================================================= live ls (desktop, root /data)
 LS = "/api/live/ls"
