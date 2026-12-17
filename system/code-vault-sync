@@ -3,11 +3,10 @@
 
 Invoked per source inside the container as isolated user `vs-<name>`:
   - `code-vault-sync sync --source <name> --run-id <run_id>`
-      Performs schedule/nonce check + rrsync pull into `/mirror/<name>`, emits ONE bounded (<=256KB)
-      JSON result object to stdout (no sync-result.json file handoff).
-  - `code-vault-sync report --source <name> --run-id <run_id>`
-      Reads host-authoritative report JSON (<=256KB) from stdin and delivers it to `<name>`'s
-      `zfs-vault-agent report` using `<name>`'s dedicated SSH report key.
+      Fetches the computer's vault config (`zfs-vault-agent config`, over `<name>`'s agent key, named
+      report_key in sync.json), checks the schedule and the PVE page's "back up now" request, pulls
+      with rrsync into `/mirror/<name>`, emits ONE bounded (<=256KB) JSON result object to stdout
+      (no sync-result.json file handoff).  Nothing is ever sent back to the computer.
   - `code-vault-sync browse --source <name> --verb ls|preview --root-index 0 --rel <rel> [--cursor N]`
       As `vb-<name>`, for host `code-vault-live`: lists one folder or reads one small file on the
       computer through its existing `rrsync -ro` line (design §2); prints one JSON line.
@@ -350,7 +349,6 @@ def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "last_success": None,
             "last_success_start": None,
             "last_valid_vault_config": None,
-            "last_request_nonce": None,
             "last_host_request_nonce": None,
             "dir_file_counts": {},
             "known_dirs": [],
@@ -368,7 +366,6 @@ def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         data = cvc.load_json_no_dup_keys(raw_bytes.decode("utf-8", errors="strict"))
         if not isinstance(data, dict):
             return {}, True, f"corrupt sync state file {state_path}: root is not JSON object"
-        data.setdefault("last_request_nonce", None)
         data.setdefault("last_host_request_nonce", None)
         data.setdefault("dir_file_counts", {})
         data.setdefault("known_dirs", [])
@@ -376,7 +373,6 @@ def load_sync_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         if (
             not isinstance(data["dir_file_counts"], dict)
             or not isinstance(data["known_dirs"], list)
-            or (data["last_request_nonce"] is not None and not isinstance(data["last_request_nonce"], str))
             or (data["last_host_request_nonce"] is not None and not isinstance(data["last_host_request_nonce"], str))
             or (data["unreachable"] is not None and not isinstance(data["unreachable"], dict))
         ):
@@ -442,8 +438,8 @@ def _detect_stdout_identity_mismatch(out_b: bytes, expected_source: str) -> str 
 def fetch_remote_vault_config(
     src: dict[str, Any],
     ssh_bin: str,
-) -> tuple[dict[str, Any] | None, str | None, str, str | None]:
-    """Fetch vault config + request_nonce via `zfs-vault-agent config` for one source."""
+) -> tuple[dict[str, Any] | None, str, str | None]:
+    """Fetch the computer's vault config via `zfs-vault-agent config`: (config, kind, error)."""
     cmd = _build_ssh_base_args(
         ssh_bin,
         src["report_key"],
@@ -462,59 +458,55 @@ def fetch_remote_vault_config(
         timed_out = "timed out" in bound_err.lower()
         kind = classify_ssh_failure(rc, err_txt, timed_out=timed_out)
         if kind == "unreachable":
-            return None, None, "unreachable", f"host unreachable during config fetch: {bound_err}"
-        return None, None, "auth_or_protocol", f"remote config fetch failed: {bound_err}"
+            return None, "unreachable", f"host unreachable during config fetch: {bound_err}"
+        return None, "auth_or_protocol", f"remote config fetch failed: {bound_err}"
 
     # Ruling #2 (Round 10): Even when remote exits non-zero, check stdout for explicit source_name conflict FIRST
     # so an identity mismatch NEVER falls back to cached config!
     id_mismatch_err = _detect_stdout_identity_mismatch(out_b, src["name"])
     if id_mismatch_err is not None:
-        return None, None, "identity_mismatch", id_mismatch_err
+        return None, "identity_mismatch", id_mismatch_err
 
     if rc != 0:
         kind = classify_ssh_failure(rc, err_txt, timed_out=False)
         if kind == "unreachable":
-            return None, None, "unreachable", f"host unreachable (rc={rc}): {err_txt}"
+            return None, "unreachable", f"host unreachable (rc={rc}): {err_txt}"
         if kind == "auth_or_protocol":
-            return None, None, "auth_or_protocol", f"SSH authentication/protocol failure (rc={rc}): {err_txt}"
-        return None, None, "invalid_config", f"zfs-vault-agent config failed (rc={rc}): {err_txt}"
+            return None, "auth_or_protocol", f"SSH authentication/protocol failure (rc={rc}): {err_txt}"
+        return None, "invalid_config", f"zfs-vault-agent config failed (rc={rc}): {err_txt}"
 
     if not out_b:
-        return None, None, "invalid_config", "zfs-vault-agent config returned empty output"
+        return None, "invalid_config", "zfs-vault-agent config returned empty output"
     if len(out_b) > cvc.MAX_REMOTE_CONFIG_BYTES:
-        return None, None, "invalid_config", f"remote config exceeds {cvc.MAX_REMOTE_CONFIG_BYTES} bytes"
+        return None, "invalid_config", f"remote config exceeds {cvc.MAX_REMOTE_CONFIG_BYTES} bytes"
 
     try:
         parsed = cvc.load_json_no_dup_keys(out_b.decode("utf-8", errors="strict"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        return None, None, "invalid_config", f"remote config is not valid JSON: {exc}"
+        return None, "invalid_config", f"remote config is not valid JSON: {exc}"
 
     if not isinstance(parsed, dict):
-        return None, None, "invalid_config", "remote config must be a JSON object"
+        return None, "invalid_config", "remote config must be a JSON object"
 
     # Ruling #6 (B4): Check remote source_name BEFORE fallback — mismatch/missing aborts immediately without cache!
     raw_sn = parsed.get("source_name")
     if raw_sn != src["name"]:
         return (
             None,
-            None,
             "identity_mismatch",
             f"remote config source_name mismatch (expected {src['name']!r}, got {raw_sn!r})",
         )
 
-    request_nonce = cvc.validate_request_nonce(parsed.get("request_nonce"))
-    vault_only = {k: v for k, v in parsed.items() if k != "request_nonce"}
-    validated, val_err = cvc.validate_vault_config(vault_only, expected_root=src["rrsync_root"])
+    validated, val_err = cvc.validate_vault_config(parsed, expected_root=src["rrsync_root"])
     if val_err or validated is None:
-        return None, request_nonce, "invalid_config", val_err or "invalid remote vault config"
+        return None, "invalid_config", val_err or "invalid remote vault config"
     if validated.get("source_name") != src["name"]:
         return (
-            None,
             None,
             "identity_mismatch",
             f"remote config source_name mismatch (expected {src['name']!r})",
         )
-    return validated, request_nonce, "ok", None
+    return validated, "ok", None
 
 
 def _safe_components(path_str: str) -> list[str]:
@@ -1059,7 +1051,7 @@ def _emit_bounded_sync_result(
 
     def _fallback(actual_size: int) -> dict[str, Any]:
         return {
-            "schema_version": 1,
+            "schema_version": cvc.SYNC_RESULT_SCHEMA_VERSION,
             "source": source_name,
             "run_id": run_id,
             "outcome": "failed",
@@ -1071,9 +1063,6 @@ def _emit_bounded_sync_result(
             "dirs": {},
             "anomalies": [],
             "stale_subtrees": [],
-            "triggered_by_nonce": None,
-            "keep_all_days": None,
-            "keep_daily_days": None,
             "effective_config": None,
             "warnings": [],
             "errors": [
@@ -1153,7 +1142,7 @@ def cmd_sync(
             print(f"ERROR: {msg}", file=sys.stderr)
             _emit_bounded_sync_result(
                 {
-                    "schema_version": 1,
+                    "schema_version": cvc.SYNC_RESULT_SCHEMA_VERSION,
                     "source": source_name,
                     "run_id": run_id,
                     "outcome": "failed",
@@ -1165,9 +1154,6 @@ def cmd_sync(
                     "dirs": {},
                     "anomalies": [],
                     "stale_subtrees": [],
-                    "triggered_by_nonce": None,
-                    "keep_all_days": None,
-                    "keep_daily_days": None,
                     "effective_config": None,
                     "warnings": [],
                     "errors": [msg],
@@ -1191,7 +1177,6 @@ def cmd_sync(
         state_corrupt = False
         active_vault: dict[str, Any] | None = None
         using_fallback = False
-        triggered_by_nonce: str | None = None
         unit_rules: dict[str, list[str]] | None = None
         selection_units: list[dict[str, Any]] = []
         selected_sizes: dict[str, dict[str, int]] = {}
@@ -1219,10 +1204,8 @@ def cmd_sync(
                 cached_valid = None
                 cached_err = "cached config source_name does not match source identity"
 
-            # Step 1: Fetch remote vault config + optional request_nonce via SSH.
-            remote_vault, request_nonce, fetch_kind, remote_err = fetch_remote_vault_config(
-                src, ssh_bin
-            )
+            # Step 1: Fetch the computer's vault config via SSH.
+            remote_vault, fetch_kind, remote_err = fetch_remote_vault_config(src, ssh_bin)
 
             if fetch_kind == "unreachable":
                 unreachable_info = _record_unreachable(state, started_at)
@@ -1235,7 +1218,7 @@ def cmd_sync(
                 )
                 _, used_fb = _emit_bounded_sync_result(
                     {
-                        "schema_version": 1,
+                        "schema_version": cvc.SYNC_RESULT_SCHEMA_VERSION,
                         "source": source_name,
                         "run_id": run_id,
                         "outcome": "unreachable",
@@ -1247,9 +1230,6 @@ def cmd_sync(
                         "dirs": {},
                         "anomalies": [],
                         "stale_subtrees": [],
-                        "triggered_by_nonce": None,
-                        "keep_all_days": cached_valid["keep_all_days"] if cached_valid else None,
-                        "keep_daily_days": cached_valid["keep_daily_days"] if cached_valid else None,
                         "effective_config": eff_out,
                         "warnings": [],
                         "errors": [],
@@ -1291,7 +1271,7 @@ def cmd_sync(
                 ))
 
             # Part B: directories and excludes managed on the PVE page replace the PC's own lists.
-            # Identity, root, schedule and retention still come from the PC's validated config.
+            # Identity, root and schedule still come from the PC's validated config.
             if host_input is not None:
                 if host_input.get("vault") is not None and active_vault is not None and not errors:
                     merged, merge_err = cvc.apply_host_vault(
@@ -1317,19 +1297,13 @@ def cmd_sync(
                         selection_units = selection["units"]
                         applied_revision = host_input["revision"]
 
-            # Step 2: Schedule gate + immediate backup request_nonce override.
-            # A request can come from the PC (its request file) or from the PVE page (handed over by
-            # the host).  Each is remembered on its own, so serving one never replays the other.
+            # Step 2: Schedule gate; a "back up now" request from the PVE page (handed over by the host)
+            # runs the round at once, and is remembered so it is served only once.
             host_nonce = host_input.get("request_nonce") if host_input is not None else None
-            pc_forced = request_nonce is not None and request_nonce != state.get("last_request_nonce")
-            host_forced = host_nonce is not None and host_nonce != state.get("last_host_request_nonce")
-            force_immediate = pc_forced or host_forced
-            served_nonce = request_nonce if pc_forced else host_nonce if host_forced else None
+            force_immediate = host_nonce is not None and host_nonce != state.get("last_host_request_nonce")
 
             def mark_requests_served() -> None:
-                if pc_forced:
-                    state["last_request_nonce"] = request_nonce
-                if host_forced:
+                if force_immediate:
                     state["last_host_request_nonce"] = host_nonce
 
             # A2: an empty vault.dirs is a valid config. Nothing is synced, the mirror is not touched
@@ -1341,7 +1315,7 @@ def cmd_sync(
                     save_sync_state(sync_state_path, state)
                 _, used_fb = _emit_bounded_sync_result(
                     {
-                        "schema_version": 1,
+                        "schema_version": cvc.SYNC_RESULT_SCHEMA_VERSION,
                         "source": source_name,
                         "run_id": run_id,
                         "outcome": "empty",
@@ -1353,9 +1327,6 @@ def cmd_sync(
                         "dirs": {},
                         "anomalies": [],
                         "stale_subtrees": [],
-                        "triggered_by_nonce": served_nonce,
-                        "keep_all_days": active_vault["keep_all_days"],
-                        "keep_daily_days": active_vault["keep_daily_days"],
                         "effective_config": {**active_vault, "using_fallback_config": using_fallback},
                         "warnings": warnings,
                         "errors": [],
@@ -1379,7 +1350,7 @@ def cmd_sync(
                         eff_skip = {**active_vault, "using_fallback_config": using_fallback}
                         _, used_fb = _emit_bounded_sync_result(
                             {
-                                "schema_version": 1,
+                                "schema_version": cvc.SYNC_RESULT_SCHEMA_VERSION,
                                 "source": source_name,
                                 "run_id": run_id,
                                 "outcome": "skipped_not_due",
@@ -1391,9 +1362,6 @@ def cmd_sync(
                                 "dirs": {},
                                 "anomalies": [],
                                 "stale_subtrees": [],
-                                "triggered_by_nonce": None,
-                                "keep_all_days": active_vault["keep_all_days"],
-                                "keep_daily_days": active_vault["keep_daily_days"],
                                 "effective_config": eff_skip,
                                 "warnings": warnings,
                                 "errors": [],
@@ -1406,9 +1374,6 @@ def cmd_sync(
                             expected_root=src["rrsync_root"],
                         )
                         return 1 if used_fb else 0
-
-            if force_immediate:
-                triggered_by_nonce = served_nonce
 
             # Step 3 & 4: Mirror dir preparation + per-directory rsync into /mirror/<name>.
             pre_sync_failed = bool(errors)
@@ -1606,7 +1571,7 @@ def cmd_sync(
             eff_cfg_out["using_fallback_config"] = using_fallback
 
         raw_sync_result = {
-            "schema_version": 1,
+            "schema_version": cvc.SYNC_RESULT_SCHEMA_VERSION,
             "source": source_name,
             "run_id": run_id,
             "outcome": outcome,
@@ -1618,11 +1583,8 @@ def cmd_sync(
             "dirs": {} if outcome == "unreachable" else dirs_report,
             "anomalies": [] if outcome == "unreachable" else anomalies,
             "stale_subtrees": [] if outcome == "unreachable" else stale_subtrees,
-            "triggered_by_nonce": None if outcome == "unreachable" else triggered_by_nonce,
             "applied_revision": applied_revision if outcome in ("synced", "partial") else None,
             "selected_sizes": selected_sizes if outcome in ("synced", "partial") else {},
-            "keep_all_days": active_vault["keep_all_days"] if active_vault else None,
-            "keep_daily_days": active_vault["keep_daily_days"] if active_vault else None,
             "effective_config": eff_cfg_out,
             "warnings": [] if outcome == "unreachable" else warnings,
             "errors": [] if outcome == "unreachable" else errors,
@@ -1650,64 +1612,6 @@ def cmd_sync(
         # Ruling #4: Exit 0 for valid structured non-failed outcomes (synced, partial, skipped_not_due, unreachable);
         # exit 1 for failed so host treats any non-zero pct exit code unconditionally as failed!
         return 0 if emitted["outcome"] in ("synced", "partial", "skipped_not_due", "unreachable", "empty") else 1
-
-
-def cmd_report(
-    cfg: dict[str, Any],
-    source_name: str,
-    run_id: str,
-    *,
-    ssh_bin: str,
-    logger_bin: str,
-) -> int:
-    src = cfg["sources"].get(source_name)
-    if src is None:
-        print(f"ERROR: unknown source in sync.json: {source_name}", file=sys.stderr)
-        return 2
-
-    raw_bytes = sys.stdin.buffer.read(cvc.MAX_REPORT_BYTES + 1)
-    if not raw_bytes:
-        print("ERROR: empty report payload on stdin", file=sys.stderr)
-        return 2
-    if len(raw_bytes) > cvc.MAX_REPORT_BYTES:
-        print(f"ERROR: report payload exceeds {cvc.MAX_REPORT_BYTES} bytes", file=sys.stderr)
-        return 2
-
-    try:
-        parsed = cvc.load_json_no_dup_keys(raw_bytes.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        print(f"ERROR: invalid report JSON on stdin: {exc}", file=sys.stderr)
-        return 2
-
-    validated, val_err = cvc.validate_vault_report(parsed, expected_source=source_name)
-    if val_err or validated is None:
-        print(f"ERROR: invalid report payload: {val_err}", file=sys.stderr)
-        return 2
-    if validated.get("run_id") != run_id:
-        print("ERROR: report run_id does not match --run-id", file=sys.stderr)
-        return 2
-
-    cmd = _build_ssh_base_args(
-        ssh_bin,
-        src["report_key"],
-        src["port"],
-        src["ssh_connect_timeout"],
-        src["known_hosts"],
-    ) + [src["report_target"], "report"]
-
-    rc, _out, err_b, bound_err = cvc.run_bounded(
-        cmd,
-        stdin_data=raw_bytes,
-        max_bytes=cvc.MAX_SUBPROCESS_OUTPUT_BYTES,
-        timeout=max(src["ssh_connect_timeout"] + 30, 60),
-    )
-    if bound_err or rc != 0:
-        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
-        msg = f"[{source_name}] report delivery failed (run_id={run_id}, rc={rc}): {err_txt}"
-        print(f"ERROR: {msg}", file=sys.stderr)
-        cvc.log_msg(logger_bin, "code-vault-sync", f"ERROR: {msg}")
-        return 1
-    return 0
 
 
 # ---------------------------------------------------------------- live browsing (design §2)
@@ -2076,8 +1980,8 @@ def cmd_browse(cfg: dict[str, Any], argv: list[str], *, rsync_bin: str, ssh_bin:
 
 
 def parse_cli_args(argv: list[str]) -> tuple[str | None, str | None, str | None, str | None]:
-    if not argv or argv[0] not in ("sync", "report"):
-        return None, None, None, "usage: code-vault-sync <sync|report> --source <name> --run-id <id>"
+    if not argv or argv[0] != "sync":
+        return None, None, None, "usage: code-vault-sync sync --source <name> --run-id <id>"
     subcmd = argv[0]
     source_name: str | None = None
     run_id: str | None = None
@@ -2174,22 +2078,14 @@ def main(argv: list[str] | None = None) -> int:
         cvc.log_msg(logger_bin, "code-vault-sync", f"ERROR: {msg}")
         return 1
 
-    if subcmd == "sync":
-        return cmd_sync(
-            cfg,
-            source_name,
-            run_id,
-            rsync_bin=rsync_bin,
-            ssh_bin=ssh_bin,
-            logger_bin=logger_bin,
-            host_input=host_input,
-        )
-    return cmd_report(
+    return cmd_sync(
         cfg,
         source_name,
         run_id,
+        rsync_bin=rsync_bin,
         ssh_bin=ssh_bin,
         logger_bin=logger_bin,
+        host_input=host_input,
     )
 
 

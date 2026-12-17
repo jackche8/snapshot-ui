@@ -3,21 +3,16 @@
 
 Supported SSH_ORIGINAL_COMMAND values:
   - config: validate and output the `vault` section of config.json (<= 64KB)
-  - report: read <= 256KB JSON object from stdin, verify `source` matches local `vault.source_name`,
-            reject duplicate keys & lone surrogates, and atomically write vault.json
-Any other command or invalid input exits with code 2 and logs via logger.
+Any other command exits with code 2 and logs via logger.  Nothing is ever written on this computer:
+the PVE host keeps the backups and their records, and shows them on its own page.
 """
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import json
 import os
-import stat
 import subprocess
 import sys
-import tempfile
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -25,27 +20,14 @@ _SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-# Vault config/report contract: one copy in code_vault_common.py, installed next to this script.
-# parse_iso_utc, reason_zh and VAULT_EMPTY_TEXT are not used here; they are re-exported for snapshot_ui,
-# which reads the report rules through this agent.
-from code_vault_common import (  # noqa: E402,F401
-    MAX_REPORT_BYTES,
-    MAX_REQUEST_NONCE_BYTES,
-    VAULT_EMPTY_TEXT,
-    _is_strict_int,
+# Vault config contract: one copy in code_vault_common.py, installed next to this script.
+from code_vault_common import (  # noqa: E402
     find_bin,
     load_json_no_dup_keys,
-    parse_iso_utc,
-    reason_zh,
-    validate_request_nonce,
-    validate_source_name,
     validate_vault_config,
-    validate_vault_report,
 )
 
 DEFAULT_CONFIG_PATH = "/etc/zfs-autosnap/config.json"
-DEFAULT_REPORT_PATH = "/var/lib/zfs-autosnap/vault/vault.json"
-DEFAULT_REQUEST_PATH = "/var/lib/zfs-autosnap/vault-request/request"
 
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_CONFIG_OUT_BYTES = 64 * 1024
@@ -70,101 +52,6 @@ def log_reject(logger_bin: str, reason: str) -> None:
     print(f"ERROR: {reason}", file=sys.stderr)
 
 
-def atomic_write_bytes(path: str, raw_bytes: bytes, mode: int = 0o644) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=f".{os.path.basename(path)}.",
-        suffix=".tmp",
-        dir=parent,
-    )
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-
-
-def _read_prev_report_meta(report_path: str) -> tuple[int | None, str | None, str | None]:
-    """Read existing report under lock; ONLY errno.ENOENT means no prior report; all other errors fail closed."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(report_path, flags)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return None, None, None
-        return None, None, f"failed to open existing report {report_path} (errno={exc.errno}): {exc}"
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, None, f"existing report path is not a regular file: {report_path}"
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(MAX_REPORT_BYTES + 1)
-    except OSError as exc:
-        return None, None, f"failed to read existing report {report_path} (errno={exc.errno}): {exc}"
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    if not raw:
-        return None, None, f"existing report {report_path} is empty; refusing overwrite"
-    if len(raw) > MAX_REPORT_BYTES:
-        return None, None, f"existing report {report_path} exceeds {MAX_REPORT_BYTES} bytes; refusing overwrite"
-    try:
-        prev = load_json_no_dup_keys(raw.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        return None, None, f"existing report {report_path} is corrupt JSON: {exc}"
-    if not isinstance(prev, dict):
-        return None, None, f"existing report {report_path} root is not a JSON object"
-    prev_seq = prev.get("host_seq")
-    if not _is_strict_int(prev_seq) or prev_seq < 0 or prev_seq > 2**62:
-        return None, None, f"existing report {report_path} has missing or invalid host_seq; refusing overwrite"
-    prev_rid = prev.get("run_id") if isinstance(prev.get("run_id"), str) else None
-    return prev_seq, prev_rid, None
-
-
-def read_request_nonce(request_path: str) -> str | None:
-    """Safely read immediate-backup request nonce (<= 64 bytes, regular file, no symlinks)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(request_path, flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        raw = os.read(fd, MAX_REQUEST_NONCE_BYTES + 1)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-    if not raw or len(raw) > MAX_REQUEST_NONCE_BYTES:
-        return None
-    try:
-        text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        return None
-    return validate_request_nonce(text)
-
-
 def _read_local_config_vault(config_path: str) -> tuple[dict[str, Any] | None, str | None]:
     if not os.path.exists(config_path):
         return None, f"config file not found: {config_path}"
@@ -186,34 +73,13 @@ def _read_local_config_vault(config_path: str) -> tuple[dict[str, Any] | None, s
     return validate_vault_config(parsed["vault"])
 
 
-def _resolve_local_source_name(config_path: str) -> tuple[str | None, str | None]:
-    """B4: Read local source_name binding from ZFS_VAULT_SOURCE_NAME or config.json vault.source_name."""
-    env_sn = os.environ.get("ZFS_VAULT_SOURCE_NAME")
-    if env_sn is not None:
-        sn, err = validate_source_name(env_sn.strip())
-        if err or sn is None:
-            return None, f"invalid ZFS_VAULT_SOURCE_NAME: {err}"
-        return sn, None
-
-    vault_cfg, err = _read_local_config_vault(config_path)
-    if err or vault_cfg is None:
-        return None, f"cannot determine local source_name ({err})"
-    sn = vault_cfg.get("source_name")
-    if not isinstance(sn, str) or not sn:
-        return None, "local config vault.source_name is not configured"
-    return sn, None
-
-
-def cmd_config(config_path: str, request_path: str) -> int:
+def cmd_config(config_path: str) -> int:
     vault_cfg, err = _read_local_config_vault(config_path)
     if err or vault_cfg is None:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
-    out_payload = dict(vault_cfg)
-    out_payload["request_nonce"] = read_request_nonce(request_path)
-
-    out_bytes = (json.dumps(out_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
+    out_bytes = (json.dumps(vault_cfg, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
         "utf-8", errors="strict"
     )
     if len(out_bytes) > MAX_CONFIG_OUT_BYTES:
@@ -225,119 +91,13 @@ def cmd_config(config_path: str, request_path: str) -> int:
     return 0
 
 
-def cmd_report(logger_bin: str, config_path: str, report_path: str) -> int:
-    # B4 + R17: verify source_name, status/ok consistency, monotonic host_seq ordering, and compact size <= 256KB!
-    expected_source, src_err = _resolve_local_source_name(config_path)
-    if src_err or expected_source is None:
-        log_reject(logger_bin, f"local source identity check failed: {src_err}")
-        return 2
-
-    raw = sys.stdin.buffer.read(MAX_REPORT_BYTES + 1)
-    if not raw:
-        log_reject(logger_bin, "empty report payload")
-        return 2
-    if len(raw) > MAX_REPORT_BYTES:
-        log_reject(logger_bin, f"report payload exceeds {MAX_REPORT_BYTES} bytes")
-        return 2
-
-    try:
-        text = raw.decode("utf-8", errors="strict")
-        parsed = load_json_no_dup_keys(text)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        log_reject(logger_bin, f"invalid JSON payload: {exc}")
-        return 2
-
-    validated, val_err = validate_vault_report(parsed, expected_source=expected_source)
-    if val_err or validated is None:
-        log_reject(logger_bin, val_err or "invalid report payload")
-        return 2
-
-    new_seq = validated["host_seq"]
-    assert _is_strict_int(new_seq)
-
-    # Encode compact JSON and verify final on-disk size <= MAX_REPORT_BYTES BEFORE acquiring lock!
-    compact_bytes = (
-        json.dumps(validated, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-    ).encode("utf-8", errors="strict")
-    if len(compact_bytes) > MAX_REPORT_BYTES:
-        log_reject(
-            logger_bin,
-            f"serialized compact report exceeds {MAX_REPORT_BYTES} bytes ({len(compact_bytes)})",
-        )
-        return 2
-
-    parent = os.path.dirname(os.path.abspath(report_path))
-    try:
-        os.makedirs(parent, exist_ok=True)
-    except OSError as exc:
-        print(f"ERROR: failed to create report directory {parent}: {exc}", file=sys.stderr)
-        return 1
-
-    # Ruling #4 (Round 10) + Ruling #2 (Round 11): Open `.vault.lock` directly with O_NOFOLLOW (no lexists/islink race)
-    # and hold exclusive flock across read-old-report -> monotonic time check -> atomic replace!
-    lock_path = os.path.join(parent, ".vault.lock")
-    try:
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            log_reject(logger_bin, f"refusing to use symlink lock file: {lock_path}")
-            return 2
-        log_reject(logger_bin, f"failed to open report lock {lock_path} (errno={exc.errno}): {exc}")
-        return 2
-
-    try:
-        st_lock = os.fstat(lock_fd)
-        if not stat.S_ISREG(st_lock.st_mode):
-            log_reject(logger_bin, f"report lock path is not a regular file: {lock_path}")
-            return 2
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        prev_seq, prev_rid, prev_err = _read_prev_report_meta(report_path)
-        if prev_err is not None:
-            log_reject(logger_bin, prev_err)
-            return 2
-        if prev_seq is not None:
-            if new_seq < prev_seq:
-                log_reject(
-                    logger_bin,
-                    f"report host_seq regression ({new_seq} < {prev_seq})",
-                )
-                return 2
-            if new_seq == prev_seq and validated["run_id"] != prev_rid:
-                log_reject(
-                    logger_bin,
-                    f"report host_seq equals previous report ({new_seq}) with different run_id ({validated['run_id']})",
-                )
-                return 2
-
-        try:
-            atomic_write_bytes(report_path, compact_bytes, mode=0o644)
-        except (OSError, ValueError) as exc:
-            print(f"ERROR: failed to write report {report_path}: {exc}", file=sys.stderr)
-            return 1
-        return 0
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(lock_fd)
-        except OSError:
-            pass
-
-
 def main() -> int:
     logger_bin = find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
     config_path = os.environ.get("ZFS_AUTOSNAP_CONFIG", DEFAULT_CONFIG_PATH)
-    report_path = os.environ.get("ZFS_VAULT_REPORT", DEFAULT_REPORT_PATH)
-    request_path = os.environ.get("ZFS_VAULT_REQUEST_FILE", DEFAULT_REQUEST_PATH)
 
     raw_cmd = os.environ.get("SSH_ORIGINAL_COMMAND", "")
-    cmd = raw_cmd.strip()
-    if cmd == "config":
-        return cmd_config(config_path, request_path)
-    if cmd == "report":
-        return cmd_report(logger_bin, config_path, report_path)
+    if raw_cmd.strip() == "config":
+        return cmd_config(config_path)
 
     log_reject(logger_bin, f"disallowed SSH_ORIGINAL_COMMAND: {raw_cmd or '<empty>'}")
     return 2

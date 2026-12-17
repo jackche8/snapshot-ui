@@ -10,25 +10,24 @@ Round 9 architecture (single contract source: vault-contract-r9.md):
          findmnt zfs backing, pool/dataset quota.
       2) Complete any unfinished `held=false` holds from prior runs.
       3) Scan /proc for host_uid processes -> SIGKILL + wait up to 10s -> fail if residual.
-      4) Pre-sync min_interval_minutes rate-limit check -> if throttled, skip sync & report.
+      4) Pre-sync min_interval_minutes rate-limit check -> if throttled, skip sync.
       5) `pct exec <ctid> -- runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>`
          with hard 256KB stdout cap and 900s default timeout.
       6) Immediately re-scan /proc for host_uid processes -> SIGKILL + wait up to 10s.
       7) Strict exit-code & schema validation: pct rc != 0 => failed unconditionally.
       8) Re-verify zero /proc writers -> `zfs snapshot -o codevault:complete=1|0 -o codevault:run_id=<id>
          -o codevault:age_clock=<sec>` -> persist state (`held=false`) -> `zfs hold vault` + verify -> persist `held=true`.
-      9) Retention cleanup ONLY after confirmed new snapshot+hold: 7d/30d hardcoded floors measured
-         by monotonic host uptime (`age_clock`, downtime excluded), ordering strictly by `createtxg`,
-         daily thinning by `floor(age_clock / 86400)` preferring latest complete snapshot over partial.
-     10) On sync-attempt rounds ONLY, deliver compact <=256KB v2 contract report (`backed_up`,
-         `partial`, `failed`) via `code-vault-sync report`.
+      9) Retention cleanup ONLY after confirmed new snapshot+hold, by the one fixed rule
+         (cvc.select_snapshots_to_keep): everything of the last 7 days, then the latest per day for ever;
+         ages by monotonic host uptime (`age_clock`, downtime excluded), ordering strictly by `createtxg`.
+     10) Write the round's record (compact, <=256KB, `backed_up` / `partial` / `failed` / `empty`) into the
+         status file the PVE page reads.  Nothing is sent back to the computer.
 """
 
 from __future__ import annotations
 
 import datetime
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -68,7 +67,6 @@ AGE_CLOCK_UNREADABLE_CLIENT_ERROR = "宿主机无法读取单调时钟，本轮�
 AGE_CLOCK_SAVE_FAIL_CLIENT_ERROR = "宿主机单调时钟状态写盘失败，本轮不清理"
 AGE_HW_WRITE_FAIL_CLIENT_ERROR = "宿主机更新数据集单调年龄高水位失败，本轮不清理"
 AGE_STAMP_FAIL_CLIENT_ERROR = "宿主机写入快照年龄基准失败，已标记待补写且本轮不清理"
-REPORT_HW_WRITE_FAIL_CLIENT_ERROR = "宿主机更新数据集报告序号高水位失败"
 MAX_SNAP_CONFIG_BYTES = 256 * 1024
 MAX_HOST_STATE_BYTES = 16 * 1024 * 1024
 MAX_PCT_CONFIG_BYTES = 256 * 1024
@@ -81,13 +79,10 @@ ALLOWED_SNAP_CONFIG_KEYS = frozenset(
         "container_cgroup_prefix",
         "container_sync_bin",
         "sync_timeout_seconds",
-        "report_timeout_seconds",
         "parent_dataset",
         "thinpool",
         "thinpool_stop_percent",
         "host_state_dir",
-        "keep_all_days",
-        "keep_daily_days_floor",
         "min_interval_minutes",
         "pool_stop_percent",
         "quota_stop_percent",
@@ -110,12 +105,9 @@ IDMAP_LINE_RE = re.compile(r"^lxc\.idmap\s*[:=]\s*u\s+(\d+)\s+(\d+)\s+(\d+)\s*$"
 UNPRIV_LINE_RE = re.compile(r"^unprivileged\s*:\s*(\S+)\s*$")
 
 
-def _empty_unreachable_counter() -> dict[str, Any]:
-    return {"count": 0, "first": None, "last": None}
-
-
 def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Load & validate snap.json enforcing hardcoded floors (B1), unique uid/mp/dataset/mountpoint (B4), and no dup keys."""
+    """Load & validate snap.json enforcing unique uid/mp/dataset/mountpoint (B4) and no dup keys.  Retention is not
+    in here: it is fixed in code (cvc.select_snapshots_to_keep)."""
     if not os.path.exists(config_path):
         return None, f"snap config file not found: {config_path}"
     try:
@@ -169,15 +161,9 @@ def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
     cfg["container_sync_bin"] = posixpath.normpath(sync_bin)
 
     sync_timeout = raw.get("sync_timeout_seconds", DEFAULT_SYNC_TIMEOUT_SECONDS)
-    report_timeout = raw.get("report_timeout_seconds", 60)
-    for key, val, lo, hi in (
-        ("sync_timeout_seconds", sync_timeout, 5, 86400),
-        ("report_timeout_seconds", report_timeout, 5, 600),
-    ):
-        if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
-            return None, f"invalid snap config: {key} must be an integer in [{lo}, {hi}]"
+    if isinstance(sync_timeout, bool) or not isinstance(sync_timeout, int) or not 5 <= sync_timeout <= 86400:
+        return None, "invalid snap config: sync_timeout_seconds must be an integer in [5, 86400]"
     cfg["sync_timeout_seconds"] = sync_timeout
-    cfg["report_timeout_seconds"] = report_timeout
 
     raw_parent = raw.get("parent_dataset")
     if raw_parent is not None:
@@ -202,27 +188,14 @@ def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
         return None, "invalid snap config: host_state_dir must be a non-root absolute path"
     cfg["host_state_dir"] = posixpath.normpath(host_state_dir)
 
-    # B1: Hardcoded non-lowerable floors (keep_all_days >= 7, keep_daily_days_floor >= 30)!
-    keep_all_days = raw.get("keep_all_days", cvc.HOST_FLOOR_KEEP_ALL_DAYS)
-    keep_daily_days_floor = raw.get("keep_daily_days_floor", cvc.HOST_FLOOR_KEEP_DAILY_DAYS)
     min_interval_minutes = raw.get("min_interval_minutes", 10)
     pool_stop_percent = raw.get("pool_stop_percent", 95)
     quota_stop_percent = raw.get("quota_stop_percent", pool_stop_percent)
     thinpool_stop_percent = raw.get("thinpool_stop_percent", 90)
 
-    for name, val, min_v, max_v in (
-        ("keep_all_days", keep_all_days, cvc.HOST_FLOOR_KEEP_ALL_DAYS, cvc.MAX_KEEP_DAYS),
-        ("keep_daily_days_floor", keep_daily_days_floor, cvc.HOST_FLOOR_KEEP_DAILY_DAYS, cvc.MAX_KEEP_DAYS),
-        ("min_interval_minutes", min_interval_minutes, 1, 1440),
-    ):
-        if isinstance(val, bool) or not isinstance(val, int) or val < min_v or val > max_v:
-            return None, f"invalid snap config: {name} must be an integer in [{min_v}, {max_v}]"
-
-    if keep_daily_days_floor < keep_all_days:
-        return (
-            None,
-            f"invalid snap config: keep_daily_days_floor ({keep_daily_days_floor}) < keep_all_days ({keep_all_days})",
-        )
+    if isinstance(min_interval_minutes, bool) or not isinstance(min_interval_minutes, int) \
+            or not 1 <= min_interval_minutes <= 1440:
+        return None, "invalid snap config: min_interval_minutes must be an integer in [1, 1440]"
 
     for name, pct in (
         ("pool_stop_percent", pool_stop_percent),
@@ -232,8 +205,6 @@ def load_snap_config(config_path: str) -> tuple[dict[str, Any] | None, str | Non
         if isinstance(pct, bool) or not isinstance(pct, (int, float)) or pct < 1 or pct > 100:
             return None, f"invalid snap config: {name} must be in [1, 100]"
 
-    cfg["keep_all_days"] = keep_all_days
-    cfg["keep_daily_days_floor"] = keep_daily_days_floor
     cfg["min_interval_minutes"] = min_interval_minutes
     cfg["pool_stop_percent"] = float(pool_stop_percent)
     cfg["quota_stop_percent"] = float(quota_stop_percent)
@@ -360,11 +331,6 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
             "last_snapshot_age_clock": None,
             "last_attempt_ts": None,
             "last_throttled_at": None,
-            "unreachable_since_last_report": _empty_unreachable_counter(),
-            "pending_report": None,
-            "consistency_failure": None,
-            "last_report_seq": None,
-            "last_report_status": None,
             "age_clock": None,
             "last_wall_time": None,
         }, False, None
@@ -386,12 +352,6 @@ def load_host_state(state_path: str) -> tuple[dict[str, Any], bool, str | None]:
         data.setdefault("last_snapshot_age_clock", None)
         data.setdefault("last_attempt_ts", None)
         data.setdefault("last_throttled_at", None)
-        if not isinstance(data.get("unreachable_since_last_report"), dict):
-            data["unreachable_since_last_report"] = _empty_unreachable_counter()
-        data.setdefault("pending_report", None)
-        data.setdefault("consistency_failure", None)
-        data.setdefault("last_report_seq", None)
-        data.setdefault("last_report_status", None)
         data.setdefault("age_clock", None)
         data.setdefault("last_wall_time", None)
         # Legacy `prune_hold` / `clock_baseline` fields from older versions are intentionally ignored.
@@ -474,7 +434,7 @@ def _is_valid_age_clock_record(raw: Any) -> bool:
 
 
 def read_dataset_hw_prop(zfs_bin: str, dataset: str, prop: str) -> tuple[int | None, str | None]:
-    """Read a local non-negative integer high-water property (`codevault:age_hw` / `codevault:report_hw`)
+    """Read a local non-negative integer high-water property (`codevault:age_hw`)
     from a source dataset. Ignores unset (`-`) and inherited values so parent datasets cannot interfere.
     Returns `(value_or_None, err_or_None)`.
     """
@@ -1663,111 +1623,6 @@ def complete_pending_holds(
     return errs
 
 
-def select_snapshots_to_keep(
-    ordered: list[dict[str, Any]],
-    current_age_seconds: int | float,
-    effective_keep_all_days: int,
-    effective_daily_days: int,
-    *,
-    logger_bin: str | None = None,
-) -> set[str]:
-    """B1 + Ruling #5 + R17-1: Conservative monotonic-age retention ordered strictly by createtxg.
-
-    - Uses post-creation `codevault:age_clock` (P >= true creation time) directly for retention spans
-      so computed age (now - P) can only underestimate true elapsed uptime:
-      * Keeps ALL snapshots with monotonic age <= keep_all_days * 86400 (floor 7d).
-      * For monotonic age <= daily_days * 86400 (floor 30d), groups non-straddling snapshots by
-        `floor(age_clock / 86400)` and keeps the latest `complete=True` snapshot (by createtxg) per
-        monotonic day, else latest any.
-    - Day-boundary safety: if `age_lo` is missing/invalid/`> age_clock`, OR if
-      `floor(age_lo / 86400) != floor(age_clock / 86400)` (creation straddled a day boundary),
-      OR if the snapshot carries `day_uncertain` (its bracket was not taken continuously under one
-      boot_id and stamped at once, so the stamped day may be earlier than the real one),
-      attribution is uncertain: within the daily window (and unconditionally for missing/invalid
-      `age_lo`) the snapshot is ALWAYS kept and excluded from per-day selection so it can never
-      displace an unambiguous snapshot from an actual running day.
-    - Pending snapshots (`stamp_pending=True`) or missing/invalid/future (`> current_age_seconds`)
-      `age_clock` are treated as age 0 (never deleted) and logged.
-    - Always keeps the newest snapshot by createtxg.
-    """
-    if not ordered:
-        return set()
-
-    by_txg = sorted(ordered, key=lambda item: (item["createtxg"], item["name"]))
-    eff_all = max(cvc.HOST_FLOOR_KEEP_ALL_DAYS, effective_keep_all_days)
-    eff_daily = max(cvc.HOST_FLOOR_KEEP_DAILY_DAYS, effective_daily_days, eff_all)
-
-    keep_set: set[str] = {by_txg[-1]["name"]}
-
-    now_age = math.floor(current_age_seconds)
-    keep_all_span = eff_all * 86400
-    daily_span = eff_daily * 86400
-    day_latest_complete: dict[int, str] = {}
-    day_latest_any: dict[int, str] = {}
-
-    for item in by_txg:
-        if item.get("stamp_pending") is True:
-            keep_set.add(item["name"])
-            continue
-
-        snap_age = item.get("age_clock")
-        if (
-            isinstance(snap_age, bool)
-            or not isinstance(snap_age, int)
-            or snap_age < 0
-            or snap_age > now_age
-        ):
-            keep_set.add(item["name"])
-            raw_repr = item.get("age_clock_raw", snap_age)
-            if logger_bin is not None:
-                cvc.log_msg(
-                    logger_bin,
-                    "code-vault-snap",
-                    f"WARNING: snapshot {item['name']} has missing/invalid/future {cvc.ZFS_PROP_AGE_CLOCK} "
-                    f"({raw_repr!r}, current={now_age}); treating age as 0 and keeping snapshot",
-                )
-            continue
-
-        snap_lo = item.get("age_lo")
-        lo_invalid = (
-            isinstance(snap_lo, bool)
-            or not isinstance(snap_lo, int)
-            or snap_lo < 0
-            or snap_lo > snap_age
-        )
-        if lo_invalid:
-            keep_set.add(item["name"])
-            raw_lo = item.get("age_lo_raw", snap_lo)
-            if logger_bin is not None:
-                cvc.log_msg(
-                    logger_bin,
-                    "code-vault-snap",
-                    f"WARNING: snapshot {item['name']} has missing/invalid {cvc.ZFS_PROP_AGE_LO} "
-                    f"({raw_lo!r}, age_clock={snap_age}); treating attribution as uncertain and keeping snapshot",
-                )
-            continue
-
-        age_sec = now_age - snap_age
-        if age_sec <= keep_all_span:
-            keep_set.add(item["name"])
-        if age_sec <= daily_span:
-            assert isinstance(snap_lo, int)
-            if item.get("day_uncertain") is True or (snap_lo // 86400) != (snap_age // 86400):
-                # Flagged day-uncertain, or creation straddled a monotonic day boundary: attribution is
-                # uncertain, so ALWAYS keep within the daily window and exclude from per-day selection!
-                keep_set.add(item["name"])
-            else:
-                day_key = snap_age // 86400
-                day_latest_any[day_key] = item["name"]
-                if item.get("complete") is True:
-                    day_latest_complete[day_key] = item["name"]
-
-    for day_key, fallback_name in day_latest_any.items():
-        keep_set.add(day_latest_complete.get(day_key, fallback_name))
-
-    return keep_set
-
-
 def get_batch_snapshot_holds(
     zfs_bin: str, full_snaps: list[str]
 ) -> tuple[dict[str, set[str]], str | None]:
@@ -2018,12 +1873,11 @@ def cleanup_code_snapshots(
     state_path: str,
     state_corrupt: bool,
     current_age_seconds: int,
-    effective_keep_all_days: int,
-    effective_daily_days: int,
     *,
     verified_ordered: list[dict[str, Any]] | None = None,
 ) -> list[str]:
-    """B1 + Ruling #5/#7 + R17: Prune expired snapshots using monotonic age_clock (max MAX_PRUNE_PER_RUN per run)."""
+    """Destroy what the one retention rule (cvc.select_snapshots_to_keep) does not keep, oldest first, at most
+    MAX_PRUNE_PER_RUN per run; a snapshot with any hold besides `vault` is never destroyed."""
     if verified_ordered is None:
         ordered, verify_errs = verify_host_state_matches_zfs(
             zfs_bin=zfs_bin,
@@ -2040,13 +1894,9 @@ def cleanup_code_snapshots(
         return []
 
     by_txg = sorted(ordered, key=lambda item: (item["createtxg"], item["name"]))
-    keep_set = select_snapshots_to_keep(
-        by_txg,
-        current_age_seconds,
-        effective_keep_all_days,
-        effective_daily_days,
-        logger_bin=logger_bin,
-    )
+    keep_set, keep_warnings = cvc.select_snapshots_to_keep(by_txg, current_age_seconds)
+    for warning in keep_warnings:
+        cvc.log_msg(logger_bin, "code-vault-snap", f"WARNING: {warning}")
     to_delete = [item["name"] for item in by_txg if item["name"] not in keep_set]
     if not to_delete:
         return []
@@ -2259,16 +2109,18 @@ def selected_paths(effective_config: Any, host_input: bytes | None) -> set[str]:
     return wanted
 
 
-def report_anomalies(anomalies: list[dict[str, Any]], eff_dirs: list[str], pre_snaps: list[dict[str, Any]],
-                     host_floor_all: int) -> list[dict[str, Any]]:
-    """Structured anomalies of a round -> report v3 entries, reasons from the fixed templates only."""
+def report_anomalies(anomalies: list[dict[str, Any]], eff_dirs: list[str],
+                     pre_snaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Structured anomalies of a round -> round record entries, reasons from the fixed templates only.
+    `recoverable_until`: the snapshot before the round is surely kept that long (every point of the last
+    KEEP_ALL_DAYS days stays; after that only the day's latest does)."""
     if not anomalies:
         return []
     # Prefer previous complete snapshot creation for last_snapshot_before; fallback to latest prior snap.
     prev_complete = [s for s in pre_snaps if s["complete"] is True]
     ref_snap = prev_complete[-1] if prev_complete else (pre_snaps[-1] if pre_snaps else None)
     prev_iso = cvc.iso_utc(ref_snap["creation"]) if ref_snap is not None else None
-    rec_until = cvc.iso_utc(ref_snap["creation"] + host_floor_all * 86400) if ref_snap is not None else None
+    rec_until = cvc.iso_utc(ref_snap["creation"] + cvc.KEEP_ALL_DAYS * 86400) if ref_snap is not None else None
     eff_dir_set = set(eff_dirs)
     return [{"dir": a["dir"], "reason": cvc.format_anomaly_reason(a["code"], a["params"]),
              "last_snapshot_before": prev_iso, "recoverable_until": rec_until}
@@ -2388,89 +2240,17 @@ def run_container_sync(
     return validated, None, None
 
 
-def send_report_via_container(
-    *,
-    pct_bin: str,
-    cfg: dict[str, Any],
-    src_cfg: dict[str, Any],
-    run_id: str,
-    payload_bytes: bytes,
-) -> str | None:
-    name = src_cfg["name"]
-    if len(payload_bytes) > cvc.MAX_REPORT_BYTES:
-        return (
-            f"refusing to deliver oversized report for {name}: "
-            f"{len(payload_bytes)} bytes exceeds {cvc.MAX_REPORT_BYTES} bytes limit"
-        )
-    cmd = [
-        pct_bin,
-        "exec",
-        str(cfg["ctid"]),
-        "--",
-        "env",
-        "-i",
-        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-        "LANG=C.UTF-8",
-        "runuser",
-        "-u",
-        src_cfg["container_user"],
-        "--",
-        cfg["container_sync_bin"],
-        "report",
-        "--source",
-        name,
-        "--run-id",
-        run_id,
-    ]
-    rc, _out, err_b, bound_err = cvc.run_bounded(
-        cmd,
-        stdin_data=payload_bytes,
-        max_bytes=cvc.MAX_SUBPROCESS_OUTPUT_BYTES,
-        timeout=cfg["report_timeout_seconds"],
-    )
-    if bound_err or rc != 0:
-        err_txt = bound_err or err_b.decode("utf-8", errors="replace").strip()
-        return f"container report delivery failed for {name} (rc={rc}): {err_txt}"
-    return None
-
-
-def _next_report_seq(
-    state: dict[str, Any],
-    current_age_sec: int,
-    dataset_report_hw: int | None = None,
-) -> int:
-    """Compute strictly increasing `host_seq` for a newly generated report:
-    `max(current_age_sec, last_report_seq + 1, dataset_report_hw + 1)` across whichever
-    prior watermarks are valid non-negative ints; starts from `current_age_sec` (0 on fresh install).
-    """
-    candidates = [current_age_sec]
-    prev = state.get("last_report_seq")
-    if not isinstance(prev, bool) and isinstance(prev, int) and 0 <= prev < 2**62:
-        candidates.append(prev + 1)
-    if (
-        dataset_report_hw is not None
-        and not isinstance(dataset_report_hw, bool)
-        and isinstance(dataset_report_hw, int)
-        and 0 <= dataset_report_hw < 2**62
-    ):
-        candidates.append(dataset_report_hw + 1)
-    return max(candidates)
-
-
-def _build_bounded_client_report(
+def _build_bounded_round_record(
     report_obj: dict[str, Any],
     *,
     source_name: str,
     run_id: str,
     host_time: str,
-    host_seq: int,
     last_success: str | None,
     last_snapshot: str | None,
-    unreachable_counter: dict[str, Any],
-    host_floor_all: int,
-    host_floor_daily: int,
 ) -> tuple[dict[str, Any], bytes, bool]:
-    """B8 + R17: Hard-bound compact v3 report <= 256KB; fallback is tiny valid v3 failed report."""
+    """B8: the round record for the PVE page, compact and within MAX_REPORT_BYTES; what cannot fit becomes a
+    tiny valid failed record."""
 
     def _fallback(actual_size: int) -> dict[str, Any]:
         return {
@@ -2478,23 +2258,16 @@ def _build_bounded_client_report(
             "source": source_name,
             "run_id": run_id,
             "host_time": host_time,
-            "host_seq": host_seq,
             "status": "failed",
             "ok": False,
-            "triggered_by_nonce": None,
             "last_success": last_success,
             "last_snapshot": last_snapshot,
-            "unreachable_since_last_report": dict(unreachable_counter),
             "snapshots": [],
             "anomalies": [],
             "errors": [
                 f"vault report exceeded {cvc.MAX_REPORT_BYTES} bytes hard limit ({actual_size} bytes)"
             ],
             "effective_config": {
-                "keep_all_days": host_floor_all,
-                "keep_daily_days": host_floor_daily,
-                "keep_all_days_floor": host_floor_all,
-                "keep_daily_days_floor": host_floor_daily,
                 "every_minutes": None,
                 "dirs": [],
                 "using_fallback_config": False,
@@ -2509,101 +2282,6 @@ def _build_bounded_client_report(
         fallback_factory=_fallback,
         compact_only=True,
     )
-
-
-def _flush_pending_report(
-    *,
-    pct_bin: str,
-    cfg: dict[str, Any],
-    src_cfg: dict[str, Any],
-    state: dict[str, Any],
-    state_path: str,
-    state_corrupt: bool,
-    host_warnings: list[str],
-    zfs_bin: str | None = None,
-    dataset: str | None = None,
-) -> str:
-    """Attempt to resend an undelivered `pending_report`.
-
-    Returns `"none" | "delivered" | "discarded" | "retry_later"`.
-    When `zfs_bin` and `dataset` are provided, the pending report is checked against the live
-    dataset `codevault:report_hw`:
-    - `host_seq` below the high-water mark: stale (e.g. an older state JSON was restored); discarded
-      so it can never overwrite a newer report.
-    - `host_seq` above the high-water mark (or the mark is unset): the round that built the report
-      could not write the mark and could not deliver either. The mark is written first and only
-      then the report is resent; if the write fails again the report stays pending.
-    - equal: resent as is.
-    """
-    pending = state.get("pending_report")
-    if state_corrupt or not isinstance(pending, dict):
-        return "none"
-    rep_run_id = pending.get("run_id")
-    if not isinstance(rep_run_id, str) or not cvc.RUN_ID_RE.fullmatch(rep_run_id):
-        state["pending_report"] = None
-        save_host_state(state_path, state)
-        return "discarded"
-    try:
-        payload = (
-            json.dumps(pending, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-        ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError):
-        state["pending_report"] = None
-        save_host_state(state_path, state)
-        return "discarded"
-    if len(payload) > cvc.MAX_REPORT_BYTES:
-        host_warnings.append(
-            f"discarding oversized pending_report for {src_cfg['name']}: "
-            f"{len(payload)} bytes exceeds {cvc.MAX_REPORT_BYTES} bytes limit"
-        )
-        state["pending_report"] = None
-        save_host_state(state_path, state)
-        return "discarded"
-    if zfs_bin is not None and dataset is not None:
-        ds_report_hw, hw_read_err = read_dataset_hw_prop(zfs_bin, dataset, cvc.ZFS_PROP_REPORT_HW)
-        if hw_read_err is not None:
-            host_warnings.append(
-                f"skipping pending_report resend for {src_cfg['name']}: {hw_read_err}"
-            )
-            return "retry_later"
-        pend_seq = pending.get("host_seq")
-        if (
-            isinstance(pend_seq, bool)
-            or not isinstance(pend_seq, int)
-            or not 0 <= pend_seq <= 2**62
-            or (ds_report_hw is not None and pend_seq < ds_report_hw)
-        ):
-            host_warnings.append(
-                f"discarding stale pending_report for {src_cfg['name']} "
-                f"(host_seq={pend_seq!r}, dataset {cvc.ZFS_PROP_REPORT_HW}={ds_report_hw!r})"
-            )
-            state["pending_report"] = None
-            save_host_state(state_path, state)
-            return "discarded"
-        if ds_report_hw is None or pend_seq > ds_report_hw:
-            hw_fix_err = write_dataset_hw_prop_and_verify(
-                zfs_bin, dataset, cvc.ZFS_PROP_REPORT_HW, pend_seq
-            )
-            if hw_fix_err is not None:
-                host_warnings.append(
-                    f"keeping pending_report for {src_cfg['name']}: cannot raise "
-                    f"{cvc.ZFS_PROP_REPORT_HW} to {pend_seq}: {hw_fix_err}"
-                )
-                return "retry_later"
-    deliv_err = send_report_via_container(
-        pct_bin=pct_bin,
-        cfg=cfg,
-        src_cfg=src_cfg,
-        run_id=rep_run_id,
-        payload_bytes=payload,
-    )
-    if deliv_err is None:
-        state["pending_report"] = None
-        state["unreachable_since_last_report"] = _empty_unreachable_counter()
-        save_host_state(state_path, state)
-        return "delivered"
-    host_warnings.append(deliv_err)
-    return "retry_later"
 
 
 def _process_one_source(
@@ -2652,14 +2330,9 @@ def _process_one_source(
     sync_res: dict[str, Any] | None = None
     detail_err: str | None = None
     enriched_anomalies: list[dict[str, Any]] = []
-    triggered_nonce: str | None = None
     truncated_fields: list[str] = []
     was_truncated = False
 
-    host_floor_all = max(cvc.HOST_FLOOR_KEEP_ALL_DAYS, cfg["keep_all_days"])
-    host_floor_daily = max(cvc.HOST_FLOOR_KEEP_DAILY_DAYS, cfg["keep_daily_days_floor"], host_floor_all)
-    effective_keep_all = host_floor_all
-    effective_keep_daily = host_floor_daily
     eff_every_minutes: int | None = None
     eff_dirs: list[str] = []
     eff_using_fallback = False
@@ -2724,21 +2397,11 @@ def _process_one_source(
             client_errors.append("failed to query vault snapshots on host")
 
         dataset_age_hw: int | None = None
-        dataset_report_hw: int | None = None
-        # True only when this round read report_hw successfully (unset counts as read: fresh install).
-        report_hw_known = False
         if not pre_list_err:
             dataset_age_hw, age_hw_read_err = read_dataset_hw_prop(zfs_bin, dataset, cvc.ZFS_PROP_AGE_HW)
             if age_hw_read_err:
                 host_errors.append(age_hw_read_err)
                 client_errors.append("failed to query host dataset age high-water mark")
-            dataset_report_hw, rep_hw_read_err = read_dataset_hw_prop(
-                zfs_bin, dataset, cvc.ZFS_PROP_REPORT_HW
-            )
-            report_hw_known = rep_hw_read_err is None
-            if rep_hw_read_err:
-                host_errors.append(rep_hw_read_err)
-                client_errors.append("failed to query host dataset report sequence high-water mark")
 
         # 1b) R17: Advance monotonic age_clock ONCE at round start (before pending holds, sync, snapshot, cleanup).
         current_age_sec = dataset_age_hw if dataset_age_hw is not None else 0
@@ -2804,9 +2467,8 @@ def _process_one_source(
                 prune_skip_client_reason = AGE_STAMP_FAIL_CLIENT_ERROR
 
         # 2b) B5: Pre-sync state-vs-ZFS consistency verification on EVERY round (including throttled,
-        #     skipped_not_due, and --no-prune), strictly BEFORE throttling and `_flush_pending_report`!
-        consistency_failed = False
-        consistency_sig: str | None = None
+        #     skipped_not_due, and --no-prune), strictly BEFORE throttling.  A failure stops sync and cleanup
+        #     and is always written as this round's record for the PVE page.
         emit_report = False
         if not host_errors and not state_corrupt:
             _pre_ordered, pre_consistency_errs = verify_host_state_matches_zfs(
@@ -2816,79 +2478,16 @@ def _process_one_source(
                 state_corrupt=state_corrupt,
             )
             if pre_consistency_errs:
-                consistency_failed = True
-                consistency_sig = hashlib.sha256("\n".join(pre_consistency_errs).encode("utf-8")).hexdigest()
                 host_errors.extend(pre_consistency_errs)
                 client_errors.append("宿主机快照状态与 ZFS 不一致，已停止同步与清理（详情见 PVE 宿主机日志）")
                 report_status = "failed"
-                prev_cf = state.get("consistency_failure")
-                same_inconsistency = (
-                    isinstance(prev_cf, dict)
-                    and prev_cf.get("signature") == consistency_sig
-                    and isinstance(prev_cf.get("run_id"), str)
-                    and cvc.RUN_ID_RE.fullmatch(prev_cf["run_id"]) is not None
-                )
-                if same_inconsistency:
-                    assert isinstance(prev_cf, dict)
-                    if prev_cf.get("delivered") is True:
-                        pending_cur = state.get("pending_report")
-                        if isinstance(pending_cur, dict) and pending_cur.get("status") != "failed":
-                            state["pending_report"] = None
-                            save_host_state(state_path, state)
-                    else:
-                        pending_cur = state.get("pending_report")
-                        if (
-                            isinstance(pending_cur, dict)
-                            and pending_cur.get("status") == "failed"
-                            and pending_cur.get("run_id") == prev_cf["run_id"]
-                        ):
-                            pend_seq = pending_cur.get("host_seq")
-                            flush_res = _flush_pending_report(
-                                pct_bin=pct_bin,
-                                cfg=cfg,
-                                src_cfg=src_cfg,
-                                state=state,
-                                state_path=state_path,
-                                state_corrupt=state_corrupt,
-                                host_warnings=host_warnings,
-                                zfs_bin=zfs_bin,
-                                dataset=dataset,
-                            )
-                            if flush_res == "delivered":
-                                prev_cf["delivered"] = True
-                                save_host_state(state_path, state)
-                            elif flush_res == "discarded":
-                                emit_report = True
-                            elif (
-                                isinstance(pend_seq, int)
-                                and not isinstance(pend_seq, bool)
-                                and current_age_sec > pend_seq
-                            ):
-                                # Pending failed report may have been rejected due to older host_seq (e.g. if both state & dataset hw were reset);
-                                # refresh with current higher host_seq so agent accepts once age_clock catches up.
-                                state["pending_report"] = None
-                                save_host_state(state_path, state)
-                                emit_report = True
-                        else:
-                            if state.get("pending_report") is not None:
-                                state["pending_report"] = None
-                                save_host_state(state_path, state)
-                            emit_report = True
-                else:
-                    # Drop any old undelivered report (never resend or keep stale backed_up!) and emit a new failed report.
-                    if state.get("pending_report") is not None:
-                        state["pending_report"] = None
-                        save_host_state(state_path, state)
-                    emit_report = True
-            elif state.get("consistency_failure") is not None:
-                state["consistency_failure"] = None
-                save_host_state(state_path, state)
+                emit_report = True
 
         host_input, host_input_err = load_host_web_input(source_name)
         if host_input_err:
             host_errors.append(host_input_err)
             client_errors.append("PVE-managed vault settings are unreadable")
-        # No sync runs in that case, so no report is sent either; the page that owns these settings
+        # No sync runs in that case, so no round record is written either; the page that owns these settings
         # is told directly, and the note is cleared again once the settings are readable.
         # The page shows the dataset's use (history included) against its quota (design §4.4).
         usage = ({"vault_usage": {"used": ds_used, "quota": ds_quota, "stop_percent": src_cfg["quota_stop_percent"],
@@ -2975,18 +2574,6 @@ def _process_one_source(
                     host_warnings.append(
                         f"throttled by min_interval_minutes (monotonic_elapsed={elapsed}s < {cfg['min_interval_minutes']}m); skipping sync"
                     )
-                    if age_hw_write_err is None and not stamp_pending_errs:
-                        _flush_pending_report(
-                            pct_bin=pct_bin,
-                            cfg=cfg,
-                            src_cfg=src_cfg,
-                            state=state,
-                            state_path=state_path,
-                            state_corrupt=state_corrupt,
-                            host_warnings=host_warnings,
-                            zfs_bin=zfs_bin,
-                            dataset=dataset,
-                        )
 
         # 5) Invoke container `code-vault-sync sync` and immediately ensure zero residual writers!
         post_writers_ok = True
@@ -3054,7 +2641,6 @@ def _process_one_source(
         snap_complete = False
         if sync_res is not None and post_writers_ok:
             outcome = sync_res["outcome"]
-            triggered_nonce = sync_res["triggered_by_nonce"]
             # Ruling #3 (Round 10): ONLY allow fixed contract enum values in report `truncated_fields`!
             for tf in sync_res.get("truncated_fields", []):
                 if tf in cvc.ALLOWED_REPORT_TRUNCATED_FIELDS and tf not in truncated_fields:
@@ -3062,12 +2648,6 @@ def _process_one_source(
                     was_truncated = True
 
             host_warnings.extend(sync_res["warnings"])
-            if sync_res["keep_all_days"] is not None:
-                effective_keep_all = max(host_floor_all, sync_res["keep_all_days"])
-            if sync_res["keep_daily_days"] is not None:
-                effective_keep_daily = max(host_floor_daily, sync_res["keep_daily_days"], effective_keep_all)
-            else:
-                effective_keep_daily = max(host_floor_daily, effective_keep_all)
 
             eff_raw = sync_res.get("effective_config")
             if isinstance(eff_raw, dict):
@@ -3075,61 +2655,16 @@ def _process_one_source(
                 eff_dirs = list(eff_raw.get("dirs", []))
                 eff_using_fallback = bool(eff_raw.get("using_fallback_config", False))
 
-            if outcome == "unreachable":
-                # Record unreachable counter on host ONLY; do NOT emit a report (vault-contract-r9.md)!
-                if not state_corrupt:
-                    uc = state.get("unreachable_since_last_report")
-                    if not isinstance(uc, dict):
-                        uc = _empty_unreachable_counter()
-                    uc["count"] = int(uc.get("count", 0)) + 1
-                    if uc.get("first") is None:
-                        uc["first"] = started_at
-                    uc["last"] = started_at
-                    state["unreachable_since_last_report"] = uc
-                    save_host_state(state_path, state)
-                sync_attempted = False
-            elif outcome == "skipped_not_due":
-                # Flush any undelivered pending_report (same run_id & matching dataset report_hw), otherwise emit nothing!
-                if age_hw_write_err is None and not stamp_pending_errs:
-                    _flush_pending_report(
-                        pct_bin=pct_bin,
-                        cfg=cfg,
-                        src_cfg=src_cfg,
-                        state=state,
-                        state_path=state_path,
-                        state_corrupt=state_corrupt,
-                        host_warnings=host_warnings,
-                        zfs_bin=zfs_bin,
-                        dataset=dataset,
-                    )
+            if outcome in ("unreachable", "skipped_not_due"):
+                # Nothing ran against the computer's files: no snapshot, no cleanup and no round record
+                # (last_round above already tells the page how the round ended).
                 sync_attempted = False
             elif outcome == "empty":
-                # A2: the PC's vault.dirs is empty. Nothing was synced, so nothing is snapshotted
-                # or pruned; existing history stays as it is. The PC is told once ("empty" report)
-                # on the transition and whenever it asks through a new request nonce.
+                # A2: the computer's vault has no directories.  Nothing was synced, so nothing is
+                # snapshotted or pruned; existing history stays as it is.  The page gets an "empty" record.
                 sync_attempted = False
-                if (
-                    state_corrupt
-                    or state.get("last_report_status") != "empty"
-                    or triggered_nonce is not None
-                ):
-                    if not state_corrupt and state.get("pending_report") is not None:
-                        state["pending_report"] = None
-                        save_host_state(state_path, state)
-                    emit_report = True
-                    report_status = "empty"
-                elif age_hw_write_err is None and not stamp_pending_errs:
-                    _flush_pending_report(
-                        pct_bin=pct_bin,
-                        cfg=cfg,
-                        src_cfg=src_cfg,
-                        state=state,
-                        state_path=state_path,
-                        state_corrupt=state_corrupt,
-                        host_warnings=host_warnings,
-                        zfs_bin=zfs_bin,
-                        dataset=dataset,
-                    )
+                emit_report = True
+                report_status = "empty"
             elif outcome in ("synced", "partial"):
                 sync_attempted = True
                 # Ruling #3 (Round 10): Never pass untrusted container free text into client_errors;
@@ -3146,7 +2681,7 @@ def _process_one_source(
                             if tmpl_err not in client_errors:
                                 client_errors.append(tmpl_err)
 
-                enriched_anomalies.extend(report_anomalies(sync_res["anomalies"], eff_dirs, pre_snaps, host_floor_all))
+                enriched_anomalies.extend(report_anomalies(sync_res["anomalies"], eff_dirs, pre_snaps))
 
                 if outcome == "partial" and not client_errors and not enriched_anomalies:
                     client_errors.append("部分目录同步未完成，请查看 PVE 宿主机日志")
@@ -3161,7 +2696,7 @@ def _process_one_source(
                     host_errors.extend(sync_res["errors"])
                 if not detail_err:
                     client_errors.append("同步任务失败，请查看 PVE 宿主机日志")
-                enriched_anomalies.extend(report_anomalies(sync_res["anomalies"], eff_dirs, pre_snaps, host_floor_all))
+                enriched_anomalies.extend(report_anomalies(sync_res["anomalies"], eff_dirs, pre_snaps))
                 report_status = "failed"
 
         # 7) Re-verify zero writers + verify `.code-vault-run` dataset proof, then Snapshot -> State(held=False) -> Hold -> Cleanup!
@@ -3408,8 +2943,6 @@ def _process_one_source(
                                     state_path=state_path,
                                     state_corrupt=state_corrupt,
                                     current_age_seconds=current_age_sec,
-                                    effective_keep_all_days=effective_keep_all,
-                                    effective_daily_days=effective_keep_daily,
                                     verified_ordered=verified_ordered,
                                 )
                                 cleanup_errs.extend(prune_errs)
@@ -3450,7 +2983,8 @@ def _process_one_source(
             if sync_res is None or sync_res.get("outcome") != "unreachable":
                 emit_report = True
 
-        # 8) Build and deliver v3 contract report on sync-attempt rounds (or B5 pre-sync consistency failure / age_hw write failure)!
+        # 8) Write this round's record for the PVE page on sync-attempt rounds, empty rounds, a B5 pre-sync
+        #    consistency failure and an age_hw write failure.  It goes nowhere else.
         if sync_attempted or emit_report:
             report_snapshots, last_success_iso, last_snapshot_iso, snaps_trunc, snap_list_err = (
                 build_snapshot_report_summary(zfs_bin, dataset)
@@ -3468,23 +3002,6 @@ def _process_one_source(
             elif report_status == "partial" and (not snapshot_taken or not snapshot_held):
                 report_status = "failed"
 
-            report_seq = _next_report_seq(state, current_age_sec, dataset_report_hw)
-            if report_hw_known:
-                rep_hw_err = write_dataset_hw_prop_and_verify(
-                    zfs_bin, dataset, cvc.ZFS_PROP_REPORT_HW, report_seq
-                )
-            else:
-                # The current high-water mark is unknown (read failed). If host state was also lost,
-                # report_seq may be below it, so never overwrite it; this report is failed anyway.
-                rep_hw_err = (
-                    f"{cvc.ZFS_PROP_REPORT_HW} unknown this round; not updating dataset high-water mark"
-                )
-            if rep_hw_err:
-                host_errors.append(rep_hw_err)
-                if REPORT_HW_WRITE_FAIL_CLIENT_ERROR not in client_errors:
-                    client_errors.append(REPORT_HW_WRITE_FAIL_CLIENT_ERROR)
-                report_status = "failed"
-
             if report_status == "empty" and (host_errors or client_errors):
                 report_status = "failed"
 
@@ -3496,37 +3013,19 @@ def _process_one_source(
                 other_tokens=other_tokens,
             )
 
-            unreach_cnt = _empty_unreachable_counter()
-            if not state_corrupt and isinstance(state.get("unreachable_since_last_report"), dict):
-                raw_uc = state["unreachable_since_last_report"]
-                cnt_val = raw_uc.get("count", 0)
-                if isinstance(cnt_val, int) and cnt_val > 0 and raw_uc.get("first") and raw_uc.get("last"):
-                    unreach_cnt = {
-                        "count": cnt_val,
-                        "first": raw_uc["first"],
-                        "last": raw_uc["last"],
-                    }
-
             raw_report: dict[str, Any] = {
                 "schema_version": cvc.REPORT_SCHEMA_VERSION,
                 "source": source_name,
                 "run_id": run_id,
                 "host_time": host_time_iso,
-                "host_seq": report_seq,
                 "status": report_status,
                 "ok": report_status == "backed_up",
-                "triggered_by_nonce": triggered_nonce,
                 "last_success": last_success_iso,
                 "last_snapshot": last_snapshot_iso,
-                "unreachable_since_last_report": unreach_cnt,
                 "snapshots": report_snapshots,
                 "anomalies": enriched_anomalies,
                 "errors": sanitized_errors,
                 "effective_config": {
-                    "keep_all_days": effective_keep_all,
-                    "keep_daily_days": effective_keep_daily,
-                    "keep_all_days_floor": host_floor_all,
-                    "keep_daily_days_floor": host_floor_daily,
                     "every_minutes": eff_every_minutes,
                     "dirs": eff_dirs,
                     "using_fallback_config": eff_using_fallback,
@@ -3535,22 +3034,14 @@ def _process_one_source(
                 "truncated_fields": list(truncated_fields),
             }
 
-            final_rep, rep_bytes, rep_used_fb = _build_bounded_client_report(
+            final_rep, _rep_bytes, rep_used_fb = _build_bounded_round_record(
                 raw_report,
                 source_name=source_name,
                 run_id=run_id,
                 host_time=host_time_iso,
-                host_seq=report_seq,
                 last_success=last_success_iso,
                 last_snapshot=last_snapshot_iso,
-                unreachable_counter=unreach_cnt,
-                host_floor_all=host_floor_all,
-                host_floor_daily=host_floor_daily,
             )
-            if not state_corrupt:
-                state["last_report_seq"] = report_seq
-                state["last_report_status"] = final_rep["status"]
-                save_host_state(state_path, state)
             # Decision #16 (revised): the page's selection counts as applied once a round ran with it and
             # its snapshot was taken and held (report backed_up or partial; why a part failed is shown from
             # the report).  A failed round, no snapshot or no hold keeps the last applied revision, and the
@@ -3579,39 +3070,9 @@ def _process_one_source(
                 host_warnings.append(pub_err)
             if rep_used_fb:
                 host_errors.append(
-                    f"client report for {source_name} exceeded {cvc.MAX_REPORT_BYTES} bytes; sent minimal failure report"
+                    f"round record for {source_name} exceeded {cvc.MAX_REPORT_BYTES} bytes; wrote a minimal failed record"
                 )
                 report_status = "failed"
-
-            deliv_err = send_report_via_container(
-                pct_bin=pct_bin,
-                cfg=cfg,
-                src_cfg=src_cfg,
-                run_id=final_rep["run_id"],
-                payload_bytes=rep_bytes,
-            )
-            if deliv_err:
-                host_warnings.append(deliv_err)
-                if not state_corrupt:
-                    state["pending_report"] = final_rep
-                    if consistency_failed and consistency_sig is not None:
-                        state["consistency_failure"] = {
-                            "signature": consistency_sig,
-                            "run_id": final_rep["run_id"],
-                            "delivered": False,
-                        }
-                    save_host_state(state_path, state)
-            else:
-                if not state_corrupt:
-                    state["pending_report"] = None
-                    state["unreachable_since_last_report"] = _empty_unreachable_counter()
-                    if consistency_failed and consistency_sig is not None:
-                        state["consistency_failure"] = {
-                            "signature": consistency_sig,
-                            "run_id": final_rep["run_id"],
-                            "delivered": True,
-                        }
-                    save_host_state(state_path, state)
 
     except Exception as exc:
         # B7: Per-source exception boundary — never abort remaining sources!

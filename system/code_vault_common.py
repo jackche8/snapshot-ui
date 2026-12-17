@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import fnmatch
 import json
+import math
 import os
 import posixpath
 import re
@@ -34,8 +35,8 @@ ZFS_PROP_AGE_LO = "codevault:age_lo"
 ZFS_PROP_AGE_CLOCK = "codevault:age_clock"
 ZFS_PROP_DAY_UNCERTAIN = "codevault:day_uncertain"
 ZFS_PROP_AGE_HW = "codevault:age_hw"
-ZFS_PROP_REPORT_HW = "codevault:report_hw"
-REPORT_SCHEMA_VERSION = 3
+REPORT_SCHEMA_VERSION = 4
+SYNC_RESULT_SCHEMA_VERSION = 2
 
 DEFAULT_VAULT_ROOT = "/data"
 VAULT_ROOT_PREFIX = "/data/"
@@ -57,19 +58,16 @@ MAX_JSON_DEPTH = 20
 MAX_SOURCES = 100
 MAX_KNOWN_DIRS = 500
 
-# B1: Hardcoded non-lowerable host retention floors (config cannot lower below these).
-HOST_FLOOR_KEEP_ALL_DAYS = 7
-HOST_FLOOR_KEEP_DAILY_DAYS = 30
-MIN_KEEP_ALL_DAYS = HOST_FLOOR_KEEP_ALL_DAYS
-MAX_KEEP_DAYS = 3650
+# The one retention rule (select_snapshots_to_keep): every point of the last KEEP_ALL_DAYS days, then one per day
+# for ever.  Fixed in code: nothing (snap.json, the computer, the page) can change it.
+KEEP_ALL_DAYS = 7
+RETENTION_TEXT = f"最近 {KEEP_ALL_DAYS} 天的时间点全部保留，更早的每天留一份，永久保留。备份只能在 PVE 上用命令删除。"
 
 VAULT_MAX_DIRS = 50
 VAULT_MAX_EXCLUDES = 200
 VAULT_MAX_PATTERN_LEN = 200
 VAULT_INT_BOUNDS = {
     "every_minutes": (10, 1440),
-    "keep_all_days": (MIN_KEEP_ALL_DAYS, MAX_KEEP_DAYS),
-    "keep_daily_days": (MIN_KEEP_ALL_DAYS, MAX_KEEP_DAYS),
 }
 VAULT_BOOL_KEYS = ("keep_env", "respect_gitignore")
 ALLOWED_VAULT_KEYS = frozenset(
@@ -82,8 +80,6 @@ ALLOWED_VAULT_KEYS = frozenset(
         "keep_env",
         "respect_gitignore",
         "every_minutes",
-        "keep_all_days",
-        "keep_daily_days",
     }
 )
 
@@ -151,13 +147,10 @@ ALLOWED_REPORT_KEYS = frozenset(
         "source",
         "run_id",
         "host_time",
-        "host_seq",
         "status",
         "ok",
-        "triggered_by_nonce",
         "last_success",
         "last_snapshot",
-        "unreachable_since_last_report",
         "snapshots",
         "anomalies",
         "errors",
@@ -168,10 +161,6 @@ ALLOWED_REPORT_KEYS = frozenset(
 )
 ALLOWED_REPORT_EFFECTIVE_CONFIG_KEYS = frozenset(
     {
-        "keep_all_days",
-        "keep_daily_days",
-        "keep_all_days_floor",
-        "keep_daily_days_floor",
         "every_minutes",
         "dirs",
         "using_fallback_config",
@@ -192,11 +181,8 @@ ALLOWED_SYNC_RESULT_KEYS = frozenset(
         "dirs",
         "anomalies",
         "stale_subtrees",
-        "triggered_by_nonce",
         "applied_revision",
         "selected_sizes",
-        "keep_all_days",
-        "keep_daily_days",
         "effective_config",
         "warnings",
         "errors",
@@ -892,13 +878,6 @@ def validate_vault_config(
             return None, f"vault.{ikey} must be an integer in [{lo}, {hi}]"
         result[ikey] = val
 
-    if result["keep_daily_days"] < result["keep_all_days"]:
-        return (
-            None,
-            f"vault.keep_daily_days ({result['keep_daily_days']}) must be >= "
-            f"vault.keep_all_days ({result['keep_all_days']})",
-        )
-
     return result, None
 
 
@@ -1592,10 +1571,10 @@ def selection_vault(pc_vault: dict[str, Any], selection: dict[str, Any], *, root
     """The vault config a round runs with when the PVE page has a selection.
 
     What is synced comes only from the selection plus the container's own root; the computer's
-    validated config supplies only identity, schedule and retention.  The units' own excludes are
+    validated config supplies only identity and schedule.  The units' own excludes are
     not in here: they are compiled per unit with `unit_filter_rules`.
     """
-    merged = {key: pc_vault[key] for key in ("source_name", "every_minutes", "keep_all_days", "keep_daily_days")
+    merged = {key: pc_vault[key] for key in ("source_name", "every_minutes")
               if key in pc_vault}
     merged.update(root=root, dirs=[u["path"] for u in selection["units"]], exclude=list(selection["globals"]["exclude"]),
                   dir_excludes={}, keep_env=selection["globals"]["keep_env"],
@@ -1644,7 +1623,7 @@ def selection_from_vault_config(pc_vault: dict[str, Any], *, root: str) -> tuple
 
 # ---- PVE-managed vault settings (part B) ----------------------------------
 # The web page on PVE may change only which directories are synced and what is
-# excluded.  Retention, schedule and identity never come from the web.
+# excluded.  Schedule and identity never come from the web; retention comes from nowhere (KEEP_ALL_DAYS).
 HOST_VAULT_KEYS = ("dirs", "exclude", "dir_excludes")
 DEFAULT_WEB_DIR = "/var/lib/code-vault/web"
 MAX_HOST_INPUT_BYTES = 64 * 1024
@@ -1692,12 +1671,11 @@ def validate_host_vault(raw: Any, *, root: str) -> tuple[dict[str, Any] | None, 
     unknown = sorted(set(raw.keys()) - set(HOST_VAULT_KEYS))
     if unknown:
         return None, f"host vault settings may only contain {list(HOST_VAULT_KEYS)}; got {unknown}"
-    # Schedule and retention are not part of the PVE-managed settings; the placeholders below only
+    # The schedule is not part of the PVE-managed settings; the placeholders below only
     # let the one canonical validator run and are dropped again before returning.
     probe = {"root": root, "dirs": raw.get("dirs", []), "exclude": raw.get("exclude", []),
              "dir_excludes": raw.get("dir_excludes", {}), "keep_env": False, "respect_gitignore": False,
-             "every_minutes": VAULT_INT_BOUNDS["every_minutes"][0],
-             "keep_all_days": MIN_KEEP_ALL_DAYS, "keep_daily_days": MIN_KEEP_ALL_DAYS}
+             "every_minutes": VAULT_INT_BOUNDS["every_minutes"][0]}
     clean, err = validate_vault_config(probe, expected_root=root)
     if err or clean is None:
         return None, err or "invalid host vault settings"
@@ -1713,6 +1691,61 @@ def apply_host_vault(
         if key in host_vault:
             merged[key] = host_vault[key]
     return validate_vault_config(merged, expected_root=expected_root)
+
+
+# ---- Retention: the one rule -------------------------------------------------
+def select_snapshots_to_keep(
+    ordered: list[dict[str, Any]], current_age_seconds: int | float
+) -> tuple[set[str], list[str]]:
+    """Which vault snapshots stay: (names to keep, warnings for the host log).  Pure; no setting changes it.
+
+    Every snapshot younger than KEEP_ALL_DAYS stays; of older ones the latest per day stays, for ever.
+    Ages are on the host's monotonic clock (`age_clock`, taken after creation, so now - age_clock never
+    overstates the true age) and a day is floor(age_clock / 86400):
+    - the newest snapshot by createtxg always stays;
+    - a snapshot still being stamped (`stamp_pending`), or whose `age_clock` is missing, invalid or ahead of
+      now, stays (its age is unknown);
+    - a snapshot whose day is uncertain stays: `age_lo` missing, invalid or after `age_clock`, `age_lo` and
+      `age_clock` on different days (creation straddled midnight), or flagged `day_uncertain`.  It is left out
+      of the per-day choice, so it never displaces a snapshot that surely belongs to that day;
+    - per day the latest complete snapshot (by createtxg) stays, else the latest of any kind.
+    """
+    if not ordered:
+        return set(), []
+    by_txg = sorted(ordered, key=lambda item: (item["createtxg"], item["name"]))
+    keep: set[str] = {by_txg[-1]["name"]}
+    warnings: list[str] = []
+    now_age = math.floor(current_age_seconds)
+    latest_complete: dict[int, str] = {}
+    latest_any: dict[int, str] = {}
+    for item in by_txg:
+        name = item["name"]
+        if item.get("stamp_pending") is True:
+            keep.add(name)
+            continue
+        age = item.get("age_clock")
+        if not _is_strict_int(age) or age < 0 or age > now_age:
+            keep.add(name)
+            warnings.append(f"snapshot {name} has missing/invalid/future {ZFS_PROP_AGE_CLOCK} "
+                            f"({item.get('age_clock_raw', age)!r}, current={now_age}); keeping it")
+            continue
+        lo = item.get("age_lo")
+        if not _is_strict_int(lo) or lo < 0 or lo > age:
+            keep.add(name)
+            warnings.append(f"snapshot {name} has missing/invalid {ZFS_PROP_AGE_LO} "
+                            f"({item.get('age_lo_raw', lo)!r}, age_clock={age}); keeping it")
+            continue
+        day_uncertain = item.get("day_uncertain") is True or lo // 86400 != age // 86400
+        if day_uncertain or now_age - age <= KEEP_ALL_DAYS * 86400:
+            keep.add(name)
+        if day_uncertain:
+            continue
+        day = age // 86400
+        latest_any[day] = name
+        if item.get("complete") is True:
+            latest_complete[day] = name
+    keep.update(latest_complete.get(day, name) for day, name in latest_any.items())
+    return keep, warnings
 
 
 def validate_request_nonce(raw: Any) -> str | None:
@@ -1809,7 +1842,7 @@ def validate_sync_result(
     if unknown:
         return None, f"sync-result contains unknown keys: {unknown}"
 
-    if raw.get("schema_version") != 1 or isinstance(raw.get("schema_version"), bool):
+    if raw.get("schema_version") != SYNC_RESULT_SCHEMA_VERSION or isinstance(raw.get("schema_version"), bool):
         return None, f"sync-result unsupported schema_version: {raw.get('schema_version')!r}"
 
     source_name, src_err = validate_source_name(raw.get("source"))
@@ -1948,13 +1981,6 @@ def validate_sync_result(
             return None, f"sync-result invalid stale_subtree: {s_err}"
         stale_subtrees.append(norm_s)
 
-    raw_nonce = raw.get("triggered_by_nonce")
-    triggered_by_nonce: str | None = None
-    if raw_nonce is not None:
-        triggered_by_nonce = validate_request_nonce(raw_nonce)
-        if triggered_by_nonce is None:
-            return None, f"sync-result invalid triggered_by_nonce: {raw_nonce!r}"
-
     # v2: the PVE selection revision this round ran with (absent or null: the computer's own config)
     applied_revision = raw.get("applied_revision")
     if applied_revision is not None and (not _is_strict_int(applied_revision) or applied_revision < 1):
@@ -1962,29 +1988,6 @@ def validate_sync_result(
     selected_sizes, sizes_err = _validate_selected_sizes(raw.get("selected_sizes", {}), expected_root)
     if sizes_err:
         return None, f"sync-result invalid selected_sizes: {sizes_err}"
-
-    keep_all_days = raw.get("keep_all_days")
-    keep_daily_days = raw.get("keep_daily_days")
-    if keep_all_days is None and keep_daily_days is None:
-        if synced:
-            return None, "sync-result keep_all_days and keep_daily_days are required when synced=true"
-    else:
-        if (
-            not _is_strict_int(keep_all_days)
-            or keep_all_days < MIN_KEEP_ALL_DAYS
-            or keep_all_days > MAX_KEEP_DAYS
-        ):
-            return None, f"sync-result keep_all_days out of range [{MIN_KEEP_ALL_DAYS}, {MAX_KEEP_DAYS}]: {keep_all_days!r}"
-        if (
-            not _is_strict_int(keep_daily_days)
-            or keep_daily_days < MIN_KEEP_ALL_DAYS
-            or keep_daily_days > MAX_KEEP_DAYS
-            or keep_daily_days < keep_all_days
-        ):
-            return (
-                None,
-                f"sync-result keep_daily_days invalid ({keep_daily_days!r} < keep_all_days {keep_all_days!r})",
-            )
 
     raw_eff = raw.get("effective_config")
     effective_config: dict[str, Any] | None = None
@@ -2050,11 +2053,6 @@ def validate_sync_result(
             return None, "sync-result inconsistent: outcome='synced' cannot have errors or anomalies"
         if effective_config is None:
             return None, "sync-result inconsistent: outcome='synced' requires effective_config"
-        if (
-            keep_all_days != effective_config["keep_all_days"]
-            or keep_daily_days != effective_config["keep_daily_days"]
-        ):
-            return None, "sync-result inconsistent: keep days do not match effective_config"
         cfg_dirs = set(effective_config["dirs"])
         if not dirs or set(dirs.keys()) != cfg_dirs:
             return (
@@ -2079,11 +2077,6 @@ def validate_sync_result(
             return None, "sync-result inconsistent: outcome='partial' cannot have unreachable"
         if effective_config is None:
             return None, "sync-result inconsistent: outcome='partial' requires effective_config"
-        if (
-            keep_all_days != effective_config["keep_all_days"]
-            or keep_daily_days != effective_config["keep_daily_days"]
-        ):
-            return None, "sync-result inconsistent: keep days do not match effective_config"
         cfg_dirs = set(effective_config["dirs"])
         if not dirs or set(dirs.keys()) != cfg_dirs:
             return (
@@ -2140,7 +2133,7 @@ def validate_sync_result(
             return None, "sync-result inconsistent: outcome='failed' requires non-empty errors or anomalies"
 
     return {
-        "schema_version": 1,
+        "schema_version": SYNC_RESULT_SCHEMA_VERSION,
         "source": source_name,
         "run_id": run_id,
         "outcome": outcome,
@@ -2152,11 +2145,8 @@ def validate_sync_result(
         "dirs": dirs,
         "anomalies": anomalies,
         "stale_subtrees": stale_subtrees,
-        "triggered_by_nonce": triggered_by_nonce,
         "applied_revision": applied_revision,
         "selected_sizes": selected_sizes,
-        "keep_all_days": keep_all_days,
-        "keep_daily_days": keep_daily_days,
         "effective_config": effective_config,
         "warnings": warnings_out,
         "errors": errors_out,
@@ -2170,7 +2160,10 @@ def validate_vault_report(
     *,
     expected_source: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Validate `/var/lib/zfs-autosnap/vault/vault.json` strictly per vault report contract (schema_version=3)."""
+    """Validate a round record (status/<name>.json "report") strictly per its contract (schema_version=4).
+
+    The host writes one at the end of every round that ran (synced, partial, failed, empty) and the PVE page
+    reads it; it is never sent anywhere else."""
     if not isinstance(raw, dict):
         return None, "report payload must be a JSON object"
     if not check_json_depth(raw):
@@ -2204,10 +2197,6 @@ def validate_vault_report(
     if parse_iso_utc(host_time) is None:
         return None, f"report invalid host_time: {host_time!r}"
 
-    host_seq = raw.get("host_seq")
-    if not _is_strict_int(host_seq) or host_seq < 0 or host_seq > 2**62:
-        return None, f"report invalid host_seq: {host_seq!r}"
-
     status = raw.get("status")
     if not isinstance(status, str) or status not in REPORT_STATUSES:
         return None, f"report invalid status: {status!r}"
@@ -2219,28 +2208,10 @@ def validate_vault_report(
     if ok is not expected_ok:
         return None, f"report inconsistent ok={ok!r} for status={status!r} (must be {expected_ok!r})"
 
-    raw_nonce = raw.get("triggered_by_nonce")
-    if raw_nonce is not None and validate_request_nonce(raw_nonce) is None:
-        return None, f"report invalid triggered_by_nonce: {raw_nonce!r}"
-
     for ts_field in ("last_success", "last_snapshot"):
         val = raw.get(ts_field)
         if val is not None and parse_iso_utc(val) is None:
             return None, f"report invalid {ts_field}: {val!r}"
-
-    unreach = raw.get("unreachable_since_last_report")
-    if not isinstance(unreach, dict) or set(unreach.keys()) != {"count", "first", "last"}:
-        return None, "report invalid unreachable_since_last_report object"
-    u_cnt = unreach["count"]
-    if not _is_strict_int(u_cnt) or u_cnt < 0 or u_cnt > 10_000_000:
-        return None, f"report invalid unreachable_since_last_report.count: {u_cnt!r}"
-    for uf in ("first", "last"):
-        if unreach[uf] is not None and parse_iso_utc(unreach[uf]) is None:
-            return None, f"report invalid unreachable_since_last_report.{uf}: {unreach[uf]!r}"
-    if u_cnt == 0 and (unreach["first"] is not None or unreach["last"] is not None):
-        return None, "report unreachable_since_last_report count=0 must have first=null and last=null"
-    if u_cnt > 0 and (unreach["first"] is None or unreach["last"] is None):
-        return None, "report unreachable_since_last_report count>0 must have first and last timestamps"
 
     snaps = raw.get("snapshots")
     if not isinstance(snaps, list) or len(snaps) > MAX_REPORT_SNAPSHOTS:
@@ -2276,9 +2247,6 @@ def validate_vault_report(
     eff = raw.get("effective_config")
     if not isinstance(eff, dict) or set(eff.keys()) != ALLOWED_REPORT_EFFECTIVE_CONFIG_KEYS:
         return None, "report effective_config must have exact contract keys"
-    for ik in ("keep_all_days", "keep_daily_days", "keep_all_days_floor", "keep_daily_days_floor"):
-        if not _is_strict_int(eff[ik]) or eff[ik] < MIN_KEEP_ALL_DAYS or eff[ik] > MAX_KEEP_DAYS:
-            return None, f"report effective_config.{ik} out of range: {eff[ik]!r}"
     if eff["every_minutes"] is not None:
         if not _is_strict_int(eff["every_minutes"]) or eff["every_minutes"] < 10 or eff["every_minutes"] > 1440:
             return None, f"report effective_config.every_minutes out of range: {eff['every_minutes']!r}"
@@ -2499,7 +2467,6 @@ _ZH_EXACT: dict[str, str] = {
     "vault dataset quota usage exceeded threshold": "保险库数据集用量超过配额上限，已停止备份（不会删除快照）",
     "failed to query vault snapshots on host": "宿主机无法列出保险库快照",
     "failed to query host dataset age high-water mark": "宿主机读不到数据集的年龄高水位",
-    "failed to query host dataset report sequence high-water mark": "宿主机读不到数据集的报告序号高水位",
     "failed to lock prior vault snapshot on host": "宿主机没能给之前的保险库快照补上锁",
     "failed to lock backup snapshot on host": "宿主机没能给新快照加锁",
     "failed to create backup snapshot on host": "宿主机创建备份快照失败",
@@ -2514,13 +2481,10 @@ _ZH_EXACT: dict[str, str] = {
     "sync result failed source identity verification": "同步结果的电脑名与登记的不一致",
     "sync result run_id did not match host request": "同步结果不是这一轮请求的结果",
     "sync result failed host validation": "同步结果没有通过宿主机校验",
-    # 报告校验（agent 与界面共用 validate_vault_report）
+    # 轮次记录校验（PVE 页面读 validate_vault_report 时）
     "report payload must be a JSON object": "报告不是 JSON 对象",
     "report payload exceeds max JSON depth": "报告的嵌套层数超过上限",
     "report ok must be a boolean": "报告的 ok 字段不是布尔值",
-    "report invalid unreachable_since_last_report object": "报告的离线统计格式不对",
-    "report unreachable_since_last_report count=0 must have first=null and last=null": "报告的离线统计自相矛盾（次数为 0 却带时间）",
-    "report unreachable_since_last_report count>0 must have first and last timestamps": "报告的离线统计自相矛盾（有次数却没有时间）",
     "report snapshot entry has invalid name": "报告里有快照名无效",
     "report snapshot entry complete must be a boolean": "报告里有快照的 complete 字段不是布尔值",
     "report anomalies must be a list of at most 100 entries": "报告的异常列表格式不对或超过 100 条",
@@ -2561,7 +2525,7 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"^report missing required keys: (.+)$", r"报告缺少字段：\1"),
         (r"^report contains unknown keys: (.+)$", r"报告里有约定之外的字段：\1"),
         (r"^report invalid unicode: (.+)$", r"报告里有无效的字符（\1）"),
-        (r"^report unsupported schema_version: (.+) \(expected (\d+)\)$", r"报告版本是 \1，本机只认版本 \2（两端版本不一致，请同时升级）"),
+        (r"^report unsupported schema_version: (.+) \(expected (\d+)\)$", r"报告版本是 \1，页面只认版本 \2（PVE 上的程序版本不一致，请重新运行安装）"),
         (r"^report source mismatch: expected (.+), got (.+)$", r"报告属于另一台电脑（本机是 \1，报告写的是 \2）"),
         (r"^report invalid source: (.+)$", r"报告里的电脑名无效（\1）"),
         (r"^report invalid status: (.+)$", r"报告的状态值不认识（\1），可能是两端版本不一致"),
@@ -2575,7 +2539,6 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"^report anomaly dir (.+) is not in effective_config\.dirs$", r"报告里有异常记录指向没有生效的目录（\1）"),
         (r"^report truncated_fields must contain only values in .+$", "报告的截断字段名与约定不符"),
         (r"^report effective_config\.(\w+) out of range: (.+)$", r"报告的生效配置 \1 超出范围（\2）"),
-        (r"^report invalid unreachable_since_last_report\.(\w+): (.+)$", r"报告的离线统计 \1 无效（\2）"),
         (r"^report invalid (\w+): (.+)$", r"报告的 \1 字段无效（\2）"),
         # 本机身份与配置
         (r"^cannot determine local source_name \((.+)\)$", r"无法确定本机的保险库电脑名（\1）"),
