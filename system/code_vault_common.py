@@ -2172,16 +2172,17 @@ def validate_vault_report(
     if surr_err:
         return None, f"report invalid unicode: {surr_err}"
 
+    # The version first: a record from other program versions gets the version message, not a key list.
+    sv = raw.get("schema_version")
+    if isinstance(sv, bool) or sv != REPORT_SCHEMA_VERSION:
+        return None, f"report unsupported schema_version: {sv!r} (expected {REPORT_SCHEMA_VERSION})"
+
     unknown = sorted(set(raw.keys()) - ALLOWED_REPORT_KEYS)
     if unknown:
         return None, f"report contains unknown keys: {unknown}"
     missing = sorted(ALLOWED_REPORT_KEYS - set(raw.keys()))
     if missing:
         return None, f"report missing required keys: {missing}"
-
-    sv = raw.get("schema_version")
-    if isinstance(sv, bool) or sv != REPORT_SCHEMA_VERSION:
-        return None, f"report unsupported schema_version: {sv!r} (expected {REPORT_SCHEMA_VERSION})"
 
     src_name, src_err = validate_source_name(raw.get("source"))
     if src_err or src_name is None:
@@ -2520,7 +2521,7 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         # 宿主机
         (r"^container sync failed \(exit code (-?\d+)\)$", r"同步容器执行失败（退出码 \1）"),
         (r"^container sync failed \(exit code (-?\d+)\): ([a-z_]+)$", r"同步容器执行失败（退出码 \1）：\2"),
-        (r"^vault report exceeded (\d+) bytes hard limit \((\d+) bytes\)$", r"报告超过 \1 字节上限（实际 \2 字节），只发回了最简结果"),
+        (r"^vault report exceeded (\d+) bytes hard limit \((\d+) bytes\)$", r"报告超过 \1 字节上限（实际 \2 字节），只保存了最简结果"),
         # 报告校验
         (r"^report missing required keys: (.+)$", r"报告缺少字段：\1"),
         (r"^report contains unknown keys: (.+)$", r"报告里有约定之外的字段：\1"),

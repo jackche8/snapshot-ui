@@ -21,9 +21,9 @@ from typing import Any
 import pytest
 
 import fakezfs
-from conftest import CODE_VAULT_SNAP_BIN, load_script_module, read_json, write_json
+from conftest import CODE_VAULT_COMMON_PATH, CODE_VAULT_SNAP_BIN, load_script_module, read_json, write_json
 from test_vault_monotonic_age import _bump_clock, _make_clock_advancing_rsync
-from test_vault_snap import _build_snap_env, setup_single_snap_env
+from test_vault_snap import _build_snap_env, round_record, setup_single_snap_env
 
 DAY = 86400
 T0 = 1797150000
@@ -164,7 +164,7 @@ def _assert_day0_survives_day8(rig: _Rig, s0_name: str, s1_name: str, day8_boott
     assert props1["codevault:age_clock"] == "86399", "the host lost the 2 seconds; the stamp says day 0"
 
     assert rig.run(now_ts=T0 + 8 * DAY, boottime=day8_boottime) == 0
-    assert read_json(rig.p["report_path"])["status"] == "backed_up"
+    assert round_record(rig.p)["status"] == "backed_up"
     remaining = {s["name"]: s for s in _zfs_snaps(rig.p)}
     assert s0_name in remaining, (
         f"the only snapshot really created on day 0 ({s0_name}) was deleted and reported backed_up; "
@@ -279,8 +279,10 @@ def test_a1_flag_written_to_zfs_but_not_to_state_heals_even_with_unreadable_cloc
     assert rec["day_uncertain"] is True and rec["stamp_pending"] is False
 
 
-def _keep(snap_mod: Any, items: list[dict[str, Any]], now_age: int) -> set[str]:
-    return snap_mod.select_snapshots_to_keep(items, now_age, 7, 30)
+def _keep(cvc: Any, items: list[dict[str, Any]], now_age: int) -> set[str]:
+    keep, warnings = cvc.select_snapshots_to_keep(items, now_age)
+    assert warnings == []
+    return keep
 
 
 def _item(name: str, txg: int, age: int, *, uncertain: bool = False, complete: bool = True) -> dict[str, Any]:
@@ -296,8 +298,8 @@ def _item(name: str, txg: int, age: int, *, uncertain: bool = False, complete: b
     }
 
 
-def test_a1_select_keeps_flagged_snapshots_in_daily_window_without_taking_a_day_slot() -> None:
-    snap_mod = load_script_module(_snap_path(), "snap_day_uncertain_select")
+def test_a1_select_keeps_flagged_snapshots_without_taking_a_day_slot() -> None:
+    snap_mod = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_day_uncertain_select")
     items = [
         _item("day0_real", 1, 10),
         _item("day0_flagged", 2, 86399, uncertain=True),
@@ -312,10 +314,10 @@ def test_a1_select_keeps_flagged_snapshots_in_daily_window_without_taking_a_day_
     items[1]["day_uncertain"] = False
     assert "day0_real" not in _keep(snap_mod, items, 20 * DAY)
 
-    # Past the daily window a flagged snapshot expires like any other.
+    # Retention is for ever: 40 days on, each day still keeps one point and the flagged one still stays.
     items[1]["day_uncertain"] = True
     keep_late = _keep(snap_mod, [*items[:4], _item("newest", 5, 40 * DAY)], 40 * DAY)
-    assert keep_late == {"newest"}
+    assert keep_late == {"day0_real", "day0_flagged", "day1_b", "newest"}
 
 
 def test_a1_consistency_check_compares_flag_between_state_and_zfs(

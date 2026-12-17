@@ -130,15 +130,15 @@ def test_unit_rules_are_anchored_at_the_unit_and_keep_the_directory_slash() -> N
         "--filter=- node_modules/", "--filter=:- .gitignore"], "unit rules replace the computer's dir_excludes"
 
 
-def test_selection_vault_takes_only_identity_schedule_and_retention_from_the_computer() -> None:
+def test_selection_vault_takes_only_identity_and_schedule_from_the_computer() -> None:
     pc = {"source_name": "desktop", "root": "/data", "dirs": ["/data/pc-only"], "exclude": ["pc/"], "dir_excludes": {},
-          "keep_env": True, "respect_gitignore": False, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
+          "keep_env": True, "respect_gitignore": False, "every_minutes": 20}
     sel, _c, _m = cvc.canonical_selection(_sel(_unit("/data/p", ["old/"]), globals_={**GLOBALS, "keep_env": False}),
                                           root="/data")
     vault, err = cvc.selection_vault(pc, sel, root="/data")
     assert err is None and vault == {
         "source_name": "desktop", "root": "/data", "dirs": ["/data/p"], "exclude": sorted(GLOBALS["exclude"]), "dir_excludes": {},
-        "keep_env": False, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
+        "keep_env": False, "respect_gitignore": True, "every_minutes": 20}
 
 
 def test_reason_codes_are_fixed_words_and_reach_the_report_in_one_format() -> None:

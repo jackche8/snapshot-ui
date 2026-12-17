@@ -110,8 +110,8 @@ class Host:
             "sync": {"state_dir": "/var/lib/code-vault-sync",
                      "sources": [{"name": "desktop", "host": "192.168.1.10", "rrsync_root": "/data"}]}})
         self.snap_json = tmp_path / "snap.json"
-        write_json(self.snap_json, {"ctid": 120, "parent_dataset": self.parent, "keep_all_days": 7,
-                                    "keep_daily_days_floor": 30, "host_state_dir": str(tmp_path / "host-state"),
+        write_json(self.snap_json, {"ctid": 120, "parent_dataset": self.parent,
+                                    "host_state_dir": str(tmp_path / "host-state"),
                                     "sources": {"desktop": {"dataset": f"{self.parent}/desktop",
                                                             "mountpoint": f"/{self.parent}/desktop",
                                                             "container_user": "vs-desktop", "host_uid": 101001,
@@ -606,7 +606,7 @@ def test_join_adds_a_computer_step_by_step_and_is_repeatable(host: Host) -> None
     snap = read_json(host.snap_json)
     assert snap["sources"]["laptop"] == {"dataset": ds, "mountpoint": mp, "container_user": "vs-laptop",
                                          "host_uid": 101002, "container_mp": "mp1"}
-    assert snap["keep_all_days"] == 7 and snap["keep_daily_days_floor"] == 30
+    assert snap["ctid"] == 120 and snap["parent_dataset"] == host.parent, "the rest of snap.json is untouched"
     assert read_json(host.web / "config" / "laptop.json")["dirs"] == [], "nothing is synced until folders are picked"
     assert [c for c in fake["calls"] if c[0] == "reboot"] == [["reboot"]]
 
@@ -736,9 +736,11 @@ def test_join_rejects_bad_input_before_touching_anything(host: Host, field: str,
 # ------------------------------------------------------------------ migrate (design §9, subtask 5, decision Q1)
 
 # A computer's own config the way f3d0b72's own page writes it: per-folder excludes are anchored paths (`patOf`: /a/b/).
+# Its keep_all_days / keep_daily_days are not here: install.sh removes those retired keys from the sync container's
+# cached copy on upgrade (retention is fixed in code now), and the container reads only the computer's other keys.
 PC_VAULT = {"source_name": "desktop", "dirs": ["/data/projects", "/data/notes"], "exclude": ["node_modules", "*.pyc"],
             "dir_excludes": {"/data/projects": ["/old/", "/a/b/"]}, "keep_env": True, "respect_gitignore": True,
-            "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
+            "every_minutes": 20}
 PC_SELECTION = {"globals": {"exclude": ["*.pyc", "node_modules"], "keep_env": True, "respect_gitignore": True},
                 "units": [{"path": "/data/notes", "include": None, "exclude": []},
                           {"path": "/data/projects", "include": None, "exclude": ["a/b/", "old/"]}]}
