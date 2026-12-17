@@ -73,7 +73,7 @@ def redlines(sock_path: str) -> int:
         ("PUT", "/v1/sources", {"name": source}),
         ("POST", "/v1/snapshots", {"source": source, "destroy": True}),
         ("POST", "/v1/release", {"source": source}),
-        ("POST", "/v1/retention", {"source": source, "keep_all_days": 0}),
+        ("POST", "/v1/retention", {"source": source}),
         ("GET", "/v1/destroy?source=" + source, None),
     ]
     for kind in ("destroy", "release", "retention", "prune", "delete_snapshot", "set_keep", "remove_source"):

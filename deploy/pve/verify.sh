@@ -25,6 +25,7 @@ WEB_PORT="$(jget "$CONF/web.json" web_port)"
 SYNC_CTID="$(jget "$CONF/snap.json" ctid)"
 
 # 1. 服务
+[[ ! -f "$SWAP_MARK" ]] || bad "上次安装或回退换程序换到一半停下了：新旧程序混着，定时备份停着。重新运行 deploy/pve/install.sh 把程序换完"
 for u in code-vault-gate.service code-vault-intake.path code-vault-snap.timer; do
   if systemctl is-active --quiet "$u"; then ok "$u 在运行"; else bad "$u 没有在运行"; fi
 done
@@ -126,7 +127,7 @@ sys.exit(1 if bad else 0)
 PY
 fi
 
-# 7. 安装前记下的时间点现在还在不在（被删的只应该是保留规则到期的）
+# 7. 安装前记下的时间点现在还在不在（被删的只应该是保留规则清理掉的：超过 7 天的那些天里，每天多出来的时间点）
 LAST="$(jget "$CONF/web.json" last_backup)"
 if [[ -n "$LAST" && -d "$R$LAST" ]]; then
   python3 -B - "$CONF/snap.json" <<'PY' | while read -r name dataset; do
@@ -142,7 +143,7 @@ PY
     if [[ -z "$gone" ]]; then
       ok "$name：安装前的 $total 个时间点都还在"
     else
-      note "$name：安装前的 $total 个时间点里，下面这些已经不在（应该只有超过保留期的；不是的话请停下来查）："
+      note "$name：安装前的 $total 个时间点里，下面这些已经不在（应该只有超过 7 天的某一天里多出来的，每天都还留着一个；不是的话请停下来查）："
       printf '       %s\n' $gone
     fi
   done

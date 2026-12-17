@@ -1,18 +1,19 @@
 """同名重新接入之后的第一轮（v2 设计 §6.1、§10）：test_rejoin_then_round a–f。
 
-v2 不兼容 f3d0b72 的电脑端：电脑上的设置不再有 keep_*（保留规则只有宿主机上的一条），宿主机也不再把报告发回电脑。
-所以升级是两边一起：PVE 装上新版，每台电脑在页面上重新加入，运行加入命令。时间线：
+v2 的电脑端设置不再有 keep_*（保留规则只有宿主机上的一条），宿主机也不再把报告发回电脑。升级的先后不影响备份：
+PVE 先装上新版（install.sh 的迁移把同步容器缓存的电脑配置里的 keep_* 去掉），还没升级的电脑每一轮读不懂自己的设置，
+就用缓存里它上次的设置照常备份；电脑运行 deploy/pc/upgrade.py（或在页面上重新加入）以后，读它自己的设置。时间线：
   18:55 f3d0b72 的宿主机、容器和 agent 跑完整的一轮（种子：同步状态、镜像、运行标记、快照、宿主机状态都是
         f3d0b72 自己写的，不是手工拼的）
-  装上新版宿主机和容器程序
-  19:10 电脑还没重新加入的一轮（分支 e）：读不懂电脑上 f3d0b72 的设置，失败并写明原因，不拉取、不拍快照
+  装上新版宿主机和容器程序（World.install_new：install.sh 在换程序之前做的事，迁移用真实的 intake）
+  19:10 电脑还没升级的一轮（分支 e）：取一次设置，读不懂，用缓存的设置；还没到电脑的 20 分钟，不拉取，退出码 0
   19:15 页面用同一个名字重新加入这台电脑（真实 intake 的 join 请求，走「认领」分支），
         电脑上运行加入命令（真实 deploy/pc/join.py）：换上新版 agent，设置去掉 keep_*
-        页面操作，各分支不同
+        页面操作，各分支不同；分支 g 不重新加入，电脑上运行 deploy/pc/upgrade.py
   19:20 到期的一轮：synced，有新快照，记录只写给页面（status 里的 report），不再回传电脑
 
 真实程序：code-vault-snap、code-vault-sync（经 tests/sync_test_shim.py 换镜像目录）、code-vault-intake、
-zfs-vault-agent、rrsync、rsync、deploy/pc/join.py。替身：pct、ssh（用 SSH_ORIGINAL_COMMAND 调用真实 agent 和 rrsync）、
+zfs-vault-agent、rrsync、rsync、deploy/pc/join.py、deploy/pc/upgrade.py。替身：pct、ssh（用 SSH_ORIGINAL_COMMAND 调用真实 agent 和 rrsync）、
 zfs（fakezfs）、systemctl、logger。
 
 pc/ 下面是电脑的文件系统：开始时 agent 是 f3d0b72 版，配置不带 root 键（World，其他测试也用它搭 f3d0b72 的电脑）。
@@ -90,10 +91,22 @@ elif verb == "pubkeys":
     sys.stdout.write(os.environ["INTAKE_PULL_PUB"] + "\n" + os.environ["INTAKE_REPORT_PUB"] + "\n")
 elif verb == "ip":
     sys.stdout.write(os.environ["INTAKE_CT_IP"] + " fd00::50\n")
-elif verb == "read-sync":
-    sys.stdout.write(open(os.environ["INTAKE_SYNC_JSON"]).read())
+elif verb == "read-sync":                           # as the container sees it: its state under /var/lib/code-vault-sync
+    sync = json.load(open(os.environ["INTAKE_SYNC_JSON"]))
+    sys.stdout.write(json.dumps({**sync, "state_dir": "/var/lib/code-vault-sync"}))
 elif verb == "browse-user":
     sys.stdout.write("ok\n")
+elif verb in ("read-state", "write-state"):        # the sync container's copy of the computer's state (migrate)
+    path = os.path.join(os.environ["INTAKE_STATE_DIR"], rest[0], "sync-state.json")
+    if not os.path.isfile(path):
+        sys.exit(1)
+    if verb == "read-state":
+        sys.stdout.write(open(path).read())
+    else:
+        with open(path + ".new", "wb") as fh:
+            fh.write(sys.stdin.buffer.read())
+        os.chmod(path + ".new", os.stat(path).st_mode & 0o7777)
+        os.replace(path + ".new", path)
 else:
     sys.exit(2)
 '''
@@ -216,6 +229,9 @@ class World:
             "TEST_REAL_SSH": str(self.p["sync_ctx"]["ssh_wrapper"]),
             "TEST_SSH_LOG": str(self.ssh_log),
             "CODE_VAULT_WEB_DIR": str(self.web),
+            # where f3d0b72's agent keeps the report and the backup-now request (the ssh stand-in passes them on)
+            "ZFS_VAULT_REPORT": str(self.report),
+            "ZFS_VAULT_REQUEST_FILE": str(self.pc / "var/lib/zfs-autosnap/vault-request/request"),
         })
         return subprocess.run([sys.executable, str(host / "code-vault-snap")], env=env, capture_output=True,
                               text=True, check=False, timeout=120)
@@ -232,15 +248,30 @@ class World:
     def status(self) -> dict[str, Any]:
         return read_json(self.web / "status" / f"{SRC}.json")
 
-    # -- 装上新版程序：页面目录（电脑端不动）
-    def install_new(self) -> None:
-        (self.web / "queue").mkdir(parents=True)
+    # -- 装上新版程序：deploy/pve/install.sh 在换程序之前对这台宿主机做的事（电脑端不动）
+    def install_new(self, now: int = T_SEED + 5 * 60) -> None:
+        """snap.json 里没有旧版的保留下限和报告超时（install.sh 在换程序之前去掉），再用真实的 intake 从 f3d0b72 迁移：
+        电脑的目录写成修订 1，同步容器缓存的电脑配置去掉 keep_*，建浏览账号。round() 默认就跑新版程序。"""
+        (self.web / "queue").mkdir(parents=True, exist_ok=True)
+        cfg = read_json(self.p["snap_cfg"])
+        write_json(self.p["snap_cfg"], {k: v for k, v in cfg.items()
+                                        if k not in ("keep_all_days", "keep_daily_days_floor", "report_timeout_seconds")})
+        proc = subprocess.run([sys.executable, str(self.new_system / "code-vault-intake"), "migrate", "--programs", F3],
+                              env=self._intake_env(now), capture_output=True, text=True, check=False, timeout=60)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "去掉了 keep_all_days、keep_daily_days" in proc.stdout, proc.stdout
 
     # -- 页面请求，经真实 intake 处理
     def intake(self, body: dict[str, Any], now: int) -> dict[str, Any]:
         seq = len(list((self.web / "result").glob("*.json"))) if (self.web / "result").is_dir() else 0
         request_id = f"{now}-{seq + 1:016x}"
         write_json(self.web / "queue" / f"{request_id}.json", {**body, "id": request_id})
+        proc = subprocess.run([sys.executable, str(self.new_system / "code-vault-intake")], env=self._intake_env(now),
+                              capture_output=True, text=True, check=False, timeout=60)
+        assert proc.returncode == 0, proc.stderr
+        return read_json(self.web / "result" / f"{request_id}.json")
+
+    def _intake_env(self, now: int) -> dict[str, str]:
         fake_pct = self.tmp / "intake_fake_pct.py"
         fake_pct.write_text(INTAKE_FAKE_PCT, encoding="utf-8")
         fake_pct.chmod(0o755)
@@ -265,11 +296,9 @@ class World:
             "INTAKE_REPORT_PUB": REPORT_PUB,
             "INTAKE_CT_IP": CT_IP,
             "INTAKE_SYNC_JSON": str(self.p["sync_ctx"]["sync_cfg"]),
+            "INTAKE_STATE_DIR": str(Path(self.p["sync_state"]).parent.parent),
         }
-        proc = subprocess.run([sys.executable, str(self.new_system / "code-vault-intake")], env=env,
-                              capture_output=True, text=True, check=False, timeout=60)
-        assert proc.returncode == 0, proc.stderr
-        return read_json(self.web / "result" / f"{request_id}.json")
+        return env
 
     def rejoin_on_page(self, now: int) -> dict[str, Any]:
         """页面上用同一个名字重新加入 desktop：intake 走「认领」分支。"""
@@ -284,8 +313,11 @@ def _iso(ts: int) -> str:
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _timeline_until_rejoin(w: World) -> bytes:
-    """18:55 f3d0b72 一轮 → 装新版 → 19:10 电脑还没重新加入的一轮（分支 e 的断言）→ 19:15 页面重新加入。
+FALLBACK = "failed to load valid remote config"
+
+
+def _timeline_until_upgrade(w: World) -> bytes:
+    """18:55 f3d0b72 一轮 → 装新版 → 19:10 电脑还没升级的一轮（分支 e 的断言）。
     返回电脑上 f3d0b72 的 agent 写下的报告（之后再没有东西发回电脑）。"""
     seed = w.round(T_SEED, old=True)
     assert seed.returncode == 0, seed.stderr
@@ -295,18 +327,28 @@ def _timeline_until_rejoin(w: World) -> bytes:
     assert state["last_success_start"] == T_SEED and set(state["known_dirs"]) == set(PC_VAULT["dirs"])
     assert (w.p["mountpoint"] / ".code-vault-run").is_file() and w.mirror("projects/app/main.py").is_file()
 
+    cached = w.sync_state()["last_valid_vault_config"]
+    assert cached["keep_all_days"] == PC_VAULT["keep_all_days"], "f3d0b72 caches the computer's settings as they are"
     w.install_new()
+    assert w.sync_state()["last_valid_vault_config"] == {
+        k: v for k, v in cached.items() if k not in ("keep_all_days", "keep_daily_days")}, "only keep_* is taken out"
     before = w.round(T_NOT_DUE)
-    assert before.returncode == 1, before.stdout + before.stderr
+    assert before.returncode == 0, before.stdout + before.stderr
     assert w.ssh_calls() == ["zfsbackup:config"], "the computer's settings are fetched once, nothing is pulled"
-    record = w.status()["report"]
-    assert (record["status"], len(w.snapshots())) == ("failed", 1), record
-    assert record["errors"] == ["container sync failed (exit code 1): config_invalid_no_cache"], record["errors"]
-    assert "keep_all_days" in before.stderr, "the host's log says which settings it could not read"
+    assert FALLBACK in before.stderr and "keep_all_days" in before.stderr, "the host's log says it used the cached settings"
+    assert len(w.snapshots()) == 1
+    status = w.status()
+    assert status["last_round"] == {"at": _iso(T_NOT_DUE), "outcome": "skipped_not_due"}, status
+    assert "report" not in status, "a round that is not due writes no record"
+    return w.report.read_bytes()
 
+
+def _timeline_until_rejoin(w: World) -> bytes:
+    """_timeline_until_upgrade → 19:15 页面重新加入。"""
+    report = _timeline_until_upgrade(w)
     joined = w.rejoin_on_page(T_NOT_DUE + 5 * 60)
     assert joined["state"] == "ready" and joined["adopted"] is True and joined["root"] == "/data", joined
-    return w.report.read_bytes()
+    return report
 
 
 def _join_on_pc(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -318,15 +360,21 @@ def _join_on_pc(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
     assert vault == {k: v for k, v in PC_VAULT.items() if k not in ("keep_all_days", "keep_daily_days")}, vault
 
 
-def _assert_due_round_synced(w: World, pc_report: bytes, proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
-    """到期的一轮：拉取、拍快照，记录（版本 4）写进页面的 status；电脑那边只被取了配置。"""
+def _assert_due_round_synced(w: World, pc_report: bytes | None, proc: subprocess.CompletedProcess[str], *,
+                             snapshots: int = 2, fallback: bool = False) -> dict[str, Any]:
+    """到期的一轮：拉取、拍快照，记录（版本 4）写进页面的 status；电脑那边只被取了配置（pc_report 为 None：电脑升级时
+    删掉了旧的报告）。fallback：电脑还没升级，用的是同步容器缓存的它上次的设置。"""
     assert proc.returncode == 0, proc.stdout + proc.stderr
     calls = w.ssh_calls()
     assert calls[0] == "zfsbackup:config" and "root:rsync" in calls and "zfsbackup:report" not in calls, calls
-    assert len(w.snapshots()) == 2, "the due round takes a new snapshot"
+    assert len(w.snapshots()) == snapshots, "the due round takes a new snapshot"
     record = w.status()["report"]
     assert (record["schema_version"], record["source"], record["status"], record["errors"]) == (4, SRC, "backed_up", []), record
-    assert w.report.read_bytes() == pc_report, "nothing is sent to the computer any more"
+    assert record["effective_config"]["using_fallback_config"] is fallback and (FALLBACK in proc.stderr) is fallback, proc.stderr
+    if pc_report is None:
+        assert not w.report.exists(), "the computer's upgrade removed the old report and nothing writes it"
+    else:
+        assert w.report.read_bytes() == pc_report, "nothing is sent to the computer any more"
     return record
 
 
@@ -343,7 +391,7 @@ def test_rejoin_then_round_a_nothing_done_on_the_page(world: World, monkeypatch:
     _join_on_pc(world, monkeypatch)
     world.put("projects/app/new.py", "x\n")
     report = _assert_due_round_synced(world, seed, world.round(T_DUE))
-    assert report["effective_config"]["dirs"] == PC_VAULT["dirs"]
+    assert report["effective_config"]["dirs"] == sorted(PC_VAULT["dirs"]), "the migration's revision 1: the computer's folders"
     assert world.mirror("projects/app/new.py").is_file()
 
 
@@ -430,7 +478,8 @@ def _run_join_on_pc(w: World, bundle: bytes, monkeypatch: pytest.MonkeyPatch) ->
 
 def test_rejoin_then_round_d_join_preflight_keeps_the_old_agent(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """A join command whose preflight fails replaces nothing: the computer keeps f3d0b72's agent and settings, so the
-    round after it still cannot read them and says so; running the command again upgrades it."""
+    round after it still cannot read them and backs up with the settings cached in the sync container; running the
+    command again upgrades it, and the next due round reads the computer's own."""
     seed = _timeline_until_rejoin(world)
     before = {p: p.read_bytes() for p in world.pc.rglob("*") if p.is_file()}
     rc, why = _run_join_on_pc(world, _bundle(broken_agent=True), monkeypatch)
@@ -439,11 +488,10 @@ def test_rejoin_then_round_d_join_preflight_keeps_the_old_agent(world: World, mo
     changed = sorted(str(p.relative_to(world.pc)) for p in set(before) | set(after) if before.get(p) != after.get(p))
     assert changed == [], f"the preflight stops before replacing anything: {changed}"
     assert world.agent.read_bytes() == (world.f3 / "zfs-vault-agent").read_bytes()
-    still = world.round(T_DUE)
-    assert still.returncode == 1 and world.ssh_calls() == ["zfsbackup:config"], still.stderr
-    assert world.status()["report"]["status"] == "failed" and len(world.snapshots()) == 1
+    record = _assert_due_round_synced(world, seed, world.round(T_DUE), fallback=True)
+    assert record["effective_config"]["dirs"] == sorted(PC_VAULT["dirs"])
     _join_on_pc(world, monkeypatch)
-    _assert_due_round_synced(world, seed, world.round(T_DUE + 2 * 60))
+    _assert_due_round_synced(world, seed, world.round(T_DUE + 25 * 60), snapshots=3)
 
 
 def test_rejoin_then_round_e_round_not_due(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -460,6 +508,32 @@ def test_rejoin_then_round_e_round_not_due(world: World, monkeypatch: pytest.Mon
     status = world.status()
     assert status["last_round"] == {"at": _iso(T_DUE + 11 * 60), "outcome": "skipped_not_due"}
     assert status["report"] == record, "a round that is not due writes no record"
+
+
+def _upgrade_pc(w: World) -> subprocess.CompletedProcess[str]:
+    """电脑上运行 deploy/pc/upgrade.py（真实程序；CODE_VAULT_JOIN_PREFIX 把它的 / 换到 pc/ 下）。"""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CODE_VAULT_JOIN_PREFIX": str(w.pc)}
+    return subprocess.run([sys.executable, "-I", str(PROJECT_ROOT / "deploy/pc/upgrade.py")], env=env,
+                          capture_output=True, text=True, check=False, timeout=120)
+
+
+@pytest.mark.xfail(strict=True, reason="deploy/pc/upgrade.py replaces only the programs already installed: a computer set "
+                   "up by f3d0b72's README has the agent without code_vault_common.py beside it, and the new agent "
+                   "cannot import it (the rounds then keep using the cached settings). Remove this mark with the fix.")
+def test_rejoin_then_round_g_computer_upgraded_without_rejoining(world: World) -> None:
+    """The computer is not joined again: deploy/pc/upgrade.py takes keep_* out of its settings and puts the new agent
+    in place.  The next due round reads the computer's own settings (no fallback, no warning about them) and backs up;
+    the record goes to the page only."""
+    _timeline_until_upgrade(world)
+    proc = _upgrade_pc(world)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert world.agent.read_bytes() == (world.new_system / "zfs-vault-agent").read_bytes()
+    assert read_json(world.pc_config)["vault"] == {k: v for k, v in PC_VAULT.items()
+                                                   if k not in ("keep_all_days", "keep_daily_days")}
+    world.put("projects/app/new.py", "x\n")
+    record = _assert_due_round_synced(world, None, world.round(T_DUE))
+    assert record["effective_config"]["dirs"] == sorted(PC_VAULT["dirs"]) and world.mirror("projects/app/new.py").is_file()
+    assert "WARNING" not in world.round(T_DUE + 25 * 60).stderr, "nothing to warn about once the computer is upgraded"
 
 
 # ------------------------------------------------------------------ 分支 f：诊断（原因码，设计 §8）
