@@ -50,7 +50,6 @@ LIB = "/usr/local/lib/snapshot-ui"
 CONFIG = "/etc/zfs-autosnap/config.json"
 MANAGED = "/etc/zfs-autosnap/vault-managed.json"
 MANIFEST = "/var/lib/zfs-autosnap/join-manifest.json"
-REQUEST = "/var/lib/zfs-autosnap/vault-request/request"
 RRSYNC = "/usr/bin/rrsync"
 POLKIT = "/usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy"
 UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
@@ -66,6 +65,18 @@ ROOT_RE = re.compile(r"^/[A-Za-z0-9._/@+-]{1,199}$")
 WAIT_SECONDS = 30 * 60
 BUNDLE_FILES = ("zfs-vault-agent", "code_vault_common.py", "code-vault-restore", "zfs-autosnap", "zfs-autosnap-admin",
                 "org.ppbox.zfs-autosnap.policy", "vault-uninstall.py")
+# 安装包里的文件装到哪里、权限是多少（加入命令和 upgrade.py 共用这一张表）
+INSTALL = {
+    "vault-uninstall.py": (f"{LIB}/vault-uninstall.py", 0o755),
+    "code_vault_common.py": (f"{SBIN}/code_vault_common.py", 0o644),
+    "zfs-vault-agent": (f"{SBIN}/zfs-vault-agent", 0o755),
+    "code-vault-restore": (f"{SBIN}/code-vault-restore", 0o755),
+    "zfs-autosnap": (f"{SBIN}/zfs-autosnap", 0o755),
+    "zfs-autosnap-admin": (f"{SBIN}/zfs-autosnap-admin", 0o755),
+    "org.ppbox.zfs-autosnap.policy": (POLKIT, 0o644),
+}
+# 旧版配置里的保留天数：保留规则现在固定在 PVE 上（最近 7 天全留、更早每天一份、永久保留），配置里不再有这两项
+RETIRED_VAULT_KEYS = ("keep_all_days", "keep_daily_days")
 DEFAULT_EXCLUDES = [".pp/tmp/", "node_modules/", ".venv*/", "venv/", "__pycache__/", ".pytest_cache/", ".mypy_cache/",
                     ".ruff_cache/", ".gradle/", ".next/", ".turbo/", ".cache/"]
 
@@ -173,7 +184,7 @@ def usable_by_zfsbackup(dest: str, need: str) -> bool:
     return proc.returncode == 0
 
 
-def install_file(man: Manifest, name: str, data: bytes, dest: str, mode: int, zfsbackup_needs: str | None = None) -> None:
+def install_file(man: Manifest, data: bytes, dest: str, mode: int, zfsbackup_needs: str | None = None) -> None:
     """装一个文件。内容已经相同时不重写，但权限也要对：不对就改过来再核对（内容相同不等于能用）。
     zfsbackup_needs：sshd 以 zfsbackup 身份要读（"r"）或执行（"x"）它，装好后按它的身份核对。"""
     real = P(dest)
@@ -382,18 +393,17 @@ def write_auth_line(man: Manifest, path: str, line: str, lines: list[str] | None
     say("写入", f"{path}（只读授权，一行）")
 
 
-def plan_config(zfs: bool) -> tuple[bytes | None, bytes | None]:
-    """要写入的保险库设置，只计算不写：返回 (原文件内容，没有文件时为 None；新内容，不用改时为 None)。"""
-    name, root = PARAMS["name"], PARAMS["root"]
-    vault = {"source_name": name, "root": root, "dirs": [], "exclude": DEFAULT_EXCLUDES, "dir_excludes": {},
-             "keep_env": True, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
+def dump_config(cfg: dict[str, Any]) -> bytes:
+    return json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+
+
+def read_config() -> tuple[bytes, dict[str, Any]] | None:
+    """本机配置的原内容和解析结果；没有这个文件时为 None。是链接或读不懂时停止，什么都不写。"""
     real = P(CONFIG)
     if os.path.islink(real):
         raise Stop(f"{CONFIG} 是一个链接，已停止")
     if not os.path.exists(real):
-        cfg = {"dirs": [root] if zfs else [], "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
-               "retired": {}, "vault": vault}
-        return None, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+        return None
     try:
         with open(real, "rb") as fh:
             original = fh.read()
@@ -402,15 +412,43 @@ def plan_config(zfs: bool) -> tuple[bytes | None, bytes | None]:
         raise Stop(f"{CONFIG} 读不懂，已停止。请先检查这个文件") from None
     if not isinstance(cfg, dict):
         raise Stop(f"{CONFIG} 读不懂，已停止")
+    return original, cfg
+
+
+def drop_retired_keys(cfg: dict[str, Any]) -> bytes | None:
+    """vault 段里有旧版的保留天数（RETIRED_VAULT_KEYS）时去掉它们，返回要写入的新内容；没有时为 None。"""
+    vault = cfg.get("vault")
+    if not isinstance(vault, dict) or not any(key in vault for key in RETIRED_VAULT_KEYS):
+        return None
+    for key in RETIRED_VAULT_KEYS:
+        vault.pop(key, None)
+    return dump_config(cfg)
+
+
+def plan_config(zfs: bool) -> tuple[bytes | None, bytes | None]:
+    """要写入的保险库设置，只计算不写：返回 (原文件内容，没有文件时为 None；新内容，不用改时为 None)。"""
+    name, root = PARAMS["name"], PARAMS["root"]
+    vault = {"source_name": name, "root": root, "dirs": [], "exclude": DEFAULT_EXCLUDES, "dir_excludes": {},
+             "keep_env": True, "respect_gitignore": True, "every_minutes": 20}
+    got = read_config()
+    if got is None:
+        cfg = {"dirs": [root] if zfs else [], "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
+               "retired": {}, "vault": vault}
+        return None, dump_config(cfg)
+    original, cfg = got
     cur = cfg.get("vault")
     if isinstance(cur, dict):
         if cur.get("source_name") != name or cur.get("root", "/data") != root:
             raise Stop(f"{CONFIG} 里登记的是电脑名 {cur.get('source_name')!r}、根目录 {cur.get('root', '/data')!r}，"
                        f"和页面上填的 {name!r}、{root!r} 不一样。请在页面上按现有的值重新添加")
-        say("跳过", f"{CONFIG} 已有保险库设置（电脑名 {name}，根目录 {root}）")
-        return original, None
+        new = drop_retired_keys(cfg)
+        if new is None:
+            say("跳过", f"{CONFIG} 已有保险库设置（电脑名 {name}，根目录 {root}）")
+        else:
+            say("提示", f"{CONFIG} 里有旧版的保留天数，会去掉：保留规则现在固定在 PVE 上")
+        return original, new
     cfg["vault"] = vault
-    return original, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+    return original, dump_config(cfg)
 
 
 Attrs = tuple[int, int, int]  # (权限位, uid, gid)
@@ -445,7 +483,7 @@ def write_config(original: bytes | None, data: bytes, checked: Attrs) -> None:
             raise Stop(f"{CONFIG} 在运行期间被别的程序改过，已停止（没有覆盖它）")
     shutil.copy2(real, real + ".before-vault-join")
     write_file(CONFIG, data, checked[0], ids=checked[1:])
-    say("更新", f"{CONFIG}：加入保险库设置")
+    say("更新", f"{CONFIG}（原文件留在 {CONFIG}.before-vault-join）")
 
 
 def preflight(files: dict[str, bytes], name: str, config: bytes | None, attrs: tuple[Attrs, Attrs]) -> None:
@@ -488,8 +526,7 @@ def preflight(files: dict[str, bytes], name: str, config: bytes | None, attrs: t
         if PREFIX:  # 仅测试：没有 zfsbackup 账号可切换，直接运行，路径换到临时目录下
             cmd = [sys.executable, "-I", agent]
             env: dict[str, str] | None = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                                          "SSH_ORIGINAL_COMMAND": "config", "ZFS_AUTOSNAP_CONFIG": config_path,
-                                          "ZFS_VAULT_REQUEST_FILE": P(REQUEST)}
+                                          "SSH_ORIGINAL_COMMAND": "config", "ZFS_AUTOSNAP_CONFIG": config_path}
         else:
             cmd = ["runuser", "-u", "zfsbackup", "--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8",
                    f"ZFS_AUTOSNAP_CONFIG={config_path}", "SSH_ORIGINAL_COMMAND=config", "/usr/bin/python3", "-I", agent]
@@ -620,9 +657,9 @@ def main() -> int:
         say("跳过", "账号 zfsbackup 已存在")
     else:
         sysrun(["useradd", "--system", "--no-create-home", "--home-dir", "/var/lib/zfsbackup", "--shell", "/bin/sh",
-                "--comment", "Restricted ZFS vault config/report agent", "zfsbackup"])
+                "--comment", "Restricted ZFS vault config agent", "zfsbackup"])
         sysrun(["passwd", "-l", "zfsbackup"])
-        say("新建", "受限账号 zfsbackup（只能回传配置和报告，不能登录）")
+        say("新建", "受限账号 zfsbackup（只能把保险库设置交给同步容器，不能登录）")
     try:
         preflight(files, name, new_config, attrs)
     except BaseException as exc:  # 超时、读写错误、中断……都和没通过一样，统一撤销
@@ -637,25 +674,21 @@ def main() -> int:
     if not exists:
         man.add("users", "zfsbackup")
 
-    desktop_user = os.environ.get("SUDO_USER") or "root"
     ensure_dir("/etc/zfs-autosnap", 0o755)
     ensure_dir("/var/lib/zfs-autosnap", 0o755)
-    ensure_dir("/var/lib/zfs-autosnap/vault", 0o755, "zfsbackup")
-    ensure_dir("/var/lib/zfs-autosnap/vault-request", 0o755, desktop_user)
     ensure_dir("/var/lib/zfsbackup", 0o750, "zfsbackup")
     ensure_dir("/var/lib/zfsbackup/.ssh", 0o700, "zfsbackup")
     if new_config is not None:
         write_config(original_config, new_config, attrs[0])
     ensure_dir(LIB, 0o755)
-    install_file(man, "vault-uninstall.py", files["vault-uninstall.py"], f"{LIB}/vault-uninstall.py", 0o755)
-    install_file(man, "code_vault_common.py", files["code_vault_common.py"], f"{SBIN}/code_vault_common.py", 0o644, "r")
-    install_file(man, "zfs-vault-agent", files["zfs-vault-agent"], f"{SBIN}/zfs-vault-agent", 0o755, "x")
-    install_file(man, "code-vault-restore", files["code-vault-restore"], f"{SBIN}/code-vault-restore", 0o755)
+    for bundled, need in (("vault-uninstall.py", None), ("code_vault_common.py", "r"), ("zfs-vault-agent", "x"),
+                          ("code-vault-restore", None)):
+        install_file(man, files[bundled], *INSTALL[bundled], need)
     if zfs:
-        install_file(man, "zfs-autosnap", files["zfs-autosnap"], f"{SBIN}/zfs-autosnap", 0o755)
-        install_file(man, "zfs-autosnap-admin", files["zfs-autosnap-admin"], f"{SBIN}/zfs-autosnap-admin", 0o755)
+        install_file(man, files["zfs-autosnap"], *INSTALL["zfs-autosnap"])
+        install_file(man, files["zfs-autosnap-admin"], *INSTALL["zfs-autosnap-admin"])
         if os.path.isdir(P(os.path.dirname(POLKIT))):
-            install_file(man, "policy", files["org.ppbox.zfs-autosnap.policy"], POLKIT, 0o644)
+            install_file(man, files["org.ppbox.zfs-autosnap.policy"], *INSTALL["org.ppbox.zfs-autosnap.policy"])
     man.save()
     if zfs and original_config is None:
         sysrun([f"{SBIN}/zfs-autosnap-admin", "seed-map"], check=False)
