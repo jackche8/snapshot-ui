@@ -208,28 +208,25 @@ def test_b5_future_snapshot_is_clock_anomaly(env: Env) -> None:
 
 # ---------------- B6 异常数值 ----------------
 def test_b6_bad_numbers_degrade_to_unknown(env: Env) -> None:
-    """异常数值的报告由 agent 的校验器拒收；界面只显示不可用，接口仍是严格 JSON。"""
-    env.write_vault("partial")
-    rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(host_time=1e308, last_snapshot=10 ** 30)
-    rep["snapshots"][0]["creation"] = 1e300
-    rep["effective_config"]["every_minutes"] = float("nan")
-    env.vault.write_text(json.dumps(rep), encoding="utf-8")
+    """配置里的异常数值不破坏状态：保险库频率回到默认值，停止时间变成未知，接口仍是严格 JSON。"""
+    cfg = json.loads(env.config.read_text(encoding="utf-8"))
+    cfg["vault"]["every_minutes"] = 1e308
+    cfg["retired"] = {"rpool/OLD": 1e300, "rpool/OLD2": 10 ** 30}
+    env.config.write_text(json.dumps(cfg), encoding="utf-8")
     st = state.build_status(Settings())
     text = json.dumps(st, allow_nan=False)  # 严格 JSON：不能出现 NaN / Infinity
-    v = next(p for p in st["protection"] if p["key"] == "vault")
-    # 文件里的 NaN 记号在读取时就被拒绝（agent 的严格解析），其余异常值由校验器拒收
-    assert v["state"] == "error" and v["report"] is None and v["reason"].startswith(("保险库报告无法读取：", "保险库报告无法使用："))
-    json.loads(text, parse_constant=lambda c: pytest.fail(f"接口里出现了 {c}"))  # 原因文字里可以提到 NaN，但不能有 NaN 记号
+    assert st["config"]["vault"]["every_minutes"] == 20
+    assert st["config"]["retired"] == {"rpool/OLD": None, "rpool/OLD2": None}
+    json.loads(text, parse_constant=lambda c: pytest.fail(f"接口里出现了 {c}"))
 
 
-def test_b6_nan_tokens_in_report_file(env: Env) -> None:
-    env.write_vault("backed_up")
-    raw = env.vault.read_text(encoding="utf-8").replace('"every_minutes": 20', '"every_minutes": NaN')
-    env.vault.write_text(raw, encoding="utf-8")
+def test_b6_nan_tokens_in_config_file(env: Env) -> None:
+    raw = env.config.read_text(encoding="utf-8").replace('"every_minutes": 20', '"every_minutes": NaN')
+    assert "NaN" in raw
+    env.config.write_text(raw, encoding="utf-8")
     st = state.build_status(Settings())
     json.dumps(st, allow_nan=False)
-    assert next(p for p in st["protection"] if p["key"] == "vault")["report"] is None
+    assert st["config"]["error"] is None and st["config"]["vault"]["every_minutes"] == 20  # NaN 记号当作缺失
 
 
 @pytest.fixture()
@@ -262,11 +259,10 @@ def strict(raw: str):
 
 
 def test_b6_status_endpoint_stays_strict_json(server, env: Env) -> None:
-    env.write_vault("backed_up")
-    rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(host_time=float("inf"), last_success=float("nan"))
-    rep["effective_config"]["every_minutes"] = float("inf")
-    env.vault.write_text(json.dumps(rep), encoding="utf-8")  # 文件里是 Infinity 记号，Python 默认能读入
+    cfg = json.loads(env.config.read_text(encoding="utf-8"))
+    cfg["retired"] = {"rpool/OLD": float("inf")}
+    cfg["vault"]["every_minutes"] = float("inf")
+    env.config.write_text(json.dumps(cfg), encoding="utf-8")  # 文件里是 Infinity 记号
     res, raw = get(server, "/api/status")
     assert res.status == 200
     strict(raw)

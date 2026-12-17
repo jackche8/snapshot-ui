@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import http.client
+import json
 import os
 import shutil
 import socket
@@ -144,29 +145,54 @@ def snap_before(env: Env, ds: str, label: str, when: int) -> str:
     return max(((n, t) for n, t in env.snaps[ds] if n.startswith(f"auto-{label}-") and t <= when), key=lambda x: x[1])[0]
 
 
+PVE_LINK = "http://192.0.2.60:8080/vault"
+RETENTION = "最近 7 天的时间点全部保留，更早的每天留一份，永久保留"
+
+
+def join_vault(env: Env, url: str | None = PVE_LINK) -> None:
+    """加入保险库时写下的标记文件；url 为 None 时删除（未加入）。"""
+    marker = env.base / "etc" / "vault-managed.json"
+    if url is None:
+        marker.unlink(missing_ok=True)
+    else:
+        marker.write_text(json.dumps({"url": url, "source": "desktop"}) + "\n", encoding="utf-8")
+
+
 # ---------------- 状态与三层保护 ----------------
 def test_status_normal_all_protection_on(env: Env, open_page) -> None:
     env.set_holds("all")
     env.set_guard(True, True, True)
-    env.write_vault("backed_up")
-    p = open_page()
-    pg = p.page
-    assert text(pg, "#ovStatus h1") == "备份正常"
-    assert "下次运行 22:45" in text(pg, "#ovStatus")
-    assert text(pg, "#ovProtect .sum") == "全部启用 3/3"
-    for key in ("hold", "guard", "vault"):
-        assert text(pg, f"#ovProtect [data-layer={key}] .pstate") == "已启用"
-    assert "上次成功 今天 22:27" in text(pg, "#ovProtect [data-layer=vault] .how")
-    assert "30 个快照" in text(pg, "#ovProtect [data-layer=vault] .how")
-    p.no_overflow()
-    p.shot("01-main-normal")
+    join_vault(env)
+    try:
+        p = open_page()
+        pg = p.page
+        assert text(pg, "#ovStatus h1") == "备份正常"
+        assert "下次运行 22:45" in text(pg, "#ovStatus")
+        assert text(pg, "#ovProtect .sum") == "全部启用 3/3"
+        for key in ("hold", "guard"):
+            assert text(pg, f"#ovProtect [data-layer={key}] .pstate") == "已启用"
+        # 异地备份一行只给出固定的保留规则和 PVE 保险库页面的链接
+        row = pg.locator("#ovProtect [data-layer=vault]")
+        assert text(pg, "#ovProtect [data-layer=vault] .pstate") == "已加入"
+        assert RETENTION in text(pg, "#ovProtect [data-layer=vault] .how")
+        link = row.locator("a", has_text="打开保险库页面")
+        assert link.get_attribute("href") == PVE_LINK
+        assert link.get_attribute("target") == "_blank" and link.get_attribute("rel") == "noopener noreferrer"
+        assert row.locator("button").count() == 0 and "立即备份" not in row.inner_text()
+        p.no_overflow()
+        p.shot("01-main-normal")
+    finally:
+        join_vault(env, None)
 
 
 def test_protection_partial(env: Env, open_page) -> None:
     env.set_holds("partial")
     env.set_guard(True, False, True)
-    env.write_vault("backed_up")
-    pg = open_page().page
+    join_vault(env)
+    try:
+        pg = open_page().page
+    finally:
+        join_vault(env, None)
     assert text(pg, "#ovProtect .sum") == "部分启用 1/3"
     assert text(pg, "#ovProtect [data-layer=hold] .pstate") == "部分启用"
     assert "3 个最新快照没有锁" in text(pg, "#ovProtect [data-layer=hold] .how")
@@ -176,18 +202,16 @@ def test_protection_partial(env: Env, open_page) -> None:
     pg.screenshot(path=str(SHOTS / "02-protection-partial.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 180})
 
 
-def test_protection_off_and_vault_stale(env: Env, open_page) -> None:
+def test_protection_off_and_vault_not_joined(env: Env, open_page) -> None:
     env.set_holds("none")
     env.set_guard(False, False, False)
-    env.write_vault(None)
+    join_vault(env, None)
     pg = open_page().page
     assert text(pg, "#ovProtect .sum") == "未启用 0/3"
-    assert text(pg, "#ovProtect [data-layer=vault] .pstate") == "未启用"
+    assert text(pg, "#ovProtect [data-layer=vault] .pstate") == "未加入"
+    assert "这台电脑上没有保险库页面的地址" in text(pg, "#ovProtect [data-layer=vault] .how")
+    assert pg.locator("#ovProtect [data-layer=vault] a").count() == 0
     pg.screenshot(path=str(SHOTS / "03-protection-off.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 180})
-    env.write_vault("stale")
-    pg.click("button[data-action=refresh]")
-    pg.wait_for_selector("#ovProtect [data-layer=vault] .pstate.error:text-is('超时未备份')")
-    assert "上次成功在 5 小时前，超过 75 分钟" in text(pg, "#ovProtect [data-layer=vault] .how")
 
 
 def test_status_stale(env: Env, open_page) -> None:
@@ -366,17 +390,17 @@ def test_dirs_and_vault_settings(env: Env, open_page) -> None:
         pg.wait_for_selector("#dirsBody .safe[role=status]:has-text('移除备份目录')")
         assert env.pk_calls()[-1] == {"action": "remove-dir", "args": [app_dir]}
         assert pg.locator("#rootSeg button:has-text('服务')").count() == 0
-        # 保险库备份哪些内容只在 PVE 页面上勾选（v2）：本机只显示目录，没有排除规则、移除、修改、拖入的入口
+        # 保险库备份哪些内容只在 PVE 页面上勾选（v2）：本机只有说明、同步频率和固定的保留规则
         vault = pg.locator("#dirsBody section[aria-labelledby=secVault]")
-        assert "保险库备份哪些内容在 PVE 的保险库页面上勾选" in vault.inner_text()
+        assert "保险库备份哪些内容、每次同步的结果和快照都在 PVE 的保险库页面上" in vault.inner_text()
         assert "这台电脑上没有记录保险库页面的地址。" in vault.inner_text(), "no marker: say so, no link"
         assert vault.locator("a").count() == 0
-        for sel in ("#exclForm", "#dropZone", "button[data-action=rmVaultDir]", "button[data-action=vaultExclude]",
-                    "button[data-action=editDir][data-scope=vault]", "button[data-action=rmExclude]", "button[data-action=vaultManual]"):
+        for sel in ("#exclForm", "#dropZone", ".dirrow", "input[type=checkbox]", "button[data-action=vaultNow]",
+                    "button[data-action=editDir][data-scope=vault]", "button[data-action=rmExclude]"):
             assert vault.locator(sel).count() == 0, sel
-        assert [r.inner_text() for r in vault.locator(".dirrow").all()] == [str(env.data / "projects"), str(env.data / "desktop"), str(env.data / "backup")]
-        assert vault.locator("input[type=checkbox]").count() == 2 and all(b.is_disabled() for b in vault.locator("input[type=checkbox]").all())
-        assert "这两项和排除规则一起在 PVE 的保险库页面上设置，这里只显示" in text(pg, "#keepEnvNote")
+        assert "立即备份" not in vault.inner_text()
+        assert [i.get_attribute("data-num") for i in vault.locator("input[data-num]").all()] == ["vault:every_minutes"]
+        assert RETENTION in text(pg, "#dirsBody .floor")
         # 保留数量：下限 1，很小时提示
         box = "#dirsBody input[data-num='keep:frequent']"
         pg.fill(box, "2")
@@ -386,57 +410,29 @@ def test_dirs_and_vault_settings(env: Env, open_page) -> None:
         pg.click("#dirsBody button[data-action=saveNum][data-num='keep:frequent']")
         pg.wait_for_selector("#dirsBody [role=status]:has-text('15 分钟快照保留 2 个')")
         assert env.pk_calls()[-1] == {"action": "set-keep", "args": ["frequent", "2"]}
-        # 保险库数值（频率、保留天数）仍在本机设置
+        # 保险库同步频率仍在本机设置；保留规则固定在 PVE 上，本机没有输入框
         pg.fill("#dirsBody input[data-num='vault:every_minutes']", "5")
         pg.click("#dirsBody button[data-action=saveNum][data-num='vault:every_minutes']")
         pg.wait_for_selector("#toast:has-text('10–1440')")
         pg.fill("#dirsBody input[data-num='vault:every_minutes']", "30")
         pg.click("#dirsBody button[data-action=saveNum][data-num='vault:every_minutes']")
-        pg.wait_for_selector("#dirsBody [role=status]:has-text('频率改为 30')")
-        # 保留规则：全部保留天数 + 每天一份保留天数，注明 PVE 端保底
-        assert pg.locator("#dirsBody input[data-num='vault:keep_last']").count() == 0
-        assert pg.get_attribute("#dirsBody input[data-num='vault:keep_all_days']", "min") == "7"
-        pg.fill("#dirsBody input[data-num='vault:keep_daily_days']", "45")
-        pg.click("#dirsBody button[data-action=saveNum][data-num='vault:keep_daily_days']")
-        pg.wait_for_selector("#dirsBody [role=status]:has-text('每天一份保留天数改为 45')")
-        assert env.pk_calls()[-1] == {"action": "vault-set", "args": ["keep_daily_days", "45"]}
-        assert "PVE 端保底：7 天内全部保留，每天一份保留 30 天，本机无法改短。" in text(pg, "#dirsBody .floor")
-        assert "必须在 /data 下" in text(pg, "#vNowBox + .dnote")
+        pg.wait_for_selector("#dirsBody [role=status]:has-text('保险库同步频率改为每 30 分钟')")
+        assert env.pk_calls()[-1] == {"action": "vault-set", "args": ["every_minutes", "30"]}
     finally:
         env.write_config()
         env.set_pkexec("ok")
-
-
-def test_vault_drawer(env: Env, open_page) -> None:
-    env.write_vault("failed")
-    p = open_page()
-    pg = p.page
-    pg.click("#ovProtect button[data-action=openVault]")
-    pg.wait_for_selector("#vault:not([hidden]) .vsnap")
-    assert pg.locator("#vaultBody .vsnap").count() == 30
-    # 错误原因只出现一次：第一条已写在结论里，不在错误列表里重复
-    assert pg.locator("#vaultBody .alert-box", has_text="rsync 连接中断 (rc=12)").count() == 1
-    steps = text(pg, "#vaultBody .steps")
-    assert "rsync -rlptD --ignore-existing" in steps and "zfs list -t snapshot" in steps
-    assert "/vault/sources/<电脑名>/.zfs/snapshot/<快照名>/<原路径>/" in steps
-    # 命令固定不变：不拼接报告或配置里的值，这些值只出现在占位符说明里
-    assert "tank/vault/ppbox" not in steps and str(env.data) not in steps and "code-2026" not in steps
-    assert str(env.data / "projects").lstrip("/") in text(pg, "#vaultBody .kv.ph")
-    # 结论（失败）与「上次成功」（只取 last_success）分开显示
-    assert text(pg, "#vaultBody .vsum").split("\n") == ["状态", "失败", "上次成功", "今天 22:07", "最新快照", "今天 22:07",
-                                                        "最近报告", "今天 22:27", "快照", "30 个（完整 29）"]
-    p.shot("11-vault-drawer")
-    env.write_vault("backed_up")
 
 
 # ---------------- 窄屏 ----------------
 def test_narrow_layout(env: Env, open_page) -> None:
     env.set_holds("partial")
     env.set_guard(True, False, True)
-    env.write_vault("backed_up")
+    join_vault(env)
     p = open_page(width=400, height=860)
     pg = p.page
+    join_vault(env, None)
     p.no_overflow()
+    assert pg.locator("#ovProtect [data-layer=vault] a", has_text="打开保险库页面").is_visible()
     p.shot("12-narrow-main", full=True)
     pg.click("#table .tr[data-rel='projects'] button.nm")
     pg.wait_for_selector("#table .tr[data-rel='projects/notes.md']")
@@ -456,36 +452,6 @@ def test_narrow_layout(env: Env, open_page) -> None:
     pg.wait_for_selector("#guideBody .dl-row .nm b")
     p.no_overflow()
     p.shot("15-narrow-guide")
-
-
-def test_vault_anomaly_and_offline(env: Env, open_page) -> None:
-    env.write_vault("anomaly")
-    try:
-        import json as _json
-
-        rep = _json.loads(env.vault.read_text(encoding="utf-8"))
-        a = rep["anomalies"][0]
-        p = open_page()
-        pg = p.page
-        note = pg.locator("#ovProtect [data-layer=vault] .anomaly-note")
-        expect = "检测到大规模删除，删除前的快照（12-12 22:07）还在保险库里，PVE 至少保留 7 天，请尽快找回"
-        assert note.inner_text() == expect and note.locator("svg").count() == 1
-        assert expect in note.get_attribute("title") and "rsync hit --max-delete" in note.get_attribute("title")
-        pg.click("#ovProtect button[data-action=openVault]")
-        pg.wait_for_selector("#vault:not([hidden]) .vsnap")
-        assert pg.locator("#vaultBody .alert-box.warnish", has_text=expect).count() == 1
-        p.shot("17-vault-anomaly")
-        # 上一份报告之后电脑离线过：灰色提示，不算故障
-        env.write_vault("backed_up", offline=3)
-        pg.click("#vault button[data-action=closeDrawer]")
-        pg.click("#top button[data-action=refresh]")
-        pg.wait_for_selector("#ovProtect [data-layer=vault] .offline-note")
-        off = pg.locator("#ovProtect [data-layer=vault] .offline-note")
-        assert off.inner_text() == "电脑离线期间未备份（3 次）" and "不算故障" in off.get_attribute("title")
-        assert text(pg, "#ovProtect [data-layer=vault] .pstate") == "已启用"
-        pg.screenshot(path=str(SHOTS / "34-protection-offline.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 180})
-    finally:
-        env.write_vault("backed_up")
 
 
 # ---------------- 修改目录（原地编辑，一次密码） ----------------
@@ -561,30 +527,7 @@ def test_edit_dirs_narrow(env: Env, open_page) -> None:
     p.shot("19-narrow-edit-dir")
 
 
-def test_vault_row_keeps_last_success_visible(env: Env, open_page) -> None:
-    env.write_vault("anomaly")
-    try:
-        for width in (1280, 1100, 400):
-            p = open_page(width=width)
-            pg = p.page
-            how = pg.locator("#ovProtect [data-layer=vault] .how")
-            vb = pg.locator("#ovProtect [data-layer=vault] .vb")
-            hb, bb = how.bounding_box(), vb.bounding_box()
-            assert bb["x"] + bb["width"] <= hb["x"] + hb["width"] + 1, f"{width}px 时上次成功被挤出"
-            assert "上次成功 今天" in vb.inner_text()
-            note = pg.locator("#ovProtect [data-layer=vault] .anomaly-note")
-            assert "检测到大规模删除" in note.get_attribute("title")
-            assert pg.locator("#ovProtect [data-layer=vault] button[data-action=vaultNow]").is_visible()
-            p.no_overflow()
-            if width == 1280:
-                pg.screenshot(path=str(SHOTS / "16-protection-anomaly.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 210})
-            if width == 400:
-                p.shot("20-narrow-protection-anomaly")
-    finally:
-        env.write_vault("backed_up")
-
-
-# ---------------- 保险库：加入入口改为指向 PVE 页面（v2）、立即备份 ----------------
+# ---------------- 保险库：加入入口改为指向 PVE 页面（v2） ----------------
 @pytest.fixture()
 def work(env: Env):
     """拖入用的项目目录与桌面子目录；测完恢复配置。"""
@@ -626,7 +569,7 @@ def test_vault_entry_points_point_to_the_pve_page(env: Env, work: Path, open_pag
         assert pg.evaluate("location.search") == ""  # 参数读取后从地址栏去掉，刷新不会重复打开
         assert not pg.is_visible("#authDlg")
         assert "请到那里加入文件夹" in text(pg, "#toast")
-        assert "保险库备份哪些内容在 PVE 的保险库页面上勾选" in text(pg, "#dirsBody")
+        assert "保险库备份哪些内容、每次同步的结果和快照都在 PVE 的保险库页面上" in text(pg, "#dirsBody")
         p.no_overflow()
         if width == 400:
             p.shot("21-narrow-add-points-to-pve")
@@ -641,10 +584,12 @@ def test_vault_entry_points_point_to_the_pve_page(env: Env, work: Path, open_pag
     p.close()
     assert len(env.pk_calls()) == calls, "nothing was changed on this computer"
 
-    # 页面地址：先用标记文件里的，其次用 status 里本机设置的 pve_url（SNAPSHOT_UI_PVE_URL），都没有时只写说明
+    # 页面地址由后端给出（vault 一行的 url：先用标记文件里的，其次用 SNAPSHOT_UI_PVE_URL），都没有时只写说明
     def with_pve_url(route) -> None:
         res = route.fetch()
-        route.fulfill(response=res, json={**res.json(), "pve_url": "http://pve-from-env.lan:8080"})
+        body = res.json()
+        next(x for x in body["protection"] if x["key"] == "vault").update(url="http://pve-from-env.lan:8080", state="on")
+        route.fulfill(response=res, json=body)
 
     def vault_link(pg) -> str | None:
         pg.click("button[data-action=openDirs]")
@@ -664,73 +609,13 @@ def test_vault_entry_points_point_to_the_pve_page(env: Env, work: Path, open_pag
     reload_status(p.page)
     assert vault_link(p.page) == "http://pve-from-env.lan:8080"
     p.close()
-    marker = env.base / "etc" / "vault-managed.json"
-    marker.write_text('{"url": "http://pve.lan:8080", "source": "desktop"}\n')
+    join_vault(env, "http://pve.lan:8080")
     try:
         p = open_page()
-        reload_status(p.page)
         assert vault_link(p.page) == "http://pve.lan:8080", "the marker written at join time comes first"
         p.shot("22-vault-points-to-pve")
     finally:
-        marker.unlink()
-
-
-def test_vault_backup_now(env: Env, open_page) -> None:
-    env.write_vault("backed_up")
-    env.write_request(None)
-    try:
-        for width, shot in ((1280, "30-now-requested"), (400, "31-narrow-now-requested")):
-            env.write_request(None)
-            p = open_page(width=width, height=860)
-            pg = p.page
-            btn = pg.locator("#ovProtect [data-layer=vault] button[data-action=vaultNow]")
-            assert btn.inner_text() == "立即备份" and "不需要密码" in btn.get_attribute("title")
-            calls = len(env.pk_calls())
-            btn.click()
-            pg.wait_for_selector("#toast:has-text('已请求立即备份，最迟约 10 分钟内开始')")
-            mini = pg.locator("#ovProtect [data-layer=vault] .vt-mini")
-            assert "等待 PVE" in mini.inner_text() and pg.evaluate("document.activeElement.classList.contains('vt-mini')")
-            assert env.request_nonce() and len(env.pk_calls()) == calls  # 不经 pkexec
-            pg.click("button[data-action=openDirs]")
-            pg.wait_for_selector("#dirs:not([hidden]) #vNowBox .vt-now.requested")
-            assert "已请求，等待 PVE 备份 · 22:37 请求，最迟约 10 分钟内开始" in text(pg, "#vNowBox")
-            assert pg.locator("#vNowBtn button").count() == 0
-            p.no_overflow()
-            pg.wait_for_selector("#toast", state="hidden")
-            p.shot(shot)
-            p.close()
-        # PVE 按这个请求拉完：已完成
-        nonce = env.request_nonce()
-        env.write_request(nonce, at=NOW - 12 * 60)
-        env.write_vault("backed_up", nonce=nonce)
-        p = open_page()
-        pg = p.page
-        assert "已完成" in text(pg, "#ovProtect [data-layer=vault] .vt-mini.ok")
-        # 超过 10 分钟没开始：提示可能离线，可以再次请求
-        env.write_vault("backed_up")
-        env.write_request(nonce, at=NOW - 11 * 60)
-        env.write_vault(None)
-        pg.click("#top button[data-action=refresh]")
-        pg.click("button[data-action=openDirs]")
-        pg.wait_for_selector("#vNowBox .vt-now.late")
-        assert "已过 10 分钟仍未开始" in text(pg, "#vNowBox") and pg.locator("#vNowBtn button").count() == 1
-        pg.click("#vNowBtn button")
-        pg.wait_for_selector("#vNowBox .vt-now.requested")
-        assert pg.evaluate("document.activeElement.classList.contains('vt-now')")
-        assert env.request_nonce() != nonce
-        # 还没安装：不显示按钮，说明原因
-        env.write_request(None)
-        env.request_dir.rmdir()
-        pg.click("#dirs button[data-action=closeDrawer]")
-        pg.click("#top button[data-action=refresh]")
-        pg.wait_for_selector("#ovProtect [data-layer=vault] button[data-action=vaultNow]", state="detached")
-        pg.click("button[data-action=openDirs]")
-        pg.wait_for_selector("#vNowBox .vt-now.not_installed")
-        assert "保险库尚未安装" in text(pg, "#vNowBox")
-    finally:
-        env.request_dir.mkdir(exist_ok=True)
-        env.write_request(None)
-        env.write_vault("backed_up")
+        join_vault(env, None)
 
 
 # ================= 界面审查（afb1723）阻断项的前端复现：修复前失败，修复后通过 =================
@@ -958,25 +843,6 @@ def test_review_b9_retired_dataset_entry(env: Env, open_page) -> None:
         env.write_config()
 
 
-def test_review_b10_vault_steps_never_embed_values(env: Env, open_page) -> None:
-    evil = str(env.data / 'x"; touch /tmp/pwned; echo "')
-    env.write_config(vault={"dirs": [evil], "exclude": [], "dir_excludes": {}, "keep_env": True, "respect_gitignore": True,
-                            "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30})
-    env.write_vault("backed_up")
-    try:
-        p = open_page()
-        pg = p.page
-        pg.click("#ovProtect button[data-action=openVault]")
-        pg.wait_for_selector("#vault:not([hidden]) .steps")
-        steps = text(pg, "#vaultBody .steps")
-        assert "touch" not in steps and "code-" not in steps
-        assert "mkdir /data/restore/vault-<快照名>" in steps and "--ignore-existing" in steps and "--delete" not in steps.replace("不要加 --delete", "")
-        assert 'touch /tmp/pwned' in text(pg, "#vaultBody .kv.ph")  # 只作为说明文字出现
-        assert pg.get_attribute("#vaultBody .stepsbox button[data-action=copy]", "data-text") == steps
-    finally:
-        env.write_config()
-
-
 def test_review_drawer_focus_loop_and_list_focus(env: Env, open_page) -> None:
     p = open_page()
     pg = p.page
@@ -1025,7 +891,7 @@ def test_review_special_names_are_escaped(env: Env, open_page) -> None:
             (d / n).unlink()
 
 
-def test_review_keep_span_updates_and_env_note(env: Env, open_page) -> None:
+def test_review_keep_span_updates(env: Env, open_page) -> None:
     p = open_page()
     pg = p.page
     pg.click("button[data-action=openDirs]")
@@ -1036,7 +902,6 @@ def test_review_keep_span_updates_and_env_note(env: Env, open_page) -> None:
     assert text(pg, box) == "约 2 小时"
     pg.fill("#dirsBody input[data-num='keep:frequent']", "0")
     assert text(pg, box).startswith("请输入 1–")
-    assert "在 PVE 的保险库页面上设置" in text(pg, "#keepEnvNote")
 
 
 def test_review_large_folder_renders_in_pages(env: Env, open_page) -> None:
@@ -1059,134 +924,3 @@ def test_review_large_folder_renders_in_pages(env: Env, open_page) -> None:
         import shutil
 
         shutil.rmtree(bulk)
-
-
-# ================= 保险库第九轮报告契约 =================
-VAULT_LAYER = "#ovProtect [data-layer=vault]"
-
-
-def test_r9_vault_verdicts_on_overview(env: Env, open_page) -> None:
-    """正常 / 部分 / 失败 / 超时未备份；「上次成功」只取 last_success。"""
-    cases = [
-        ("backed_up", "on", "已启用", None, "上次成功 今天 22:27"),
-        ("partial", "partial", "部分", "最近一次备份部分完成：rsync", "上次成功 今天 22:07"),
-        ("failed", "error", "失败", "最近一次备份失败：rsync 连接中断", "上次成功 今天 22:07"),
-        ("stale", "error", "超时未备份", "上次成功在 5 小时前，超过 75 分钟", "上次成功 今天 17:37"),
-        ("only_partial", "partial", "部分", "还没有完整的备份", "上次成功 无"),  # 契约补充（第十轮）：不显示超时
-    ]
-    try:
-        p = open_page()
-        pg = p.page
-        for kind, cls, label, note, bits in cases:
-            env.write_vault(kind)
-            pg.click("#top button[data-action=refresh]")
-            # 等到这一份报告真正渲染出来（相邻两种情况的标签可能相同）
-            pg.wait_for_selector(f"{VAULT_LAYER}:has(.pstate.{cls}:text-is('{label}')):has(.vb:has-text('{bits}'))")
-            how = text(pg, f"{VAULT_LAYER} .how")
-            if note:
-                assert note in how, (kind, how)
-            if kind == "only_partial":
-                # 只有部分快照：不能把最新快照（22:27）当成上次成功
-                assert "22:27" not in text(pg, f"{VAULT_LAYER} .vb") and "最近一次备份部分完成" in how
-                pg.screenshot(path=str(SHOTS / "47-vault-only-partial.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 180})
-            if kind == "partial":
-                pg.screenshot(path=str(SHOTS / "48-vault-partial-overview.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 180})
-        p.no_overflow()
-    finally:
-        env.write_vault("backed_up")
-
-
-def test_r9_vault_drawer_partial_snapshots(env: Env, open_page) -> None:
-    env.write_vault("partial", offline=2)
-    try:
-        for width, shot in ((1280, "49-vault-drawer-partial"), (400, "50-narrow-vault-drawer-partial")):
-            p = open_page(width=width, height=860)
-            pg = p.page
-            pg.click(f"{VAULT_LAYER} button[data-action=openVault]")
-            pg.wait_for_selector("#vault:not([hidden]) .vsnap")
-            assert text(pg, "#vaultBody .vsum").split("\n")[:4] == ["状态", "部分", "上次成功", "今天 22:07"]
-            # 只标出部分快照：本轮（22:27）和更早的一次
-            tags = pg.locator("#vaultBody .vsnap .r").all_inner_texts()
-            assert [i for i, t in enumerate(tags) if t] == [0, 7] and {t for t in tags if t} == {"部分"}
-            assert "30 个，完整 28 个" in text(pg, "#vaultBody .vsnap-h")
-            assert "有目录没有同步成功" in pg.get_attribute("#vaultBody .vsnap .r.part >> nth=0", "title")
-            # 找回说明：优先选完整的快照，示例取最新的完整快照
-            steps = text(pg, "#vaultBody .stepsbox ~ .kv.ph")
-            assert "优先选完整的快照" in steps
-            newest_complete = pg.locator("#vaultBody .vsnap .nm").nth(1).inner_text()
-            assert newest_complete in steps and pg.locator("#vaultBody .vsnap .nm").nth(0).inner_text() not in steps
-            # 离线次数取 unreachable_since_last_report
-            assert "电脑离线期间未备份（2 次）" in text(pg, "#vaultBody .offline")
-            assert pg.locator("#vaultBody .alert-box", has_text="rc=23").count() == 1
-            p.no_overflow()
-            p.shot(shot)
-            p.close()
-    finally:
-        env.write_vault("backed_up")
-
-
-CENTURY = 36525 * 86400  # 约 100 年：PVE 时钟被错设到 2126 年
-
-
-def test_r14_vault_clock_anomaly(env: Env, open_page) -> None:
-    """报告来自 2126 年（PVE 时钟被错设过）：总览和抽屉显示「时钟异常」和原因，日期带上年份，不显示正常。"""
-    env.now += CENTURY
-    try:
-        env.write_vault("backed_up")
-    finally:
-        env.now -= CENTURY
-    try:
-        p = open_page()
-        pg = p.page
-        pg.wait_for_selector(f"{VAULT_LAYER}:has(.pstate.error:text-is('时钟异常'))")
-        assert text(pg, f"{VAULT_LAYER} .vb").startswith("上次成功 2126-")
-        assert "宿主机时间比本机晚 一年以上，可能是 PVE 时钟错误，备份可能已停止" in text(pg, f"{VAULT_LAYER} .how")
-        pg.screenshot(path=str(SHOTS / "52-vault-clock-overview.png"), clip={"x": 0, "y": 0, "width": 1280, "height": 180})
-        p.no_overflow()
-        p.close()
-        for width, shot in ((1280, "53-vault-drawer-clock"), (400, "54-narrow-vault-drawer-clock")):
-            p = open_page(width=width, height=860)
-            pg = p.page
-            pg.click(f"{VAULT_LAYER} button[data-action=openVault]")
-            pg.wait_for_selector("#vault:not([hidden]) .vsnap")
-            vs = text(pg, "#vaultBody .vsum").split("\n")
-            assert vs[:3] == ["状态", "时钟异常", "上次成功"] and vs[3].startswith("2126-"), vs
-            # 状态用红色（.vsum b 的默认颜色不能盖过状态色）
-            red = pg.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--red').trim()")
-            assert pg.evaluate("(r) => { const e = document.createElement('i'); e.style.color = r; document.body.append(e); const c = getComputedStyle(e).color; e.remove(); return c }", red) == \
-                pg.evaluate("getComputedStyle(document.querySelector('#vaultBody .vsum b')).color")
-            assert "宿主机时间比本机晚" in text(pg, "#vaultBody .alert-box")
-            assert text(pg, "#vaultBody .vsnap .t").startswith("2126-")  # 快照列表的 PVE 时间同样带年份
-            p.no_overflow()
-            p.shot(shot)
-            p.close()
-    finally:
-        env.write_vault("backed_up")
-
-
-def test_r14_vault_now_unknown_renders(env: Env, open_page) -> None:
-    """请求状态 unknown（校验规则加载不了）：显示原因，仍可以请求立即备份，页面不报错。
-    后端的真实降级由 test_vault_rules_missing_with_request_degrades 覆盖；这里改写接口返回，只验证界面渲染。"""
-    why = "无法加载校验规则（[Errno 2] No such file or directory: 'system/zfs-vault-agent'）"
-
-    def patch(route) -> None:
-        res = route.fetch()
-        body = res.json()
-        next(x for x in body["protection"] if x["key"] == "vault")["now"] = {"state": "unknown", "error": why}
-        route.fulfill(response=res, json=body)
-
-    env.write_vault("backed_up")
-    for width, shot in ((1280, "55-vault-now-unknown"), (400, "56-narrow-vault-now-unknown")):
-        p = open_page(width=width, height=860)
-        pg = p.page
-        pg.route("**/api/status", patch)
-        pg.click("#top button[data-action=refresh]")
-        pg.wait_for_selector(f"{VAULT_LAYER} button[data-action=vaultNow][title^='无法判断立即备份请求的状态']")
-        pg.click("button[data-action=openDirs]")  # 「立即备份」状态框在备份目录抽屉的保险库一节
-        pg.wait_for_selector("#dirs:not([hidden]) #vNowBox .vt-now.unknown")
-        assert text(pg, "#vNowBox .vt-now.unknown") == f"无法判断立即备份请求的状态：{why}"
-        assert pg.locator("#vNowBtn button[data-action=vaultNow]").count() == 1
-        p.no_overflow()
-        p.shot(shot)
-        pg.unroute("**/api/status")
-        p.close()
