@@ -5,6 +5,7 @@ PVE host behaves (the snapshot automounts in the sync container, systemd); tests
 
 from __future__ import annotations
 
+import fcntl
 import shutil
 from pathlib import Path
 
@@ -77,6 +78,8 @@ def test_rollback_of_programs_changes_nothing_unless_it_has_the_f3d0b72_programs
 
 TIMER = "code-vault-snap.timer"
 CT_COMMON_PUSH = "/usr/local/bin/.code_vault_common.py.install-new"
+MARK = "programs-swap-unfinished"
+RETIRED = ("keep_all_days", "keep_daily_days_floor", "report_timeout_seconds")
 
 
 def _timer(pve: Pve) -> tuple[bool, bool]:
@@ -84,28 +87,41 @@ def _timer(pve: Pve) -> tuple[bool, bool]:
     return bool(state["enabled"].get(TIMER)), bool(state["active"].get(TIMER))
 
 
-@pytest.mark.parametrize("case", ["install_fresh", "install_on", "install_off", "rollback_on", "rollback_off"])
-def test_a_run_that_stops_leaves_the_timer_as_it_found_it(pve: Pve, case: str) -> None:
-    """Coordinator's ruling: install.sh and rollback.sh that stop put the timer back as it was before they ran, never
-    simply on: on again only if it was enabled and running; otherwise (a fresh host has none) it stays off and stderr
-    says so."""
+@pytest.mark.parametrize("case", ["install_on", "install_off", "rollback_on", "rollback_off"])
+def test_a_run_that_stops_before_the_swap_leaves_the_timer_as_it_found_it(pve: Pve, case: str) -> None:
+    """Coordinator's ruling: install.sh and rollback.sh that stop before they put any program put the timer back as it
+    was before they ran, never simply on: on again only if it was enabled and running; otherwise it stays off and
+    stderr says so.  (install.sh: its migration stops; rollback.sh: a round holds code-vault-snap's lock.)"""
     script, before = case.split("_")
-    env = {"FAKE_PCT_FAIL_PUSH": CT_COMMON_PUSH}
-    if before == "fresh":
-        env.update(SYNC_CTID="120", SYNC_IP="192.168.1.60/24", VAULT_QUOTA="180G")
+    pve.existing_vault()
+    if script == "rollback":
+        assert pve.install().returncode == 0
+    if before == "off":
+        pve.edit(lambda s: (s["enabled"].update({TIMER: False}), s["active"].update({TIMER: False})))
+    was, programs = _timer(pve), _programs(pve)
+    if script == "install":
+        res, stop = pve.install(FAKE_PCT_FAIL_HELPER="write-state"), "迁移没有完成"
     else:
-        pve.existing_vault()
-        if script == "rollback":
-            assert pve.install().returncode == 0
-        if before == "off":
-            pve.edit(lambda s: (s["enabled"].update({TIMER: False}), s["active"].update({TIMER: False})))
-    was = _timer(pve)
-    res = pve.install(**env) if script == "install" else pve.run("rollback.sh", "--programs", **env)
-    assert res.returncode != 0 and "推不进容器 120 的 /usr/local/bin/code_vault_common.py" in res.stderr, res.stdout + res.stderr
+        pve.snap_lock.parent.mkdir(parents=True, exist_ok=True)
+        with open(pve.snap_lock, "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            res, stop = pve.run("rollback.sh", "--programs", CODE_VAULT_DEPLOY_LOCK_WAIT="1"), "有一轮备份 30 分钟还没有结束"
+    assert res.returncode != 0 and stop in res.stderr, res.stdout + res.stderr
     assert _timer(pve) == was == ((True, True) if before == "on" else (False, False))
+    assert _programs(pve) == programs and not (pve.var / MARK).exists()
     said = {"install": "[注意] 新程序没有装完，定时器未启用，修好后重跑 install.sh",
             "rollback": "[注意] 回退没有做完，定时器未启用，修好后重跑 rollback.sh --programs"}[script]
     assert (said in res.stderr, "[恢复] 定时备份照原来的样子重新启用" in res.stdout) == (before != "on", before == "on")
+    assert "程序没有换完" not in res.stderr
+
+
+def test_a_fresh_install_stopped_in_the_swap_leaves_the_timer_off(pve: Pve) -> None:
+    """A fresh host has no timer before: one stopped while putting the programs leaves it off and says so (the swap
+    note of tests/test_install_order_rounds.py)."""
+    res = pve.install(FAKE_PCT_FAIL_PUSH=CT_COMMON_PUSH, SYNC_CTID="120", SYNC_IP="192.168.1.60/24", VAULT_QUOTA="180G")
+    assert res.returncode != 0 and "推不进容器 120 的 /usr/local/bin/code_vault_common.py" in res.stderr, res.stdout + res.stderr
+    assert _timer(pve) == (False, False) and (pve.var / MARK).read_text() == "off\n"
+    assert "[注意] 程序没有换完" in res.stderr and "[恢复]" not in res.stdout
 
 
 @pytest.mark.parametrize("programs", [False, True], ids=["page_only", "programs"])
@@ -171,10 +187,15 @@ def test_rollback_first_prints_how_the_page_differs_from_each_computers_own_conf
 
 def test_rollback_of_programs_goes_back_through_the_proven_states_atomically_under_the_lock(pve: Pve) -> None:
     """Coordinator's ruling: install.sh's order reversed (the host's code-vault-snap, the container's sync, the
-    container's common, the host's common: through P3, P2 and P1 of tests/test_install_order_rounds.py), each program a
-    whole file renamed over the old one, under code-vault-snap's lock.  The live-browsing key copies go (design §9)."""
+    container's common, the host's common), each program a whole file renamed over the old one, under
+    code-vault-snap's lock, the timer off from the first program to the last (tests/test_install_order_rounds.py).
+    snap.json gets back the keys install.sh took out (from the copy of the first install's backup).  The
+    live-browsing key copies go (design §9)."""
     pve.existing_vault()
+    pve.edit_snap_json(report_timeout_seconds=90)
+    original = read_json(pve.conf / "snap.json")
     assert pve.install().returncode == 0
+    assert not set(RETIRED) & set(read_json(pve.conf / "snap.json"))
     browse = pve.root / "ct/120/var/lib/code-vault-browse/desktop"
     browse.mkdir(parents=True)
     (browse / "id_pull").write_text("key\n")
@@ -198,7 +219,9 @@ def test_rollback_of_programs_goes_back_through_the_proven_states_atomically_und
             seq.append(("ct", Path(args[3]).name, held))
     assert seq == [("host", "code-vault-snap", "held"), ("ct", "code-vault-sync", "held"),
                    ("ct", "code_vault_common.py", "held"), ("host", "code_vault_common.py", "held")]
-    assert set(_programs(pve).values()) == {"f3d0b72"}
+    assert set(_programs(pve).values()) == {"f3d0b72"} and not (pve.var / MARK).exists()
+    assert read_json(pve.conf / "snap.json") == original, "the retired keys are back, with the values they had"
+    assert "[完成] /etc/code-vault/snap.json 放回了安装前的 keep_all_days 7、keep_daily_days_floor 30、report_timeout_seconds 90" in res.stdout
     kept = next((pve.var / "rollback").iterdir())
     for side, names in (("host", HOST_PROGRAMS), ("ct", CT_PROGRAMS)):
         for name in names:
@@ -237,7 +260,7 @@ def test_rollback_of_programs_unmounts_only_the_snapshot_automounts_and_stops_wh
     assert pve.state["mounts"] == ([AUTOMOUNT] if busy else []) + NOT_AUTOMOUNTS
 
 
-# (what fails, how; where it stops; what the rounds run then: P3, P2, P1 of tests/test_install_order_rounds.py)
+# (what fails, how; where it stops; what the programs are then)
 ROLLBACK_FAILURES = {
     "host_snap": ("blocked", "/usr/local/sbin/code-vault-snap", "写不进 /usr/local/sbin/code-vault-snap",
                   {"host code-vault-snap": "v2", "host code_vault_common.py": "v2",
@@ -255,11 +278,11 @@ ROLLBACK_FAILURES = {
 
 
 @pytest.mark.parametrize("case", ROLLBACK_FAILURES)
-def test_a_rollback_that_stops_midway_backs_up_as_before_and_a_rerun_completes(
+def test_a_rollback_that_stops_midway_keeps_the_timer_off_and_a_rerun_completes(
         pve: Pve, f3: Path, tmp_path: Path, case: str) -> None:  # noqa: F811  (f3: the fixture's value)
-    """Coordinator's ruling: whichever program rollback.sh cannot put, it stops in one of the states the rounds are
-    proven in, the timer comes back as it was (on), the next round backs up the computer's own folders, and running it
-    again completes."""
+    """Whichever program rollback.sh cannot put, it stops with the timer stopped and disabled (the programs are mixed:
+    no round may run, tests/test_install_order_rounds.py), says to run it again, and running it again completes: the
+    timer is on again and the next round backs up the computer's own folders with f3d0b72's programs."""
     pve.existing_vault()
     assert pve.install().returncode == 0
     how, path, stop, state = ROLLBACK_FAILURES[case]
@@ -271,11 +294,25 @@ def test_a_rollback_that_stops_midway_backs_up_as_before_and_a_rerun_completes(
     else:
         res = pve.run("rollback.sh", "--programs", FAKE_PCT_FAIL_PUSH=path)
     assert res.returncode != 0 and stop in res.stderr, res.stdout + res.stderr
-    assert _timer(pve) == (True, True) and _programs(pve) == state
+    assert "[注意] 程序没有换完" in res.stderr and "修好后重新运行 rollback.sh --programs" in res.stderr, res.stderr
+    assert _timer(pve) == (False, False) and (pve.var / MARK).read_text() == "on\n" and _programs(pve) == state
     assert not list(pve.root.rglob("*.install-new")), "no half-written file is left"
-    nxt = _next_round(pve, f3, tmp_path / "round")
-    assert (nxt["rc"], nxt["report"]["status"], len(nxt["snapshots"])) == (0, "backed_up", 1), nxt["out"]
-    assert nxt["snapshots"][0]["holds"] and nxt["report"]["effective_config"]["dirs"] == ROUND_PC["dirs"]
     res = pve.run("rollback.sh", "--programs")
     assert res.returncode == 0, res.stdout + res.stderr
-    assert set(_programs(pve).values()) == {"f3d0b72"} and _timer(pve) == (True, True)
+    assert set(_programs(pve).values()) == {"f3d0b72"} and _timer(pve) == (True, True) and not (pve.var / MARK).exists()
+    nxt = _next_round(pve, f3, tmp_path / "round")
+    assert (nxt["rc"], nxt["report"]["status"], len(nxt["snapshots"]), nxt["pulled"]) == (0, "backed_up", 2, True), nxt["out"]
+    assert nxt["snapshots"][-1]["holds"] and nxt["report"]["effective_config"]["dirs"] == ROUND_PC["dirs"]
+
+
+def test_after_a_rollback_a_computer_already_upgraded_fails_its_rounds_and_loses_no_snapshot(
+        pve: Pve, f3: Path, tmp_path: Path) -> None:  # noqa: F811  (f3: the fixture's value)
+    """What rollback.sh --programs says at its end: a computer that already ran deploy/pc/upgrade.py has settings
+    without keep_*, which f3d0b72's programs refuse (and the cached copy has none either): its rounds fail until it gets
+    its old version back, and no time point is deleted meanwhile."""
+    pve.existing_vault()
+    assert pve.install().returncode == 0
+    res = pve.run("rollback.sh", "--programs")
+    assert res.returncode == 0 and "已经运行过 deploy/pc/upgrade.py" in res.stdout, res.stdout + res.stderr
+    nxt = _next_round(pve, f3, tmp_path / "round", pc_upgraded=True)
+    assert nxt["rc"] != 0 and not nxt["pulled"] and len(nxt["snapshots"]) == 1, nxt["out"]

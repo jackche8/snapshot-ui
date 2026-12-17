@@ -640,10 +640,16 @@ def drop_retired_cache_keys(bins: Bins, ctid: int, name: str) -> list[str]:
 
 
 def _pc_config(bins: Bins, ctid: int, name: str, root: str) -> tuple[dict[str, Any] | None, str | None]:
-    """The computer's own vault config as the sync container last took it (sync-state.json
-    last_valid_vault_config: only the computer's config, never merged with PVE settings, design §9), without the
-    retired retention keys (a copy taken from the agent before retention was fixed on PVE still has them)."""
-    state, state_err = _sync_state(bins, ctid, name)
+    """The computer's own vault config as the sync container last took it (_cached_pc_config)."""
+    return _cached_pc_config(_sync_state(bins, ctid, name), root)
+
+
+def _cached_pc_config(read: tuple[dict[str, Any] | None, str | None],
+                      root: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The computer's own vault config in its sync-state.json (`read`: _sync_state's answer) as last_valid_vault_config:
+    only the computer's config, never merged with PVE settings (design §9), without the retired retention keys (a copy
+    taken from the agent before retention was fixed on PVE still has them)."""
+    state, state_err = read
     if state is None:
         return None, state_err
     raw = state.get("last_valid_vault_config")
@@ -687,9 +693,9 @@ def _vault_diff(old: dict[str, Any], pc: dict[str, Any], label: str = "A 版文�
     return out
 
 
-def _plan_one(item: dict[str, Any], programs: str, bins: Bins, ctid: int) -> None:
-    """Fill in one computer's branch (migration_plan): `status` stays `unmigrated`, with `reason` and `advice`,
-    unless what is done keeps what is backed up exactly as it is now."""
+def _plan_one(item: dict[str, Any], programs: str, state: tuple[dict[str, Any] | None, str | None]) -> None:
+    """Fill in one computer's branch (migration_plan; `state`: its sync-state.json as _sync_state read it): `status`
+    stays `unmigrated`, with `reason` and `advice`, unless what is done keeps what is backed up exactly as it is now."""
     name, root = item["name"], item["root"]
     kind, data = _doc(name)
     item["doc"] = kind
@@ -713,7 +719,7 @@ def _plan_one(item: dict[str, Any], programs: str, bins: Bins, ctid: int) -> Non
         item["reason"] = f"config/{name}.json {DOC_TEXT[kind]}"
         item["advice"] = f"先在 PVE 上检查 {_web('config', name + '.json')}；或者加 --allow-unmigrated：先备份再挪走，这台电脑沿用自己的目录"
         return
-    pc, pc_err = _pc_config(bins, ctid, name, root)
+    pc, pc_err = _cached_pc_config(state, root)
     if kind.startswith("schema1") and pc:
         item["details"] += ["A 版文档和电脑配置的差异："] + ["  " + line for line in
                                                           _vault_diff(data or {}, pc) or ["和电脑配置完全相同"]]
@@ -753,6 +759,7 @@ def migration_plan(snap: dict[str, Any], bins: Bins, programs: str) -> list[dict
         plan.append(item)
         entry, root = _sync_entry(sync_cfg, name)
         info, info_err = cvc.read_web_object("sources", name)
+        state = _sync_state(bins, ctid, name)    # read once: the branch and the retired keys both come from it
         if not sync_ok:
             item["reason"] = f"读不到同步容器的 sync.json，或者它的 state_dir 不是 {SYNC_STATE_DIR}"
         elif root is None:
@@ -761,10 +768,10 @@ def migration_plan(snap: dict[str, Any], bins: Bins, programs: str) -> list[dict
             item["reason"] = f"PVE 上这台电脑的加入记录读不了，或者其中的根目录不合法、和同步容器里的 {root} 不一致"
         else:
             item.update(root=root, host=entry.get("host"), port=entry.get("port", 22))
-            _plan_one(item, programs, bins, ctid)
+            _plan_one(item, programs, state)
         if item["reason"]:
             item["advice"] = item["advice"] if item["root"] else "先在 PVE 上检查同步容器的 /etc/code-vault/sync.json 和 sources/ 下的加入记录"
-        retired = _retired_in_cache(_sync_state(bins, ctid, name)[0])
+        retired = _retired_in_cache(state[0])
         if retired:
             item["details"].append(f"同步容器缓存的电脑配置里有旧版的保留天数（{'、'.join(retired)}）：迁移时去掉，"
                                    "保留规则固定在 PVE 上")
