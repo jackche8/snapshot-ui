@@ -20,10 +20,15 @@ message for the user.
 PVE selection that backs up exactly what it backs up now (revision 1), its enrolment record and its
 live-browsing account; `--check` only reports.  See migration_plan.
 
+Migrate also takes the computers' retired retention settings (RETIRED_VAULT_KEYS) out of the copy of
+each computer's config that the sync container keeps (sync-state.json last_valid_vault_config): retention
+is fixed on PVE now (common.RETENTION_TEXT), and the sync falls back to that copy while a computer still
+runs the agent from before.  Nothing else in the state file changes.
+
 None of them deletes a snapshot, releases a hold or changes retention: this
 program never calls `zfs destroy`, `zfs release` or `zfs set`, and never edits
-the retention keys of snap.json.  Removing a directory only stops future
-syncs; snapshots already taken are pruned by code-vault-snap's usual rules.
+snap.json.  Removing a directory only stops future syncs; snapshots already
+taken are pruned by code-vault-snap's fixed rule.
 """
 
 from __future__ import annotations
@@ -126,6 +131,13 @@ case "$verb" in
     done
     echo done ;;
   read-state) cat "$home/sync-state.json" ;;
+  write-state)  # migrate rewrites the state file whole: same owner and mode as the one it replaces, then renamed over
+    state="$home/sync-state.json"
+    owner="$(stat -c %U "$state")"; group="$(stat -c %G "$state")"; mode="$(stat -c %a "$state")"
+    cat > "$state.in"
+    install -o "$owner" -g "$group" -m "$mode" "$state.in" "$state.new"
+    rm -f "$state.in"
+    mv "$state.new" "$state" ;;
   read-sync) cat "$sync_json" ;;
   write-sync)
     cat > "$sync_json.new"; chmod 0644 "$sync_json.new"
@@ -565,6 +577,9 @@ MIGRATE_USAGE = ("usage: code-vault-intake migrate --programs f3d0b72|v2 [--chec
                  "[--expect FILE] [--allow-unmigrated] [--backup-dir DIR]")
 UNMIGRATED_ADVICE = "在页面上先勾选再保存，之前沿用电脑自己的目录"
 SYNC_STATE_DIR = "/var/lib/code-vault-sync"   # where CT_HELPER's read-state looks (the default state_dir)
+# The computer's own retention settings before retention was fixed on PVE (deploy/pc/join.py drops the same keys
+# from the computer's config): the sync container's copy of that config loses them once, in migrate.
+RETIRED_VAULT_KEYS = ("keep_all_days", "keep_daily_days")
 PLAN_KEYS = ("name", "root", "branch", "status", "doc", "revision", "selection")   # what --expect compares
 PROGRAMS_TEXT = {"f3d0b72": "宿主机程序是 f3d0b72（不读 web 目录，config 里的文档现在不生效）",
                  "v2": "宿主机程序是已经装过的 v2（config 里的文档现在生效）"}
@@ -591,18 +606,51 @@ def _doc(name: str) -> tuple[str, dict[str, Any] | None]:
     return ("selection" if (cvc.saved_selection_revision(data) or 0) >= 1 else "unknown"), data
 
 
-def _pc_config(bins: Bins, ctid: int, name: str, root: str) -> tuple[dict[str, Any] | None, str | None]:
-    """The computer's own vault config as the sync container last took it (sync-state.json
-    last_valid_vault_config: only the computer's config, never merged with PVE settings, design §9)."""
+def _sync_state(bins: Bins, ctid: int, name: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The computer's sync-state.json in the sync container, as written there."""
     try:
         state = json.loads(_ct(bins, ctid, "read-state", name))
     except RuntimeError:
         return None, "读不到同步容器里这台电脑的状态文件（sync-state.json）"
     except ValueError:
+        state = None
+    if not isinstance(state, dict):
         return None, "同步容器里这台电脑的状态文件不是合法的 JSON"
-    raw = state.get("last_valid_vault_config") if isinstance(state, dict) else None
+    return state, None
+
+
+def _retired_in_cache(state: dict[str, Any] | None) -> list[str]:
+    """The retired retention keys still in the sync container's copy of the computer's config."""
+    raw = state.get("last_valid_vault_config") if state else None
+    return [key for key in RETIRED_VAULT_KEYS if isinstance(raw, dict) and key in raw]
+
+
+def drop_retired_cache_keys(bins: Bins, ctid: int, name: str) -> list[str]:
+    """Take RETIRED_VAULT_KEYS out of sync-state.json last_valid_vault_config (only they change; the file is written
+    as code-vault-sync writes it).  Called with code-vault-snap's lock held, so no sync writes the file meanwhile.
+    Returns the keys taken out: none when there were none (or no readable state), so a second run changes nothing."""
+    state, _err = _sync_state(bins, ctid, name)
+    found = _retired_in_cache(state)
+    if state is None or not found:
+        return []
+    state["last_valid_vault_config"] = {k: v for k, v in state["last_valid_vault_config"].items()
+                                        if k not in RETIRED_VAULT_KEYS}
+    _ct(bins, ctid, "write-state", name, stdin=cvc.json_file_bytes(state))
+    return found
+
+
+def _pc_config(bins: Bins, ctid: int, name: str, root: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The computer's own vault config as the sync container last took it (sync-state.json
+    last_valid_vault_config: only the computer's config, never merged with PVE settings, design §9), without the
+    retired retention keys (a copy taken from the agent before retention was fixed on PVE still has them)."""
+    state, state_err = _sync_state(bins, ctid, name)
+    if state is None:
+        return None, state_err
+    raw = state.get("last_valid_vault_config")
     if raw is None:
         return None, "同步容器还没有成功取到过这台电脑的配置（状态文件里没有 last_valid_vault_config）"
+    if isinstance(raw, dict):
+        raw = {k: v for k, v in raw.items() if k not in RETIRED_VAULT_KEYS}
     clean, err = cvc.validate_vault_config(raw, expected_root=root)
     if clean is None:
         return None, f"同步容器缓存的电脑配置不合法：{cvc.reason_zh(err or 'invalid')}"
@@ -716,6 +764,10 @@ def migration_plan(snap: dict[str, Any], bins: Bins, programs: str) -> list[dict
             _plan_one(item, programs, bins, ctid)
         if item["reason"]:
             item["advice"] = item["advice"] if item["root"] else "先在 PVE 上检查同步容器的 /etc/code-vault/sync.json 和 sources/ 下的加入记录"
+        retired = _retired_in_cache(_sync_state(bins, ctid, name)[0])
+        if retired:
+            item["details"].append(f"同步容器缓存的电脑配置里有旧版的保留天数（{'、'.join(retired)}）：迁移时去掉，"
+                                   "保留规则固定在 PVE 上")
     return plan
 
 
@@ -754,7 +806,8 @@ def _back_up(path: str, backup_dir: str | None, name: str) -> None:
 
 
 def apply_migration(plan: list[dict[str, Any]], snap: dict[str, Any], bins: Bins, backup_dir: str | None) -> None:
-    """First what is backed up (records and documents, all computers), then the live-browsing accounts."""
+    """First what is backed up (records and documents, all computers), then the retired retention keys out of the
+    sync container's copy of each computer's config, then the live-browsing accounts."""
     now = cvc.iso_utc(cvc.get_now())
     for item in plan:
         name, path = item["name"], _web("config", f"{item['name']}.json")
@@ -770,6 +823,10 @@ def apply_migration(plan: list[dict[str, Any]], snap: dict[str, Any], bins: Bins
             if item["branch"] == "new" and os.path.lexists(path):
                 raise RuntimeError(f"config/{name}.json appeared while migrating; nothing was written over it")
             _write("config", name, cvc.selection_document(item["selection"], item["revision"], now))
+    for item in plan:
+        dropped = drop_retired_cache_keys(bins, int(snap["ctid"]), item["name"])
+        if dropped:
+            print(f"[迁移] {item['name']}：同步容器缓存的电脑配置去掉了 {'、'.join(dropped)}")
     for item in plan:
         if item["root"] is not None:
             browse_account(bins, int(snap["ctid"]), item["name"])

@@ -223,6 +223,26 @@ def test_the_other_verbs_read_and_write_under_the_prefix(ct: Container) -> None:
     assert ct.run("read-known-hosts", "desktop").stdout == "192.0.2.10 ssh-ed25519 AAAA\n"
 
 
+def test_write_state_replaces_the_state_file_whole_with_its_owner_and_mode(ct: Container) -> None:
+    """migrate takes the retired retention keys out of the computer's cached config through this verb: the new content
+    goes to a file of the same owner and mode as the state file (vs-<name>, 0600 as code-vault-sync writes it), which
+    is then renamed over it; nothing is left beside it.  With no state file there is nothing to replace."""
+    state = ct.ssh.parent / "sync-state.json"
+    state.write_text('{"last_valid_vault_config": {"keep_all_days": 7}}\n')
+    state.chmod(0o600)
+    ct.put_db(owners={str(state): ["vs-desktop", "vs-desktop"]})
+    res = ct.run("write-state", "desktop", stdin='{"last_valid_vault_config": {}}\n')
+    assert res.returncode == 0, res.stderr
+    assert state.read_text() == '{"last_valid_vault_config": {}}\n'
+    assert ct.owner(state) == ("vs-desktop", "vs-desktop", 0o600)
+    assert sorted(p.name for p in state.parent.iterdir()) == [".ssh", "sync-state.json"], "nothing is left beside it"
+    assert ct.run("read-state", "desktop").stdout == '{"last_valid_vault_config": {}}\n'
+
+    state.unlink()
+    res = ct.run("write-state", "desktop", stdin="{}\n")
+    assert res.returncode != 0 and not state.exists() and sorted(p.name for p in state.parent.iterdir()) == [".ssh"]
+
+
 OTHERS = ("vb-laptop", "vs-desktop", "vs-laptop")
 
 
