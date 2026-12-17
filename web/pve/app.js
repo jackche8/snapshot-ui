@@ -54,6 +54,7 @@ const S = {
 
   // 总览与当前电脑
   computers: [],
+  retention: '', // 保留规则（总览的 retention，宿主机程序里写死的那一条），原样显示
   overviewLoading: false,
   serverNow: null,
   seenAt: 0,
@@ -162,6 +163,7 @@ const current = (t) => guard.isCurrent(t, S.pc)
 function applyOverview(data) {
   const prevApplied = appliedRev()
   S.computers = data.computers || []
+  S.retention = data.retention || ''
   S.serverNow = toSec(data.now)
   S.seenAt = Date.now() / 1000
   const c = comp()
@@ -892,7 +894,7 @@ async function saveScope() {
   if (flow.tidied || (dry.notices || []).length || widens(flow) || L.ops.length || L.places.some((r) => !flow.rows.includes(r))) {
     const dlg = openConfirmSaveDialog({
       dialogs,
-      computer: c,
+      retention: S.retention,
       flow,
       lists: L,
       notices: dry.notices || [],
@@ -1154,6 +1156,7 @@ function render() {
     {
       loading: S.overviewLoading,
       current: c,
+      retention: S.retention,
       backupItems: items,
       snapsCount: S.snaps.length,
       backupSending: S.backupSending,
@@ -1203,6 +1206,7 @@ function render() {
         scopeSaveBar: ScopeSaveBar(
           {
             current: c,
+            retention: S.retention,
             dirty: dirty(),
             pending: pendingDiff(),
             submitted: !!sub,
