@@ -106,7 +106,6 @@ class Env:
         self.state = self.base / "zfs-state.json"
         self.config = self.base / "etc" / "config.json"
         self.status = self.base / "var" / "status.json"
-        self.vault = self.base / "var" / "vault" / "vault.json"
         self.timers = self.base / "timers.json"
         self.restore = self.base / "restore"
         self.claude = self.base / "etc" / "claude-code" / "50-backup-guard.json"
@@ -115,7 +114,6 @@ class Env:
         self.pk_log = self.base / "pkexec-log.jsonl"
         self.admin_ctl = self.base / "admin-ctl.json"
         self.admin_log = self.base / "admin-log.jsonl"
-        self.request_dir = self.base / "var" / "vault-request"
         self.xdg_log = self.base / "xdg-log.txt"
         self.snaps: dict[str, list[tuple[str, int]]] = {}
 
@@ -147,7 +145,6 @@ class Env:
         self.write_timers()
         self.write_status()
         self.userhome.mkdir(parents=True, exist_ok=True)
-        self.request_dir.mkdir(parents=True, exist_ok=True)
         return self
 
     def _snap(self, st: dict, ds: str, mp: Path, name: str, t: int, tree_fn) -> None:
@@ -156,11 +153,11 @@ class Env:
         self.snaps[ds].append((name, t))
 
     def write_config(self, dirs: list[str] | None = None, keep: dict | None = None, vault: dict | None = None) -> None:
-        """vault 里没写 source_name 时补上 desktop，与样例报告的 source 一致。"""
+        """vault 里没写 source_name 时补上 desktop。"""
         default_vault = {
             "dirs": [str(self.data / "projects"), str(self.data / "desktop"), str(self.data / "backup")],
             "exclude": [".pp/tmp/", "node_modules/", ".venv*/", "__pycache__/"], "dir_excludes": {},
-            "keep_env": True, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30,
+            "keep_env": True, "respect_gitignore": True, "every_minutes": 20,
         }
         cfg = {
             "dirs": dirs or [str(self.data), str(self.home / "spp")],
@@ -225,92 +222,6 @@ class Env:
             elif path.exists():
                 path.unlink()
 
-    def write_vault(self, kind: str | None = "backed_up", nonce: str | None = None, offline: int = 0) -> None:
-        """写一份符合报告契约（schema_version 3，含 host_seq）的 vault.json。
-
-        kind：backed_up 正常 / partial 本轮快照已拍但有目录没同步成功 / failed 本轮失败（不拍快照）/
-        stale 结果是 backed_up 但 last_success 已过 5 小时 / only_partial 只有部分快照、从没完整过（last_success 为 null）/
-        anomaly 检测到大规模删除（partial）/ garbage 必需字段正确（partial）、其余字段类型全错 / v1 旧格式 / mismatch ok 与 status 不一致 /
-        None 删除报告。nonce：triggered_by_nonce；offline：unreachable_since_last_report.count。"""
-        if kind is None:
-            if self.vault.exists():
-                self.vault.unlink()
-            return
-        if kind == "garbage":
-            rep: dict = {
-                "schema_version": 3, "source": "desktop", "status": "partial", "ok": False,
-                "run_id": 5, "host_seq": "x", "host_time": "bad", "last_success": None, "last_snapshot": "x", "triggered_by_nonce": "含空格 的值",
-                "unreachable_since_last_report": [], "snapshots": [1, "code-x", {"creation": "bad"}, {"name": "code-y", "complete": "yes"}],
-                "anomalies": "x", "errors": "注意", "effective_config": [], "truncated": "yes", "truncated_fields": "snapshots",
-            }
-        elif kind == "v1":
-            rep = {"ok": True, "finished_at": iso(self.now - 600), "snapshots": [{"name": "code-old", "pve_time": self.now - 600}]}
-        else:
-            status = {"partial": "partial", "only_partial": "partial", "anomaly": "partial", "failed": "failed"}.get(kind, "backed_up")
-            host = self.now - (5 * H if kind == "stale" else 10 * 60)
-            newest = host - (20 * 60 if kind == "failed" else 0)  # 失败的那轮不拍快照
-            snaps = []
-            for j in range(30):
-                t = newest - j * 1200
-                complete = kind != "only_partial" and not (j == 0 and status == "partial") and j != 7  # 第 8 个是更早的一次部分快照
-                snaps.append({"name": f"code-{datetime.datetime.fromtimestamp(t).strftime('%Y%m%d-%H%M%S')}", "creation": iso(t), "complete": complete})
-            done = [x for x in snaps if x["complete"]]
-            backup = str(self.data / "backup")
-            errors = {
-                "partial": [f"rsync {backup} failed (rc=23): 部分文件无法读取"],
-                "only_partial": [f"rsync {backup} failed (rc=23): 部分文件无法读取"],
-                "failed": ["rsync 连接中断 (rc=12)：connection unexpectedly closed"],
-            }.get(kind, [])
-            rep = {
-                "schema_version": 3,
-                "source": "desktop",
-                "run_id": f"run-{kind}",
-                "host_seq": 1000,
-                "host_time": iso(host),
-                "status": status,
-                "ok": status == "backed_up",
-                "triggered_by_nonce": nonce,
-                "last_success": done[0]["creation"] if done else None,
-                "last_snapshot": snaps[0]["creation"],
-                "unreachable_since_last_report": (
-                    {"count": offline, "first": iso(self.now - 3 * H), "last": iso(host - 20 * 60)} if offline else {"count": 0, "first": None, "last": None}
-                ),
-                "snapshots": snaps,
-                "anomalies": [],
-                "errors": errors,
-                "effective_config": {
-                    "keep_all_days": 7, "keep_daily_days": 30, "keep_all_days_floor": 7, "keep_daily_days_floor": 30, "every_minutes": 20,
-                    "dirs": [str(self.data / "projects"), str(self.data / "desktop"), backup], "using_fallback_config": False,
-                },
-                "truncated": False,
-                "truncated_fields": [],
-            }
-            if kind == "anomaly":
-                before = snaps[1]
-                rep["anomalies"] = [{
-                    "dir": str(self.data / "projects"), "reason": "rsync hit --max-delete=500 (rc=25)",
-                    "last_snapshot_before": before["creation"], "recoverable_until": iso(newest - 1200 + 7 * 86400),
-                }]
-            if kind == "mismatch":
-                rep["ok"] = False
-        self.vault.parent.mkdir(parents=True, exist_ok=True)
-        self.vault.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
-
-    def write_request(self, nonce: str | None, at: int | None = None) -> None:
-        """立即备份请求文件；nonce 为 None 时删除。at：请求时间（文件修改时间）。"""
-        f = self.request_dir / "request"
-        if nonce is None:
-            if f.exists():
-                f.unlink()
-            return
-        f.write_text(nonce + "\n", encoding="ascii")
-        t = self.now if at is None else at
-        os.utime(f, (t, t))
-
-    def request_nonce(self) -> str | None:
-        f = self.request_dir / "request"
-        return f.read_text(encoding="ascii").strip() if f.exists() else None
-
     def add_vault_fixture(self) -> Path:
         """拖入用的项目目录（不在保险库里）：带依赖、虚拟环境、.gitignore 和大目录；大文件用稀疏文件，不占磁盘。"""
         root = self.data / "work" / "cc-relay"
@@ -363,12 +274,10 @@ class Env:
             "ZFS_AUTOSNAP_ADMIN": FAKEADMIN_BIN,
             "FAKE_ADMIN_CTL": str(self.admin_ctl),
             "FAKE_ADMIN_LOG": str(self.admin_log),
-            "ZFS_VAULT_REQUEST_DIR": str(self.request_dir),
             "ZFS_VAULT_MANAGED": str(self.base / "etc" / "vault-managed.json"),
             "SNAPSHOT_UI_VAULT_ROOT": str(self.data),
             "ZFS_AUTOSNAP_CONFIG": str(self.config),
             "ZFS_AUTOSNAP_STATUS": str(self.status),
-            "ZFS_VAULT_REPORT": str(self.vault),
             "SNAPSHOT_UI_RESTORE_ROOT": str(self.restore),
             "SNAPSHOT_UI_CLAUDE_GUARD": str(self.claude),
             "SNAPSHOT_UI_NOW": str(self.now),
@@ -394,7 +303,6 @@ def main() -> int:
     env = Env(base).build()
     env.set_holds("partial")
     env.set_guard(True, False, True)
-    env.write_vault("backed_up")
     run_env = {**os.environ, **env.env()}
     return subprocess.call(["/usr/bin/python3", "-I", str(PROJECT_ROOT / "snapshot_ui"), "serve", "--port", port], env=run_env)
 
