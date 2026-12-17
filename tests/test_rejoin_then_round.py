@@ -517,9 +517,6 @@ def _upgrade_pc(w: World) -> subprocess.CompletedProcess[str]:
                           capture_output=True, text=True, check=False, timeout=120)
 
 
-@pytest.mark.xfail(strict=True, reason="deploy/pc/upgrade.py replaces only the programs already installed: a computer set "
-                   "up by f3d0b72's README has the agent without code_vault_common.py beside it, and the new agent "
-                   "cannot import it (the rounds then keep using the cached settings). Remove this mark with the fix.")
 def test_rejoin_then_round_g_computer_upgraded_without_rejoining(world: World) -> None:
     """The computer is not joined again: deploy/pc/upgrade.py takes keep_* out of its settings and puts the new agent
     in place.  The next due round reads the computer's own settings (no fallback, no warning about them) and backs up;

@@ -8,7 +8,8 @@
      不通过就停下，什么都不改；
   2. 去掉 /etc/zfs-autosnap/config.json 里旧版的保留天数（keep_all_days、keep_daily_days）：
      保留规则现在固定在 PVE 上，本机不再设置。原子写入，权限和属主照旧；
-  3. 用这份代码替换本机已经装着的程序（只换装着的那些，权限和属主照旧，原子替换）；
+  3. 用这份代码替换本机已经装着的程序（只换装着的那些，权限和属主照旧，原子替换）；agent 旁边缺
+     code_vault_common.py 时补装（新的 agent 要用它）；
   4. 删掉不再使用的立即备份请求（/var/lib/zfs-autosnap/vault-request）和保险库报告
      （/var/lib/zfs-autosnap/vault/vault.json）：PVE 不再把报告发回电脑，备份结果在 PVE 的保险库页面上看。
 
@@ -53,19 +54,24 @@ def read_bundle() -> dict[str, bytes]:
     return files
 
 
-def plan_programs(files: dict[str, bytes]) -> list[tuple[str, bytes, os.stat_result]]:
-    """本机已经装着、内容和这份代码不同的程序：(安装位置, 新内容, 现在的文件状态)。没装的不装。"""
+def plan_programs(files: dict[str, bytes]) -> list[tuple[str, bytes, os.stat_result | None, int | None]]:
+    """本机已经装着、内容和这份代码不同的程序：(安装位置, 新内容, 现在的文件状态, 新装时的权限)。
+    没装的不装，只有一样例外：装着 agent、旁边却没有 code_vault_common.py（f3d0b72 时按 README 只装了 agent），
+    新的 agent 离不开它，补装上。"""
     plan = []
-    for name, (dest, _mode) in INSTALL.items():
+    for name, (dest, mode) in INSTALL.items():
         real = P(dest)
         if not os.path.lexists(real):
+            # 新的 agent 要读它旁边的 common；f3d0b72 时按 README 只装了 agent
+            if name == "code_vault_common.py" and os.path.lexists(P(INSTALL["zfs-vault-agent"][0])):
+                plan.append((dest, files[name], None, mode))
             continue
         if os.path.islink(real) or not os.path.isfile(real):
             raise Stop(f"{dest} 不是普通文件（可能是链接），已停止（没有改动任何东西）")
         with open(real, "rb") as fh:
             if fh.read() == files[name]:
                 continue
-        plan.append((dest, files[name], os.stat(real)))
+        plan.append((dest, files[name], os.stat(real), None))
     return plan
 
 
@@ -136,9 +142,13 @@ def main() -> int:
     join.preflight(files, name, new_config, attrs)
     if new_config is not None:
         write_config(original, new_config, attrs[0])
-    for dest, data, st in programs:
-        join.write_file(dest, data, st.st_mode & 0o7777, ids=(st.st_uid, st.st_gid))
-        say("更新", dest)
+    for dest, data, st, mode in programs:
+        if st is None:
+            join.write_file(dest, data, mode, owner="root")
+            say("安装", dest)
+        else:
+            join.write_file(dest, data, st.st_mode & 0o7777, ids=(st.st_uid, st.st_gid))
+            say("更新", dest)
     for folder, fname in leftovers:
         remove_leftover(folder, fname)
     say("完成", "升级好了。请重启本机页面（不要加 sudo）：systemctl --user restart snapshot-ui.service")
