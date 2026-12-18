@@ -51,7 +51,7 @@ STOP_UNITS=(code-vault-live.service)
 # ---------- 0. 只读预检 ----------
 [[ -n "$R" || $EUID -eq 0 ]] || die "请用 root 运行"
 for c in pct zfs python3 systemctl id userdel flock; do
-  command -v "$c" >/dev/null || die "没有找到 $c。这个脚本要在 PVE 宿主机上运行"
+  type -P "$c" >/dev/null || die "没有找到 $c。这个脚本要在 PVE 宿主机上运行"   # type -P：只认 PATH 里的程序（lib.sh 的 pct 是函数）
 done
 [[ -f "$INTAKE" ]] || die "仓库不完整，缺少 system/code-vault-intake"
 

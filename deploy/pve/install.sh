@@ -48,7 +48,7 @@ stop_or_note() { if [[ $CHECK == 1 ]]; then say 检查 "安装会在这里停下
 # ---------- 0. 检查 ----------
 [[ -n "$R" || $EUID -eq 0 ]] || die "请用 root 运行"
 for c in pct zfs python3 systemctl pveam pvesm lvs sha256sum flock; do
-  command -v "$c" >/dev/null || die "没有找到 $c。这个脚本要在 PVE 宿主机上运行"
+  type -P "$c" >/dev/null || die "没有找到 $c。这个脚本要在 PVE 宿主机上运行"   # type -P：只认 PATH 里的程序（lib.sh 的 pct 是函数）
 done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || die "宿主机的 Python 低于 3.11（需要 PVE 8 或更新）"
 for f in system/code-vault-snap system/code-vault-sync system/code-vault-gate system/code-vault-intake \
