@@ -63,8 +63,8 @@ def test_change_password(fake: Any, ui: Any) -> None:
     pg.wait_for_selector(".pwf > .err >> text=" + fixture("password__error_locked")["response"]["body"]["error"]["message"])
 
     submit("old-example-pass", "new-example-password", "new-example-password")
-    pg.wait_for_selector(".dlg .banner.ok >> text=密码已修改。")
-    assert "下次登录用新密码" in t.text(".dlg .banner.ok")
+    pg.wait_for_selector(".dlg .banner.ok")
+    assert t.text(".dlg .banner.ok") == fixture("password__ok")["response"]["body"]["note"] + "。"
     t.shot("v4-password-done")
     assert t.focused()["key"] == "dlg:done"
     pg.keyboard.press("Enter")
@@ -201,6 +201,43 @@ def test_fix_command_with_host_key_change(fake: Any, ui: Any) -> None:
     assert api.asked("POST", "/api/join/confirm") == [{"code": REJOIN, "replace_host_key": True}]
 
 
+def test_fix_reopened_then_cancelled_regenerates_a_full_request(fake: Any, ui: Any) -> None:
+    """回归（终审阻断）：修复弹窗关掉重开后取消，再「重新生成命令」和「重试」，请求体仍按契约给全 host/port。"""
+    full = {"name": "desktop", "root": "/data", "host": None, "port": 22}
+    api = fake("overview__auth_failed", "join_start__rejoin", "join_status__rejoin_new")
+    api.inject("POST", "/api/join/cancel", {"code": REJOIN}, 200, {"ok": True})
+    t = ui(api.base)
+    pg = t.pg
+    pg.locator('[data-key="status:fix"]').click()
+    pg.wait_for_selector('.dlg[aria-label="修复 desktop"] .cmd')
+    pg.keyboard.press("Escape")
+    assert pg.locator(".dlg").count() == 0
+    pg.locator('[data-key="status:fix"]').click()
+    pg.wait_for_selector('.dlg[aria-label="修复 desktop"] .cmd')
+    assert api.asked("POST", "/api/join") == [full], "reopening continues the join in progress"
+
+    # 指纹变了、PVE 上没有原来的记录：「原来登记的」写「没有记录」；不替换 → 已取消
+    changed = copy.deepcopy(fixture("join_status__host_key_changed")["response"]["body"])
+    changed["old_fingerprints"] = []
+    api.inject("GET", "/api/join", {"code": REJOIN}, 200, changed)
+    pg.clock.fast_forward(2500)
+    pg.wait_for_selector(".dlg .cmp.keys .old >> text=没有记录")
+    pg.locator(".dlg .btn", has_text="不替换，取消").click()
+    pg.wait_for_selector(".dlg >> text=没有替换主机指纹，已取消。")
+    assert api.asked("POST", "/api/join/cancel") == [{"code": REJOIN}]
+
+    # 重新生成命令（这次被限流）→ 重试：每次都是完整的请求体
+    api.inject("POST", "/api/join", full, 429, fixture("join_start__error_too_many")["response"]["body"])
+    pg.locator(".dlg .btn", has_text="重新生成命令").click()
+    pg.wait_for_selector(".dlg .err >> text=" + fixture("join_start__error_too_many")["response"]["body"]["error"]["message"])
+    api.uninject("POST", "/api/join", full)
+    api.uninject("GET", "/api/join", {"code": REJOIN})
+    pg.locator(".dlg .btn", has_text="重试").click()
+    pg.wait_for_selector(".dlg .cmd >> text=sudo python3 /tmp/vault-join.py")
+    assert api.asked("POST", "/api/join") == [full, full, full]
+    assert api.bad == []
+
+
 # ---------------------------------------------------------------------------
 # 4. 添加电脑：电脑上登记的名字不一样 → 「改用 desktop」生成新命令，要在电脑上再运行一次
 # ---------------------------------------------------------------------------
@@ -227,10 +264,14 @@ def test_add_computer_name_mismatch(fake: Any, ui: Any) -> None:
     t.no_overflow("name mismatch")
     t.shot("v4-join-mismatch")
 
+    # 改用电脑上的名字：地址和端口沿用这次加入的（PVE 给的 host：没填地址时是电脑报到的地址）
+    seen = fixture("join_status__name_mismatch")["response"]["body"]["host"]
+    corrected = {"name": "desktop", "root": "/data", "host": seen, "port": 22}
+    api.inject("POST", "/api/join", corrected, 200, {**fixture("join_start__rejoin")["response"]["body"], "host": seen})
     api.use("join_start__rejoin", "join_status__rejoin_new")
     pg.keyboard.press("Enter")
     pg.wait_for_selector(".dlg >> text=已改用 desktop。这是新的命令，请在这台电脑上再运行一次。")
-    assert api.asked("POST", "/api/join")[-1] == {"name": "desktop", "root": "/data", "host": None, "port": 22}
+    assert api.asked("POST", "/api/join")[-1] == corrected
     assert "（已按这台电脑上登记的改正）" in t.text(".dlg .steps > li:first-child")
     assert REJOIN in t.text(".dlg .cmd code")
     t.shot("v4-join-mismatch-fixed")

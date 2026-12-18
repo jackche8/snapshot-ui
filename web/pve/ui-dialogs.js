@@ -252,13 +252,18 @@ export function openSwitchGuardDialog({ dialogs, fromPc, toPc, count, onDiscard 
 }
 
 // ---------- 添加电脑向导（/api/join 4 步）；修复 = 同一个向导，按原来的名字和根目录自动生成命令 ----------
-// fix：{ name, root, port } 时是「修复 <name>」，打开就按原来的名字和根目录生成命令（PVE 不知道根目录时先填表）；
-// 完成后不再给卸载命令。
+// POST /api/join 的请求体（契约 JOIN_START_BODY）只在这里组装：填表添加、修复、重试、重新开始、改用电脑上的名字都走它。
+// 没给地址时为 null（PVE 按电脑报到时的地址自动识别），没给端口时用 22。
+function joinRequest({ name, root, host = null, port = null }) {
+  return { name, root, host: host || null, port: port || 22 }
+}
+
+// fix：{ name, root, host?, port } 时是「修复 <name>」，打开就按这台电脑自己的名字、根目录、地址、端口生成命令
+// （PVE 不知道根目录时先填表）；完成后不再给卸载命令。
 
 export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, nowSec, onCopy, onRefreshOverview, onOpenComputer, onToast, backKey, fix = null }) {
   let timer = null
   let closed = false
-  let lastStart = null // 上一次 POST /api/join 的请求体：「改用电脑上的名字」时沿用地址和端口
   let starting = false
   let startError = ''
 
@@ -276,7 +281,6 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
   })
 
   async function startJoin(body, extra = {}) {
-    lastStart = body
     starting = true
     startError = ''
     draw()
@@ -289,6 +293,18 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
     }
     starting = false
     draw()
+  }
+
+  // 修复的请求固定按这台电脑自己的名字、根目录、地址、端口
+  function startFix() {
+    startJoin(joinRequest(fix))
+  }
+
+  // 重新开始：修复直接重新生成命令；添加电脑回到填表
+  function startOver() {
+    setJoin(null)
+    if (fix && fix.root) startFix()
+    else draw()
   }
 
   function joinUpdate(view) {
@@ -338,12 +354,7 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
     const num = (i) => h('span', { class: 'n' }, st[i] === 'done' ? icon('i-check') : st[i] === 'bad' ? icon('i-x') : String(i + 1))
     const step = (i, title, ...body) =>
       h('li', { class: st[i] === 'todo' ? '' : st[i], 'aria-current': st[i] === 'now' ? 'step' : null }, num(i), h('div', { class: 'sb' }, h('b', null, title), ...body))
-    const restart = () =>
-      btn('', 'i-restore', fix ? '重新生成命令' : '重新开始', () => {
-        setJoin(null)
-        if (fix && fix.root) startJoin({ ...lastStart, name: fix.name, root: fix.root })
-        else draw()
-      })
+    const restart = () => btn('', 'i-restore', fix ? '重新生成命令' : '重新开始', startOver)
 
     let s1
     if (!j && fix && fix.root) {
@@ -354,7 +365,7 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
         fixAfter(fix),
         starting ? h('ul', { class: 'checks' }, h('li', null, icon('i-loader', 's spin'), '正在生成修复命令…')) : null,
         startError ? h('div', { class: 'err', role: 'alert' }, startError) : null,
-        startError ? btn('', 'i-restore', '重试', () => startJoin(lastStart), { 'data-focus': true }) : null,
+        startError ? btn('', 'i-restore', '重试', startFix, { 'data-focus': true }) : null,
       )
     } else if (!j) {
       const err = h('div', { class: 'err', role: 'alert' })
@@ -371,16 +382,15 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
             onsubmit: async (ev) => {
               ev.preventDefault()
               err.textContent = ''
-              const body = {
+              const body = joinRequest({
                 name: name.value.trim(),
                 root: root.value.trim().replace(/(.)\/+$/, '$1'),
-                host: host.value.trim() || null,
-                port: parseInt(port.value, 10) || 22,
-              }
+                host: host.value.trim(),
+                port: parseInt(port.value, 10),
+              })
               try {
                 const res = await api.joinStart(body)
                 if (closed) return
-                lastStart = body
                 setJoin(res)
                 draw()
               } catch (e) {
@@ -543,15 +553,12 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
       h(
         'div',
         { class: 'acts' },
-        btn('pri', 'i-check', `改用 ${ex.name}`, () => startJoin({ host: null, port: j.port || 22, ...lastStart, name: ex.name, root: ex.root }, { corrected: true }), {
+        // 还是这台电脑：地址和端口沿用这次加入的（PVE 给的 host 是填写的地址，没填时是电脑报到的地址）
+        btn('pri', 'i-check', `改用 ${ex.name}`, () => startJoin(joinRequest({ name: ex.name, root: ex.root, host: j.host, port: j.port }), { corrected: true }), {
           'data-focus': true,
           disabled: starting,
         }),
-        btn('', 'i-restore', '重新开始', () => {
-          setJoin(null)
-          if (fix && fix.root) startJoin({ ...lastStart, name: fix.name, root: fix.root })
-          else draw()
-        }),
+        btn('', 'i-restore', '重新开始', startOver),
       ),
     )
   }
@@ -567,7 +574,16 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
         'table',
         { class: 'cmp keys' },
         h('thead', null, h('tr', null, h('th', null, '原来登记的'), h('th', null, '这次报到的'))),
-        h('tbody', null, h('tr', null, h('td', { class: 'mono old' }, list(j.old_fingerprints || [], '')), h('td', { class: 'mono' }, list(j.fingerprints || [], '')))),
+        h(
+          'tbody',
+          null,
+          h(
+            'tr',
+            null,
+            h('td', { class: 'mono old' }, (j.old_fingerprints || []).length ? list(j.old_fingerprints, '') : h('span', { class: 'mute' }, '没有记录')),
+            h('td', { class: 'mono' }, list(j.fingerprints || [], '')),
+          ),
+        ),
       ),
       h('span', null, '电脑重装过系统才会这样；不是你本人操作就不要替换。替换前先核对：「这次报到的」要和终端里显示的一样。'),
       h(
@@ -596,7 +612,7 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
     }
   }, 2000)
 
-  if (fix && fix.root && !getJoin()) startJoin({ name: fix.name, root: fix.root, host: null, port: fix.port || 22 })
+  if (fix && fix.root && !getJoin()) startFix()
   else draw()
   return dlg
 }
@@ -678,7 +694,7 @@ export function openPasswordDialog({ dialogs, api, backKey }) {
   }
   function done(res) {
     dlg.setContent(
-      h('div', { class: 'banner ok', role: 'status' }, icon('i-ok', 's'), h('span', { class: 'txt' }, h('b', null, '密码已修改。'), sentenceOf(res.note), '下次登录用新密码。')),
+      h('div', { class: 'banner ok', role: 'status' }, icon('i-ok', 's'), h('span', { class: 'txt' }, sentenceOf(res.note))),
       [btn('pri', null, '完成', () => dlg.close(), { key: 'dlg:done', 'data-focus': true })],
     )
     dlg.focusDefault()

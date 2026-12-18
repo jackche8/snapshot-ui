@@ -1043,7 +1043,8 @@ function openFix(backKey) {
     onOpenComputer: openPc,
     onToast: (msg, bad) => toast(msg, bad),
     backKey,
-    fix: { name: c.name, root: pcRoot(c), port: c.port },
+    // 总览不给电脑地址：host 为 null，PVE 按电脑报到时的地址自动识别
+    fix: { name: c.name, root: pcRoot(c), host: null, port: c.port },
   })
 }
 
