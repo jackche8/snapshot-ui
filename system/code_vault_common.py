@@ -8,8 +8,11 @@ Pure Python 3.11+ standard library.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import datetime
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -932,6 +935,32 @@ def first_sync_error_code(errors: Any) -> str | None:
         if m and m.group(1) in SYNC_ERROR_CODES:
             return m.group(1)
     return None
+
+
+def extract_report_sync_error(errors: Any) -> str | None:
+    """Structured sync error code from report.errors[0]'s trailing `: <code>` (only if in SYNC_ERROR_CODES)."""
+    if not isinstance(errors, list) or not errors or not isinstance(errors[0], str):
+        return None
+    head, _, code = errors[0].rpartition(": ")
+    return code if head and code in SYNC_ERROR_CODES else None
+
+
+HOST_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) ([A-Za-z0-9+/]{32,1024}={0,2})$")
+
+
+def host_key_fingerprint(key_line: str) -> str | None:
+    """SHA256 fingerprint matching `ssh-keygen -l` (`SHA256:<digest> (<type>)`), or None if invalid."""
+    if not isinstance(key_line, str):
+        return None
+    m = HOST_KEY_RE.fullmatch(key_line)
+    if not m:
+        return None
+    try:
+        blob = base64.b64decode(m.group(3), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    return f"SHA256:{digest} ({m.group(1)})"
 
 
 # ---- v2 selection: what of a computer is backed up (the PVE page is the authority) ----

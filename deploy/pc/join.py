@@ -425,6 +425,24 @@ def drop_retired_keys(cfg: dict[str, Any]) -> bytes | None:
     return dump_config(cfg)
 
 
+def peek_vault_identity() -> tuple[str | None, str | None]:
+    """报到（hello）前只读查看本机配置里已登记的电脑名和根目录；没有配置或读不懂时返回 (None, None)。"""
+    try:
+        got = read_config()
+    except Stop:
+        return None, None
+    if got is None:
+        return None, None
+    cur = got[1].get("vault")
+    if not isinstance(cur, dict):
+        return None, None
+    raw_name = cur.get("source_name")
+    name = raw_name if isinstance(raw_name, str) and raw_name else None
+    raw_root = cur.get("root")
+    root = raw_root if isinstance(raw_root, str) and raw_root else ("/data" if name else None)
+    return name, root
+
+
 def plan_config(zfs: bool) -> tuple[bytes | None, bytes | None]:
     """要写入的保险库设置，只计算不写：返回 (原文件内容，没有文件时为 None；新内容，不用改时为 None)。"""
     name, root = PARAMS["name"], PARAMS["root"]
@@ -626,7 +644,13 @@ def main() -> int:
     keys = host_keys()
     zfs = has_zfs(root)
     say("检测", "这台电脑有 ZFS：安装本机快照，并加入保险库" if zfs else "这台电脑没有 ZFS：只加入保险库")
-    hello = http("hello", {"host_keys": keys, "has_zfs": zfs, "hostname": os.uname().nodename})
+    existing_name, existing_root = peek_vault_identity()
+    hello_body: dict[str, Any] = {"host_keys": keys, "has_zfs": zfs, "hostname": os.uname().nodename}
+    if existing_name is not None:
+        hello_body["existing_name"] = existing_name
+    if existing_root is not None:
+        hello_body["existing_root"] = existing_root
+    hello = http("hello", hello_body)
     if hello.get("state") == "used":
         return verify_only()
 

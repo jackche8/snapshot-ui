@@ -55,6 +55,7 @@ def parse(rep: dict[str, Any]) -> dict[str, Any]:
         "last_snapshot": ts(rep["last_snapshot"]),
         "snapshots": [{"name": s["name"], "time": ts(s["creation"]), "complete": s["complete"]} for s in rep["snapshots"]],
         "errors": [zh(e) for e in rep["errors"]],
+        "error_code": cvc.extract_report_sync_error(rep["errors"]),
         "every_minutes": eff["every_minutes"],
         "dirs": list(eff["dirs"]),
         "using_fallback_config": eff["using_fallback_config"],

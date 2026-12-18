@@ -5,16 +5,21 @@ The web container cannot change anything on the host.  It can only have the
 read-only gate drop a request file into `<web dir>/queue/`.  This program (run
 as root by a systemd path unit) validates each request and applies it.
 
-Three kinds of request exist, and that is the whole list:
+Four kinds of request exist, and that is the whole list:
 
   selection   what of one computer is backed up (v2: units and the three global settings);
   backup_now  ask for a sync of one computer in the next round;
-  join        add a computer (dataset, container user, keys, registration).
+  join        add a computer (dataset, container user, keys, registration) or rejoin / replace host keys;
+  remove      archive one computer (remove from active config/container, rename dataset to <pool>/archive/,
+              set mountpoint=none and readonly=on; never deletes snapshots or releases holds).
 
 `selection` is the only way the page changes what is backed up.  The A page's `config` request
 (a plain directory list) is gone: it bypassed the revision check and could empty a computer.
 A refused request answers with a stable code (contract: vault_web/contract.py ERRORS) and a
 message for the user.
+
+`code-vault-intake remove --name <name> [--json]` runs the very same archive logic as a root CLI
+(used by the PVE uninstall script as well; there is only one archive implementation).
 
 `code-vault-intake migrate` is for install.sh alone (design §9, decision Q1): it gives every computer the
 PVE selection that backs up exactly what it backs up now (revision 1), its enrolment record and its
@@ -26,13 +31,15 @@ is fixed on PVE now (common.RETENTION_TEXT), and the sync falls back to that cop
 runs the agent from before.  Nothing else in the state file changes.
 
 None of them deletes a snapshot, releases a hold or changes retention: this
-program never calls `zfs destroy`, `zfs release` or `zfs set`, and never edits
-snap.json.  Removing a directory only stops future syncs; snapshots already
-taken are pruned by code-vault-snap's fixed rule.
+program never calls `zfs destroy`, `zfs release` or `zfs rollback`, only `zfs list`, `zfs create`,
+`zfs rename` into `<pool>/archive/`, and `zfs set mountpoint=none` / `readonly=on` on the archived
+dataset.  Removing a directory only stops future syncs; snapshots already taken are pruned by
+code-vault-snap's fixed rule.
 """
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import ipaddress
 import json
@@ -102,7 +109,16 @@ case "$verb" in
     cat > "$home/.ssh/known_hosts.new"
     chown "vs-${name}:vs-${name}" "$home/.ssh/known_hosts.new"; chmod 0644 "$home/.ssh/known_hosts.new"
     mv "$home/.ssh/known_hosts.new" "$home/.ssh/known_hosts" ;;
-  read-known-hosts) cat "$home/.ssh/known_hosts" ;;
+  read-known-hosts) [ -f "$home/.ssh/known_hosts" ] && cat "$home/.ssh/known_hosts" || true ;;
+  remove-user)
+    [ -n "$name" ] || { echo "missing name" >&2; exit 2; }
+    case "$name" in *[!a-z0-9-]*|-*) echo "bad name" >&2; exit 2 ;; esac
+    if getent passwd "vs-${name}" >/dev/null 2>&1; then userdel "vs-${name}"; fi
+    if getent group "vs-${name}" >/dev/null 2>&1; then groupdel "vs-${name}"; fi
+    if getent passwd "vb-${name}" >/dev/null 2>&1; then userdel "vb-${name}"; fi
+    if getent group "vb-${name}" >/dev/null 2>&1; then groupdel "vb-${name}"; fi
+    rm -rf -- "$home" "$browse"
+    if [ -d "$root/mirror/${name}" ]; then rmdir -- "$root/mirror/${name}" 2>/dev/null || true; fi ;;
   browse-user)
     getent passwd "vb-${name}" >/dev/null || useradd --system -U --no-create-home --home-dir /nonexistent \
       --shell /usr/sbin/nologin --comment "Live browsing for ${name}" "vb-${name}"
@@ -163,6 +179,8 @@ class Bins:
         self.zfs = cvc.find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/sbin/zfs"))
         self.systemctl = cvc.find_bin("SYSTEMCTL_BIN", "systemctl", ("/usr/bin/systemctl", "/bin/systemctl"))
         self.logger = cvc.find_bin("LOGGER_BIN", "logger", ("/usr/bin/logger", "/bin/logger"))
+        self.findmnt = cvc.find_bin("FINDMNT_BIN", "findmnt", ("/usr/bin/findmnt", "/bin/findmnt"))
+        self.umount = cvc.find_bin("UMOUNT_BIN", "umount", ("/usr/bin/umount", "/bin/umount"))
 
 
 def _run(cmd: list[str], *, stdin: bytes | None = None, timeout: int = 120) -> str:
@@ -319,10 +337,21 @@ def validate_join(req: dict[str, Any]) -> dict[str, Any]:
         raise IntakeError("备份根目录无效（只能是不含空格和特殊字符的绝对路径）")
     keys = req.get("host_keys")
     if not isinstance(keys, list) or not 1 <= len(keys) <= 4 or not all(
-        isinstance(k, str) and HOST_KEY_RE.fullmatch(k) for k in keys
+        isinstance(k, str) and HOST_KEY_RE.fullmatch(k) and cvc.host_key_fingerprint(k) is not None for k in keys
     ):
         raise IntakeError("电脑的 SSH 主机公钥无效")
-    return {"name": name, "join_id": join_id, "host": host, "port": port, "root": root, "host_keys": sorted(set(keys))}
+    replace_host_key = req.get("replace_host_key", False)
+    if not isinstance(replace_host_key, bool):
+        raise IntakeError("replace_host_key 只能是 true 或 false")
+    expected_old: list[str] = []
+    if replace_host_key:
+        raw_old = req.get("expected_old_fingerprints")
+        if not isinstance(raw_old, list) or len(raw_old) > 8 or not all(isinstance(f, str) for f in raw_old):
+            raise IntakeError("缺少要核对的旧主机指纹")
+        expected_old = sorted(set(raw_old))
+    return {"name": name, "join_id": join_id, "host": host, "port": port, "root": root,
+            "host_keys": sorted(set(keys)), "replace_host_key": replace_host_key,
+            "expected_old_fingerprints": expected_old}
 
 
 def known_hosts_text(host: str, port: int, keys: list[str]) -> str:
@@ -330,23 +359,34 @@ def known_hosts_text(host: str, port: int, keys: list[str]) -> str:
     return "".join(f"{target} {key}\n" for key in keys)
 
 
-def _trusted_keys_match(known_hosts: str, reported: list[str]) -> bool:
-    """Is this the computer the container already trusts under that name?
+def _known_hosts_fingerprints(known_hosts: str) -> tuple[list[str], bool]:
+    """Trusted host key SHA256 fingerprints parsed from the sync container's known_hosts (sole authority).
 
-    True when every host key in the container's known_hosts for the name is among the keys the
-    computer reported (and there is at least one).  The file may have been written by hand
-    (ssh-keyscan output, hashed host names, fewer key types), so only the keys are compared.
-    Nothing is rewritten on a match: later connections are still checked against the same file.
+    Returns (sorted_fingerprints, all_lines_clean_and_nonempty).  Hashed hostnames are supported;
+    @cert-authority / @revoked or broken lines mark clean=False so unconfirmed joins never guess.
     """
-    trusted = set()
+    fps: set[str] = set()
+    clean = True
     for line in known_hosts.splitlines():
         parts = line.split()
         if not parts or parts[0].startswith("#"):
             continue
         if parts[0].startswith("@") or len(parts) < 3:
-            return False  # @cert-authority / @revoked or a damaged line: do not guess
-        trusted.add(f"{parts[1]} {parts[2]}")
-    return bool(trusted) and trusted <= set(reported)
+            clean = False
+            continue
+        fp = cvc.host_key_fingerprint(f"{parts[1]} {parts[2]}")
+        if fp is None:
+            clean = False
+            continue
+        fps.add(fp)
+    return sorted(fps), clean and bool(fps)
+
+
+def _trusted_keys_match(known_hosts: str, reported: list[str]) -> bool:
+    """True when every host key trusted in known_hosts is among the keys the computer reported."""
+    trusted_fps, clean = _known_hosts_fingerprints(known_hosts)
+    reported_fps = {fp for k in reported if (fp := cvc.host_key_fingerprint(k))}
+    return clean and set(trusted_fps) <= reported_fps
 
 
 def _quota() -> str:
@@ -404,10 +444,46 @@ def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, A
     wanted_hosts = known_hosts_text(j["host"], j["port"], j["host_keys"])
 
     if name in snap["sources"]:
-        # Already registered: change nothing on the host.  Only the computer whose host key the
-        # container already trusts gets an answer.
-        if not _trusted_keys_match(_ct(bins, ctid, "read-known-hosts", name), j["host_keys"]):
-            raise IntakeError("这个名字已经登记给另一台电脑（主机指纹不一致）")
+        # Already registered: container known_hosts is the sole authority for trusted host keys.
+        # On mismatch without explicit confirmation, return host_key_changed + real old fingerprints
+        # without changing anything; on confirmed replace_host_key, verify old fingerprints match,
+        # update known_hosts, sync.json host/port (if no conflict), browse copies and sources record.
+        kh_text = _ct(bins, ctid, "read-known-hosts", name)
+        old_fps, kh_clean = _known_hosts_fingerprints(kh_text)
+        reported_fps = {fp for k in j["host_keys"] if (fp := cvc.host_key_fingerprint(k))}
+        if not (kh_clean and set(old_fps) <= reported_fps):
+            if not j["replace_host_key"] or j["expected_old_fingerprints"] != old_fps:
+                return {"state": "host_key_changed", "old_fingerprints": old_fps,
+                        "error": "这个名字已经登记给另一台电脑（主机指纹不一致）"}
+            sync_cfg = json.loads(_ct(bins, ctid, "read-sync"))
+            if not isinstance(sync_cfg, dict) or not isinstance(sync_cfg.get("sources"), list):
+                raise RuntimeError("the container's sync.json has an unexpected shape")
+            existing_entry, existing_root = _sync_entry(sync_cfg, name)
+            if existing_root is None:
+                raise RuntimeError(f"the container's sync.json has no usable rrsync_root for {name}")
+            if j["root"] != existing_root:
+                raise IntakeError(f"这台电脑已登记的根目录是 {existing_root}，和这次填的 {j['root']} 不一致")
+            target = (j["host"].lower(), j["port"])
+            for other in sync_cfg["sources"]:
+                if isinstance(other, dict) and other.get("name") != name:
+                    if (str(other.get("host") or "").lower(), other.get("port", 22)) == target:
+                        raise IntakeError(f"地址 {j['host']}:{j['port']} 已经被另一台电脑 {other.get('name')!r} 使用", "conflict")
+            _ct(bins, ctid, "write-known-hosts", name, stdin=wanted_hosts.encode("utf-8"))
+            if existing_entry.get("host") != j["host"] or existing_entry.get("port", 22) != j["port"]:
+                existing_entry["host"] = j["host"]
+                existing_entry["port"] = j["port"]
+                _ct(bins, ctid, "write-sync", stdin=(json.dumps(sync_cfg, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            browse_account(bins, ctid, name)
+            info, _err = cvc.read_web_object("sources", name)
+            rec = dict(info) if isinstance(info, dict) else {}
+            rec.update({"root": existing_root, "host": j["host"], "port": j["port"],
+                        "host_key_replaced_at": cvc.iso_utc(cvc.get_now())})
+            _write("sources", name, rec)
+            cvc.log_msg(bins.logger, "code-vault-intake",
+                        f"INFO: replaced host key for {name} ({j['host']}:{j['port']} old={old_fps} new={sorted(reported_fps)})")
+            pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "pubkeys", name))
+            return {"state": "ready", "adopted": True, "name": name, "pull_pub": pull_pub, "report_pub": report_pub,
+                    "ct_ip": _ct_ip(bins, ctid), "root": existing_root}
         pull_pub, report_pub = _pubkeys(_ct(bins, ctid, "pubkeys", name))
         browse_account(bins, ctid, name)
         # A record with no valid root (common.source_root, review st3rr U5) is made again from sync.json: joining
@@ -422,14 +498,25 @@ def enroll(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, A
     if not isinstance(parent, str) or not cvc.is_valid_dataset_name(parent):
         raise RuntimeError("snap.json has no usable parent_dataset")
     dataset, mountpoint = f"{parent}/{name}", f"/{parent}/{name}"
+    host_state_dir = snap.get("host_state_dir") if isinstance(snap.get("host_state_dir"), str) else DEFAULT_HOST_STATE_DIR
+    archive_base = os.path.join(os.path.dirname(os.path.normpath(cvc.web_dir())), "archive")
+    if _find_unfinished_archive(archive_base, name) is not None:
+        raise IntakeError(f"{name} 上一次移除还没有完成，请先在 PVE 上运行 code-vault-intake remove --name {name} 完成封存后再重新添加", "conflict")
+    if os.path.lexists(os.path.join(host_state_dir, f"{name}.json")):
+        raise IntakeError(f"{name} 还有未封存的宿主机状态记录，请先在 PVE 上运行 code-vault-intake remove --name {name} 完成封存后再重新添加", "conflict")
     used_uids = {e.get("host_uid") for e in snap["sources"].values() if isinstance(e, dict)}
     ct_uid = max([FIRST_CT_UID - 1] + [u - CT_UID_BASE for u in used_uids if isinstance(u, int)]) + 1
     host_uid = CT_UID_BASE + ct_uid
 
-    # 1) dataset
-    try:
-        _run([bins.zfs, "list", "-H", "-o", "name", dataset])
-    except RuntimeError:
+    # 1) dataset: only reuse an existing dataset when it is empty (half-finished enroll retry);
+    #    a dataset with snapshots must be archived first via `code-vault-intake remove --name <name>`.
+    if _zfs_exists(bins, dataset):
+        if _zfs_snapshots(bins, dataset):
+            raise IntakeError(
+                f"数据集 {dataset} 里还有历史时间点，不能作为新电脑沿用；请先在 PVE 上运行 code-vault-intake remove --name {name} 完成封存后再重新添加",
+                "conflict",
+            )
+    else:
         _run([bins.zfs, "create", "-o", f"mountpoint={mountpoint}", "-o", f"quota={_quota()}",
               "-o", "snapdir=hidden", dataset])
     os.chown(mountpoint, host_uid, host_uid)
@@ -490,6 +577,363 @@ def apply_join(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> None:
     _write("join", join_id, {**result, "finished_at": cvc.iso_utc(cvc.get_now())})
 
 
+# ------------------------------------------------------------------ remove (archive only)
+
+ARCHIVE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}-[0-9]{8}(?:-[1-9][0-9]{0,2})?$")
+REMOVE_USAGE = "usage: code-vault-intake remove --name NAME [--json]"
+
+
+def _zfs_exists(bins: Bins, dataset: str) -> bool:
+    rc, _out, _err, bound_err = cvc.run_bounded(
+        [bins.zfs, "list", "-H", "-o", "name", dataset],
+        timeout=30, max_bytes=65536,
+    )
+    return not bound_err and rc == 0
+
+
+def _zfs_snapshots(bins: Bins, dataset: str) -> list[tuple[str, str]]:
+    """Direct child snapshots of `dataset` as sorted (short_name, guid) pairs."""
+    out = _run([bins.zfs, "list", "-H", "-t", "snapshot", "-o", "name,guid", "-d", "1", dataset], timeout=60)
+    snaps: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or "@" not in parts[0]:
+            continue
+        snaps.append((parts[0].split("@", 1)[1], parts[1]))
+    snaps.sort()
+    return snaps
+
+
+def _zfs_mountpoint(bins: Bins, dataset: str) -> str | None:
+    rc, out_b, _err_b, bound_err = cvc.run_bounded(
+        [bins.zfs, "list", "-H", "-o", "mountpoint", dataset],
+        timeout=30, max_bytes=65536,
+    )
+    if bound_err or rc != 0:
+        return None
+    mp = out_b.decode("utf-8", "replace").strip()
+    return os.path.normpath(mp) if mp.startswith("/") else None
+
+
+def _ct_running(bins: Bins, ctid: int) -> bool:
+    rc, out_b, _err_b, bound_err = cvc.run_bounded(
+        [bins.pct, "status", str(ctid)],
+        timeout=30, max_bytes=65536,
+    )
+    return not bound_err and rc == 0 and "running" in out_b.decode("utf-8", "replace").split()
+
+
+def _archive_parent(parent_dataset: str | None, dataset: str) -> str:
+    """Derive `<pool>/archive` from `snap.parent_dataset` (falling back to dataset's parent)."""
+    base = parent_dataset if isinstance(parent_dataset, str) and cvc.is_valid_dataset_name(parent_dataset) \
+        else dataset.rsplit("/", 1)[0]
+    arch = f"{base.rsplit('/', 1)[0]}/archive" if "/" in base else f"{base}/archive"
+    if not cvc.is_valid_dataset_name(arch) or not arch.endswith("/archive"):
+        raise RuntimeError(f"cannot derive archive parent dataset from {base!r}")
+    return arch
+
+
+def _find_unfinished_archive(archive_base: str, name: str) -> tuple[str, dict[str, Any]] | None:
+    """Locate an in-progress (`status == 'archiving'`) archive record for `name` so retries reuse it."""
+    if not os.path.isdir(archive_base):
+        return None
+    for entry in sorted(os.listdir(archive_base)):
+        if not ARCHIVE_TAG_RE.fullmatch(entry) or not entry.startswith(f"{name}-"):
+            continue
+        arch_dir = os.path.join(archive_base, entry)
+        meta, _missing, err = cvc.safe_read_bounded_json(os.path.join(arch_dir, "archive.json"), max_bytes=65536)
+        if not err and isinstance(meta, dict) and meta.get("name") == name and meta.get("status") == "archiving":
+            return arch_dir, meta
+    return None
+
+
+def _snapshot_automounts(bins: Bins, dataset: str, mountpoint: str) -> list[str]:
+    """Exact whitelist matching rollback.sh: only ZFS snapshot automounts of this dataset at
+    `<mountpoint>/.zfs/snapshot/<snap>`.  Nothing else is ever unmounted."""
+    rc, out_b, _err_b, bound_err = cvc.run_bounded(
+        [bins.findmnt, "-rn", "-o", "TARGET,SOURCE,FSTYPE"],
+        timeout=30, max_bytes=cvc.MAX_SUBPROCESS_OUTPUT_BYTES,
+    )
+    if bound_err or rc != 0:
+        return []
+    prefix = f"{dataset}@"
+    mp = mountpoint.rstrip("/")
+    targets: list[str] = []
+    for line in out_b.decode("utf-8", "replace").splitlines():
+        parts = line.split(None, 2)
+        if len(parts) != 3:
+            continue
+        target, source, fstype = parts
+        if fstype != "zfs" or not source.startswith(prefix):
+            continue
+        snap = source[len(prefix):]
+        if not snap or "/" in snap or snap in (".", ".."):
+            continue
+        if target == f"{mp}/.zfs/snapshot/{snap}":
+            targets.append(target)
+    return targets
+
+
+def _unmount_snapshot_automounts(bins: Bins, dataset: str, mountpoint: str) -> None:
+    for target in _snapshot_automounts(bins, dataset, mountpoint):
+        cvc.run_bounded([bins.umount, "--", target], timeout=30, max_bytes=65536)
+    if _snapshot_automounts(bins, dataset, mountpoint):
+        raise IntakeError("快照目录正在被占用，暂时无法封存，请稍后再试", "host_refused")
+
+
+def _move_file(src: str, dst: str) -> None:
+    """Move one regular file (or symlink itself, never following) into the archive dir."""
+    if not os.path.lexists(src):
+        return
+    if os.path.isdir(src) and not os.path.islink(src):
+        return
+    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV or os.path.islink(src):
+            raise
+    with open(src, "rb") as fh:
+        data = fh.read()
+    tmp = f"{dst}.tmp-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    os.unlink(src)
+
+
+def _matching_ct_mounts(pct_conf: str, mountpoint: str, name: str) -> list[str]:
+    """Mount slots in pct config pointing at this computer's dataset mountpoint or /mirror/<name>."""
+    mp_norm = os.path.normpath(mountpoint)
+    mirror_pat = re.compile(rf"(?:^|,)mp=/mirror/{re.escape(name)}(?:,|$)")
+    slots: list[str] = []
+    for slot, host_path, rest in re.findall(r"^(mp[0-9]+):\s*([^,\n]+)(.*)", pct_conf, re.M):
+        if os.path.normpath(host_path.strip()) == mp_norm or mirror_pat.search(rest):
+            slots.append(slot)
+    return slots
+
+
+def _pick_archive_target(bins: Bins, archive_parent: str, archive_base: str, name: str) -> tuple[str, str, str]:
+    ymd = time.strftime("%Y%m%d", time.gmtime(cvc.get_now()))
+    for seq in range(1, 1000):
+        tag = f"{name}-{ymd}" if seq == 1 else f"{name}-{ymd}-{seq}"
+        archived_ds = f"{archive_parent}/{tag}"
+        archive_dir = os.path.join(archive_base, tag)
+        if not os.path.lexists(archive_dir) and not _zfs_exists(bins, archived_ds):
+            return tag, archived_ds, archive_dir
+    raise RuntimeError(f"too many archives for {name} on {ymd}")
+
+
+def archive_source(raw_name: Any, snap: dict[str, Any], bins: Bins, *, allow_resume: bool = False) -> dict[str, Any]:
+    """The single archive/remove implementation for both web requests and `code-vault-intake remove`.
+
+    Pre-check (zero mutations on failure): sync container must be running.
+    Record: create (or reuse an unfinished status='archiving') archive.json under
+            `<dirname(web_dir)>/archive/<tag>/` fixing tag, dataset, mountpoint and archived_dataset.
+    Order (with code-vault-snap's lock held; every step idempotent on retry):
+      1) drop from snap.json;
+      2) if matching mpN exists, `pct set --delete mpN` + `pct reboot`; then remove vs-/vb- users/dirs
+         and drop the sync.json entry;
+      3) unmount exact .zfs/snapshot/* automounts, record pre-rename snapshots+GUIDs, `zfs rename`
+         into `<archive_parent>/<tag>`, verify every snapshot+GUID survived, idempotently
+         `zfs set mountpoint=none` and `readonly=on` on `archived_dataset`;
+      4) LAST: move web/{sources,config,status,request}/<name>.json and <host_state_dir>/<name>.json
+         into the archive dir and mark archive.json status='archived'.
+    Never calls zfs destroy, release or rollback.
+    """
+    name, name_err = cvc.validate_source_name(raw_name)
+    if name_err or name is None:
+        raise IntakeError("电脑名只能用小写字母、数字和连字符，最长 32 个字符")
+    ctid = int(snap["ctid"])
+    entry = snap["sources"].get(name) if isinstance(snap.get("sources"), dict) else None
+    host_state_dir = snap.get("host_state_dir") if isinstance(snap.get("host_state_dir"), str) else DEFAULT_HOST_STATE_DIR
+    host_state_file = os.path.join(host_state_dir, f"{name}.json")
+    web_files = [(kind, _web(kind, f"{name}.json")) for kind in ("sources", "config", "status", "request")]
+    archive_base = os.path.join(os.path.dirname(os.path.normpath(cvc.web_dir())), "archive")
+    unfinished = _find_unfinished_archive(archive_base, name)
+
+    if unfinished is None and not isinstance(entry, dict):
+        if not allow_resume:
+            raise IntakeError("没有这台电脑", "not_enrolled")
+        parent = snap.get("parent_dataset")
+        if not isinstance(parent, str) or not cvc.is_valid_dataset_name(parent):
+            raise IntakeError("没有这台电脑", "not_enrolled")
+        cand_ds, cand_mp = f"{parent}/{name}", f"/{parent}/{name}"
+        if not _ct_running(bins, ctid):
+            raise IntakeError("同步容器没有在运行，无法移除电脑（没有改动任何数据）", "host_refused")
+        pct_conf_probe = _run([bins.pct, "config", str(ctid)])
+        sync_probe = json.loads(_ct(bins, ctid, "read-sync"))
+        in_sync = isinstance(sync_probe, dict) and any(
+            isinstance(e, dict) and e.get("name") == name for e in (sync_probe.get("sources") or [])
+        )
+        has_files = os.path.lexists(host_state_file) or any(os.path.lexists(p) for _, p in web_files)
+        if not (_matching_ct_mounts(pct_conf_probe, cand_mp, name) or in_sync or has_files or _zfs_exists(bins, cand_ds)):
+            raise IntakeError("没有这台电脑", "not_enrolled")
+    else:
+        if not _ct_running(bins, ctid):
+            raise IntakeError("同步容器没有在运行，无法移除电脑（没有改动任何数据）", "host_refused")
+
+    if unfinished is not None:
+        archive_dir, meta = unfinished
+        dataset = str(meta["dataset"])
+        mountpoint = os.path.normpath(str(meta["mountpoint"]))
+        archive_parent = str(meta.get("archive_parent") or _archive_parent(snap.get("parent_dataset"), dataset))
+        archived_ds = str(meta["archived_dataset"])
+        tag = os.path.basename(archive_dir)
+    else:
+        if isinstance(entry, dict):
+            dataset = str(entry["dataset"])
+            mountpoint = os.path.normpath(str(entry["mountpoint"]))
+        else:
+            parent = str(snap["parent_dataset"])
+            dataset = f"{parent}/{name}"
+            mountpoint = _zfs_mountpoint(bins, dataset) or f"/{parent}/{name}"
+        archive_parent = _archive_parent(snap.get("parent_dataset"), dataset)
+        tag, archived_ds, archive_dir = _pick_archive_target(bins, archive_parent, archive_base, name)
+        meta = {
+            "status": "archiving", "name": name, "dataset": dataset, "mountpoint": mountpoint,
+            "archive_parent": archive_parent, "archived_dataset": archived_ds,
+            "started_at": cvc.iso_utc(cvc.get_now()), "snap_entry": entry,
+        }
+        os.makedirs(archive_dir, mode=0o700, exist_ok=True)
+        os.chmod(archive_dir, 0o700)
+        cvc.atomic_write_json(os.path.join(archive_dir, "archive.json"), meta, 0o600)
+
+    if not (archive_parent.endswith("/archive") and archived_ds == f"{archive_parent}/{tag}" and ARCHIVE_TAG_RE.fullmatch(tag)):
+        raise RuntimeError(f"invalid archive target {archived_ds!r}")
+
+    # 1) Remove from snap.json first so snap / gate / live stop touching this computer immediately.
+    if name in snap["sources"]:
+        updated_snap = {**snap, "sources": {k: v for k, v in snap["sources"].items() if k != name}}
+        cvc.atomic_write_json(_snap_config_path(), updated_snap, 0o644)
+
+    # 2) Detach container mount only if present (reboot to release bind mount and any in-flight vb-<name>),
+    #    delete vs-<name> / vb-<name> accounts & dirs, and remove from sync.json.
+    pct_conf = _run([bins.pct, "config", str(ctid)])
+    slots = _matching_ct_mounts(pct_conf, mountpoint, name)
+    for slot in slots:
+        _run([bins.pct, "set", str(ctid), "--delete", slot])
+    if slots:
+        _run([bins.pct, "reboot", str(ctid)], timeout=300)
+    _ct(bins, ctid, "remove-user", name)
+    sync_cfg = json.loads(_ct(bins, ctid, "read-sync"))
+    if not isinstance(sync_cfg, dict) or not isinstance(sync_cfg.get("sources"), list):
+        raise RuntimeError("the container's sync.json has an unexpected shape")
+    kept = [e for e in sync_cfg["sources"] if not (isinstance(e, dict) and e.get("name") == name)]
+    if len(kept) != len(sync_cfg["sources"]):
+        sync_cfg["sources"] = kept
+        _ct(bins, ctid, "write-sync", stdin=(json.dumps(sync_cfg, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    # 3) Archive ZFS dataset BEFORE moving host/web state files: unmount exact snapshot automounts,
+    #    verify snapshots+GUIDs before & after rename, and idempotently set mountpoint=none & readonly=on.
+    if _zfs_exists(bins, dataset):
+        pre_snaps = _zfs_snapshots(bins, dataset)
+        live_mp = _zfs_mountpoint(bins, dataset) or mountpoint
+        _unmount_snapshot_automounts(bins, dataset, live_mp)
+        if not _zfs_exists(bins, archive_parent):
+            _run([bins.zfs, "create", "-o", "mountpoint=none", archive_parent])
+        _run([bins.zfs, "rename", dataset, archived_ds])
+        post_snaps = _zfs_snapshots(bins, archived_ds)
+        if post_snaps != pre_snaps:
+            raise RuntimeError(f"snapshots differed after rename {dataset} -> {archived_ds}: {len(pre_snaps)} vs {len(post_snaps)}")
+    if _zfs_exists(bins, archived_ds):
+        arch_mp = _zfs_mountpoint(bins, archived_ds)
+        if arch_mp:
+            _unmount_snapshot_automounts(bins, archived_ds, arch_mp)
+        _run([bins.zfs, "set", "mountpoint=none", archived_ds])
+        _run([bins.zfs, "set", "readonly=on", archived_ds])
+
+    # 4) Last: move web metadata files and host state file into archive_dir, then mark status='archived'.
+    os.makedirs(archive_dir, mode=0o700, exist_ok=True)
+    os.chmod(archive_dir, 0o700)
+    for kind, src_path in web_files:
+        _move_file(src_path, os.path.join(archive_dir, "web", kind, f"{name}.json"))
+    _move_file(host_state_file, os.path.join(archive_dir, "host", f"{name}.json"))
+    cvc.atomic_write_json(os.path.join(archive_dir, "archive.json"), {
+        **meta, "status": "archived", "archived_at": cvc.iso_utc(cvc.get_now()),
+    }, 0o600)
+
+    cvc.log_msg(bins.logger, "code-vault-intake", f"INFO: archived source {name} -> {archived_ds} ({archive_dir})")
+    return {"source": name, "archived_dataset": archived_ds, "archive_dir": archive_dir}
+
+
+def apply_remove(req: dict[str, Any], snap: dict[str, Any], bins: Bins) -> dict[str, Any]:
+    return archive_source(req.get("source"), snap, bins, allow_resume=False)
+
+
+def remove_cmd(argv: list[str]) -> int:
+    """`code-vault-intake remove --name <name> [--json]`: root CLI entry shared with PVE uninstall.
+
+    Exit codes: 0 archived, 1 failed, 2 bad usage/name, 3 computer not enrolled (and no residual).
+    """
+    name: str | None = None
+    as_json = False
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg == "--json":
+            as_json = True
+        elif arg == "--name" and args:
+            name = args.pop(0)
+        else:
+            name = None
+            break
+    if not name:
+        if as_json:
+            print(json.dumps({"ok": False, "code": "invalid", "error": REMOVE_USAGE}, ensure_ascii=False))
+        else:
+            print(REMOVE_USAGE, file=sys.stderr)
+        return 2
+    clean, err = cvc.validate_source_name(name)
+    if err or clean is None:
+        msg = "电脑名只能用小写字母、数字和连字符，最长 32 个字符"
+        if as_json:
+            print(json.dumps({"ok": False, "name": name, "code": "invalid", "error": msg}, ensure_ascii=False))
+        else:
+            print(f"[停止] {msg}", file=sys.stderr)
+        return 2
+    bins = Bins()
+    os.makedirs(cvc.web_dir(), mode=0o755, exist_ok=True)
+    with open(_web(".intake.lock"), "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            snap = load_snap_json()
+            snap_lock = _lock_snap(snap)
+            try:
+                res = archive_source(clean, load_snap_json(), bins, allow_resume=True)
+            finally:
+                snap_lock.close()
+        except IntakeError as exc:
+            rc = 3 if exc.code == "not_enrolled" else 1
+            if as_json:
+                print(json.dumps({"ok": False, "name": clean, "code": exc.code, "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"[停止] {exc}", file=sys.stderr)
+            return rc
+        except (RuntimeError, OSError, ValueError) as exc:
+            cvc.log_msg(bins.logger, "code-vault-intake", f"ERROR: remove {clean} failed: {exc}")
+            if as_json:
+                print(json.dumps({"ok": False, "name": clean, "code": "internal", "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"[停止] 移除并封存 {clean} 失败：{exc}", file=sys.stderr)
+            return 1
+    if as_json:
+        print(json.dumps({"ok": True, "name": clean, "archived_dataset": res["archived_dataset"],
+                          "archive_dir": res["archive_dir"]}, ensure_ascii=False))
+    else:
+        print(f"[完成] {clean} 已移出并封存到 {res['archived_dataset']}（记录：{res['archive_dir']}）")
+    return 0
+
+
 # -------------------------------------------------------------------- main
 
 
@@ -538,6 +982,12 @@ def process_queue(bins: Bins | None = None) -> int:
                 lock = _lock_snap(snap)
                 try:
                     apply_join(req, load_snap_json(), bins)
+                finally:
+                    lock.close()
+            elif kind == "remove":
+                lock = _lock_snap(snap)
+                try:
+                    outcome.update(apply_remove(req, load_snap_json(), bins))
                 finally:
                     lock.close()
             else:
@@ -1016,7 +1466,7 @@ def browse_report(snap: dict[str, Any], bins: Bins) -> list[tuple[str, str]]:
     return out
 
 
-def unmigrated_report(record: Any) -> list[tuple[str, str]]:
+def unmigrated_report(record: Any, *, enrolled: set[str] | None = None) -> list[tuple[str, str]]:
     """The computers install.sh's migration could not express as a selection (web.json `unmigrated`, ruling c):
     still at revision 0 (their own folders) until a selection is saved on the page."""
     out = []
@@ -1024,6 +1474,8 @@ def unmigrated_report(record: Any) -> list[tuple[str, str]]:
     for name in names if isinstance(names, list) else []:
         if cvc.validate_source_name(name)[1]:
             out.append(("bad", f"web.json 的 unmigrated 里有不是电脑名的内容：{name!r}"))
+            continue
+        if enrolled is not None and name not in enrolled:
             continue
         doc, err = cvc.read_web_object("config", name)
         revision = None if err else cvc.saved_selection_revision(doc)
@@ -1043,7 +1495,8 @@ def verify(argv: list[str]) -> int:
     try:
         record, _missing, err = cvc.safe_read_bounded_json(os.path.join(os.path.dirname(_snap_config_path()), "web.json"),
                                                            max_bytes=256 * 1024)
-        report = ([] if err else unmigrated_report(record)) + browse_report(load_snap_json(), Bins())
+        snap = load_snap_json()
+        report = ([] if err else unmigrated_report(record, enrolled=set(snap["sources"]))) + browse_report(snap, Bins())
     except (RuntimeError, OSError, ValueError) as exc:
         print(f"bad\t检查不了实时浏览的账号（{exc}）")
         return 1
@@ -1060,8 +1513,11 @@ def main(argv: list[str] | None = None) -> int:
         return verify(args[1:])
     if args[:1] == ["rollback-report"]:
         return rollback(args[1:])
+    if args[:1] == ["remove"]:
+        return remove_cmd(args[1:])
     if args:
-        print("usage: code-vault-intake [migrate ... | verify | rollback-report]", file=sys.stderr)
+        print("usage: code-vault-intake [migrate ... | verify | rollback-report | remove --name NAME [--json]]",
+              file=sys.stderr)
         return 2
     os.makedirs(cvc.web_dir(), mode=0o755, exist_ok=True)
     with open(_web(".intake.lock"), "a+", encoding="utf-8") as lock:

@@ -1,0 +1,26 @@
+{
+ "name": "remove__ok",
+ "states": [
+  "remove_computer"
+ ],
+ "note": "移除并封存电脑成功，给出在电脑上运行的卸载命令",
+ "request": {
+  "method": "POST",
+  "path": "/api/remove",
+  "body": {
+   "source": "studio",
+   "confirm": "studio"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "ok": true,
+   "source": "studio",
+   "archived_dataset": "vault/archive/studio-20261213",
+   "uninstall": "sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py",
+   "note": "已移出并封存到 vault/archive/studio-20261213（已有时间点未删除）。请在那台电脑上运行卸载命令撤掉保险库授权。"
+  }
+ }
+}

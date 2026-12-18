@@ -13,8 +13,9 @@ What it can do is the ROUTES table below and nothing more:
   * browse live: pass one listing or one preview request of a computer to
     code-vault-live (root's socket, group cvgate) and its one answer line back;
   * ask:  drop a request file into the queue (change synced directories and
-    excludes, "back up now", "add a computer").  root-side code-vault-intake
-    validates and applies those; the gate applies nothing itself.
+    excludes, "back up now", "add a computer", "archive/remove a computer").
+    root-side code-vault-intake validates and applies those; the gate applies
+    nothing itself.
 
 What it cannot do, by construction (tests/test_vault_gate.py checks all of it):
 
@@ -59,7 +60,7 @@ MAX_REQUEST_BYTES = cvc.MAX_REQUEST_BYTES
 MAX_QUEUE_FILES = 200
 MAX_PATH_BYTES = 4096
 READ_CHUNK = 256 * 1024
-REQUEST_KINDS = ("selection", "backup_now", "join")
+REQUEST_KINDS = ("selection", "backup_now", "join", "remove")
 JOIN_ID_RE = cvc.REQUEST_NONCE_RE
 REQUEST_ID_RE = cvc.REQUEST_ID_RE
 

@@ -22,7 +22,7 @@ from typing import Any
 
 from . import contract
 from .gate import Gate, GateError
-from .service import Service, ServiceError
+from .service import UNINSTALL_COMMAND, Service, ServiceError
 from .store import Store, has_password
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -65,6 +65,7 @@ PC_BUNDLE = (
 ROUTES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/session"): ("session", False),
     ("POST", "/api/login"): ("login", False),
+    ("POST", "/api/password"): ("password", True),
     ("POST", "/api/logout"): ("logout", True),
     ("GET", "/api/overview"): ("overview", True),
     ("GET", "/api/live/ls"): ("live_ls", True),
@@ -80,6 +81,8 @@ ROUTES: dict[tuple[str, str], tuple[str, bool]] = {
     ("GET", "/api/history"): ("history", True),
     ("POST", "/api/backup-now"): ("backup_now", True),
     ("POST", "/api/restore-command"): ("restore_command", True),
+    ("POST", "/api/remove"): ("remove", True),
+    ("GET", "/api/remove/result"): ("remove_result", True),
     ("POST", "/api/join"): ("join_start", True),
     ("GET", "/api/join"): ("join_status", True),
     ("POST", "/api/join/confirm"): ("join_confirm", True),
@@ -132,7 +135,7 @@ class App:
         return {
             "command": f"curl -fsS '{url}' -o /tmp/vault-join.py && echo '{digest}  /tmp/vault-join.py' | sha256sum -c - "
                        "&& sudo python3 /tmp/vault-join.py",
-            "uninstall": "sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py",
+            "uninstall": UNINSTALL_COMMAND,
         }
 
 
@@ -310,6 +313,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {"ok": True}, {"Set-Cookie": f"{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"})
 
+    def r_password(self, body: dict[str, Any]) -> None:
+        try:
+            res = self.app.store.change_password(self._session(), body.get("current"), body.get("new"))
+        except ValueError as exc:
+            self._error("invalid", str(exc))
+            return
+        if res == "locked":
+            self._error("too_many_requests", "密码输错次数太多，请一分钟后再试")
+            return
+        if res == "wrong":
+            self._error("wrong_current_password")
+            return
+        self._json(200, {"ok": True, "note": "密码已修改，其他设备上的登录已失效"})
+
     def r_logout(self, _body: dict[str, Any]) -> None:
         self.app.store.logout(self._session())
         self._json(200, {"ok": True}, {"Set-Cookie": f"{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
@@ -364,6 +381,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def r_restore_command(self, body: dict[str, Any]) -> None:
         self._json(200, self.app.service.restore_ticket(body, self.app.base_url(self.headers.get("Host"))))
+
+    def r_remove(self, body: dict[str, Any]) -> None:
+        self._json(200, self.app.service.remove(body))
+
+    def r_remove_result(self, q: dict[str, Any]) -> None:
+        self._json(200, self.app.service.remove_result(q))
 
     def r_join_start(self, body: dict[str, Any]) -> None:
         view = self.app.service.join_start(body)

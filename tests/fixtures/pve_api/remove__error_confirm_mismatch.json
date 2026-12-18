@@ -1,0 +1,27 @@
+{
+ "name": "remove__error_confirm_mismatch",
+ "states": [
+  "remove_computer",
+  "invalid"
+ ],
+ "note": "确认名与电脑名不一致",
+ "request": {
+  "method": "POST",
+  "path": "/api/remove",
+  "body": {
+   "source": "studio",
+   "confirm": "desktop"
+  }
+ },
+ "response": {
+  "status": 422,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "invalid",
+    "message": "请输入正确的电脑名以确认移除"
+   }
+  }
+ }
+}

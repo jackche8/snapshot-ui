@@ -28,11 +28,14 @@
    "host": null,
    "expires": 1797163200,
    "fingerprints": [],
+   "old_fingerprints": [],
+   "host_key_changed": false,
    "has_zfs": null,
    "hostname": null,
    "steps": null,
    "error": null,
    "already_registered": true,
+   "existing": null,
    "command": "curl -fsS 'http://pve.example:8080/j/J0inC0de-Example_desktop00/install.py' -o /tmp/vault-join.py && echo '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  /tmp/vault-join.py' | sha256sum -c - && sudo python3 /tmp/vault-join.py",
    "uninstall": "sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py"
   }

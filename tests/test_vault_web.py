@@ -148,11 +148,12 @@ def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
     from vault_web import contract, gate as gate_client, server
 
     assert set(server.ROUTES) == set(contract.ENDPOINTS) == {
-        ("GET", "/api/session"), ("POST", "/api/login"), ("POST", "/api/logout"), ("GET", "/api/overview"),
-        ("GET", "/api/live/ls"), ("GET", "/api/live/preview"), ("GET", "/api/selection"), ("POST", "/api/selection"),
-        ("GET", "/api/selection/result"), ("GET", "/api/snapshots"), ("GET", "/api/ls"), ("GET", "/api/preview"), ("GET", "/api/file"),
-        ("GET", "/api/versions"), ("GET", "/api/history"), ("POST", "/api/backup-now"),
-        ("POST", "/api/restore-command"), ("POST", "/api/join"), ("GET", "/api/join"),
+        ("GET", "/api/session"), ("POST", "/api/login"), ("POST", "/api/logout"), ("POST", "/api/password"),
+        ("GET", "/api/overview"), ("GET", "/api/live/ls"), ("GET", "/api/live/preview"), ("GET", "/api/selection"),
+        ("POST", "/api/selection"), ("GET", "/api/selection/result"), ("GET", "/api/snapshots"), ("GET", "/api/ls"),
+        ("GET", "/api/preview"), ("GET", "/api/file"), ("GET", "/api/versions"), ("GET", "/api/history"),
+        ("POST", "/api/backup-now"), ("POST", "/api/restore-command"), ("POST", "/api/remove"),
+        ("GET", "/api/remove/result"), ("POST", "/api/join"), ("GET", "/api/join"),
         ("POST", "/api/join/confirm"), ("POST", "/api/join/cancel")}
     assert {
         "/app.js", "/logic.js", "/dom.js", "/api.js", "/ui-chrome.js",
@@ -160,7 +161,7 @@ def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
     } == set(server.STATIC)
     assert {r for r, (_h, login) in server.ROUTES.items() if not login} == {("GET", "/api/session"), ("POST", "/api/login")}
     assert server.JOIN_ROUTES == {("GET", "install.py"), ("GET", "bundle.tar"), ("POST", "hello"), ("GET", "wait"), ("POST", "done")}
-    assert gate_client.REQUEST_KINDS == ("selection", "backup_now", "join")
+    assert gate_client.REQUEST_KINDS == ("selection", "backup_now", "join", "remove")
     assert not [m for m in dir(server.Handler) if m.startswith("do_") and m not in ("do_GET", "do_POST")]
     # The web container's code runs no commands at all and never names a snapshot-changing verb.
     for path in sorted((PROJECT_ROOT / "vault_web").glob("*.py")):
@@ -205,9 +206,17 @@ def test_a_round_record_is_read_as_the_host_wrote_it_and_judged() -> None:
         "status": "partial", "run_id": rec["run_id"], "host_time": t0, "last_success": t0, "last_snapshot": t0,
         "snapshots": [{"name": "code-20261213-100000", "time": t0, "complete": True},
                       {"name": "code-20261213-104000", "time": t0 + 2400, "complete": False}],
-        "errors": [rounds.zh("container sync failed (exit code 1)")], "every_minutes": 20, "dirs": ["/data/projects"],
-        "using_fallback_config": False}
+        "errors": [rounds.zh("container sync failed (exit code 1)")], "error_code": None, "every_minutes": 20,
+        "dirs": ["/data/projects"], "using_fallback_config": False}
     assert got["errors"] != rec["errors"], "said in Chinese"
+    for raw_err, expected_code in (
+        ("container sync failed (exit code 1): config_auth", "config_auth"),
+        ("container sync failed (exit code 1): rsync_auth", "rsync_auth"),
+        ("container sync failed (exit code 1): not_in_code_table", None),
+        ("no colon here", None),
+    ):
+        parsed_err, err_why = rounds.read(make_round_record(status="failed", errors=[raw_err]), "desktop")
+        assert err_why is None and parsed_err is not None and parsed_err["error_code"] == expected_code, raw_err
 
     def judge(now: int, **kw: Any) -> tuple[str, str]:
         rep_, err = rounds.read(make_round_record(**kw), "desktop")
@@ -1165,18 +1174,82 @@ def test_join_code_is_single_use_bound_to_one_computer_and_confirmed_first(joine
     assert "tablet" not in read_json(host.snap_json)["sources"]
 
 
-def test_join_never_replaces_a_registered_computer_with_other_keys(joiner: tuple[Host, Web]) -> None:
+def test_join_host_key_changed_requires_second_confirm_and_reaches_ready(joiner: tuple[Host, Web]) -> None:
+    """Blocker 2 + single-authority known_hosts: rejoining a registered name with a different host key first returns
+    host_key_changed + real old fingerprints without modifying known_hosts; the page stays in hello and the PC keeps
+    waiting.  A second confirm with replace_host_key=True issues a fresh join_id (never stalling on the old result),
+    replaces known_hosts, updates sync.json host/port + browse copies, and reaches ready/done."""
+    from vault_web.common import cvc
+
     host, web = joiner
     b = web.browser().login()
     join = b.post("/api/join", JOIN_PAGE_BODY("desktop", "/data", "192.168.1.10"))[1]
-    assert _pc(web, join["code"], "hello", {"host_keys": [OTHER_KEY]})[0] == 200
-    assert b.get(f"/api/join?code={join['code']}")[1]["already_registered"] is True
-    b.post("/api/join/confirm", {"code": join["code"]})
+    code = join["code"]
+    assert _pc(web, code, "hello", {"host_keys": [OTHER_KEY]})[0] == 200
+    view = b.get(f"/api/join?code={code}")[1]
+    assert view["state"] == "hello" and view["already_registered"] is True
+    assert view["host_key_changed"] is False and view["old_fingerprints"] == []
+    # Cannot send replace_host_key before host_key_changed has been reported by intake.
+    assert b.post("/api/join/confirm", {"code": code, "replace_host_key": True})[0] == 422
+
+    # 1st confirm: intake detects host key mismatch against container known_hosts.
+    assert b.post("/api/join/confirm", {"code": code})[0] == 200
+    first_join_id = web.store.join(code)["join_id"]
     deadline = time.time() + 20
-    while (res := _pc(web, join["code"], "wait")[1])["state"] not in ("failed", "ready"):
-        assert time.time() < deadline
+    while True:
+        view = b.get(f"/api/join?code={code}")[1]
+        if view["state"] == "hello" and view["host_key_changed"]:
+            break
+        assert time.time() < deadline, view
         time.sleep(0.05)
-    assert res["state"] == "failed", res
+    assert view["old_fingerprints"] == [cvc.host_key_fingerprint(HOST_KEY)]
+    assert view["fingerprints"] == [cvc.host_key_fingerprint(OTHER_KEY)]
+    assert _pc(web, code, "wait")[1] == {"state": "confirm"}, "PC keeps waiting while user compares old/new fingerprints"
+    assert host.fake()["known_hosts"]["desktop"] == f"192.168.1.10 {HOST_KEY}\n", "known_hosts untouched before 2nd confirm"
+    # Confirming again without explicit replace_host_key=True is refused.
+    status_no_flag, body_no_flag = b.post("/api/join/confirm", {"code": code})
+    assert (status_no_flag, body_no_flag["error"]["code"]) == (409, "conflict")
+
+    # 2nd confirm with replace_host_key=True: fresh join_id avoids reading the stale host_key_changed file.
+    status2, view2 = b.post("/api/join/confirm", {"code": code, "replace_host_key": True})
+    assert status2 == 200 and view2["state"] in ("queued", "ready")
+    assert web.store.join(code)["join_id"] != first_join_id
+    assert view2["host_key_changed"] is False and view2["old_fingerprints"] == []
+    deadline = time.time() + 20
+    while (wait := _pc(web, code, "wait")[1])["state"] != "ready":
+        assert wait["state"] != "failed", wait
+        assert time.time() < deadline, wait
+        time.sleep(0.05)
+    assert wait["adopted"] is True and wait["pull_pub"] == "ssh-ed25519 " + "p" * 68
+    assert wait["report_pub"] == "ssh-ed25519 " + "r" * 68 and wait["root"] == "/data"
+    assert host.fake()["known_hosts"]["desktop"] == f"192.168.1.10 {OTHER_KEY}\n"
+    assert host.fake()["browse"]["desktop"] == "ok"
+    src_rec = read_json(host.web / "sources" / "desktop.json")
+    assert "host_key_replaced_at" in src_rec and "host_fingerprints" not in src_rec
+    assert _pc(web, code, "done", {"steps": {"zfs": "yes"}})[1] == {"state": "done"}
+    assert b.get(f"/api/join?code={code}")[1]["state"] == "done"
+
+    # Empty known_hosts also allows replacement (gated on host_key_changed is True, not bool(old_fingerprints)).
+    st = host.fake()
+    st["known_hosts"]["desktop"] = ""
+    write_json(host.state, st)
+    code2 = b.post("/api/join", JOIN_PAGE_BODY("desktop", "/data", "192.168.1.10"))[1]["code"]
+    assert _pc(web, code2, "hello", {"host_keys": [HOST_KEY]})[0] == 200
+    assert b.post("/api/join/confirm", {"code": code2})[0] == 200
+    deadline = time.time() + 20
+    while True:
+        v = b.get(f"/api/join?code={code2}")[1]
+        if v["state"] == "hello" and v["host_key_changed"]:
+            break
+        assert time.time() < deadline, v
+        time.sleep(0.05)
+    assert v["old_fingerprints"] == []
+    assert b.post("/api/join/confirm", {"code": code2, "replace_host_key": True})[0] == 200
+    deadline = time.time() + 20
+    while (w2 := _pc(web, code2, "wait")[1])["state"] != "ready":
+        assert w2["state"] != "failed", w2
+        assert time.time() < deadline, w2
+        time.sleep(0.05)
     assert host.fake()["known_hosts"]["desktop"] == f"192.168.1.10 {HOST_KEY}\n"
 
 
@@ -1261,27 +1334,235 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
     assert [c for c in host.fake()["zfs_calls"] if c[0] == "create"] == [
         ["create", "-o", f"mountpoint=/{host.parent}/laptop", "-o", "quota=50G", "-o", "snapdir=hidden", f"{host.parent}/laptop"]]
 
-    # A different name on a computer that already belongs to the vault is refused before anything is written.
+    # A different name on a computer that already belongs to the vault is refused at hello before intake sees anything.
     code4 = b.post("/api/join", JOIN_PAGE_BODY("other", "/home/alice"))[1]["code"]
     script4 = tmp_path / "vault-join-4.py"
     script4.write_bytes(_pc(web, code4, "install.py", raw=True)[1])
     fourth = _run_script(script4, pc, zfs)
     assert fourth.returncode == 1 and "不一样" in fourth.stderr
+    v4 = b.get(f"/api/join?code={code4}")[1]
+    assert v4["state"] == "failed" and v4["fingerprints"] == [] and v4["existing"] == {"name": "laptop", "root": "/home/alice"}
+    assert b.post("/api/join/confirm", {"code": code4})[0] == 410
+    assert "other" not in read_json(host.snap_json)["sources"]
+    assert not (host.web / "sources" / "other.json").exists()
     assert (pc / "root" / ".ssh" / "authorized_keys").read_text() == root_auth
 
-    # Uninstall: only what the join added goes away; local config, the user's keys and PVE history stay.
+    # Uninstall (Ruling Q3): removes only vault parts (deletes zfs-vault-agent without restoring old agent);
+    # preserves local ZFS auto-snapshots, timers/services, config.json, and code_vault_common.py when admin exists.
     uninstall = pc / "usr" / "local" / "lib" / "snapshot-ui" / "vault-uninstall.py"
     undone = _run_script(uninstall, pc, zfs)
     assert undone.returncode == 0, undone.stderr
     assert (pc / "root" / ".ssh" / "authorized_keys").read_text() == mine
     assert (pc / "var" / "lib" / "zfsbackup" / ".ssh" / "authorized_keys").read_text() == ""
-    assert {p.name for p in sbin.iterdir()} == {"zfs-vault-agent"}
-    assert (sbin / "zfs-vault-agent").read_text() == "#!/bin/sh\n# an older agent\n", "the file it replaced is put back"
+    assert not (sbin / "zfs-vault-agent").exists(), "Ruling Q3: vault agent is deleted, never restored to old copy"
+    assert not (sbin / "code-vault-restore").exists()
     assert not (pc / "etc" / "zfs-autosnap" / "vault-managed.json").exists()
+    assert not (pc / "var" / "lib" / "zfs-autosnap" / "join-manifest.json").exists()
+    assert not uninstall.exists()
     assert (pc / "etc" / "zfs-autosnap" / "config.json").exists()
-    assert not list((pc / "etc" / "systemd" / "system").glob("zfs-autosnap-*")) if zfs else True
+    if zfs:
+        assert (sbin / "zfs-autosnap").exists() and (sbin / "zfs-autosnap-admin").exists()
+        assert (sbin / "code_vault_common.py").exists(), "kept for zfs-autosnap-admin"
+        assert sorted(p.name for p in (pc / "etc" / "systemd" / "system").glob("zfs-autosnap-*")) != []
+        assert "systemctl disable" not in (pc / "commands.log").read_text()
+    else:
+        assert not (sbin / "code_vault_common.py").exists()
     assert "laptop" in read_json(host.snap_json)["sources"], "uninstalling a computer deletes nothing on PVE"
     assert _run_script(uninstall, pc, zfs).returncode in (0, 2), "the uninstall script removed itself; running a copy again is harmless"
+
+
+def test_change_password_validates_rate_limits_and_invalidates_other_sessions(chain: Chain) -> None:
+    """Item 1: POST /api/password verifies current password (403 wrong_current_password, never 401), enforces 10..1024
+    length, shares the 5-fail/60s rate limit with /api/login, keeps the caller logged in and logs out other sessions."""
+    b1 = chain.web.browser().login()
+    b2 = chain.web.browser().login()
+    assert b2.get("/api/overview")[0] == 200
+
+    # CSRF check applies to /api/password.
+    assert b1.post("/api/password", {"current": PASSWORD, "new": "new-valid-password-1"},
+                   headers={"X-Requested-With": None})[0] == 403
+
+    # Shape / length validation returns 422 and does not consume rate-limit attempts.
+    for bad in ({"current": PASSWORD, "new": "too-short"}, {"current": PASSWORD, "new": "x" * 1025},
+                {"current": 123, "new": "new-valid-password-1"}, {"current": PASSWORD}):
+        st, body = b1.post("/api/password", bad)
+        assert (st, body["error"]["code"]) == (422, "invalid"), bad
+
+    # Wrong current password returns 403 wrong_current_password (not 401) and shares the 5-fail/60s lock with login.
+    for _ in range(5):
+        st, body = b1.post("/api/password", {"current": "wrong-current", "new": "new-valid-password-1"})
+        assert (st, body["error"]["code"]) == (403, "wrong_current_password")
+    st, body = b1.post("/api/password", {"current": PASSWORD, "new": "new-valid-password-1"})
+    assert (st, body["error"]["code"]) == (429, "too_many_requests")
+    assert chain.web.browser().post("/api/login", {"password": PASSWORD})[0] == 429, "shared lock with /api/login"
+
+    chain.web.clock[0] += 61
+    # Successful password change keeps b1's session, invalidates b2's session, and updates the login password.
+    new_pw = "brand-new-strong-passphrase"
+    st_ok, body_ok = b1.post("/api/password", {"current": PASSWORD, "new": new_pw})
+    assert st_ok == 200 and body_ok["ok"] is True and body_ok["note"]
+    assert b1.get("/api/overview")[0] == 200, "caller stays logged in"
+    assert b2.get("/api/overview")[0] == 401, "other sessions are invalidated immediately"
+    assert chain.web.browser().post("/api/login", {"password": PASSWORD})[0] == 401
+    assert chain.web.browser().post("/api/login", {"password": new_pw})[0] == 200
+
+
+def test_remove_computer_end_to_end_pending_poll_and_rejoin_same_name(
+        joiner: tuple[Host, Web], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 2 + Ruling Q1: POST /api/remove requires exact name confirmation, returns 202 + request_id on timeout
+    (polled via GET /api/remove/result), archives the dataset without destroying anything, hides the computer from
+    /api/overview, and lets the same name rejoin with a fresh empty dataset (same-day second archive gets -2)."""
+    from vault_web import service
+
+    host, web = joiner
+    b = web.browser().login()
+    assert b.post("/api/remove", {"source": "desktop", "confirm": "wrong"})[0] == 422
+    assert b.post("/api/remove", {"source": "ghost", "confirm": "ghost"})[0] == 404
+    assert b.get("/api/remove/result?id=../bad")[0] == 422
+    assert b.get("/api/remove/result?id=1700000000-0123456789abcdef") == (
+        200, {"state": "unknown", "result": None, "refused": None})
+    # A non-remove request id (selection dry_run) must never be reported as a remove result.
+    assert b.post("/api/selection", {
+        "source": "desktop", "base_revision": 0, "dry_run": True,
+        "selection": {"globals": {"exclude": [], "keep_env": True, "respect_gitignore": True},
+                      "units": [{"path": "/data/projects", "include": None, "exclude": []}]},
+    })[0] == 200
+    other_id = max(p.stem for p in (host.web / "result").glob("*.json"))
+    assert b.get(f"/api/remove/result?id={other_id}") == (
+        200, {"state": "unknown", "result": None, "refused": None})
+
+    # Seed a snapshot on desktop so we verify archiving preserves it.
+    st = host.fake()
+    st["snapshots"] = {f"{host.parent}/desktop": [("code-20261218T000000Z-aaaa1111", "9001")]}
+    write_json(host.state, st)
+
+    # Paused pump -> 202 accepted_pending -> GET /api/remove/result pending -> resume -> done.
+    monkeypatch.setattr(service, "RESULT_WAIT_SECONDS", 0.5)
+    web.pump_on = False
+    status, pending = b.post("/api/remove", {"source": "desktop", "confirm": "desktop"})
+    assert status == 202 and pending["error"]["code"] == "accepted_pending"
+    rid = pending["request_id"]
+    assert b.get(f"/api/remove/result?id={rid}") == (200, {"state": "pending", "result": None, "refused": None})
+
+    web.pump_on = True
+    deadline = time.time() + 10
+    while (ans := b.get(f"/api/remove/result?id={rid}")[1])["state"] == "pending":
+        assert time.time() < deadline
+        time.sleep(0.05)
+    assert ans["state"] == "done" and ans["refused"] is None
+    archived1 = ans["result"]["archived_dataset"]
+    assert (ans["result"]["ok"], ans["result"]["source"], ans["result"]["uninstall"]) == (
+        True, "desktop", service.UNINSTALL_COMMAND)
+    assert archived1 in ans["result"]["note"]
+    assert "/archive/desktop-" in archived1
+    assert b.get("/api/overview")[1]["computers"] == []
+    assert host.fake()["snapshots"][archived1] == [["code-20261218T000000Z-aaaa1111", "9001"]]
+
+    # Same-name rejoin starts fresh (new empty dataset, adopted=False).
+    code = b.post("/api/join", JOIN_PAGE_BODY("desktop", "/data", "192.168.1.10"))[1]["code"]
+    assert _pc(web, code, "hello", {"host_keys": [OTHER_KEY]})[0] == 200
+    assert b.post("/api/join/confirm", {"code": code})[0] == 200
+    deadline = time.time() + 20
+    while (w := _pc(web, code, "wait")[1])["state"] != "ready":
+        assert w["state"] != "failed", w
+        assert time.time() < deadline
+        time.sleep(0.05)
+    assert w["adopted"] is False
+    assert [c["name"] for c in b.get("/api/overview")[1]["computers"]] == ["desktop"]
+
+    # Refused remove when sync container is stopped, verified through GET /api/remove/result.
+    st = host.fake()
+    st["ct_running"] = False
+    write_json(host.state, st)
+    web.pump_on = False
+    st_ref, pend_ref = b.post("/api/remove", {"source": "desktop", "confirm": "desktop"})
+    assert st_ref == 202
+    web.pump_on = True
+    deadline = time.time() + 10
+    while (ans_ref := b.get(f"/api/remove/result?id={pend_ref['request_id']}")[1])["state"] == "pending":
+        assert time.time() < deadline
+        time.sleep(0.05)
+    assert ans_ref["state"] == "refused" and ans_ref["result"] is None and ans_ref["refused"]["code"] == "host_refused"
+    assert [c["name"] for c in b.get("/api/overview")[1]["computers"]] == ["desktop"]
+
+    # Synchronous 200 remove when container is back running -> same-day sequence -2.
+    st = host.fake()
+    st["ct_running"] = True
+    write_json(host.state, st)
+    monkeypatch.setattr(service, "RESULT_WAIT_SECONDS", 10.0)
+    st_ok, res_ok = b.post("/api/remove", {"source": "desktop", "confirm": "desktop"})
+    assert st_ok == 200 and res_ok["archived_dataset"] == f"{archived1}-2" and res_ok["uninstall"] == service.UNINSTALL_COMMAND
+
+
+def test_overview_reports_structured_error_code_for_offline_and_auth_failures(chain: Chain) -> None:
+    """Item 3: GET /api/overview exposes error_code ('offline' vs sync error codes like 'config_auth'/'rsync_auth')
+    and port so the page can guide the user between restarting sshd and running the repair command."""
+    write_json(chain.web_dir / "sources" / "desktop.json", {"root": "/data", "host": "192.0.2.10", "port": 2222})
+    (chain.projects / "app.py").write_text("v0\n")
+    b = chain.web.browser().login()
+
+    chain.round(0)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["error_code"], c["port"]) == ("ok", None, 2222)
+
+    chain.round(1320, env={"TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": {"unreachable": "Connection timed out"}})})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["error_code"]) == ("offline", "offline")
+
+    chain.round(2640, expect_rc=1,
+                env={"TEST_HOST_OVERRIDES_JSON": json.dumps({"desktop": {"auth_fail": "Permission denied (publickey)."}})})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["error_code"]) == ("failed", "config_auth")
+
+    status_path = chain.web_dir / "status" / "desktop.json"
+    st_doc = read_json(status_path)
+    st_doc["report"]["errors"] = ["container sync failed (exit code 1): rsync_auth"]
+    write_json(status_path, st_doc)
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["error_code"]) == ("failed", "rsync_auth")
+
+    chain.round(3960, expect_rc=1,
+                env={"TEST_PCT_FAULTS_JSON": json.dumps({"desktop": {"raw_stdout": "", "sync_rc": 1}})})
+    c = b.get("/api/overview")[1]["computers"][0]
+    assert (c["state"], c["error_code"]) == ("failed", None)
+
+
+def test_join_name_mismatch_stops_at_hello_and_never_reaches_intake(joiner: tuple[Host, Web]) -> None:
+    """Item 4: when the computer already has vault.source_name/root in config.json and hello reports a mismatch,
+    vault_web rejects immediately (state=failed, fingerprints=[], existing={name, root}) and intake receives no join."""
+    host, web = joiner
+    b = web.browser().login()
+
+    # Name mismatch: page typed 'ubrutn', computer already configured as 'desktop' (/data).
+    code = b.post("/api/join", JOIN_PAGE_BODY("ubrutn", "/data"))[1]["code"]
+    st, res = _pc(web, code, "hello", {"host_keys": [HOST_KEY], "existing_name": "desktop", "existing_root": "/data"})
+    assert st == 409 and "desktop" in res["error"] and "ubrutn" in res["error"]
+    view = b.get(f"/api/join?code={code}")[1]
+    assert view["state"] == "failed" and view["fingerprints"] == []
+    assert view["existing"] == {"name": "desktop", "root": "/data"}
+    assert b.post("/api/join/confirm", {"code": code})[0] == 410
+    assert os.listdir(host.web / "queue") == [] and os.listdir(host.web / "join") == []
+    assert "ubrutn" not in read_json(host.snap_json)["sources"]
+
+    # Root mismatch with same name.
+    code_r = b.post("/api/join", JOIN_PAGE_BODY("desktop", "/home/alice"))[1]["code"]
+    st_r, _ = _pc(web, code_r, "hello", {"host_keys": [HOST_KEY], "existing_name": "desktop", "existing_root": "/data"})
+    assert st_r == 409
+    vr = b.get(f"/api/join?code={code_r}")[1]
+    assert vr["state"] == "failed" and vr["existing"] == {"name": "desktop", "root": "/data"}
+
+    # Invalid existing_name still rejects at hello while keeping contract-valid existing=None.
+    code_bad = b.post("/api/join", JOIN_PAGE_BODY("ubrutn", "/data"))[1]["code"]
+    assert _pc(web, code_bad, "hello", {"host_keys": [HOST_KEY], "existing_name": "../bad", "existing_root": "/data"})[0] == 409
+    assert b.get(f"/api/join?code={code_bad}")[1]["existing"] is None
+
+    # Bound host_keys conflict is checked first: a second PC calling hello on an already-bound code cannot flip it to failed.
+    code_bound = b.post("/api/join", JOIN_PAGE_BODY("laptop", "/home/alice"))[1]["code"]
+    assert _pc(web, code_bound, "hello", {"host_keys": [HOST_KEY]})[0] == 200
+    st_intruder, res_intruder = _pc(web, code_bound, "hello", {
+        "host_keys": [OTHER_KEY], "existing_name": "other", "existing_root": "/data"})
+    assert st_intruder == 409 and "另一台电脑" in res_intruder["error"]
+    assert b.get(f"/api/join?code={code_bound}")[1]["state"] == "hello"
 
 
 def test_join_script_stops_before_installing_when_the_download_was_tampered_with(joiner: tuple[Host, Web], tmp_path: Path) -> None:

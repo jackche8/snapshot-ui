@@ -8,12 +8,10 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
-import hashlib
 import ipaddress
 import posixpath
 import re
+import secrets
 import time
 from typing import Any
 
@@ -39,8 +37,9 @@ UNREADABLE_TEXT = {
 # 保存过、但按这台电脑现在的根目录用不了的勾选（例如重新加入时换了根目录）：保留修订号，页面可以重新勾选后保存（审查 N5）
 UNUSABLE_TEXT = "PVE 上保存的勾选在这台电脑上用不了（{}），请重新勾选后保存；在这之前不会备份"
 CJK_RE = re.compile(r"[一-鿿]")
-HOST_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) ([A-Za-z0-9+/]{32,1024}={0,2})$")
+HOST_KEY_RE = cvc.HOST_KEY_RE
 ROOT_RE = re.compile(r"^[A-Za-z0-9._/@+-]{2,200}$")
+UNINSTALL_COMMAND = "sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py"
 
 
 class ServiceError(Exception):
@@ -217,8 +216,9 @@ class Service:
         online = last_round.get("outcome") != "unreachable"
         view = self._selection_view(src, revision, selection, usable=not unusable and refused is None)
         nothing = not view["items"] and not view["pending_items"]
+        error_code: str | None = None
         if not online:
-            state, reason = "offline", OFFLINE_TEXT
+            state, reason, error_code = "offline", OFFLINE_TEXT, "offline"
         elif unreadable:
             state, reason = "failed", UNREADABLE_TEXT[unreadable[0]]
         elif root is None:
@@ -234,7 +234,12 @@ class Service:
             state, reason = "empty", contract.ERRORS["nothing_selected"][1]
         else:
             state, reason = rounds.judge(rep, rep_err, now, every_default=_int_or_none(self._effective(src).get("every_minutes")))
+            if state == "failed" and rep is not None:
+                error_code = rep.get("error_code")
         seen = status.get("last_seen")
+        info = src.get("info") if isinstance(src.get("info"), dict) else {}
+        raw_port = info.get("port")
+        port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535 else None
         return {
             "name": name, "online": online, "state": state, "reason": reason,
             "last_backup": _iso(rep["last_success"]) if rep and rep["last_success"] is not None else None,
@@ -245,6 +250,8 @@ class Service:
             "last_seen": seen if isinstance(seen, str) and contract.ISO_RE.fullmatch(seen) else None,
             "every_minutes": self._every(src, rep),
             "backup_requested": self._backup_requested(src, now),
+            "error_code": error_code,
+            "port": port,
         }
 
     def overview(self) -> dict[str, Any]:
@@ -608,19 +615,54 @@ class Service:
         conn, resp = self.gate.open("/v1/tar", source=item["source"], snap=item["snap"], path=item["path"].lstrip("/"))
         return conn, resp, item
 
+    # ---------- 移除电脑（只封存，不删） ----------
+    @staticmethod
+    def _remove_answer(res: dict[str, Any]) -> dict[str, Any]:
+        archived = str(res.get("archived_dataset") or "")
+        return {
+            "ok": True,
+            "source": str(res.get("source") or ""),
+            "archived_dataset": archived,
+            "uninstall": UNINSTALL_COMMAND,
+            "note": f"已移出并封存到 {archived}（已有时间点未删除）。请在那台电脑上运行卸载命令撤掉保险库授权。",
+        }
+
+    def remove(self, body: dict[str, Any]) -> dict[str, Any]:
+        """移除并封存一台电脑：要求页面传入电脑名确认；超时返回 202 与 request_id 供轮询。"""
+        name = _name(body.get("source"))
+        if body.get("confirm") != name:
+            raise ServiceError("invalid", "请输入正确的电脑名以确认移除")
+        src = self._source(name)
+        request_id = self.gate.post_request({"kind": "remove", "source": src["name"]})
+        try:
+            res = self._wait_result(request_id)
+        except GateError:
+            res = None
+        if res is None:
+            raise ServiceError("accepted_pending", request_id=request_id)
+        return self._remove_answer(res)
+
+    def remove_result(self, q: dict[str, Any]) -> dict[str, Any]:
+        """一次移除请求的结果（remove 返回 202 时给的编号，复用 gate /v1/result）。"""
+        res, queued = self._result(q["id"])
+        state: dict[str, Any] = {"state": "pending" if queued else "unknown", "result": None, "refused": None}
+        if res is None:
+            return state
+        if not res.get("ok"):
+            refusal = self._refusal(res)
+            return {**state, "state": "refused", "refused": {"code": refusal.code, "message": refusal.message}}
+        if not (isinstance(res.get("archived_dataset"), str) and isinstance(res.get("source"), str)):
+            return {**state, "state": "unknown"}
+        return {**state, "state": "done", "result": self._remove_answer(res)}
+
     # ---------- 添加电脑 ----------
     @staticmethod
     def fingerprint(key_line: str) -> str:
-        """和 ssh-keygen -l 相同的 SHA256 指纹。"""
-        m = HOST_KEY_RE.fullmatch(key_line)
-        if not m:
+        """和 ssh-keygen -l 相同的 SHA256 指纹（单一实现在 code_vault_common）。"""
+        fp = cvc.host_key_fingerprint(key_line)
+        if fp is None:
             raise ServiceError("invalid", "主机公钥格式不对")
-        try:
-            blob = base64.b64decode(m.group(3), validate=True)
-        except (binascii.Error, ValueError):
-            raise ServiceError("invalid", "主机公钥格式不对") from None
-        digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
-        return f"SHA256:{digest} ({m.group(1)})"
+        return fp
 
     def join_start(self, body: dict[str, Any]) -> dict[str, Any]:
         name = _name(body.get("name"))
@@ -649,19 +691,28 @@ class Service:
             res = self.gate.get("/v1/join", id=join["join_id"])["join"]
             if res is not None:
                 if res.get("state") == "ready":
-                    join = self.store.update_join(join["code"], state="ready", result={
+                    join = self.store.update_join(join["code"], state="ready", host_key_changed=False, old_fingerprints=[], result={
                         k: res.get(k) for k in ("pull_pub", "report_pub", "ct_ip", "root", "name", "adopted")}) or join
+                elif res.get("state") == "host_key_changed":
+                    old_fps = [f for f in (res.get("old_fingerprints") or []) if isinstance(f, str)][:8]
+                    join = self.store.update_join(join["code"], state="hello", host_key_changed=True,
+                                                  old_fingerprints=old_fps, error=None) or join
                 else:
-                    join = self.store.update_join(join["code"], state="failed",
+                    join = self.store.update_join(join["code"], state="failed", host_key_changed=False, old_fingerprints=[],
                                                   error=str(res.get("error") or "PVE 上的登记失败")) or join
         state = join["state"] if join["expires"] > self.now() or join["state"] in ("done", "failed") else "expired"
         exists = join["name"] in self._sources()
+        changed = bool(join.get("host_key_changed")) and exists and state == "hello"
+        fps = [self.fingerprint(k) for k in join["host_keys"] or []]
         return {
             "code": join["code"], "state": state, "name": join["name"], "root": join["root"], "port": join["port"],
             "host": join["host"] or join["seen_host"], "expires": int(join["expires"]),
-            "fingerprints": [self.fingerprint(k) for k in join["host_keys"] or []],
+            "fingerprints": fps,
+            "old_fingerprints": list(join.get("old_fingerprints") or []) if changed else [],
+            "host_key_changed": changed,
             "has_zfs": join["has_zfs"], "hostname": join["hostname"], "steps": join["steps"], "error": join["error"],
             "already_registered": exists and state in ("new", "hello"),
+            "existing": join.get("existing") if state == "failed" and not fps else None,
         }
 
     def join_status(self, code: Any) -> dict[str, Any]:
@@ -671,41 +722,72 @@ class Service:
         return self.join_view(join)
 
     def join_hello(self, code: str, body: dict[str, Any], client_ip: str) -> dict[str, Any]:
-        """电脑上的命令报到：带上它的 SSH 主机公钥。第一次报到后，这个加入码就绑定在这台电脑上。"""
+        """电脑上的命令报到：带上 SSH 主机公钥和电脑上已有的名字/根目录。
+        名字或根目录和页面不一致时当场拒绝，不进入核对指纹和登记。"""
         join = self.store.join(code)
         if join is None or (join["state"] not in ("done", "failed") and join["expires"] <= self.now()):
             raise ServiceError("expired", "加入码不存在或已过期，请在页面上重新生成命令")
         if join["state"] in ("done", "failed"):
             return {"state": "used"}
         keys = body.get("host_keys")
-        if not isinstance(keys, list) or not 1 <= len(keys) <= 4 or not all(isinstance(k, str) and HOST_KEY_RE.fullmatch(k) for k in keys):
+        if not isinstance(keys, list) or not 1 <= len(keys) <= 4 or not all(
+            isinstance(k, str) and cvc.host_key_fingerprint(k) is not None for k in keys
+        ):
             raise ServiceError("invalid", "主机公钥格式不对")
         keys = sorted(set(keys))
         if join["host_keys"] is not None and join["host_keys"] != keys:
             raise ServiceError("conflict", "这个加入码已经在另一台电脑上用过，请在页面上重新生成命令")
         if join["state"] == "new":
             hostname = body.get("hostname")
+            clean_hostname = hostname[:64] if isinstance(hostname, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", hostname) else None
+            ex_name = body.get("existing_name")
+            ex_root = body.get("existing_root")
+            name_diff = ex_name is not None and ex_name != join["name"]
+            root_diff = ex_root is not None and ex_root != join["root"]
+            if name_diff or root_diff:
+                cand_name = join["name"] if ex_name is None else ex_name
+                cand_root = join["root"] if ex_root is None else ex_root
+                c_name, n_err = cvc.validate_source_name(cand_name)
+                c_root, r_err = cvc.validate_vault_root(cand_root)
+                suggested = ({"name": c_name, "root": c_root}
+                             if not n_err and c_name and not r_err and c_root and ROOT_RE.fullmatch(c_root) else None)
+                msg = (f"这台电脑上登记的是电脑名 {cand_name!r}、根目录 {cand_root!r}，"
+                       f"和页面上填的 {join['name']!r}、{join['root']!r} 不一样。请在页面上改用电脑上的名字重新添加")
+                self.store.update_join(code, state="failed", error=msg, existing=suggested,
+                                       has_zfs=bool(body.get("has_zfs")), seen_host=client_ip, hostname=clean_hostname)
+                raise ServiceError("conflict", msg)
             self.store.update_join(code, state="hello", host_keys=keys, has_zfs=bool(body.get("has_zfs")),
-                                   seen_host=client_ip,
-                                   hostname=hostname[:64] if isinstance(hostname, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", hostname) else None)
+                                   seen_host=client_ip, hostname=clean_hostname)
         return {"state": "confirm", "fingerprints": [self.fingerprint(k) for k in keys]}
 
     def join_confirm(self, body: dict[str, Any]) -> dict[str, Any]:
-        """用户在页面上确认「指纹一致」之后，才把登记请求交给宿主机。"""
+        """用户在页面上确认「指纹一致」（或核对新旧指纹后确认替换）之后，才把登记请求交给宿主机。"""
         code = body.get("code")
         join = self.store.join_usable(code) if isinstance(code, str) else None
         if join is None:
             raise ServiceError("expired", "加入码不存在或已过期")
         if join["state"] != "hello":
             return self.join_view(join)
+        replace = body.get("replace_host_key") is True
+        changed = bool(join.get("host_key_changed"))
+        if changed and not replace:
+            raise ServiceError("conflict", "这台电脑的主机指纹和原来不一致，请核对新旧指纹后确认替换")
+        if replace and not changed:
+            raise ServiceError("invalid", "请先核对主机指纹后再确认替换")
         host = join["host"] or join["seen_host"]
         try:
             host = str(ipaddress.ip_address(host))
         except ValueError:
             raise ServiceError("invalid", "没能识别这台电脑的地址，请重新开始并手动填写 IP 地址") from None
-        self.gate.post_request({"kind": "join", "join_id": join["join_id"], "name": join["name"], "host": host,
-                                "port": join["port"], "root": join["root"], "host_keys": join["host_keys"]})
-        return self.join_view(self.store.update_join(code, state="queued", host=host) or join)
+        join_id = "join-" + secrets.token_hex(12) if replace else join["join_id"]
+        req: dict[str, Any] = {"kind": "join", "join_id": join_id, "name": join["name"], "host": host,
+                               "port": join["port"], "root": join["root"], "host_keys": join["host_keys"]}
+        if replace:
+            req["replace_host_key"] = True
+            req["expected_old_fingerprints"] = list(join.get("old_fingerprints") or [])
+        self.gate.post_request(req)
+        return self.join_view(self.store.update_join(code, state="queued", host=host, join_id=join_id,
+                                                     host_key_changed=False, old_fingerprints=[]) or join)
 
     def join_cancel(self, body: dict[str, Any]) -> dict[str, Any]:
         code = body.get("code")

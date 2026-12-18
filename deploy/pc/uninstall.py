@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """把这台电脑从保险库里撤出来：sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py
 
-只撤销「加入命令」做过的事：删掉它写入的两行只读授权（清单里记着原文，原来就有的行一行不动，
-被它换掉的行放回去）、它新装的文件和定时器、它新建的账号；被它更新过的文件换回原来那一份。可以重复运行。
+只撤掉保险库部分：删掉加入命令写入的两行只读授权（清单里记着原文，原来就有的行一行不动，
+被它换掉的行放回去）、zfs-vault-agent、code-vault-restore、vault-managed.json、它新建的
+zfsbackup 账号以及卸载脚本与清单本身；不再还原旧版 agent。可以重复运行。
 
-不会动的东西：本机的 ZFS 快照、/etc/zfs-autosnap/config.json、你自己的文件；
-PVE 上已有的备份历史也不受影响，仍按保留规则保留（PVE 之后会显示这台电脑「联系不上」）。
+会保留的东西：本机 ZFS 自动快照程序（zfs-autosnap、zfs-autosnap-admin、polkit 策略及
+code_vault_common.py）与所有 zfs-autosnap-*.timer/service、本机 ZFS 快照、
+/etc/zfs-autosnap/config.json、你自己的文件；PVE 上已封存或保留的历史也不受影响。
 """
 
 from __future__ import annotations
@@ -19,6 +21,14 @@ PREFIX = os.environ.get("CODE_VAULT_JOIN_PREFIX", "")
 MARK = "# snapshot-ui:code-vault"
 MANIFEST = "/var/lib/zfs-autosnap/join-manifest.json"
 AUTH_FILES = ("/root/.ssh/authorized_keys", "/var/lib/zfsbackup/.ssh/authorized_keys")
+VAULT_FILES = (
+    "/usr/local/sbin/zfs-vault-agent",
+    "/usr/local/sbin/code-vault-restore",
+    "/etc/zfs-autosnap/vault-managed.json",
+    "/usr/local/lib/snapshot-ui/vault-uninstall.py",
+)
+COMMON_FILE = "/usr/local/sbin/code_vault_common.py"
+ADMIN_FILE = "/usr/local/sbin/zfs-autosnap-admin"
 
 
 def P(path: str) -> str:
@@ -85,27 +95,23 @@ def main() -> int:
     records = man.get("auth_lines") if isinstance(man.get("auth_lines"), dict) else {}
     for path in AUTH_FILES:
         undo_auth_lines(path, records.get(path))
-    units = [u for u in man.get("units", []) if isinstance(u, str) and u.startswith("/etc/systemd/system/zfs-autosnap-")]
-    timers = [os.path.basename(u) for u in units if u.endswith(".timer")]
-    if timers:
-        sysrun(["systemctl", "disable", "--now", *timers])
-    for path in [*units, *[f for f in man.get("files", []) if isinstance(f, str)]]:
+    for path in VAULT_FILES:
         real = P(path)
         if os.path.isfile(real) and not os.path.islink(real):
             os.unlink(real)
             say("删除", path)
-    for path, backup in (man.get("replaced") or {}).items():
-        if isinstance(path, str) and isinstance(backup, str) and os.path.isfile(P(backup)):
-            os.replace(P(backup), P(path))
-            say("还原", path)
-    if units:
-        sysrun(["systemctl", "daemon-reload"])
+    if os.path.lexists(P(COMMON_FILE)):
+        if os.path.lexists(P(ADMIN_FILE)):
+            say("保留", f"{COMMON_FILE}（本机快照管理命令 zfs-autosnap-admin 需要它）")
+        elif COMMON_FILE in (man.get("files") or []) and os.path.isfile(P(COMMON_FILE)) and not os.path.islink(P(COMMON_FILE)):
+            os.unlink(P(COMMON_FILE))
+            say("删除", COMMON_FILE)
     if "zfsbackup" in (man.get("users") or []):
         sysrun(["userdel", "zfsbackup"])
         say("删除", "账号 zfsbackup")
-    if os.path.isfile(P(MANIFEST)):
+    if os.path.isfile(P(MANIFEST)) and not os.path.islink(P(MANIFEST)):
         os.unlink(P(MANIFEST))
-    say("完成", "这台电脑不再向保险库同步。本机快照和 PVE 上已有的备份历史都没有动")
+    say("完成", "这台电脑的保险库接入已撤掉；本机 ZFS 自动快照、定时器、配置和 PVE 上已有历史都没有动")
     return 0
 
 

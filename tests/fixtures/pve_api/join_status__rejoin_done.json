@@ -27,6 +27,8 @@
    "fingerprints": [
     "SHA256:6m3xR5S0yW1pQ8kZ2nB7vC4dF9gH0jK1lM2nO3pQ4rS (ssh-ed25519)"
    ],
+   "old_fingerprints": [],
+   "host_key_changed": false,
    "has_zfs": true,
    "hostname": "desktop",
    "steps": {
@@ -35,7 +37,8 @@
     "authorized": "ok"
    },
    "error": null,
-   "already_registered": false
+   "already_registered": false,
+   "existing": null
   }
  }
 }

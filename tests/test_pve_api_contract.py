@@ -33,6 +33,8 @@ REQUIRED_STATES = {
     "save_result", "save_result_pending", "save_result_saved", "save_result_refused", "save_result_unknown",
     # 第一期：每个文件夹的更改记录
     "folder_history", "history_truncated", "history_unknown", "history_empty",
+    # 子任务 7 A 包：密码修改、移除电脑、认证失败区分、主机指纹替换、名字不一致拦截
+    "password_change", "remove_computer", "remove_result", "auth_failed", "host_key_changed", "name_mismatch",
 }
 # 页面上看得到、但样例里故意不给内容的文件夹（点开时假服务回「没有样例数据」）；其余文件夹和文件都能点开
 NOT_OPENED = {
@@ -107,7 +109,8 @@ def test_every_endpoint_has_a_normal_answer_and_every_request_is_unique() -> Non
                    if (fx["request"]["method"], fx["request"]["path"]) == (method, path)), (method, path)
     keys = [json.dumps(fx["request"], sort_keys=True, ensure_ascii=False) for fx in FIXTURES.values()
             if fx["response"]["status"] == 200
-            and fx["request"]["path"] not in ("/api/session", "/api/join", "/api/overview", "/api/selection/result")]
+            and fx["request"]["path"] not in ("/api/session", "/api/join", "/api/overview",
+                                              "/api/selection/result", "/api/remove/result")]
     assert len(keys) == len(set(keys)), "two normal answers to the same request: the fake service could not choose"
 
 
@@ -394,6 +397,19 @@ BROKEN = {
     "history has_more without next_before": ("history__normal", lambda fx: fx["response"]["body"].update(next_before=None)),
     "history rounds exceeds scanned": ("history__normal", lambda fx: fx["response"]["body"].update(scanned=1)),
     "history bad limit query": ("history__normal", lambda fx: fx["request"]["query"].update(limit="0")),
+    "overview offline without error_code": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][1].update(error_code=None)),
+    "overview ok with sync error_code": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0].update(error_code="rsync_auth")),
+    "overview port out of range": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0].update(port=70000)),
+    "remove pending without request_id": ("remove__pending", lambda fx: fx["response"]["body"].pop("request_id")),
+    "remove result done without result": ("remove_result__done", lambda fx: fx["response"]["body"].update(result=None)),
+    "remove result pending with result": ("remove_result__done", lambda fx: fx["response"]["body"].update(state="pending")),
+    "remove result refused without reason": ("remove_result__refused", lambda fx: fx["response"]["body"].update(refused=None)),
+    "join host_key_changed on new computer": ("join_status__hello", lambda fx: fx["response"]["body"].update(host_key_changed=True)),
+    "join old_fingerprints without host_key_changed": ("join_status__already_registered", lambda fx: fx["response"]["body"].update(
+        old_fingerprints=["SHA256:abc (ssh-ed25519)"])),
+    "join existing with fingerprints": ("join_status__name_mismatch", lambda fx: fx["response"]["body"].update(
+        fingerprints=["SHA256:abc (ssh-ed25519)"])),
+    "join existing on hello state": ("join_status__name_mismatch", lambda fx: fx["response"]["body"].update(state="hello")),
 }
 
 
@@ -436,7 +452,7 @@ def test_phase_1_has_one_root_or_none_only_when_failed_because_it_is_not_known()
     assert roots(["/data"]) == []
     assert roots([]) == ["response: computers[0]: roots may be empty only when the state is failed or offline "
                          "(the root is not known)"]
-    assert roots([], state="failed", reason="x") == [] and roots([], state="offline", online=False) == []
+    assert roots([], state="failed", reason="x") == [] and roots([], state="offline", online=False, error_code="offline") == []
     for state in sorted(set(contract.COMPUTER_STATES) - {"failed", "offline"}):
         assert [e for e in roots([], state=state) if "roots may be empty" in e], state
     assert roots(["/data", "/home/x"]) and roots(["data"])

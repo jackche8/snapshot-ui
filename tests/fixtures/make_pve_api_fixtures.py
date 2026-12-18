@@ -57,7 +57,7 @@ def computer(name, **kw):
         "selection": {"revision": 7, "applied_revision": 7, "pending_revision": None, "items": 3,
                       "bytes": 8_412_331_008, "files": 212_440, "stats_at": T_PREV, "pending_items": 0},
         "vault_usage": {"used": 41_875_931_136, "quota": 53_687_091_200, "percent": 78.0, "warn": False, "stopped": False},
-        "last_seen": T, "every_minutes": 20, "backup_requested": False,
+        "last_seen": T, "every_minutes": 20, "backup_requested": False, "error_code": None, "port": 22,
     }
     for k, v in kw.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):
@@ -108,12 +108,13 @@ DESKTOP_PENDING = {"revision": 8, "pending_revision": 8, "pending_items": 1}
 def others():
     """overview__mixed 里 desktop 以外的四台电脑。"""
     return [
-       computer("laptop", online=False, state="offline", reason=OFFLINE_MSG, roots=["/home/alice"],
+       computer("laptop", online=False, state="offline", reason=OFFLINE_MSG, error_code="offline", roots=["/home/alice"],
                 last_backup="2026-12-13T09:00:00Z", last_seen="2026-12-13T09:12:00Z",
                 selection={"revision": 5, "applied_revision": 5, "items": 3, "bytes": 3_221_225_472, "files": 48_120,
                            "stats_at": "2026-12-13T09:00:00Z"},
                 vault_usage={"used": 47_244_640_256, "quota": 53_687_091_200, "percent": 88.0, "warn": True}),
        computer("studio", state="failed", reason="同步容器执行失败（退出码 1）：PVE 上保存的目录设置无效",
+                error_code="host_settings_invalid",
                 selection={"revision": 3, "applied_revision": 3, "items": 3, "bytes": 912_680_550, "files": 7_310}),
        computer("newpc", state="waiting", reason="已加入，等待第一轮备份", last_backup=None, every_minutes=None, backup_requested=True,
                 selection={"revision": 1, "applied_revision": None, "pending_revision": 1, "items": 1, "bytes": None,
@@ -135,7 +136,7 @@ fx("overview__desktop_offline", ["offline", "offline_after_dry_run"],
    "这时 widens=true 的保存要拦下",
    "GET", "/api/overview", {}, 200,
    {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [computer("desktop", online=False, state="offline", reason=OFFLINE_MSG,
-                                       last_seen="2026-12-13T11:44:00Z", selection=DESKTOP_PENDING), *others()]})
+                                       error_code="offline", last_seen="2026-12-13T11:44:00Z", selection=DESKTOP_PENDING), *others()]})
 fx("overview__quota_stopped", ["quota_stopped"], "数据集用量达到上限，已停止备份（不会删除快照）",
    "GET", "/api/overview", {}, 200, {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [
        computer("desktop", state="failed", reason="保险库数据集用量超过配额上限，已停止备份（不会删除快照）",
@@ -144,13 +145,22 @@ fx("overview__no_computers", ["no_computers"], "还没有加入任何电脑", "G
    {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": []})
 # 主管裁决：不知道根目录时不拿 / 顶替（服务端 Service._computer）
 ROOT_UNKNOWN = computer("oldpc", state="failed", reason=cvc.NO_ROOT_TEXT, roots=[], last_backup=None, last_seen=None,
-                        every_minutes=None, selection=EMPTY_SEL,
+                        every_minutes=None, port=None, selection=EMPTY_SEL,
                         vault_usage={"used": None, "quota": None, "percent": None, "warn": False, "stopped": False})
 fx("overview__root_unknown", ["root_unknown", "failed"],
    "oldpc 不知道根目录（没有加入记录，也还没有一轮连上过它）：roots 为空、state failed，说明请重新加入。"
    "页面不能拿 / 当根目录：实时浏览、预览、读取和保存勾选、立即备份都会被拒绝（live_ls__root_unknown）。"
    "离线的电脑优先显示 offline，那时 roots 也可能为空",
    "GET", "/api/overview", {}, 200, {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [computer("desktop"), ROOT_UNKNOWN]})
+fx("overview__auth_failed", ["auth_failed", "failed", "offline"],
+   "故障区分：desktop 拒绝拉取（rsync_auth）、studio 拒绝取配置（config_auth，可提示使用修复命令），laptop 离线（offline，可提示执行 sudo systemctl restart ssh）",
+   "GET", "/api/overview", {}, 200, {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [
+       computer("desktop", state="failed", error_code="rsync_auth",
+                reason="最近一次备份失败：同步容器执行失败（退出码 1）：拉取时电脑拒绝了连接"),
+       computer("studio", state="failed", error_code="config_auth", port=2222,
+                reason="最近一次备份失败：同步容器执行失败（退出码 1）：取配置时电脑拒绝了连接或回传程序运行失败（检查电脑上的 zfs-vault-agent）"),
+       computer("laptop", online=False, state="offline", error_code="offline", reason=OFFLINE_MSG, roots=["/home/alice"]),
+   ]})
 
 # ======================================================================= live ls (desktop, root /data)
 LS = "/api/live/ls"
@@ -673,11 +683,64 @@ s, b = err("too_many_requests", 429, "密码输错次数太多，请一分钟后
 fx("login__error_locked", ["login", "too_many_requests"], "输错太多次，锁一分钟", "POST", "/api/login", {"password": "又错了"}, s, b)
 fx("logout__ok", ["login"], "退出登录", "POST", "/api/logout", {}, 200, {"ok": True})
 
+# ======================================================================= change password
+PW = "/api/password"
+fx("password__ok", ["password_change"], "修改登录密码成功，其他已登录会话失效", "POST", PW,
+   {"current": "old-example-pass", "new": "new-example-password"}, 200,
+   {"ok": True, "note": "密码已修改，其他设备上的登录已失效"})
+s, b = err("wrong_current_password", 403, "现在的密码不对")
+fx("password__error_wrong_current", ["password_change"], "现在的密码不对（返回 403，不触发登出）", "POST", PW,
+   {"current": "wrong-current-pass", "new": "new-example-password"}, s, b)
+s, b = err("invalid", 422, "密码至少 10 个字符")
+fx("password__error_short", ["password_change", "invalid"], "新密码不足 10 个字符", "POST", PW,
+   {"current": "old-example-pass", "new": "short"}, s, b)
+s, b = err("too_many_requests", 429, "密码输错次数太多，请一分钟后再试")
+fx("password__error_locked", ["password_change", "too_many_requests"], "连续输错触发限速（与登录共用）", "POST", PW,
+   {"current": "locked-current-pass", "new": "new-example-password"}, s, b)
+
+# ======================================================================= remove (archive) a computer
+RM = "/api/remove"
+RM_RES = "/api/remove/result"
+RM_ID = "1765626300-abcdef0123456789"
+RM_OK = {
+    "ok": True,
+    "source": "studio",
+    "archived_dataset": "vault/archive/studio-20261213",
+    "uninstall": "sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py",
+    "note": "已移出并封存到 vault/archive/studio-20261213（已有时间点未删除）。请在那台电脑上运行卸载命令撤掉保险库授权。",
+}
+fx("remove__ok", ["remove_computer"], "移除并封存电脑成功，给出在电脑上运行的卸载命令", "POST", RM,
+   {"source": "studio", "confirm": "studio"}, 200, RM_OK)
+s, b = err("accepted_pending", 202, "已提交，PVE 还没有处理完，请稍候查看结果")
+fx("remove__pending", ["remove_computer", "accepted_pending", "remove_result"],
+   "移除操作超过 20 秒（如正在备份或重启同步容器）：返回 202 与编号，页面轮询 /api/remove/result", "POST", RM,
+   {"source": "laptop", "confirm": "laptop"}, s, {**b, "request_id": RM_ID})
+s, b = err("invalid", 422, "请输入正确的电脑名以确认移除")
+fx("remove__error_confirm_mismatch", ["remove_computer", "invalid"], "确认名与电脑名不一致", "POST", RM,
+   {"source": "studio", "confirm": "desktop"}, s, b)
+s, b = err("not_enrolled", 404, "没有这台电脑")
+fx("remove__error_not_enrolled", ["remove_computer"], "要移除的电脑不存在", "POST", RM,
+   {"source": "nobody", "confirm": "nobody"}, s, b)
+fx("remove_result__pending", ["remove_computer", "remove_result"], "移除请求还在 PVE 队列中处理", "GET", RM_RES,
+   {"id": RM_ID}, 200, {"state": "pending", "result": None, "refused": None})
+fx("remove_result__done", ["remove_computer", "remove_result"], "移除并封存已完成", "GET", RM_RES,
+   {"id": RM_ID}, 200, {"state": "done", "result": {**RM_OK, "source": "laptop",
+                                                    "archived_dataset": "vault/archive/laptop-20261213",
+                                                    "note": "已移出并封存到 vault/archive/laptop-20261213（已有时间点未删除）。请在那台电脑上运行卸载命令撤掉保险库授权。"},
+                        "refused": None})
+fx("remove_result__refused", ["remove_computer", "remove_result"], "PVE 拒绝或无法完成移除", "GET", RM_RES,
+   {"id": RM_ID}, 200, {"state": "refused", "result": None,
+                        "refused": {"code": "host_refused", "message": "快照目录正在被占用，暂时无法封存，请稍后再试"}})
+fx("remove_result__unknown", ["remove_computer", "remove_result"], "没有这次移除的记录", "GET", RM_RES,
+   {"id": "1765626300-0000000000000000"}, 200, {"state": "unknown", "result": None, "refused": None})
+
 # ======================================================================= add a computer
 CODE = "J0inC0de-Example_abcdefghijk"
 FP = ["SHA256:6m3xR5S0yW1pQ8kZ2nB7vC4dF9gH0jK1lM2nO3pQ4rS (ssh-ed25519)"]
+OLD_FP = ["SHA256:1a2b3c4d5e6f7g8h9i0j1k2l3m4n5o6p7q8r9s0t1uV (ssh-ed25519)"]
 JOIN = {"code": CODE, "state": "new", "name": "spare2", "root": "/data", "port": 22, "host": None, "expires": epoch(NOW) + 900,
-        "fingerprints": [], "has_zfs": None, "hostname": None, "steps": None, "error": None, "already_registered": False}
+        "fingerprints": [], "old_fingerprints": [], "host_key_changed": False,
+        "has_zfs": None, "hostname": None, "steps": None, "error": None, "already_registered": False, "existing": None}
 
 
 def jv(**kw):
@@ -731,6 +794,24 @@ for state, extra, note in (
        "GET", "/api/join", {"code": RJ}, 200, jv(**RJV, state=state, **extra))
 fx("join_confirm__rejoin_queued", ["join", "rejoin"], "重新加入 desktop：确认指纹一致，交给 PVE 登记", "POST", "/api/join/confirm",
    {"code": RJ}, 200, jv(**RJV, state="queued", **RJ_SEEN))
+fx("join_status__host_key_changed", ["join", "rejoin", "host_key_changed"],
+   "重装系统后主机指纹变化：页面展示新旧指纹，用户确认后替换同步容器信任的主机密钥", "GET", "/api/join",
+   {"code": RJ}, 200,
+   jv(**RJV, state="hello", **RJ_SEEN, already_registered=True, host_key_changed=True, old_fingerprints=OLD_FP))
+fx("join_confirm__replace_host_key", ["join", "rejoin", "host_key_changed"],
+   "用户核对新旧指纹后确认替换同步容器信任的主机密钥", "POST", "/api/join/confirm",
+   {"code": RJ, "replace_host_key": True}, 200, jv(**RJV, state="queued", **RJ_SEEN))
+s, b = err("conflict", 409, "这台电脑的主机指纹和原来不一致，请核对新旧指纹后确认替换")
+fx("join_confirm__error_host_key_changed", ["join", "rejoin", "host_key_changed", "conflict"],
+   "主机指纹变化时未显式确认替换会被拒绝", "POST", "/api/join/confirm",
+   {"code": "J0inC0de-Example_changed00"}, s, b)
+MM = "J0inC0de-Example_mismatch0"
+fx("join_status__name_mismatch", ["join", "name_mismatch", "failed"],
+   "电脑上已有配置的电脑名/根目录与页面不一致：当场拒绝，不进入指纹核对，给出「改用电脑上的名字」", "GET", "/api/join",
+   {"code": MM}, 200,
+   jv(code=MM, name="ubrutn", root="/data", state="failed", host="192.0.2.10", has_zfs=True, hostname="desktop",
+      existing={"name": "desktop", "root": "/data"},
+      error="这台电脑上已登记为 'desktop'（根目录 '/data'），和页面上填的 'ubrutn'（'/data'）不一样。请改用电脑上的名字重新添加"))
 fx("join_confirm__queued", ["join"], "确认指纹一致：交给 PVE 登记", "POST", "/api/join/confirm", {"code": CODE}, 200,
    jv(state="queued", host="192.0.2.21", fingerprints=FP, has_zfs=True, hostname="spare2"))
 s, b = err("expired", 410, "加入码不存在或已过期")

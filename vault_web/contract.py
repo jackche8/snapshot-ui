@@ -64,6 +64,7 @@ _WEB_ERRORS: dict[str, tuple[int, str]] = {
     "internal": (500, "页面服务内部出错"),
     "host_unavailable": (502, "宿主机暂时没有响应"),
     "wrong_password": (401, "密码不对"),
+    "wrong_current_password": (403, "现在的密码不对"),
     "too_many_requests": (429, "请求太多，请稍后再试"),
     "expired": (410, "已经过期，请在页面上重新开始"),
     # 说明换成具体原因；不知道这台电脑的根目录时（总览 roots 为空）是 common.NO_ROOT_TEXT，
@@ -104,6 +105,7 @@ def error_body(code: str, message: str | None = None, request_id: str | None = N
 # ---------------------------------------------------------------- 枚举和上限
 
 COMPUTER_STATES = ("ok", "partial", "failed", "offline", "waiting", "stale", "empty")
+COMPUTER_ERROR_CODES = ("offline", *cvc.SYNC_ERROR_CODES)
 ENTRY_TYPES = ("file", "dir", "link", "special")
 EXCLUDED_BY = ("builtin", "gitignore", "dir_rule")
 CHECK_STATES = ("all", "partial", "none", "blocked")
@@ -290,6 +292,8 @@ COMPUTER = {
     "last_seen": nullable("iso"),          # 最后一次连上这台电脑的时间（离线时页面显示「最后在线」）
     "every_minutes": nullable("int"),      # 备份间隔（分钟），取自最近一轮；还没有轮次、或那一轮没取到电脑的设置时为 null
     "backup_requested": "bool",            # 页面请求的「立即备份」还没被宿主机处理（A 版规则，最多显示一小时）
+    "error_code": nullable(enum(*COMPUTER_ERROR_CODES)),  # 结构化故障码（offline 或同步容器码表），用于区分提示
+    "port": nullable("int"),               # 这台电脑的 SSH 端口（来自加入记录，供卡片生成修复命令）
 }
 # retention：保留规则只有一条、写死在宿主机的程序里（common.RETENTION_TEXT），页面原样显示，不能修改（_check_overview）
 OVERVIEW = {"now": "iso", "retention": "str", "computers": list_of(COMPUTER)}
@@ -400,15 +404,25 @@ RESTORE_COMMAND = {"command": "str", "expires": "epoch", "note": "str"}
 BACKUP_NOW = {"ok": "true", "note": "str"}
 OK = {"ok": "true"}
 
-# ---- 登录和添加电脑（A 版原样）
+# ---- 登录、改密码、移除电脑和添加电脑
 SESSION = {"logged_in": "bool", "password_set": "bool"}
+PASSWORD_BODY = {"current": "str", "new": "str"}
+PASSWORD_OK = {"ok": "true", "note": "str"}
+REMOVE_BODY = {"source": "source", "confirm": "str"}
+REMOVE_OK = {"ok": "true", "source": "source", "archived_dataset": "str", "uninstall": "str", "note": "str"}
+REMOVE_RESULT_STATES = ("pending", "done", "refused", "unknown")
+REMOVE_RESULT = {"state": enum(*REMOVE_RESULT_STATES), "result": nullable(REMOVE_OK),
+                 "refused": nullable({"code": enum(*ERRORS), "message": "str"})}
 JOIN_START_BODY = {"name": "str", "root": "str", "host": nullable("str"), "port": "int"}
 JOIN_CODE = {"code": "join_code"}
+JOIN_CONFIRM_BODY = {"code": "join_code", "replace_host_key": opt("bool")}
+JOIN_EXISTING = {"name": "source", "root": "abs_path"}
 JOIN_VIEW = {
     "code": "join_code", "state": enum(*JOIN_STATES), "name": "source", "root": "abs_path", "port": "int",
-    "host": nullable("str"), "expires": "epoch", "fingerprints": list_of("str", 4), "has_zfs": nullable("bool"),
-    "hostname": nullable("str"), "steps": nullable(map_of("str", 12)), "error": nullable("str"),
-    "already_registered": "bool",
+    "host": nullable("str"), "expires": "epoch", "fingerprints": list_of("str", 4),
+    "old_fingerprints": list_of("str", 8), "host_key_changed": "bool",
+    "has_zfs": nullable("bool"), "hostname": nullable("str"), "steps": nullable(map_of("str", 12)),
+    "error": nullable("str"), "already_registered": "bool", "existing": nullable(JOIN_EXISTING),
 }
 JOIN_START = {**JOIN_VIEW, "command": "str", "uninstall": "str"}
 
@@ -432,10 +446,13 @@ ENDPOINTS: dict[tuple[str, str], tuple[Any, Any]] = {
     ("POST", "/api/backup-now"): (SOURCE_QUERY, BACKUP_NOW),
     ("GET", "/api/session"): ({}, SESSION),
     ("POST", "/api/login"): ({"password": "str"}, OK),
+    ("POST", "/api/password"): (PASSWORD_BODY, PASSWORD_OK),
     ("POST", "/api/logout"): ({}, OK),
+    ("POST", "/api/remove"): (REMOVE_BODY, REMOVE_OK),
+    ("GET", "/api/remove/result"): ({"id": "request_id"}, REMOVE_RESULT),
     ("POST", "/api/join"): (JOIN_START_BODY, JOIN_START),
     ("GET", "/api/join"): (JOIN_CODE, JOIN_VIEW),
-    ("POST", "/api/join/confirm"): (JOIN_CODE, JOIN_VIEW),
+    ("POST", "/api/join/confirm"): (JOIN_CONFIRM_BODY, JOIN_VIEW),
     ("POST", "/api/join/cancel"): (JOIN_CODE, OK),
 }
 REQUESTS: dict[tuple[str, str], Any] = {k: req for k, (req, _resp) in ENDPOINTS.items()}
@@ -461,6 +478,12 @@ def _check_overview(body: dict[str, Any]) -> list[str]:
             errs.append(f"{at}: state empty means nothing is selected")
         if c["vault_usage"]["stopped"] and not c["vault_usage"]["warn"]:
             errs.append(f"{at}: a stopped vault is also a warning")
+        if (c["error_code"] == "offline") != (c["state"] == "offline"):
+            errs.append(f"{at}: error_code offline goes with state offline and only with it")
+        if c["error_code"] is not None and c["error_code"] != "offline" and c["state"] != "failed":
+            errs.append(f"{at}: non-offline error_code is only reported when state is failed")
+        if c["port"] is not None and not 1 <= c["port"] <= 65535:
+            errs.append(f"{at}: port must be in 1..65535")
     return errs
 
 
@@ -615,8 +638,28 @@ def _check_selection_result(body: dict[str, Any]) -> list[str]:
     return _check_selection_post(saved, None)
 
 
-# 没等到结果（202）时带 request_id 的接口：只有正式保存勾选。试算不落盘，没等到就是没完成，不会是 202
-PENDING_WITH_ID = {("POST", "/api/selection")}
+def _check_remove_result(body: dict[str, Any]) -> list[str]:
+    state, result, refused = body["state"], body["result"], body["refused"]
+    if (result is not None) != (state == "done") or (refused is not None) != (state == "refused"):
+        return ["result is given exactly when state is done, refused exactly when state is refused"]
+    if refused is not None and ERROR_STATUS[refused["code"]] == 202:
+        return ["a submission that is not finished is state pending, not a refusal"]
+    return []
+
+
+def _check_join_view(body: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    if body["host_key_changed"] and not (body["already_registered"] and body["state"] == "hello"):
+        errs.append("host_key_changed is true only while an already-registered join waits in state hello")
+    if not body["host_key_changed"] and body["old_fingerprints"]:
+        errs.append("old_fingerprints is only given when host_key_changed is true")
+    if body["existing"] is not None and (body["state"] != "failed" or body["fingerprints"]):
+        errs.append("existing is only given when hello failed before fingerprint verification")
+    return errs
+
+
+# 没等到结果（202）时带 request_id 的接口：正式保存勾选和移除电脑。试算不落盘，不会是 202
+PENDING_WITH_ID = {("POST", "/api/selection"), ("POST", "/api/remove")}
 
 
 def _check_error(method: str, path: str, status: int, body: dict[str, Any], request: Any) -> list[str]:
@@ -645,6 +688,10 @@ _RESPONSE_CHECKS: dict[tuple[str, str], Callable[[dict[str, Any], Any], list[str
     ("GET", "/api/ls"): lambda body, _req: _check_history_ls(body),
     ("GET", "/api/preview"): lambda body, _req: _check_history_preview(body),
     ("GET", "/api/history"): lambda body, _req: _check_folder_history(body),
+    ("GET", "/api/remove/result"): lambda body, _req: _check_remove_result(body),
+    ("POST", "/api/join"): lambda body, _req: _check_join_view(body),
+    ("GET", "/api/join"): lambda body, _req: _check_join_view(body),
+    ("POST", "/api/join/confirm"): lambda body, _req: _check_join_view(body),
 }
 
 

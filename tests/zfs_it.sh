@@ -17,12 +17,13 @@
 #     B11 (`env` override + rc=1 + reason/state/snapshot count assertions),
 #     every round's record checked where the PVE page reads it (<web dir>/status/<name>.json, schema 4),
 #     the fixed retention (7 days keep every round, then one per day forever) on real snapshots and holds,
-#     [15a/19] the hand delete command (list, refusals, preview, delete --yes),
-#     v2 [16/19]–[18a/19]: history browsing through the real gate (ZFS snapshot automount under the mirror root)
+#     [15a/20] the hand delete command (list, refusals, preview, delete --yes),
+#     v2 [16/20]–[18a/20]: history browsing through the real gate (ZFS snapshot automount under the mirror root)
 #     followed by a synced round; unchecking; include-mode merge; zfs diff;
-#     [18b/19] an install stopped before the host's code-vault-snap (BASELINE_REV code-vault-snap, v2 common,
-#     v2 container) cannot back up; [19/19] rollback.sh --programs with a computer already upgraded fails its rounds
-#     and deletes nothing, and installing again backs up.
+#     [18b/20] an install stopped before the host's code-vault-snap (BASELINE_REV code-vault-snap, v2 common,
+#     v2 container) cannot back up; [19/20] rollback.sh --programs with a computer already upgraded fails its rounds
+#     and deletes nothing, and installing again backs up; [20/20] real ZFS remove/archive (with active snapshot
+#     automount), same-name rejoin from an empty dataset, and second same-day archive (-2 suffix).
 # The computer's own programs (zfs-autosnap, -admin, zfs-vault-agent) run from a separate copy (pc-sys), so the
 # host and container program swaps of [18b]/[19] never touch the computer's side.
 # Run as root by supervisor: `sudo bash tests/zfs_it.sh`
@@ -91,6 +92,9 @@ cleanup() {
   for pool in "$VAULT_POOL" "$SRC_POOL"; do
     if [[ "$pool" == snapui-it-* ]] && zpool list -H -o name "$pool" >/dev/null 2>&1; then
       zpool destroy -f "$pool"
+    fi
+    if [[ "$pool" == snapui-it-* && -d "/${pool}" ]]; then
+      rm -rf "/${pool}"
     fi
   done
   if [[ "$WORK_DIR" == /var/tmp/snapui-it/run-* && -d "$WORK_DIR" ]]; then
@@ -178,7 +182,7 @@ fi
 
 truncate -s 160M "${WORK_DIR}/src.img" "${WORK_DIR}/vault.img"
 
-echo "[1/19] Creating temporary file-backed ZFS pools with vault/sources + 2 distinct-UID 0700 child datasets (${UID_DESK}, ${UID_LAP})"
+echo "[1/20] Creating temporary file-backed ZFS pools with vault/sources + 2 distinct-UID 0700 child datasets (${UID_DESK}, ${UID_LAP})"
 zpool create -f -o ashift=12 -R "${WORK_DIR}/mnt-src" "$SRC_POOL" "${WORK_DIR}/src.img"
 zfs create -o mountpoint=/data "${SRC_POOL}/data"
 zfs create -o mountpoint=/home "${SRC_POOL}/home"
@@ -294,7 +298,7 @@ cat > "$SRC_CONFIG_LAP" <<EOF
 EOF
 chmod 0644 "$SRC_CONFIG_DESK" "$SRC_CONFIG_LAP"
 
-echo "[2/19] Testing zfs-autosnap-admin (seed-map, B9 unmounted child rejection, strict paths, dir_excludes, vault-set without keep_*)"
+echo "[2/20] Testing zfs-autosnap-admin (seed-map, B9 unmounted child rejection, strict paths, dir_excludes, vault-set without keep_*)"
 zfs create -o mountpoint=/data/unmchild "${SRC_POOL}/data/unmchild"
 zfs unmount "${SRC_POOL}/data/unmchild"
 set +e
@@ -342,7 +346,7 @@ assert vault["every_minutes"] == 20, vault
 PY2
 echo "PASS: zfs-autosnap-admin privileged config operations & B9 seed-map; vault-set refuses the retired keep_* settings"
 
-echo "[3/19] Testing unprivileged vault-check-dir & vault-preview (incl. B9 complete=false on rc=23)"
+echo "[3/20] Testing unprivileged vault-check-dir & vault-preview (incl. B9 complete=false on rc=23)"
 if [[ -d /data ]]; then
   PREVIEW_NS_SH="${WORK_DIR}/bin/run_preview_ns.sh"
   cat > "$PREVIEW_NS_SH" <<'EOF'
@@ -402,7 +406,7 @@ else
   echo "WARN: /data mountpoint not present on host; skipping unshare -m vault-preview check"
 fi
 
-echo "[4/19] Testing zfs-autosnap (migration, P1-5 unmount guard, P1-6 clock rollback) and replace-dir"
+echo "[4/20] Testing zfs-autosnap (migration, P1-5 unmount guard, P1-6 clock rollback) and replace-dir"
 zfs snapshot "${SRC_POOL}/data@auto-hourly-20261201-0000"
 sleep 1
 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" ZFS_AUTOSNAP_STATUS="$SRC_STATUS" \
@@ -438,7 +442,7 @@ PKEXEC_UID=1000 ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${PC_SYS_DIR}/zfs-autosnap-admin" replace-dir "${WORK_DIR}/mnt-src/home/spp" "${WORK_DIR}/mnt-src/alt/sub" >/dev/null
 echo "PASS: zfs-autosnap and replace-dir"
 
-echo "[5/19] Testing zfs-vault-agent: config (B4 source_name, no keep_* left) is all it answers; report, id refused, nothing written"
+echo "[5/20] Testing zfs-vault-agent: config (B4 source_name, no keep_* left) is all it answers; report, id refused, nothing written"
 SSH_ORIGINAL_COMMAND="config" ZFS_AUTOSNAP_CONFIG="$SRC_CONFIG_DESK" \
   "${PC_SYS_DIR}/zfs-vault-agent" | python3 -c '
 import json, sys
@@ -463,7 +467,7 @@ set -e
 [[ -z "$(ls -A "$AGENT_TRAP")" ]] || { echo "FAIL: the agent wrote on the computer: $(ls -A "$AGENT_TRAP")" >&2; exit 1; }
 echo "PASS: zfs-vault-agent"
 
-echo "[6/19] Setting up host-driven pct wrapper (env -i + shim), real cgroup v2 (${SELF_CGROUP}), and testing B11 zfs_admin_snapshot guard"
+echo "[6/20] Setting up host-driven pct wrapper (env -i + shim), real cgroup v2 (${SELF_CGROUP}), and testing B11 zfs_admin_snapshot guard"
 FAKE_LVS="${WORK_DIR}/bin/fake-lvs"
 cat > "$FAKE_LVS" <<'EOF'
 #!/usr/bin/env bash
@@ -544,6 +548,12 @@ hosts = {
         "pull_key": "${WORK_DIR}/ct/keys/laptop/id_pull",
         "report_key": "${WORK_DIR}/ct/keys/laptop/id_report",
     },
+    ("192.0.2.22", 2222): {
+        "cfg": "${SRC_CONFIG_LAP}",
+        "rr": "${WORK_DIR}/mnt-src/home/alice",
+        "pull_key": "/var/lib/code-vault-sync/laptop/.ssh/pull_key",
+        "report_key": "/var/lib/code-vault-sync/laptop/.ssh/report_key",
+    },
 }
 h = hosts.get((host, port))
 if not h:
@@ -602,8 +612,8 @@ case "\$ct_user" in
     run_gid="${GID_DESK}"
     ;;
   vs-laptop)
-    run_uid="${UID_LAP}"
-    run_gid="${GID_LAP}"
+    run_uid="\${IT_LAP_UID_OVERRIDE:-${UID_LAP}}"
+    run_gid="\${IT_LAP_UID_OVERRIDE:-${GID_LAP}}"
     ;;
   *)
     echo "fake-pct: unknown container user: \${ct_user}" >&2
@@ -743,7 +753,7 @@ grep -q "zfs_admin_snapshot" "$ADM_ERR_LOG" || { echo "FAIL: B11 stderr missing 
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 0 ]]
 echo "PASS: B11 zfs_admin_snapshot=1 rejected cleanly (rc=1, reason verified, state & snapshots unchanged)"
 
-echo "[7/19] Testing R11-1 nested mount rejection: host pct storage:vol check + REAL nested ZFS dataset in private unshare -m"
+echo "[7/20] Testing R11-1 nested mount rejection: host pct storage:vol check + REAL nested ZFS dataset in private unshare -m"
 # 7a) Host-side pct config with `storage:vol,mp=/mirror/desktop/data` -> rejected BEFORE pct, 0 snapshots!
 NESTED_PCT_CONF="${WORK_DIR}/etc-host/120-nested.conf"
 NESTED_SNAP_CFG="${WORK_DIR}/etc-host/snap-nested.json"
@@ -802,7 +812,7 @@ rm -rf "${VAULT_MNT_DESK}/data"
 zfs destroy -f "${VAULT_POOL}/nested-decoy"
 echo "PASS: R11-1 host pct storage:vol AND real container nested ZFS dataset (unshare -m) both rejected with ZERO rsync writes and ZERO snapshots"
 
-echo "[8/19] Testing R10-2 negative case: sync shim writing to wrong directory -> missing .code-vault-run -> failed, ZERO snapshots"
+echo "[8/20] Testing R10-2 negative case: sync shim writing to wrong directory -> missing .code-vault-run -> failed, ZERO snapshots"
 WRONG_MIRROR="${WORK_DIR}/wrong-mirror"
 mkdir -p "${WRONG_MIRROR}/desktop" "${WRONG_MIRROR}/laptop"
 chown "${UID_DESK}:${GID_DESK}" "${WRONG_MIRROR}/desktop"
@@ -828,7 +838,7 @@ for p in sys.argv[1:]:
 PY
 echo "PASS: R10-2 wrong-mirror sync cleanly rejected with status=failed and ZERO snapshots"
 
-echo "[9/19] Running host-driven 2-source sync+snap (.code-vault-run verified, codevault:complete=1, codevault:age_clock set, schema-4 record on the PVE page, privacy isolation)"
+echo "[9/20] Running host-driven 2-source sync+snap (.code-vault-run verified, codevault:complete=1, codevault:age_clock set, schema-4 record on the PVE page, privacy isolation)"
 run_snap_as_root "$T_DAY0"
 
 DST_DESK_PROJ="${VAULT_MNT_DESK}/data/projects"
@@ -932,7 +942,7 @@ assert sorted(d["report"]["effective_config"]["dirs"]) == ["/data/backup", "/dat
 PY
 echo "PASS: host-driven 2-source sync+snap (.code-vault-run, codevault:complete=1, schema-4 record on the PVE page, privacy isolation)"
 
-echo "[10/19] Testing R9-1 pre-sync min_interval throttle with a pending \"back up now\" from the PVE page (sync NOT invoked, ZERO pct calls, no new record)"
+echo "[10/20] Testing R9-1 pre-sync min_interval throttle with a pending \"back up now\" from the PVE page (sync NOT invoked, ZERO pct calls, no new record)"
 # The page's "back up now" goes through the real code-vault-intake, as the gate hands it over (systemctl is a no-op).
 WEB_REQUESTS=0
 web_backup_now() {  # web_backup_now <source>
@@ -964,7 +974,7 @@ assert "awaiting_snapshot" not in st, st
 PY
 echo "PASS: R9-1 pre-sync throttling skipped sync cleanly with zero pct calls"
 
-echo "[11/19] Testing the page's \"back up now\" (desktop runs before its 20 minutes), R9-5 partial snapshot (codevault:complete=0, host template anomaly reason) and same-day complete-first retention at monotonic Day 8"
+echo "[11/20] Testing the page's \"back up now\" (desktop runs before its 20 minutes), R9-5 partial snapshot (codevault:complete=0, host template anomaly reason) and same-day complete-first retention at monotonic Day 8"
 sleep 2
 # +700 s: desktop's 20 minutes are not up, the page's request (left pending by [10]) runs it; laptop is not due.
 # Create an unreadable file in /data/backup so /data/projects succeeds (rc=0) while /data/backup fails (rc=23) -> PARTIAL!
@@ -1024,7 +1034,7 @@ LAP_CNT_D8="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop
 [[ "$LAP_CNT_D8" -eq 1 ]]
 echo "PASS: R9-5 same-day complete snapshot preserved over partial at monotonic Day 8 (and offline laptop untouched)"
 
-echo "[12/19] Testing R10-1 real cgroup v2 scoping (same-UID process in sibling cgroup NOT killed; pre-sync residual fails round) + monotonic Day 40: one point per day kept forever"
+echo "[12/20] Testing R10-1 real cgroup v2 scoping (same-UID process in sibling cgroup NOT killed; pre-sync residual fails round) + monotonic Day 40: one point per day kept forever"
 # Create a transient sibling cgroup v2 directly via kernel cgroupfs (ZERO X/display/dbus sessions!).
 OTHER_CG_DIR="/sys/fs/cgroup/snapui-it-other-${RUN_ID}"
 mkdir "$OTHER_CG_DIR"
@@ -1105,7 +1115,7 @@ PY
 zfs list -H -t snapshot -o name "$LAP_SNAP1" >/dev/null
 echo "PASS: R10-1 real cgroup v2 scoping verified (target-cgroup killed & failed round; sibling-cgroup survived), and at monotonic Day 40 each older day's one point is kept"
 
-echo "[13/19] Testing laptop reconnect recovery (offline rounds shown as unreachable on the page; its 40-day-old point kept; isolated record)"
+echo "[13/20] Testing laptop reconnect recovery (offline rounds shown as unreachable on the page; its 40-day-old point kept; isolated record)"
 python3 - "$STATUS_LAP" "$T_DAY40_WALL" <<'PY'
 import datetime, json, sys
 st = json.load(open(sys.argv[1]))
@@ -1134,7 +1144,7 @@ assert all(s["complete"] is True for s in rep["snapshots"]), rep["snapshots"]
 PY
 echo "PASS: laptop recovery: the page saw it offline, then a fresh isolated record; its 40-day-old point stays"
 
-echo "[14/19] Testing R17 +100y forward wall clock jump (monotonic +1200s): history preserved without prune_hold or approve-clock + run --source --no-prune"
+echo "[14/20] Testing R17 +100y forward wall clock jump (monotonic +1200s): history preserved without prune_hold or approve-clock + run --source --no-prune"
 DESK_SNAP_PRE_JUMP="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
 DESK_AGE_PRE_JUMP="$(zfs list -H -t snapshot -o codevault:age_clock "$DESK_SNAP_PRE_JUMP")"
 DESK_CNT_PRE_JUMP="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)"
@@ -1171,7 +1181,7 @@ fi
 [[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)" -eq $(( DESK_CNT_PRE_JUMP + 2 )) ]]
 echo "PASS: R17 +100y forward clock jump kept history via monotonic age_clock without prune_hold, and run --source --no-prune isolated desktop"
 
-echo "[15/19] Testing R17 wall clock rollback (back from 2126 to current epoch): sync, snapshot, and the page's record follows the newest round"
+echo "[15/20] Testing R17 wall clock rollback (back from 2126 to current epoch): sync, snapshot, and the page's record follows the newest round"
 T_ROLLBACK_1="$(( T_DAY0 + 10000 ))"
 BOOT_ROLLBACK_1="$(( BOOT_JUMP + 3600 ))"
 DESK_CNT_BEFORE_RB="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/desktop" | wc -l)"
@@ -1237,7 +1247,7 @@ for _ds in "${VAULT_POOL}/sources/desktop" "${VAULT_POOL}/sources/laptop"; do
 done
 echo "PASS: R17 wall-clock rollback continued syncing, snapshotting with vault hold, and the page's record followed each round"
 
-echo "[15a/19] The hand delete command on real ZFS: list, refusals (newest, unknown, another hold), preview, delete --yes; the next round keeps the rest"
+echo "[15a/20] The hand delete command on real ZFS: list, refusals (newest, unknown, another hold), preview, delete --yes; the next round keeps the rest"
 snap_cmd() { run_snap_subcmd "$(( T_ROLLBACK_2 + 600 ))" "$(( BOOT_ROLLBACK_2 + 600 ))" "$@"; }
 DESK_NEWEST="$(zfs list -H -t snapshot -o name -s createtxg -d 1 "${VAULT_POOL}/sources/desktop" | tail -n 1)"
 DEL_BEFORE="${WORK_DIR}/del_snaps_before"
@@ -1358,7 +1368,7 @@ PY
 
 v2_automounts() { findmnt -rn -o TARGET,SOURCE,FSTYPE | awk -v p="${VAULT_MNT_DESK}/.zfs/snapshot/" 'index($1, p) == 1'; }
 
-echo "[16/19] v2 history browsing: the gate opens a snapshot, ZFS automounts it under the mirror root; the next round still syncs"
+echo "[16/20] v2 history browsing: the gate opens a snapshot, ZFS automounts it under the mirror root; the next round still syncs"
 GATE_SNAP="$(v2_snapshots | tail -n 1)"
 GATE_SNAP="${GATE_SNAP##*@}"
 CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" python3 - "$SYS_DIR" "$GATE_SNAP" <<'PY'
@@ -1402,7 +1412,7 @@ v2_check -
 v2_automounts | grep -q . || { echo "FAIL: v2 the automount was gone before the round; nothing was tested" >&2; exit 1; }
 echo "PASS: v2 a round right after browsing history through the gate synced with the snapshot automount in place"
 
-echo "[17/19] v2 unchecking: the folder stays in the mirror and in every snapshot; changed rules raise no file-drop alarm"
+echo "[17/20] v2 unchecking: the folder stays in the mirror and in every snapshot; changed rules raise no file-drop alarm"
 SEL_BASE='{"globals":{"exclude":[".pp/tmp/",".tox/",".venv*/","node_modules/"],"keep_env":true,"respect_gitignore":true},"units":[{"path":"/data/backup","include":null,"exclude":[]},{"path":"/data/projects","include":null,"exclude":[]}]}'
 SEL_NOBIG='{"globals":{"exclude":[".pp/tmp/",".tox/",".venv*/","node_modules/"],"keep_env":true,"respect_gitignore":true},"units":[{"path":"/data/backup","include":null,"exclude":[]},{"path":"/data/projects","include":null,"exclude":["bigv2/"]}]}'
 v2_save 0 "$SEL_BASE"
@@ -1427,7 +1437,7 @@ v2_round
 v2_check 2  # the new baseline holds
 echo "PASS: v2 unchecked folder kept (mirror + snapshots + holds), no false file-drop alarm after the rules changed"
 
-echo "[18/19] v2 include mode: checking a file merges the direct child units into an include-mode unit"
+echo "[18/20] v2 include mode: checking a file merges the direct child units into an include-mode unit"
 WORK_SRC="${WORK_DIR}/mnt-src/data/work"
 mkdir -p "${WORK_SRC}/api" "${WORK_SRC}/site/tmp"
 printf 'api\n' > "${WORK_SRC}/api/a.py"
@@ -1471,7 +1481,7 @@ assert st["vault_usage"]["quota"] > 0 and st["vault_usage"]["used"] > 0, st["vau
 PY
 echo "PASS: v2 include-mode merge synced exactly the included items; sizes, applied selection and usage published"
 
-echo "[18a/19] phase-1 folder change history: real zfs diff via code-vault-live (add, mod, del, Chinese UTF-8, sensitive, truncation, pagination)"
+echo "[18a/20] phase-1 folder change history: real zfs diff via code-vault-live (add, mod, del, Chinese UTF-8, sensitive, truncation, pagination)"
 printf '中文内容\n' > "${PROJ_ROOT}/demo/说明 文件.md"
 printf 'SECRET=1\n' > "${PROJ_ROOT}/demo/.env"
 printf 'mod_for_diff\n' > "${PROJ_ROOT}/demo/app.py"
@@ -1500,7 +1510,7 @@ assert add_map.get("demo/说明 文件.md") == {"path": "demo/说明 文件.md",
 assert add_map.get("demo/.env") == {"path": "demo/.env", "op": "mod", "sensitive": True}, r_add  # demo/.env exists since the start (line 199)
 assert add_map.get("demo/app.py") == {"path": "demo/app.py", "op": "mod", "sensitive": False}, r_add
 
-# Paginate backwards with next_before to reach [17/19]'s 60-file bigv2 round (truncated=True, len==50, total>=60)
+# Paginate backwards with next_before to reach [17/20]'s 60-file bigv2 round (truncated=True, len==50, total>=60)
 rc2, d2 = ask({"v": 1, "verb": "diff", "source": "desktop", "path": "/data/projects", "before": d1["next_before"], "limit": 10})
 assert rc2 == 0 and d2["ok"] is True, d2
 assert any(r["status"] == "ok" and r["truncated"] is True and len(r["changes"]) == 50 and r["total"] >= 60 for r in d2["rounds"]), d2
@@ -1511,7 +1521,7 @@ assert rc_bad != 0 and d_bad == {"ok": False, "error": "outside_root"}, (rc_bad,
 PY
 echo "PASS: real zfs diff via code-vault-live verified add/mod/del, UTF-8 escapes, sensitive flag, 50-item truncation, pagination and root boundary"
 
-echo "[18b/19] install stopped before the host's code-vault-snap: ${BASELINE_REV} code-vault-snap with the v2 common, the container on v2; a round started anyway fails and changes nothing"
+echo "[18b/20] install stopped before the host's code-vault-snap: ${BASELINE_REV} code-vault-snap with the v2 common, the container on v2; a round started anyway fails and changes nothing"
 # deploy/pve/install.sh puts the host's common, the container's common and sync, and only then the host's
 # code-vault-snap, with the timer stopped until all four are in place: these mixed programs cannot back up.
 # tests/test_install_order_rounds.py checks each such state with fakes; this is the host one on real ZFS: a round
@@ -1538,8 +1548,8 @@ diff -q "$P3_BEFORE" <(v2_snapshots) >/dev/null || { echo "FAIL: P3 the mixed ro
 [[ "$(sha256sum < "$V2_STATUS")" == "$P3_STATUS_SUM" ]] || { echo "FAIL: P3 the mixed round wrote the page's status" >&2; exit 1; }
 echo "PASS: P3 ${BASELINE_REV} code-vault-snap with the v2 common stopped (rc=${rc_p3}): nothing pulled, no snapshot added or deleted, no record"
 
-echo "[19/19] rollback drill (rollback.sh --programs) with a computer already upgraded: its rounds fail and delete nothing; installing again backs up"
-# rollback.sh --programs unmounts the snapshot automounts the page's history browsing left ([16/19]), then puts back
+echo "[19/20] rollback drill (rollback.sh --programs) with a computer already upgraded: its rounds fail and delete nothing; installing again backs up"
+# rollback.sh --programs unmounts the snapshot automounts the page's history browsing left ([16/20]), then puts back
 # the host's code-vault-snap, the container's code-vault-sync and common, the host's common (here one directory serves
 # host and container) and the three snap.json keys install.sh had removed.  The computer stays upgraded (pc-sys): its
 # config has no keep_* any more, which ${BASELINE_REV} refuses, so every round fails until the PVE side is installed again.
@@ -1596,3 +1606,230 @@ v2_all_kept_and_held "$RB_BEFORE"
   || { echo "FAIL: the rollback and reinstall lost what v2 had backed up" >&2; exit 1; }
 status_check "$STATUS_DESK" desktop backed_up "$V2_T"
 echo "PASS: installing again after the rollback backed up at once (the page's selection, revision 4), with every earlier point kept and held"
+
+echo "[20/20] Real ZFS remove/archive (active snapshot automount -> archive mountpoint=none readonly=on + holds kept), same-name rejoin from empty dataset, and same-day -2 archive"
+# Seed web metadata for laptop so we verify every web file and the host state file move into the archive dir.
+mkdir -p "${WEB_DIR}/sources" "${WEB_DIR}/config"
+printf '{"root":"/home/alice","host":"laptop.it","port":2222}\n' > "${WEB_DIR}/sources/laptop.json"
+printf '{"schema":1,"dirs":["/home/alice/code"],"exclude":[],"dir_excludes":{},"updated_at":"2026-12-18T00:00:00Z"}\n' > "${WEB_DIR}/config/laptop.json"
+ENROLL_CFG="${WORK_DIR}/etc-host/enroll.json"
+printf '{"quota":"60M"}\n' > "$ENROLL_CFG"
+
+# Trigger a real ZFS snapshot automount under laptop's mirror root before archiving.
+LAP_PRE_SNAPS="${WORK_DIR}/lap_snaps_pre_archive"
+zfs list -H -t snapshot -o name,guid -s createtxg -d 1 "${VAULT_POOL}/sources/laptop" > "$LAP_PRE_SNAPS"
+[[ "$(wc -l < "$LAP_PRE_SNAPS")" -ge 2 ]] || { echo "FAIL: expected >=2 laptop snapshots before archive" >&2; exit 1; }
+LAP_SNAP_LAST="$(tail -n 1 "$LAP_PRE_SNAPS" | cut -f1)"
+LAP_SNAP_SHORT="${LAP_SNAP_LAST##*@}"
+ls "${VAULT_MNT_LAP}/.zfs/snapshot/${LAP_SNAP_SHORT}/data/code/laptop_app.py" >/dev/null
+findmnt -rn -o TARGET,SOURCE,FSTYPE | awk -v t="${VAULT_MNT_LAP}/.zfs/snapshot/${LAP_SNAP_SHORT}" \
+  -v s="${LAP_SNAP_LAST}" '$1 == t && $2 == s && $3 == "zfs" { found=1 } END { exit !found }' \
+  || { echo "FAIL: laptop snapshot automount not present before archive" >&2; exit 1; }
+
+# Lightweight pct shim for code-vault-intake (real zfs, real findmnt, real umount are used directly!).
+FAKE_INTAKE_PCT="${WORK_DIR}/bin/fake-intake-pct"
+cat > "$FAKE_INTAKE_PCT" <<EOF
+#!/usr/bin/python3
+import os, sys
+
+pct_conf = "${PCT_CONF}"
+sync_cfg = "${SYNC_CONFIG}"
+keys_root = "${WORK_DIR}/ct/keys"
+state_root = "${WORK_DIR}/ct/state"
+a = sys.argv[1:]
+if a[0] == "status":
+    sys.stdout.write("status: running\\n")
+elif a[0] == "config":
+    sys.stdout.write(open(pct_conf, encoding="utf-8").read())
+elif a[0] == "set":
+    lines = open(pct_conf, encoding="utf-8").read().splitlines(True)
+    if a[2] == "--delete":
+        prefix = f"{a[3]}:"
+        lines = [ln for ln in lines if not ln.startswith(prefix)]
+    else:
+        lines.append(f"{a[2][1:]}: {a[3]}\\n")
+    open(pct_conf, "w", encoding="utf-8").write("".join(lines))
+elif a[0] == "reboot":
+    pass
+elif a[0] == "exec":
+    verb, rest = a[8], a[9:]
+    if verb == "read-sync":
+        sys.stdout.write(open(sync_cfg, encoding="utf-8").read())
+    elif verb == "write-sync":
+        open(sync_cfg, "w", encoding="utf-8").write(sys.stdin.read())
+    elif verb == "remove-user":
+        name = rest[0]
+        kdir = os.path.join(keys_root, name)
+        if os.path.isdir(kdir):
+            for f in os.listdir(kdir):
+                os.unlink(os.path.join(kdir, f))
+        sfile = os.path.join(state_root, name, "sync-state.json")
+        if os.path.exists(sfile):
+            os.unlink(sfile)
+    elif verb in ("user", "pubkeys"):
+        name = rest[0]
+        sys.stdout.write(
+            f"ssh-ed25519 {'P' * 68} code-vault-pull:{name}@ct\\n"
+            f"ssh-ed25519 {'R' * 68} code-vault-report:{name}@ct\\n"
+        )
+    elif verb == "write-known-hosts":
+        kdir = os.path.join(keys_root, rest[0])
+        os.makedirs(kdir, exist_ok=True)
+        open(os.path.join(kdir, "known_hosts"), "w", encoding="utf-8").write(sys.stdin.read())
+    elif verb == "read-known-hosts":
+        kh = os.path.join(keys_root, rest[0], "known_hosts")
+        if os.path.isfile(kh):
+            sys.stdout.write(open(kh, encoding="utf-8").read())
+    elif verb == "browse-user":
+        sys.stdout.write("ok\\n")
+    elif verb == "ip":
+        sys.stdout.write("192.0.2.50\\n")
+    else:
+        sys.exit(2)
+else:
+    sys.exit(2)
+EOF
+chmod 0755 "$FAKE_INTAKE_PCT"
+
+ARCH_T="$V2_T"
+ARCH1_JSON="$(env CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" CODE_VAULT_SNAP_LOCK="$HOST_LOCK" \
+  CODE_VAULT_ENROLL_CONFIG="$ENROLL_CFG" CODE_VAULT_NOW="$ARCH_T" \
+  PCT_BIN="$FAKE_INTAKE_PCT" LOGGER_BIN=/bin/true SYSTEMCTL_BIN=/bin/true \
+  python3 "${SYS_DIR}/code-vault-intake" remove --name laptop --json)"
+read -r ARCH1_DS ARCH1_DIR < <(python3 - "$ARCH1_JSON" "${VAULT_POOL}/archive/laptop-" "${WORK_DIR}/archive/laptop-" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["ok"] is True and res["name"] == "laptop", res
+assert res["archived_dataset"].startswith(sys.argv[2]), res
+assert res["archive_dir"].startswith(sys.argv[3]), res
+print(res["archived_dataset"], res["archive_dir"])
+PY
+)
+
+# Verify ZFS archive properties, zero remaining live dataset, zero snapshot automounts, and EVERY snapshot + GUID + hold intact!
+if zfs list -H -o name "${VAULT_POOL}/sources/laptop" >/dev/null 2>&1; then
+  echo "FAIL: ${VAULT_POOL}/sources/laptop still exists after archive" >&2; exit 1
+fi
+[[ "$(zfs get -H -o value mountpoint "$ARCH1_DS")" == "none" ]] || { echo "FAIL: archive mountpoint not none" >&2; exit 1; }
+[[ "$(zfs get -H -o value readonly "$ARCH1_DS")" == "on" ]] || { echo "FAIL: archive readonly not on" >&2; exit 1; }
+[[ "$(zfs get -H -o value mounted "$ARCH1_DS")" == "no" ]] || { echo "FAIL: archive dataset still mounted" >&2; exit 1; }
+if findmnt -rn -o TARGET | grep -q "^${VAULT_MNT_LAP}/.zfs/snapshot/"; then
+  echo "FAIL: snapshot automount remained after archive" >&2; exit 1
+fi
+while IFS=$'\t' read -r _orig_snap _orig_guid; do
+  _short="${_orig_snap##*@}"
+  _arch_snap="${ARCH1_DS}@${_short}"
+  _arch_guid="$(zfs list -H -t snapshot -o guid "$_arch_snap")"
+  [[ "$_arch_guid" == "$_orig_guid" ]] || { echo "FAIL: snapshot GUID changed for ${_arch_snap}: ${_arch_guid} != ${_orig_guid}" >&2; exit 1; }
+  zfs holds -H "$_arch_snap" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
+    || { echo "FAIL: archived snapshot ${_arch_snap} lost its real vault hold!" >&2; exit 1; }
+done < "$LAP_PRE_SNAPS"
+
+# Verify snap.json, sync.json, pct conf, moved metadata files, archive.json, and rc=3 on repeat remove.
+python3 - "$SNAP_CONFIG" "$SYNC_CONFIG" "$PCT_CONF" "$WEB_DIR" "$HOST_STATE_DIR" "$ARCH1_DIR" "$ARCH1_DS" <<'PY'
+import json, os, sys
+snap_p, sync_p, pct_p, web_d, host_d, arch_d, arch_ds = sys.argv[1:]
+snap = json.load(open(snap_p))
+sync = json.load(open(sync_p))
+pct = open(pct_p).read()
+assert "laptop" not in snap["sources"] and "desktop" in snap["sources"], snap["sources"]
+assert [s["name"] for s in sync["sources"]] == ["desktop"], sync["sources"]
+assert "mp1:" not in pct and "mp0:" in pct, pct
+for kind in ("sources", "config", "status"):
+    assert not os.path.exists(os.path.join(web_d, kind, "laptop.json")), kind
+    assert os.path.isfile(os.path.join(arch_d, "web", kind, "laptop.json")), kind
+assert not os.path.exists(os.path.join(host_d, "laptop.json"))
+assert os.path.isfile(os.path.join(arch_d, "host", "laptop.json"))
+meta = json.load(open(os.path.join(arch_d, "archive.json")))
+assert meta["status"] == "archived" and meta["archived_dataset"] == arch_ds, meta
+PY
+set +e
+env CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" CODE_VAULT_SNAP_LOCK="$HOST_LOCK" \
+  CODE_VAULT_NOW="$V2_T" PCT_BIN="$FAKE_INTAKE_PCT" LOGGER_BIN=/bin/true SYSTEMCTL_BIN=/bin/true \
+  python3 "${SYS_DIR}/code-vault-intake" remove --name laptop --json >/dev/null 2>&1
+rc_repeat=$?
+set -e
+[[ "$rc_repeat" -eq 3 ]] || { echo "FAIL: repeat remove should exit 3, got ${rc_repeat}" >&2; exit 1; }
+
+# Desktop keeps backing up normally after laptop is removed.
+v2_round
+v2_check 4
+
+# Re-enroll laptop with the SAME NAME through real code-vault-intake: starts from a brand-new empty dataset.
+REJOIN_ID="9001-0000000000000001"
+python3 - "${WEB_DIR}/queue/${REJOIN_ID}.json" "$REJOIN_ID" <<'PY'
+import json, sys
+req = {
+    "kind": "join", "id": sys.argv[2], "join_id": sys.argv[2],
+    "name": "laptop", "root": "/home/alice", "host": "192.0.2.22", "port": 2222,
+    "host_keys": ["ssh-ed25519 " + "A" * 68],
+}
+json.dump(req, open(sys.argv[1], "w"), separators=(",", ":"))
+PY
+env CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" CODE_VAULT_SNAP_LOCK="$HOST_LOCK" \
+  CODE_VAULT_ENROLL_CONFIG="$ENROLL_CFG" CODE_VAULT_NOW="$V2_T" \
+  PCT_BIN="$FAKE_INTAKE_PCT" LOGGER_BIN=/bin/true SYSTEMCTL_BIN=/bin/true \
+  python3 "${SYS_DIR}/code-vault-intake"
+NEW_LAP_UID="$(python3 - "${WEB_DIR}/join/${REJOIN_ID}.json" "$SNAP_CONFIG" <<'PY'
+import json, sys
+res = json.load(open(sys.argv[1]))
+assert res["state"] == "ready" and res["adopted"] is False, res
+snap = json.load(open(sys.argv[2]))
+assert "laptop" in snap["sources"], snap["sources"]
+print(snap["sources"]["laptop"]["host_uid"])
+PY
+)"
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 0 ]] \
+  || { echo "FAIL: re-enrolled laptop dataset must start empty" >&2; exit 1; }
+
+# Select /home/alice/code on the re-enrolled laptop and run a real sync + snapshot round.
+SEL_LAP_ID="9002-0000000000000002"
+python3 - "${WEB_DIR}/queue/${SEL_LAP_ID}.json" "$SEL_LAP_ID" <<'PY'
+import json, sys
+req = {
+    "kind": "selection", "id": sys.argv[2], "source": "laptop", "base_revision": 0,
+    "selection": {
+        "globals": {"exclude": [".pp/tmp/", "node_modules/"], "keep_env": True, "respect_gitignore": True},
+        "units": [{"path": "/home/alice/code", "include": None, "exclude": []}],
+    },
+}
+json.dump(req, open(sys.argv[1], "w"), separators=(",", ":"))
+PY
+env CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" CODE_VAULT_SNAP_LOCK="$HOST_LOCK" \
+  CODE_VAULT_NOW="$V2_T" PCT_BIN="$FAKE_INTAKE_PCT" LOGGER_BIN=/bin/true SYSTEMCTL_BIN=/bin/true \
+  python3 "${SYS_DIR}/code-vault-intake"
+python3 - "${WEB_DIR}/result/${SEL_LAP_ID}.json" <<'PY'
+import json, sys
+res = json.load(open(sys.argv[1]))
+assert res.get("ok") is True and res.get("revision") == 1, res
+PY
+chmod 0755 "/${VAULT_POOL}" "/${VAULT_POOL}/sources"
+chown "${NEW_LAP_UID}:${NEW_LAP_UID}" "${WORK_DIR}/ct/state/laptop"
+V2_T="$(( V2_T + 1800 ))"
+V2_BOOT="$(( V2_BOOT + 1800 ))"
+IT_MIRROR_BASE_OVERRIDE="/${VAULT_POOL}/sources" IT_LAP_UID_OVERRIDE="$NEW_LAP_UID" \
+  run_snap_subcmd "$V2_T" "$V2_BOOT" run --source laptop
+[[ "$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop" | wc -l)" -eq 1 ]] \
+  || { echo "FAIL: re-enrolled laptop did not create 1 new snapshot" >&2; exit 1; }
+LAP_NEW_SNAP="$(zfs list -H -t snapshot -o name -d 1 "${VAULT_POOL}/sources/laptop")"
+
+# Second remove on the SAME UTC day (same ARCH_T) gets the -2 suffix; both archives keep mountpoint=none, readonly=on, holds.
+ARCH2_JSON="$(env CODE_VAULT_SNAP_CONFIG="$SNAP_CONFIG" CODE_VAULT_SNAP_LOCK="$HOST_LOCK" \
+  CODE_VAULT_ENROLL_CONFIG="$ENROLL_CFG" CODE_VAULT_NOW="$ARCH_T" \
+  PCT_BIN="$FAKE_INTAKE_PCT" LOGGER_BIN=/bin/true SYSTEMCTL_BIN=/bin/true \
+  python3 "${SYS_DIR}/code-vault-intake" remove --name laptop --json)"
+ARCH2_DS="$(python3 - "$ARCH2_JSON" "$ARCH1_DS" <<'PY'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["ok"] is True and res["archived_dataset"] == f"{sys.argv[2]}-2", res
+print(res["archived_dataset"])
+PY
+)"
+[[ "$(zfs get -H -o value mountpoint "$ARCH2_DS")" == "none" ]]
+[[ "$(zfs get -H -o value readonly "$ARCH2_DS")" == "on" ]]
+[[ "$(zfs get -H -o value mounted "$ARCH2_DS")" == "no" ]]
+zfs holds -H "${ARCH2_DS}@${LAP_NEW_SNAP##*@}" | awk -F'\t' '$2 == "vault" { found=1 } END { exit !found }' \
+  || { echo "FAIL: second archive snapshot lost its real vault hold!" >&2; exit 1; }
+# First archive still intact.
+[[ "$(zfs list -H -t snapshot -o name -d 1 "$ARCH1_DS" | wc -l)" -eq "$(wc -l < "$LAP_PRE_SNAPS")" ]]
+echo "PASS: real ZFS archive unmounted automounts, kept every snapshot+GUID+hold under ${ARCH1_DS} (mountpoint=none, readonly=on), allowed same-name rejoin from empty dataset, and suffixed same-day second archive as ${ARCH2_DS}"

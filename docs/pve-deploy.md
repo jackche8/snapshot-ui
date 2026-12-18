@@ -41,17 +41,17 @@
 
 | 红线 | 靠什么保证 | 测试 |
 |---|---|---|
-| 网页和它的接口没有删除快照、释放锁、改保留规则的能力 | 网页的接口是一张写死的表（`vault_web/server.py` 的 `ROUTES`），小接口的也是（`system/code-vault-gate` 的 `ROUTES`）：只有读，加上往队列里放三种请求（改目录和排除规则、立即备份、添加电脑）。处理请求的 `code-vault-intake` 只调用 `zfs list` 和 `zfs create`，不改 `snap.json`；保留规则写死在程序里（最近 7 天的时间点全部保留，更早的每天留一份，永久保留），没有任何设置能改它 | `tests/test_vault_gate.py`（接口表、源码里没有删除类调用）、`tests/test_vault_intake.py`（只用两个 zfs 动词、`snap.json` 不变）、`tests/test_vault_retention.py`（保留规则）、`tests/test_vault_web.py::test_the_page_interface_is_a_closed_list_with_nothing_destructive`、`tests/test_pve_deploy.py::test_no_deploy_script_contains_a_destructive_command` |
+| 网页和它的接口没有删除快照、释放锁、改保留规则的能力 | 网页的接口是一张写死的表（`vault_web/server.py` 的 `ROUTES`），小接口的也是（`system/code-vault-gate` 的 `ROUTES`）：只有读，加上往队列里放四种请求（改勾选、立即备份、添加/重新加入电脑、移除并封存电脑）。处理请求的 `code-vault-intake` 只允许 `zfs list`、`zfs create`、`zfs rename` 到 `vault/archive/` 下以及对封存数据集 `zfs set mountpoint=none`/`readonly=on`，绝不调用 `zfs destroy`/`release`/`rollback`；保留规则写死在程序里（最近 7 天的时间点全部保留，更早的每天留一份，永久保留），没有任何设置能改它 | `tests/test_vault_gate.py`（接口表、源码里没有删除类调用）、`tests/test_vault_intake.py`（只用四个受限 zfs 动词与封存校验）、`tests/test_vault_retention.py`（保留规则）、`tests/test_vault_web.py::test_the_page_interface_is_a_closed_list_with_nothing_destructive`、`tests/test_pve_deploy.py::test_no_deploy_script_contains_a_destructive_command` |
 | 从网页移除一个目录，只停止以后的同步；已有历史照常保留 | 移除目录只改「下一轮同步哪些目录」。清理快照只由宿主机按保留规则做，和目录列表无关 | `tests/test_vault_web.py`（移除目录后旧时间点仍可浏览和找回）、`tests/test_vault_intake.py` |
-| 网页容器被攻破，也不能影响宿主机上的快照 | 容器是非特权的，没有 ZFS 工具，没有挂保险库。它能做的只有调用小接口：读，和排队上面三种请求。「立即备份」受宿主机最小间隔限制，不能用来刷请求。排队的请求数有上限（200） | `tests/test_vault_gate.py`、`tests/test_vault_intake.py`、`verify.sh` 的越权请求探测 |
+| 网页容器被攻破，也不能影响宿主机上的快照 | 容器是非特权的，没有 ZFS 工具，没有挂保险库。它能做的只有调用小接口：读，和排队上面四种请求。「移除电脑」只会只读封存到 `vault/archive/`，不删快照和锁；「立即备份」受宿主机最小间隔限制，不能用来刷请求。排队的请求数有上限（200） | `tests/test_vault_gate.py`、`tests/test_vault_intake.py`、`verify.sh` 的越权请求探测 |
 | 网页容器读不到任何电脑的拉取密钥 | 密钥在同步容器里。小接口只能打开 `snap.json` 登记的挂载点下的快照目录，路径逐级打开、不跟随符号链接；它的账号进不了 `/etc/pve`、`/root`、`/etc/ssh`、同步容器的根文件系统（见「小接口的加固」） | `tests/test_vault_gate.py`（路径越界、符号链接、时间点名越界）、`tests/test_pve_deploy.py`（推进网页容器的文件里没有同步程序和密钥） |
 | 电脑上的 AI 直接调用这些接口 | 页面要登录（密码在安装时生成）；会改东西的请求要带页面自己的请求头并且来源一致。即使拿到登录状态，能做的也只是上表里的事：没有任何地址能删除、解锁或缩短保留 | `tests/test_vault_web.py`（未登录 401、跨站请求被拒、5 次错密码锁 60 秒） |
 
 还有三条设计上的限制：
 
-- **网页不能移除一台电脑**，也不能改配额。添加电脑只新建数据集，不改已有的。
-- **加入码**只能绑定第一台报到的电脑，24 小时有效，用过即废。页面先显示那台电脑的主机指纹，你确认之后宿主机才开始登记。
-- **已登记的电脑不会被同名的另一台顶替**：重复加入时，同步容器里已经信任的主机密钥必须都在这次报到的密钥里，否则拒绝。
+- **网页移除电脑只做只读封存，不删除数据**，也不能改配额。数据集改名到 `vault/archive/<名>-<YYYYMMDD>` 并设 `mountpoint=none`、`readonly=on`，保留全部历史快照和锁；之后可用同一名字从空数据集重新添加。
+- **加入码**只能绑定第一台报到的电脑，24 小时有效，用过即废。电脑报到时若本机配置里已登记了不同的电脑名或根目录，页面当场拒绝而不进入指纹核对；核对一致并确认之后宿主机才开始登记。
+- **已登记的电脑不会被静默顶替**：同名重新加入时，同步容器的 `known_hosts` 是唯一权威来源；主机密钥变化（例如电脑重装系统）时默认拒绝不改动，页面展示新旧指纹、经用户显式确认替换后才更新同步容器信任的主机密钥与浏览副本。
 
 ## 装了什么
 
@@ -167,6 +167,8 @@ zpool create -o ashift=12 -O compression=lz4 -O atime=off -O mountpoint=none vau
 
 ### 改登录密码
 
+登录后在页面设置面板里直接改密码（需输入现密码，新密码至少 10 个字符，改完其他已登录会话失效）。忘记密码时可在 PVE 宿主机命令行重设：
+
 ```bash
 printf '%s\n' '新密码至少十个字符' | pct exec 121 -- runuser -u vaultweb -- \
   env VAULT_WEB_STATE=/var/lib/vault-web PYTHONPATH=/opt/snapshot-ui python3 -B -m vault_web set-password
@@ -206,7 +208,7 @@ printf '%s\n' '新密码至少十个字符' | pct exec 121 -- runuser -u vaultwe
 sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py
 ```
 
-它删掉两行授权和这条命令装上的东西，把被替换的文件放回去。它不删本机快照，不动 `/etc/zfs-autosnap/config.json`；PVE 上已有的时间点照常按保留规则保留。
+它只撤掉保险库部分（两行自己写入的授权、`zfs-vault-agent`、`code-vault-restore`、`vault-managed.json`、它新建的 `zfsbackup` 账号），不还原旧 agent；保留本机 ZFS 自动快照程序与定时器、`code_vault_common.py`（本机快照管理命令依赖它）、本机快照和 `/etc/zfs-autosnap/config.json`；PVE 上已有的备份历史不受影响。
 
 **加入之后，保险库备份哪些目录、排除哪些，在 PVE 页面上管理。** 电脑上的本机页面会显示这一点并给出 PVE 页面的地址，不再接受这几项修改（避免两边各改各的）。在页面上第一次修改之前，沿用电脑自己原来的目录列表。
 

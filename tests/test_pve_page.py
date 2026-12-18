@@ -450,7 +450,7 @@ def poll(t: Ui, api: FakeApi) -> None:
 def _handled(t: Ui, api: FakeApi, extra: dict[str, dict[str, Any]] | None = None) -> None:
     """发一次可观察的总览轮询，确认之前所有异步回答与微任务都已处理完毕。"""
     n = len(api.answered("GET", "/api/overview"))
-    overview_says(api, overview_with({**(extra or {}), "studio": {"state": "ok", "reason": None}}))
+    overview_says(api, overview_with({**(extra or {}), "studio": {"state": "ok", "reason": None, "error_code": None}}))
     with t.pg.expect_response(lambda r: "/api/overview" in r.url):
         poll(t, api)
     until(lambda: len(api.answered("GET", "/api/overview")) > n, "overview handled")

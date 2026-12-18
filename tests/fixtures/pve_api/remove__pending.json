@@ -1,0 +1,29 @@
+{
+ "name": "remove__pending",
+ "states": [
+  "remove_computer",
+  "accepted_pending",
+  "remove_result"
+ ],
+ "note": "移除操作超过 20 秒（如正在备份或重启同步容器）：返回 202 与编号，页面轮询 /api/remove/result",
+ "request": {
+  "method": "POST",
+  "path": "/api/remove",
+  "body": {
+   "source": "laptop",
+   "confirm": "laptop"
+  }
+ },
+ "response": {
+  "status": 202,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "accepted_pending",
+    "message": "已提交，PVE 还没有处理完，请稍候查看结果"
+   },
+   "request_id": "1765626300-abcdef0123456789"
+  }
+ }
+}

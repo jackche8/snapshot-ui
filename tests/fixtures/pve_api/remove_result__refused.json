@@ -1,0 +1,27 @@
+{
+ "name": "remove_result__refused",
+ "states": [
+  "remove_computer",
+  "remove_result"
+ ],
+ "note": "PVE 拒绝或无法完成移除",
+ "request": {
+  "method": "GET",
+  "path": "/api/remove/result",
+  "query": {
+   "id": "1765626300-abcdef0123456789"
+  }
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "state": "refused",
+   "result": null,
+   "refused": {
+    "code": "host_refused",
+    "message": "快照目录正在被占用，暂时无法封存，请稍后再试"
+   }
+  }
+ }
+}

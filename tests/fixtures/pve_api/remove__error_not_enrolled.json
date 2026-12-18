@@ -1,0 +1,26 @@
+{
+ "name": "remove__error_not_enrolled",
+ "states": [
+  "remove_computer"
+ ],
+ "note": "要移除的电脑不存在",
+ "request": {
+  "method": "POST",
+  "path": "/api/remove",
+  "body": {
+   "source": "nobody",
+   "confirm": "nobody"
+  }
+ },
+ "response": {
+  "status": 404,
+  "delay_ms": 0,
+  "body": {
+   "ok": false,
+   "error": {
+    "code": "not_enrolled",
+    "message": "没有这台电脑"
+   }
+  }
+ }
+}

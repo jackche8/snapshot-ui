@@ -23,11 +23,14 @@
    "host": null,
    "expires": 1797163200,
    "fingerprints": [],
+   "old_fingerprints": [],
+   "host_key_changed": false,
    "has_zfs": null,
    "hostname": null,
    "steps": null,
    "error": null,
-   "already_registered": false
+   "already_registered": false,
+   "existing": null
   }
  }
 }

@@ -95,7 +95,7 @@ def test_gate_interface_is_read_plus_three_requests_and_nothing_else(rig: Rig) -
         ("GET", "/v1/history"), ("GET", "/v1/join"), ("GET", "/v1/result"), ("GET", "/v1/file"),
         ("GET", "/v1/tar"), ("POST", "/v1/requests"), ("GET", "/v1/live/ls"), ("GET", "/v1/live/preview"),
     }
-    assert rig.gate.REQUEST_KINDS == ("selection", "backup_now", "join")
+    assert rig.gate.REQUEST_KINDS == ("selection", "backup_now", "join", "remove")
     for method in ("DELETE", "PUT", "PATCH"):
         assert rig.call(method, "/v1/snapshots?source=desktop")[0] == 501
     for url in ("/v1/destroy", "/v1/release", "/v1/retention", "/v1/hold", "/v1/keep", "/"):
@@ -212,6 +212,13 @@ def test_gate_queues_requests_and_shows_status_files(rig: Rig) -> None:
     queued = json.loads((rig.web / "queue" / f"{request_id}.json").read_text())
     assert queued == {"kind": "backup_now", "source": "desktop", "id": request_id}
     assert rig.call("POST", "/v1/requests", {"kind": "backup_now", "source": "nobody"})[0] == 404
+    status, rm_payload, _ = rig.call("POST", "/v1/requests", {"kind": "remove", "source": "laptop"})
+    assert status == 200
+    rm_id = json.loads(rm_payload)["id"]
+    assert json.loads((rig.web / "queue" / f"{rm_id}.json").read_text()) == {
+        "kind": "remove", "source": "laptop", "id": rm_id}
+    (rig.web / "queue" / f"{rm_id}.json").unlink()
+    assert rig.call("POST", "/v1/requests", {"kind": "remove", "source": "nobody"})[0] == 404
     # The answer says whether the request still waits in the queue: intake writes its result before it takes the
     # request out, so "not queued and no result" is "the host holds nothing for this id", never "not yet".
     assert rig.get(f"/v1/result?id={request_id}") == (200, {"result": None, "queued": True})

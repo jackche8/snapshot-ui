@@ -52,7 +52,9 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": 20,
-     "backup_requested": false
+     "backup_requested": false,
+     "error_code": null,
+     "port": 22
     },
     {
      "name": "laptop",
@@ -82,7 +84,9 @@
      },
      "last_seen": "2026-12-13T09:12:00Z",
      "every_minutes": 20,
-     "backup_requested": false
+     "backup_requested": false,
+     "error_code": "offline",
+     "port": 22
     },
     {
      "name": "studio",
@@ -112,7 +116,9 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": 20,
-     "backup_requested": false
+     "backup_requested": false,
+     "error_code": "host_settings_invalid",
+     "port": 22
     },
     {
      "name": "newpc",
@@ -142,7 +148,9 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": null,
-     "backup_requested": true
+     "backup_requested": true,
+     "error_code": null,
+     "port": 22
     },
     {
      "name": "spare",
@@ -172,7 +180,9 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": null,
-     "backup_requested": false
+     "backup_requested": false,
+     "error_code": null,
+     "port": 22
     }
    ]
   }

@@ -70,6 +70,19 @@ if tool == "useradd":
     uid = 900 + sum(1 for u in db["passwd"].values() if u < 1000)
     db["passwd"][name] = db["groups"][name] = uid
     save()
+if tool == "userdel":
+    name = args[-1]
+    if name not in db["passwd"]:
+        save(6)
+    db["passwd"].pop(name, None)
+    db["groups"].pop(name, None)
+    save()
+if tool == "groupdel":
+    name = args[-1]
+    if name not in db["groups"]:
+        save(6)
+    db["groups"].pop(name, None)
+    save()
 if tool == "install":
     opts, rest, i = {}, [], 0
     while i < len(args):
@@ -125,7 +138,7 @@ class Container:
         tool = self.bin / "fake-tool"
         tool.write_text(FAKE_TOOLS)
         tool.chmod(0o755)
-        for name in ("getent", "id", "useradd", "install", "mv", "stat", "runuser"):
+        for name in ("getent", "id", "useradd", "userdel", "groupdel", "install", "mv", "stat", "runuser"):
             (self.bin / name).symlink_to(tool)
         self.browse = self.root / "var/lib/code-vault-browse/desktop"
 
@@ -295,3 +308,38 @@ def test_the_audit_names_every_owner_mode_and_account_that_is_wrong(ct: Containe
         ct.browse.rmdir()
     want = [[f.format(b=ct.browse, p=ct.browse.parent) for f in line] for line in found]
     assert _audit(ct) == want
+
+
+def test_remove_user_cleans_accounts_keys_and_empty_mirror_safely(ct: Container) -> None:
+    """remove-user deletes vs-/vb- users and groups, removes sync & browse dirs, only rmdirs an empty mirror
+    dir (never wipes a non-empty mirror), leaves other computers alone, is idempotent, and rejects bad names."""
+    assert ct.run("browse-user", "desktop").stdout == "ok\n"
+    # A second computer must stay completely untouched.
+    other_sync = ct.root / "var/lib/code-vault-sync/laptop/.ssh"
+    other_sync.mkdir(parents=True)
+    (other_sync / "pull_key").write_text("LAPTOP KEY\n")
+    ct.put_db(passwd={**ct.state()["passwd"], "vs-laptop": 1002, "vb-laptop": 902},
+              groups={**ct.state()["groups"], "vs-laptop": 1002, "vb-laptop": 902, "vs-desktop": 1001})
+    mirror = ct.root / "mirror/desktop"
+    mirror.mkdir(parents=True)
+
+    res = ct.run("remove-user", "desktop")
+    assert res.returncode == 0, res.stderr
+    st = ct.state()
+    assert "vs-desktop" not in st["passwd"] and "vb-desktop" not in st["passwd"]
+    assert "vs-desktop" not in st["groups"] and "vb-desktop" not in st["groups"]
+    assert not (ct.root / "var/lib/code-vault-sync/desktop").exists()
+    assert not ct.browse.exists()
+    assert not mirror.exists()
+    assert (other_sync / "pull_key").read_text() == "LAPTOP KEY\n"
+    assert "vs-laptop" in st["passwd"] and "vb-laptop" in st["passwd"]
+
+    # Non-empty /mirror/<name> (e.g. if a bind mount were still attached) is NEVER wiped (rmdir only).
+    mirror.mkdir(parents=True)
+    (mirror / "keep.txt").write_text("precious\n")
+    again = ct.run("remove-user", "desktop")
+    assert again.returncode == 0, again.stderr
+    assert (mirror / "keep.txt").read_text() == "precious\n"
+
+    for bad in ("", "../etc", "-desktop", "Desk"):
+        assert ct.run("remove-user", bad).returncode == 2, bad

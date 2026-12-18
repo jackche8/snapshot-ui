@@ -31,10 +31,16 @@ st = json.load(open(state_path))
 a = sys.argv[1:]
 st["calls"].append(a[:1] + (a[8:] if a[0] == "exec" else a[2:]))
 out = ""
-if a[0] == "config":
+if a[0] == "status":
+    out = "status: " + ("running" if st.get("ct_running", True) else "stopped") + "\n"
+elif a[0] == "config":
     out = st["conf"]
 elif a[0] == "set":
-    st["conf"] += f"{a[2][1:]}: {a[3]}\n"
+    if a[2] == "--delete":
+        prefix = f"{a[3]}:"
+        st["conf"] = "".join(ln for ln in st["conf"].splitlines(True) if not ln.startswith(prefix))
+    else:
+        st["conf"] += f"{a[2][1:]}: {a[3]}\n"
 elif a[0] == "reboot":
     pass
 elif a[0] == "exec":
@@ -50,6 +56,10 @@ elif a[0] == "exec":
         st["known_hosts"][rest[0]] = sys.stdin.read()
     elif verb == "read-known-hosts":
         out = st["known_hosts"].get(rest[0], "")
+    elif verb == "remove-user":
+        st["users"].pop(rest[0], None)
+        st["known_hosts"].pop(rest[0], None)
+        st.get("browse", {}).pop(rest[0], None)
     elif verb == "read-sync":
         out = json.dumps(st["sync"])
     elif verb == "write-sync":
@@ -89,13 +99,53 @@ st = json.load(open(state_path))
 a = sys.argv[1:]
 st["zfs_calls"].append(a)
 rc = 0
-if a[0] == "list":
-    rc = 0 if a[-1] in st["datasets"] else 1
+out = ""
+if st.get("fail_zfs_verb") == a[0]:
+    rc = 1
+    sys.stderr.write(f"injected failure on zfs {a[0]}\n")
+elif a[0] == "list":
+    ds = a[-1]
+    if ds not in st["datasets"]:
+        rc = 1
+    elif "-t" in a and "snapshot" in a:
+        for snap, guid in st.get("snapshots", {}).get(ds, []):
+            out += f"{ds}@{snap}\t{guid}\n"
+    elif "-o" in a and "mountpoint" in a:
+        mp = st.get("props", {}).get(ds, {}).get("mountpoint", "/" + ds)
+        out = mp + "\n"
+    else:
+        out = ds + "\n"
 elif a[0] == "create":
-    st["datasets"].append(a[-1])
-    mp = [x.split("=", 1)[1] for x in a if x.startswith("mountpoint=")][0]
-    os.makedirs(mp, exist_ok=True)
+    ds = a[-1]
+    st["datasets"].append(ds)
+    mps = [x.split("=", 1)[1] for x in a if x.startswith("mountpoint=")]
+    mp = mps[0] if mps else "none"
+    st.setdefault("props", {}).setdefault(ds, {})["mountpoint"] = mp
+    if mp != "none":
+        os.makedirs(mp, exist_ok=True)
+elif a[0] == "rename":
+    src, dst = a[1], a[2]
+    if src not in st["datasets"] or dst in st["datasets"]:
+        rc = 1
+    else:
+        st["datasets"] = [dst if d == src else d for d in st["datasets"]]
+        props = st.setdefault("props", {})
+        if src in props:
+            props[dst] = props.pop(src)
+        snaps = st.setdefault("snapshots", {})
+        if src in snaps:
+            snaps[dst] = snaps.pop(src)
+elif a[0] == "set":
+    kv, ds = a[1], a[2]
+    if ds not in st["datasets"] or "=" not in kv:
+        rc = 1
+    else:
+        k, v = kv.split("=", 1)
+        st.setdefault("props", {}).setdefault(ds, {})[k] = v
+else:
+    rc = 9
 json.dump(st, open(state_path, "w"))
+sys.stdout.write(out)
 sys.exit(rc)
 '''
 
@@ -170,12 +220,31 @@ def test_intake_source_has_no_way_to_delete_snapshots_or_change_retention() -> N
     text = INTAKE_PATH.read_text(encoding="utf-8")
     tree = ast.parse(text)
     zfs_verbs = set()
+    zfs_set_props = set()
+    zfs_renames = 0
+    umount_calls = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.List) and len(node.elts) >= 2:
             first, second = node.elts[0], node.elts[1]
-            if isinstance(first, ast.Attribute) and first.attr == "zfs" and isinstance(second, ast.Constant):
-                zfs_verbs.add(second.value)
-    assert zfs_verbs == {"list", "create"}
+            if isinstance(first, ast.Attribute) and first.attr == "zfs":
+                assert isinstance(second, ast.Constant) and isinstance(second.value, str), ast.unparse(node)
+                verb = second.value
+                zfs_verbs.add(verb)
+                if verb == "set":
+                    assert len(node.elts) == 4 and isinstance(node.elts[2], ast.Constant), ast.unparse(node)
+                    assert node.elts[2].value in ("mountpoint=none", "readonly=on"), ast.unparse(node)
+                    assert isinstance(node.elts[3], ast.Name) and node.elts[3].id == "archived_ds", ast.unparse(node)
+                    zfs_set_props.add(node.elts[2].value)
+                elif verb == "rename":
+                    assert len(node.elts) == 4, ast.unparse(node)
+                    assert isinstance(node.elts[3], ast.Name) and node.elts[3].id == "archived_ds", ast.unparse(node)
+                    zfs_renames += 1
+            if isinstance(first, ast.Attribute) and first.attr == "umount":
+                assert len(node.elts) == 3 and isinstance(second, ast.Constant) and second.value == "--", ast.unparse(node)
+                umount_calls += 1
+    assert zfs_verbs == {"list", "create", "rename", "set"}
+    assert zfs_set_props == {"mountpoint=none", "readonly=on"}
+    assert zfs_renames == 1 and umount_calls == 1
     # The computer's retired retention keys are named once, to take them out of the sync container's cached copy of
     # its config; nowhere else (snap.json's retention is not this program's to touch).
     retired = 'RETIRED_VAULT_KEYS = ("keep_all_days", "keep_daily_days")\n'
@@ -679,7 +748,8 @@ def test_join_resumes_after_a_half_finished_attempt(host: Host, monkeypatch: pyt
 def test_join_never_takes_over_a_registered_name(host: Host) -> None:
     before_snap, before_fake = read_json(host.snap_json), host.fake()
     res = host.join(name="desktop", host="192.168.1.99", host_keys=[OTHER_KEY])
-    assert res["state"] == "failed" and "指纹" in res["error"]
+    assert res["state"] == "host_key_changed" and "指纹" in res["error"]
+    assert res["old_fingerprints"] == [cvc.host_key_fingerprint(HOST_KEY)]
     after = host.fake()
     assert read_json(host.snap_json) == before_snap
     assert after["known_hosts"] == before_fake["known_hosts"] and after["users"] == before_fake["users"]
@@ -690,6 +760,57 @@ def test_join_never_takes_over_a_registered_name(host: Host) -> None:
     assert host.fake()["zfs_calls"] == [] and host.fake()["sync"] == before_fake["sync"]
     # A computer from before the page existed gets its record, with the root the container really syncs from.
     assert read_json(host.web / "sources" / "desktop.json")["root"] == "/data"
+
+
+def test_join_replaces_host_key_only_after_confirmation_and_updates_sync_and_browse(host: Host) -> None:
+    """Ruling Q2 & Blocker 2: container known_hosts is sole authority; replacing requires explicit confirmation +
+    exact expected_old_fingerprints, checks sync.json (host, port) conflict first, preserves sources metadata,
+    updates known_hosts, sync.json host/port and vb-<name> browse copies."""
+    # Enroll a second computer so we can test (host, port) conflict check before known_hosts is touched.
+    assert host.join(name="laptop", host="192.0.2.20", port=22, root="/home/alice", host_keys=[HOST_KEY], join_id="join-2000")["state"] == "ready"
+    write_json(host.web / "sources" / "desktop.json", {"root": "/data", "host": "192.168.1.10", "port": 22,
+                                                       "enrolled_at": "2026-12-01T00:00:00Z"})
+    old_fp = cvc.host_key_fingerprint(HOST_KEY)
+    assert old_fp is not None
+
+    # Wrong expected_old_fingerprints -> refused back to host_key_changed without touching known_hosts.
+    stale = host.join(name="desktop", host="192.0.2.30", port=2222, root="/data", host_keys=[OTHER_KEY],
+                      replace_host_key=True, expected_old_fingerprints=["SHA256:stale (ssh-ed25519)"], join_id="join-2001")
+    assert stale["state"] == "host_key_changed" and stale["old_fingerprints"] == [old_fp]
+    assert host.fake()["known_hosts"]["desktop"] == f"192.168.1.10 {HOST_KEY}\n"
+
+    # (host, port) collision with laptop -> refused BEFORE overwriting known_hosts or sync.json.
+    clash = host.join(name="desktop", host="192.0.2.20", port=22, root="/data", host_keys=[OTHER_KEY],
+                      replace_host_key=True, expected_old_fingerprints=[old_fp], join_id="join-2002")
+    assert clash["state"] == "failed" and "laptop" in clash["error"]
+    assert host.fake()["known_hosts"]["desktop"] == f"192.168.1.10 {HOST_KEY}\n"
+
+    # Root mismatch -> refused BEFORE overwriting known_hosts.
+    bad_root = host.join(name="desktop", host="192.0.2.30", port=2222, root="/home/other", host_keys=[OTHER_KEY],
+                         replace_host_key=True, expected_old_fingerprints=[old_fp], join_id="join-2003")
+    assert bad_root["state"] == "failed" and "/data" in bad_root["error"]
+    assert host.fake()["known_hosts"]["desktop"] == f"192.168.1.10 {HOST_KEY}\n"
+
+    # Valid confirmed replacement with new IP/port -> updates known_hosts, sync.json, vb-desktop, sources record.
+    ok = host.join(name="desktop", host="192.0.2.30", port=2222, root="/data", host_keys=[OTHER_KEY],
+                   replace_host_key=True, expected_old_fingerprints=[old_fp], join_id="join-2004")
+    assert ok["state"] == "ready" and ok["adopted"] is True and ok["root"] == "/data"
+    fake = host.fake()
+    assert fake["known_hosts"]["desktop"] == f"[192.0.2.30]:2222 {OTHER_KEY}\n"
+    desk_sync = [e for e in fake["sync"]["sources"] if e["name"] == "desktop"][0]
+    assert (desk_sync["host"], desk_sync["port"], desk_sync["rrsync_root"]) == ("192.0.2.30", 2222, "/data")
+    assert fake["browse"]["desktop"] == "ok"
+    src_rec = read_json(host.web / "sources" / "desktop.json")
+    assert src_rec["root"] == "/data" and src_rec["host"] == "192.0.2.30" and src_rec["port"] == 2222
+    assert src_rec["enrolled_at"] == "2026-12-01T00:00:00Z" and "host_fingerprints" not in src_rec
+
+    # Empty known_hosts (old_fingerprints=[]) can also be replaced after explicit confirmation.
+    write_json(host.state, {**host.fake(), "known_hosts": {**host.fake()["known_hosts"], "desktop": ""}})
+    probe = host.join(name="desktop", host="192.0.2.30", port=2222, root="/data", host_keys=[HOST_KEY], join_id="join-2005")
+    assert probe["state"] == "host_key_changed" and probe["old_fingerprints"] == []
+    repaired = host.join(name="desktop", host="192.0.2.30", port=2222, root="/data", host_keys=[HOST_KEY],
+                         replace_host_key=True, expected_old_fingerprints=[], join_id="join-2006")
+    assert repaired["state"] == "ready" and host.fake()["known_hosts"]["desktop"] == f"[192.0.2.30]:2222 {HOST_KEY}\n"
 
 
 def test_join_recognises_a_computer_set_up_by_hand_before_the_page_existed(host: Host) -> None:
@@ -708,11 +829,195 @@ def test_join_recognises_a_computer_set_up_by_hand_before_the_page_existed(host:
     assert host.fake()["known_hosts"]["desktop"] == hashed, "the trusted file is left exactly as it was"
     # A key the container trusts but the computer does not have: not the same computer.
     res = with_known_hosts(f"192.168.1.10 {HOST_KEY}\n192.168.1.10 {OTHER_KEY}\n", [HOST_KEY], "join-0102")
-    assert res["state"] == "failed" and "指纹" in res["error"]
+    assert res["state"] == "host_key_changed" and "指纹" in res["error"]
+    assert res["old_fingerprints"] == sorted([cvc.host_key_fingerprint(HOST_KEY), cvc.host_key_fingerprint(OTHER_KEY)])
     for text in ("", "# only a comment\n", f"@cert-authority * {HOST_KEY}\n", "192.168.1.10 broken-line\n"):
         res = with_known_hosts(text, [HOST_KEY], "join-0103")
-        assert res["state"] == "failed", text
+        assert res["state"] == "host_key_changed", text
     assert host.fake()["zfs_calls"] == [] and read_json(host.snap_json)["sources"].keys() == {"desktop"}
+
+
+def test_remove_archives_source_verifies_snapshots_and_allows_same_name_rejoin(
+        host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blocker 1 + Item 2: ordered archive (snap.json -> container -> ZFS rename+snapshot check+set -> web/host files),
+    preserves other computers' host state, allows clean same-name rejoin, increments sequence on same-day repeat."""
+    monkeypatch.setenv("CODE_VAULT_NOW", "1766016000")  # 2025-12-18T00:00:00Z
+    host_state_dir = host.tmp / "host-state"
+    host_state_dir.mkdir(parents=True, exist_ok=True)
+    write_json(host_state_dir / "desktop.json", {"snapshots": ["code-20251218T000000Z-11111111"]})
+    write_json(host_state_dir / "other.json", {"keep": True})
+    write_json(host.web / "sources" / "desktop.json", {"root": "/data", "host": "192.168.1.10", "port": 22})
+    write_json(host.web / "config" / "desktop.json", {"schema": 2, "revision": 1})
+    write_json(host.web / "request" / "desktop.json", {"nonce": "web-1"})
+    ds = f"{host.parent}/desktop"
+    arch_parent = f"{host.parent.rsplit('/', 1)[0]}/archive"
+    write_json(host.state, {**host.fake(), "snapshots": {ds: [["code-20251218T000000Z-11111111", "1001"]]}})
+
+    res = host.send({"kind": "remove", "source": "desktop"})
+    assert res["ok"] is True and res["source"] == "desktop"
+    assert res["archived_dataset"] == f"{arch_parent}/desktop-20251218"
+    arch_dir = Path(res["archive_dir"])
+    assert arch_dir == host.tmp / "archive" / "desktop-20251218"
+    assert read_json(arch_dir / "archive.json")["status"] == "archived"
+    # 1) snap.json cleaned
+    assert "desktop" not in read_json(host.snap_json)["sources"]
+    # 2) container cleaned: mp0 deleted, rebooted, remove-user ran, sync.json emptied
+    fake = host.fake()
+    assert ["set", "--delete", "mp0"] in fake["calls"] and ["reboot"] in fake["calls"]
+    assert ["exec", "remove-user", "desktop"] in fake["calls"]
+    assert "mp0:" not in fake["conf"] and "desktop" not in fake["users"] and fake["sync"]["sources"] == []
+    # 3) ZFS archived read-only & unmounted, snapshots+GUID preserved, never destroyed
+    arch_ds = f"{arch_parent}/desktop-20251218"
+    assert ds not in fake["datasets"] and arch_ds in fake["datasets"]
+    assert fake["props"][arch_ds]["mountpoint"] == "none" and fake["props"][arch_ds]["readonly"] == "on"
+    assert fake["snapshots"][arch_ds] == [["code-20251218T000000Z-11111111", "1001"]]
+    assert not any(c[0] in ("destroy", "release", "rollback") for c in fake["zfs_calls"])
+    # 4) web + host state files moved (other computer untouched)
+    for kind in ("sources", "config", "status", "request"):
+        assert not (host.web / kind / "desktop.json").exists()
+        assert (arch_dir / "web" / kind / "desktop.json").is_file()
+    assert not (host_state_dir / "desktop.json").exists() and (arch_dir / "host" / "desktop.json").is_file()
+    assert read_json(host_state_dir / "other.json") == {"keep": True}
+
+    # Re-add with the same name starts from an empty dataset; removing again same day uses -2.
+    rejoined = host.join(name="desktop", host="192.0.2.10", root="/data", host_keys=[HOST_KEY], join_id="join-3001")
+    assert rejoined["state"] == "ready" and rejoined["adopted"] is False
+    res2 = host.send({"kind": "remove", "source": "desktop"})
+    assert res2["ok"] is True and res2["archived_dataset"] == f"{arch_parent}/desktop-20251218-2"
+    assert Path(res2["archive_dir"]) == host.tmp / "archive" / "desktop-20251218-2"
+
+
+def test_remove_refuses_when_sync_container_stopped_with_zero_changes(host: Host) -> None:
+    """Blocker 1: stopped sync container fails closed before creating archive record or touching snap.json."""
+    before_snap = read_json(host.snap_json)
+    write_json(host.state, {**host.fake(), "ct_running": False})
+    res = host.send({"kind": "remove", "source": "desktop"})
+    assert (res["ok"], res["code"]) == (False, "host_refused") and "没有在运行" in res["error"]
+    assert read_json(host.snap_json) == before_snap
+    assert not (host.tmp / "archive").exists() and host.fake()["zfs_calls"] == []
+
+
+def test_remove_half_finished_blocks_re_enroll_and_cli_resume_completes_same_archive(
+        host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Blocker 1 root cause: a failed rename or failed set leaves status='archiving' and keeps host_state_dir
+    in place; re-enrolling with the same name is refused (never reuses a dataset with history); re-running
+    `code-vault-intake remove --name desktop --json` reuses the exact archive tag and finishes cleanly."""
+    monkeypatch.setenv("CODE_VAULT_NOW", "1766016000")
+    host_state_dir = host.tmp / "host-state"
+    host_state_dir.mkdir(parents=True, exist_ok=True)
+    write_json(host_state_dir / "desktop.json", {"snapshots": ["code-20251218T000000Z-22222222"]})
+    ds = f"{host.parent}/desktop"
+    arch_parent = f"{host.parent.rsplit('/', 1)[0]}/archive"
+    arch_ds = f"{arch_parent}/desktop-20251218"
+    # Fail during zfs rename: snap.json dropped, container cleaned, archive.json status='archiving', host state kept.
+    write_json(host.state, {**host.fake(), "snapshots": {ds: [["code-20251218T000000Z-22222222", "2002"]]},
+                            "fail_zfs_verb": "rename"})
+    failed = host.send({"kind": "remove", "source": "desktop"})
+    assert failed["ok"] is False
+    arch_dir = host.tmp / "archive" / "desktop-20251218"
+    assert read_json(arch_dir / "archive.json")["status"] == "archiving"
+    assert (host_state_dir / "desktop.json").is_file() and ds in host.fake()["datasets"]
+
+    # Re-enrolling same name is refused while unfinished archive / host state / dataset snapshots exist!
+    blocked = host.join(name="desktop", host="192.0.2.10", root="/data", host_keys=[HOST_KEY], join_id="join-4001")
+    assert blocked["state"] == "failed" and "code-vault-intake remove --name desktop" in blocked["error"]
+    assert "desktop" not in read_json(host.snap_json)["sources"]
+
+    # Now fail during zfs set (AFTER rename succeeded!): dataset is gone, archived_ds exists, status still 'archiving'.
+    write_json(host.state, {**host.fake(), "fail_zfs_verb": "set"})
+    assert host.intake.main(["remove", "--name", "desktop", "--json"]) == 1
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["ok"] is False and ds not in host.fake()["datasets"] and arch_ds in host.fake()["datasets"]
+    assert read_json(arch_dir / "archive.json")["status"] == "archiving"
+    assert (host_state_dir / "desktop.json").is_file()
+
+    # Clear fault and resume via CLI: MUST NOT exit 3, MUST reuse desktop-20251218 (not -2), set props and finish!
+    write_json(host.state, {**host.fake(), "fail_zfs_verb": None})
+    assert host.intake.main(["remove", "--name", "desktop", "--json"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2 == {"ok": True, "name": "desktop", "archived_dataset": arch_ds, "archive_dir": str(arch_dir)}
+    assert read_json(arch_dir / "archive.json")["status"] == "archived"
+    assert not (host_state_dir / "desktop.json").exists() and (arch_dir / "host" / "desktop.json").is_file()
+    assert host.fake()["props"][arch_ds] == {"mountpoint": "none", "readonly": "on"}
+    assert not (host.tmp / "archive" / "desktop-20251218-2").exists()
+
+    # CLI exit codes: already gone -> 3; bad name -> 2.
+    assert host.intake.main(["remove", "--name", "desktop", "--json"]) == 3
+    assert json.loads(capsys.readouterr().out)["code"] == "not_enrolled"
+    assert host.intake.main(["remove", "--name", "Bad Name", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "invalid"
+
+
+def test_enroll_refuses_existing_dataset_with_snapshots_or_host_state(host: Host) -> None:
+    """Blocker 1 guard: enroll() never reuses an existing dataset that has snapshots or a lingering host state
+    file, while still allowing retry of a genuinely empty dataset."""
+    ds = f"{host.parent}/orphan"
+    # Case 1: dataset exists with snapshots -> refused.
+    write_json(host.state, {**host.fake(), "datasets": [*host.fake()["datasets"], ds],
+                            "snapshots": {ds: [["code-20251218T000000Z-33333333", "3003"]]}})
+    res = host.join(name="orphan", host="192.0.2.40", root="/data", host_keys=[HOST_KEY], join_id="join-5001")
+    assert res["state"] == "failed" and "历史时间点" in res["error"] and "orphan" not in read_json(host.snap_json)["sources"]
+
+    # Case 2: empty dataset, but host_state_dir/<name>.json still exists -> refused.
+    write_json(host.state, {**host.fake(), "snapshots": {ds: []}})
+    host_state = host.tmp / "host-state" / "orphan.json"
+    host_state.parent.mkdir(parents=True, exist_ok=True)
+    write_json(host_state, {"snapshots": []})
+    res2 = host.join(name="orphan", host="192.0.2.40", root="/data", host_keys=[HOST_KEY], join_id="join-5002")
+    assert res2["state"] == "failed" and "宿主机状态记录" in res2["error"]
+
+    # Case 3: truly empty dataset, no host state, no unfinished archive -> allowed (enroll half-finished retry).
+    host_state.unlink()
+    os.makedirs(f"/{ds}", exist_ok=True)
+    res3 = host.join(name="orphan", host="192.0.2.40", root="/data", host_keys=[HOST_KEY], join_id="join-5003")
+    assert res3["state"] == "ready" and "orphan" in read_json(host.snap_json)["sources"]
+
+
+def test_remove_unmounts_only_exact_snapshot_automounts_and_refuses_when_busy(
+        host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling Q4: only `<mp>/.zfs/snapshot/<snap>` automounts matching the exact dataset are unmounted with
+    `umount --`; unrelated mounts are untouched; busy automounts fail before zfs rename."""
+    ds, mp = f"{host.parent}/desktop", f"/{host.parent}/desktop"
+    snap_mount = f"{mp}/.zfs/snapshot/code-20251218T000000Z-aaaaaaaa"
+    other_mount = f"/{host.parent}/laptop/.zfs/snapshot/code-20251218T000000Z-bbbbbbbb"
+    mounts_file = host.tmp / "mounts.txt"
+    umount_log = host.tmp / "umount.log"
+    mounts_file.write_text(
+        f"{snap_mount} {ds}@code-20251218T000000Z-aaaaaaaa zfs\n"
+        f"{other_mount} {host.parent}/laptop@code-20251218T000000Z-bbbbbbbb zfs\n"
+        f"{mp}/.zfs/snapshot/fake {ds}@fake ext4\n"
+        f"{mp} {ds} zfs\n"
+    )
+    fake_findmnt = host.tmp / "fakefindmnt"
+    fake_findmnt.write_text(f"#!/bin/sh\ncat '{mounts_file}'\n")
+    fake_findmnt.chmod(0o755)
+    busy_flag = host.tmp / "busy"
+    fake_umount = host.tmp / "fakeumount"
+    fake_umount.write_text(
+        "#!/usr/bin/python3\nimport os, sys\n"
+        f"open('{umount_log}', 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"if os.path.exists('{busy_flag}'): sys.exit(32)\n"
+        f"t = sys.argv[-1]\n"
+        f"lines = [l for l in open('{mounts_file}').readlines() if not l.startswith(t + ' ')]\n"
+        f"open('{mounts_file}', 'w').writelines(lines)\n"
+    )
+    fake_umount.chmod(0o755)
+    monkeypatch.setenv("FINDMNT_BIN", str(fake_findmnt))
+    monkeypatch.setenv("UMOUNT_BIN", str(fake_umount))
+
+    # Busy automount -> refused before zfs rename; dataset intact.
+    busy_flag.write_text("1")
+    busy_res = host.send({"kind": "remove", "source": "desktop"})
+    assert (busy_res["ok"], busy_res["code"]) == (False, "host_refused") and "占用" in busy_res["error"]
+    assert ds in host.fake()["datasets"]
+    assert umount_log.read_text().splitlines() == [f"-- {snap_mount}"]
+
+    # Clear busy -> resumes via CLI, unmounts ONLY the exact snapshot automount, renames & archives.
+    busy_flag.unlink()
+    assert host.intake.main(["remove", "--name", "desktop"]) == 0
+    assert umount_log.read_text().splitlines() == [f"-- {snap_mount}", f"-- {snap_mount}"]
+    assert other_mount in mounts_file.read_text(), "unrelated mount was never touched"
+    assert ds not in host.fake()["datasets"]
 
 
 def test_a_host_without_any_computer_yet_is_valid(tmp_path: Path) -> None:

@@ -25,6 +25,7 @@ MAX_TICKETS = 200
 LOGIN_FAIL_LIMIT = 5
 LOGIN_LOCK_SECONDS = 60
 MIN_PASSWORD_LEN = 10
+MAX_PASSWORD_LEN = 1024
 _SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1}
 
 # 加入过程的状态。new：命令还没运行；hello：电脑已报到，等用户核对指纹；queued：已提交给宿主机；
@@ -59,9 +60,11 @@ def _read_json(path: str) -> Any:
 
 
 # ---------- 登录密码 ----------
-def set_password(password: str) -> None:
-    if len(password) < MIN_PASSWORD_LEN:
+def set_password(password: Any) -> None:
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LEN:
         raise ValueError(f"密码至少 {MIN_PASSWORD_LEN} 个字符")
+    if len(password) > MAX_PASSWORD_LEN:
+        raise ValueError(f"密码最长 {MAX_PASSWORD_LEN} 个字符")
     salt = secrets.token_bytes(16)
     digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, dklen=32, **_SCRYPT)
     _write_json(os.path.join(state_dir(), "auth.json"), {"salt": salt.hex(), "hash": digest.hex(), **_SCRYPT})
@@ -73,7 +76,7 @@ def has_password() -> bool:
 
 def check_password(password: str) -> bool:
     data = _read_json(os.path.join(state_dir(), "auth.json"))
-    if not isinstance(data, dict) or not isinstance(password, str) or len(password) > 1024:
+    if not isinstance(data, dict) or not isinstance(password, str) or len(password) > MAX_PASSWORD_LEN:
         return False
     try:
         digest = hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(data["salt"]), dklen=32,
@@ -127,6 +130,27 @@ class Store:
         with self._lock:
             self._sessions.pop(token or "", None)
 
+    def change_password(self, token: str | None, current: Any, new: Any) -> str:
+        """改登录密码：共用登录限速，先校验新密码格式再校验现密码；改完保留当前会话，其余全部失效。
+        返回 "ok" / "wrong" / "locked"；新密码格式不合要求时抛 ValueError。"""
+        now = self.now()
+        with self._lock:
+            self._fails = [t for t in self._fails if now - t < LOGIN_LOCK_SECONDS]
+            if len(self._fails) >= LOGIN_FAIL_LIMIT:
+                return "locked"
+        if not isinstance(new, str) or len(new) < MIN_PASSWORD_LEN:
+            raise ValueError(f"密码至少 {MIN_PASSWORD_LEN} 个字符")
+        if len(new) > MAX_PASSWORD_LEN:
+            raise ValueError(f"密码最长 {MAX_PASSWORD_LEN} 个字符")
+        if not isinstance(current, str) or not check_password(current):
+            with self._lock:
+                self._fails.append(now)
+            return "wrong"
+        with self._lock:
+            set_password(new)
+            self._sessions = {k: v for k, v in self._sessions.items() if k == token and v > now}
+        return "ok"
+
     # ---------- 找回票据：一次性，15 分钟 ----------
     def new_ticket(self, source: str, snap: str, path: str) -> tuple[str, float]:
         now = self.now()
@@ -163,7 +187,8 @@ class Store:
             code = secrets.token_urlsafe(24)
             join = {"code": code, "join_id": "join-" + secrets.token_hex(12), "name": name, "root": root,
                     "host": host, "port": port, "created": now, "expires": now + JOIN_CODE_SECONDS, "state": "new",
-                    "host_keys": None, "has_zfs": None, "hostname": None, "seen_host": None, "result": None,
+                    "host_keys": None, "old_fingerprints": [], "host_key_changed": False, "existing": None,
+                    "has_zfs": None, "hostname": None, "seen_host": None, "result": None,
                     "error": None, "steps": None}
             self._joins[code] = join
             self._save()
