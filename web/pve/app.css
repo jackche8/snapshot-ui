@@ -330,6 +330,67 @@ pre.code span::before{counter-increment:ln;content:counter(ln);display:inline-bl
 .more summary{cursor:pointer;color:var(--mute);font-size:12px;padding:2px 0}
 .two{display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:10px}
 
+/* 管理（ppwiki #43 · 样式稿 A）：电脑名旁的「⋯」菜单、顶部横幅、状态行里的命令、修复/移除/改密码弹窗 */
+.morewrap{position:relative;flex:none}
+.morewrap .menu{top:40px;left:0;width:260px}
+.menu .mh{padding:6px 10px 4px;font-size:12px;color:var(--mute);font-weight:600}
+.menu .mi{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 8px;align-items:center;white-space:normal}
+.menu .mi small{grid-column:2;color:var(--mute);font-size:12px}
+.menu .mi.danger,.menu .mi.danger .i{color:var(--red)}
+.cmd.sm code{padding:6px 9px}
+.cmd.sm .btn{min-height:30px}
+.statusbar .why .sub{flex:1 1 100%;display:flex;flex-direction:column;gap:6px;padding-left:25px;min-width:0}
+.statusbar .why .sub .cmd{max-width:560px}
+.statusbar .why .btn{flex:none}
+.alertbar{display:flex;flex-direction:column;flex:none;border-bottom:1px solid var(--line)}
+.ab{display:flex;align-items:flex-start;gap:10px;padding:8px 16px;flex-wrap:wrap;min-width:0}
+.ab+.ab{border-top:1px solid rgba(0,0,0,.05)}
+.ab>.i{margin-top:2px}
+.ab .txt{flex:1;min-width:240px;overflow-wrap:anywhere}
+.ab b{color:inherit}
+.ab.bad{background:var(--red-bg);color:var(--red)}
+.ab .sub{flex:1 1 100%;display:flex;flex-direction:column;gap:4px;padding-left:28px;min-width:0}
+.ab .sub .cmd{max-width:560px}
+.ab .btn{background:rgba(255,255,255,.7)}
+.lead{font-weight:600;margin:0 0 8px}
+.what{list-style:none;margin:0 0 14px;padding:0;display:flex;flex-direction:column;gap:8px}
+.what li{display:grid;grid-template-columns:22px minmax(0,1fr);gap:8px;align-items:start;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+.what li .i{color:var(--teal);margin-top:1px}
+.what li.warnish .i{color:var(--amber)}
+.confirm-in{display:flex;flex-direction:column;gap:6px}
+.confirm-in label{font-weight:600}
+.confirm-in label code{font:600 12px var(--mono);background:var(--grey-bg);padding:1px 6px;border-radius:4px}
+.dlg.danger-dlg>header .btn .i{color:var(--mute)}
+.dlg.narrow{width:440px}
+.prog{list-style:none;margin:0 0 12px;padding:0;display:flex;flex-direction:column}
+.prog li{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line2)}
+.prog li:last-child{border:0}
+.prog li small{color:var(--mute);font-size:12px;font-variant-numeric:tabular-nums}
+.prog li.todo{color:var(--faint)}
+.prog li.now b{color:var(--teal)}
+.stack{display:flex;flex-direction:column;gap:12px}
+.stack>.btn{align-self:flex-start}
+.mismatch{border:1px solid #efc6c0;background:var(--red-bg);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;color:var(--ink)}
+.mismatch>b{color:var(--red);display:flex;gap:6px;align-items:flex-start}
+.mismatch>b .i{margin-top:1px}
+.mismatch .acts{justify-content:flex-start;margin-top:2px}
+.cmp{width:100%;border-collapse:collapse;background:var(--card);border-radius:8px;overflow:hidden;font-size:12px}
+.cmp th,.cmp td{padding:6px 10px;border-bottom:1px solid var(--line2);text-align:left;vertical-align:top}
+.cmp th{color:var(--mute);font-weight:500;white-space:nowrap}
+.cmp td:first-child{white-space:nowrap}
+.cmp td.mono{overflow-wrap:anywhere}
+.cmp tr:last-child td{border:0}
+.cmp tr.diff td:not(:first-child){color:var(--red);font-weight:600}
+.cmp tr.diff td:nth-child(2){color:var(--ok)}
+.cmp.keys{table-layout:fixed}
+.cmp.keys th,.cmp.keys td{width:50%;white-space:normal}
+.cmp.keys td.mono{font-weight:400}
+.cmp.keys .old{color:var(--mute)}
+.steps li.skip .sb{color:var(--faint)}
+.pwf{display:flex;flex-direction:column;gap:2px}
+.pwf .inp.bad{border-color:var(--red);box-shadow:0 0 0 3px var(--red-bg)}
+.pwf .note{font-size:12px;color:var(--mute);margin:2px 0 0}
+
 /* 登录 */
 .login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--paper);z-index:40}
 .login form{width:360px;max-width:100%;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:22px;display:flex;flex-direction:column;gap:10px}
@@ -382,6 +443,11 @@ pre.code span::before{counter-increment:ln;content:counter(ln);display:inline-bl
   .dlg{width:100%;max-height:92%;border-radius:14px 14px 0 0}
   .dlg>footer .btn{flex:1}
   .two{grid-template-columns:1fr}
+  .morewrap .menu{left:auto;right:-90px}
+  .ab{padding:8px 12px}
+  .ab .txt{min-width:0;flex-basis:calc(100% - 30px)}
+  .ab .sub,.statusbar .why .sub{padding-left:0}
+  .cmp th,.cmp td{padding:6px 8px}
   .btn{height:36px}.btn.ico{width:36px}.btn.sm{height:32px}.btn.ico.sm{width:32px}
   #toast{top:12px;bottom:auto}
   input[type=checkbox],input[type=radio]{width:18px;height:18px}

@@ -50,6 +50,21 @@ export function btn(cls, ic, label, onclick, extra) {
   )
 }
 
+// 一条可复制的命令（sm：状态行、横幅里用的小号）
+export function cmdBox(text, onCopy, { sm = false } = {}) {
+  return h(
+    'div',
+    { class: sm ? 'cmd sm' : 'cmd' },
+    h('code', { tabindex: '0' }, text),
+    h(
+      'button',
+      { type: 'button', class: 'btn', title: '复制命令', 'aria-label': '复制命令', onclick: () => onCopy(text) },
+      icon('i-copy', 's'),
+      h('span', null, '复制'),
+    ),
+  )
+}
+
 export function icoBtn(ic, title, onclick, extra) {
   return h(
     'button',

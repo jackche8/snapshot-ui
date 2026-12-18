@@ -563,3 +563,80 @@ export function joinedInfo(c) {
     ? { text: `PVE 上已经保存了这台电脑的勾选：${items} 项，按原来的勾选继续备份`, items }
     : { text: '还没有勾选任何内容，什么都不会备份', items: 0 }
 }
+
+// ---------- 电脑的问题和该做什么（ppwiki #43，样式稿 A：问题出在哪里就在哪里说） ----------
+
+export const SSH_RESTART_CMD = 'sudo systemctl restart ssh'
+// 在 PVE 主机上看定时备份在不在跑（超过一天没成功、又没有失败记录时给出）
+export const PVE_TIMER_CMDS = ['systemctl status code-vault-snap.timer', 'journalctl -u code-vault-snap -n 50']
+// 电脑开着但拒绝了 PVE：授权或备份程序坏了，要在电脑上运行一次修复命令
+const REFUSED_CODES = ['config_auth', 'rsync_auth']
+// 同步容器停了：所有电脑一起停，顶部横幅说明，状态行不再重复
+const CONTAINER_DOWN = 'sync_container_down'
+
+const sentence = (s) => (s && !/[。！？]$/.test(s) ? `${s}。` : s || '')
+
+// 一段时长的大白话（只用来显示「已经多久没成功」，提醒阈值由后端决定）
+export function fmtSpan(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return ''
+  const m = Math.floor(sec / 60)
+  if (m < 60) return `${Math.max(m, 1)} 分钟`
+  const hrs = Math.floor(m / 60)
+  return hrs < 48 ? `${hrs} 小时` : `${Math.floor(hrs / 24)} 天`
+}
+
+// 状态行里这台电脑的提示：{ tone, icon, title, text, action }；没有要说的返回 null。
+// action：ssh（给 restart ssh 命令）| fix（修复命令按钮）| retry | backup | pve（PVE 上看定时备份）| null
+export function pcNotice(c, now, { rooted = true, snapsCount = 0, quotaStopped = false } = {}) {
+  if (!c) return null
+  const info = stateInfo(c.online ? c.state : 'offline')
+  let note = null
+  if (!c.online) {
+    const seen = c.last_seen ? `从 ${fmtShortWhen(c.last_seen, now)} 后没联系上。` : ''
+    const extra = rooted ? '已有的时间点照常能看、能恢复；可以取消已勾选的内容，新增勾选要等电脑上线。' : ''
+    note = {
+      tone: 'off',
+      icon: 'i-plug',
+      title: `${c.name} 离线。`,
+      text: `${sentence(c.reason)}${seen}先看看电脑有没有开机、联网，恢复后会自动接着备份。${extra}`,
+      action: 'ssh',
+    }
+  } else if (REFUSED_CODES.includes(c.error_code)) {
+    note = {
+      tone: 'bad',
+      icon: 'i-ban',
+      title: `${c.name} 拒绝了 PVE 的连接。`,
+      text: `${sentence(c.reason)}电脑开着，但备份用的授权或程序坏了，不会自己恢复。在 ${c.name} 上运行一次修复命令，已有的历史不受影响。`,
+      action: 'fix',
+    }
+  } else if (c.error_code === CONTAINER_DOWN || quotaStopped) {
+    note = null
+  } else if (['failed', 'partial', 'stale'].includes(c.state)) {
+    const tail = snapsCount ? `已有的 ${snapsCount} 个时间点不受影响。` : ''
+    note = { tone: info.tone, icon: info.icon, title: `${info.label}：`, text: `${sentence(c.reason)}${tail}`, action: 'retry' }
+  } else if (c.state === 'waiting') {
+    note = { tone: 'mute', icon: 'i-wait', title: '', text: sentence(c.reason || '等待第一轮备份'), action: 'backup' }
+  }
+
+  // 超过一天没有成功的一轮（后端判断，给 stale_alert）：提醒放在最前面，原来的「该做什么」照旧跟在后面；
+  // 下一轮成功后后端不再给，提醒自己消失，页面不做「知道了」
+  const stale = c.stale_alert
+  if (!stale) return note
+  const last = toSec(stale.last_success)
+  const n = toSec(now)
+  const title = last !== null && n !== null ? `已经 ${fmtSpan(n - last)}没有备份成功。` : `${c.name} 加入以来还没有备份成功过。`
+  const text =
+    (last !== null ? `上次成功 ${fmtWhen(last, n)}。` : '') +
+    (stale.last_error ? `最近一次原因：${sentence(stale.last_error)}` : '没有失败记录，可能是 PVE 上的定时备份没在跑。')
+  const action = stale.last_error ? (note ? note.action : null) : 'pve'
+  return { tone: note && note.tone === 'bad' ? 'bad' : 'off', icon: 'i-clock', title, text, action }
+}
+
+// 顶部横幅：同步容器停了（后端原因里带着要在 PVE 上运行的 pct start 命令，取出来给复制按钮）
+export function containerAlert(computers) {
+  const c = (computers || []).find((x) => x && x.error_code === CONTAINER_DOWN)
+  if (!c) return null
+  const reason = c.reason || ''
+  const m = /\bpct start \d+\b/.exec(reason)
+  return { reason, command: m ? m[0] : null }
+}
