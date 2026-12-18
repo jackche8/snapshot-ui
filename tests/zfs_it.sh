@@ -1722,7 +1722,7 @@ zfs list -H -t snapshot -o name,guid -s createtxg -d 1 "${VAULT_POOL}/sources/la
 [[ "$(wc -l < "$LAP_PRE_SNAPS")" -ge 2 ]] || { echo "FAIL: expected >=2 laptop snapshots before archive" >&2; exit 1; }
 LAP_SNAP_LAST="$(tail -n 1 "$LAP_PRE_SNAPS" | cut -f1)"
 LAP_SNAP_SHORT="${LAP_SNAP_LAST##*@}"
-ls "${VAULT_MNT_LAP}/.zfs/snapshot/${LAP_SNAP_SHORT}/data/code/laptop_app.py" >/dev/null
+ls "${VAULT_MNT_LAP}/.zfs/snapshot/${LAP_SNAP_SHORT}/home/alice/code/laptop_app.py" >/dev/null
 findmnt -rn -o TARGET,SOURCE,FSTYPE | awk -v t="${VAULT_MNT_LAP}/.zfs/snapshot/${LAP_SNAP_SHORT}" \
   -v s="${LAP_SNAP_LAST}" '$1 == t && $2 == s && $3 == "zfs" { found=1 } END { exit !found }' \
   || { echo "FAIL: laptop snapshot automount not present before archive" >&2; exit 1; }
