@@ -264,7 +264,28 @@ code-vault-restore 'http://192.168.1.61:8080/r/<一次性凭证>'
 
 **空间快满时**：保险库用量到了 `snap.json` 里的上限（`pool_stop_percent`、`quota_stop_percent`、`thinpool_stop_percent`），那一轮停下并报失败，页面上能看到原因；程序不会为了腾空间自动删时间点。
 
-**删除时间点还没有命令。** 不要在 PVE 上手动 `zfs release` / `zfs destroy`：宿主机记下的时间点会和 ZFS 对不上，这台电脑之后的每一轮都会报失败（不删任何东西，`tests/test_vault_snap.py::test_r16_bug3_state_zfs_inconsistency_fails_even_with_no_prune`）。要腾空间，先扩容量上限；删除命令另做。
+### 删除时间点（在 PVE 宿主机上，root）
+
+```bash
+code-vault-snap list --source desktop                                   # 时间点的名字，从新到旧
+code-vault-snap delete --source desktop code-20261201T080000Z-1a2b3c4d   # 预览：列出要删的，什么都不删
+code-vault-snap delete --source desktop code-20261201T080000Z-1a2b3c4d --yes   # 真的删
+```
+
+一次可以写多个名字。删除和定时清理走的是同一段程序：先解掉 `vault` 锁再删快照，宿主机的记录同步去掉，所以下一轮照常备份。
+
+**不要手动 `zfs release` / `zfs destroy`**：宿主机记下的时间点会和 ZFS 对不上，这台电脑之后的每一轮都会报失败，也不再清理任何东西（`tests/test_vault_snap.py::test_r16_bug3_state_zfs_inconsistency_fails_even_with_no_prune`）。
+
+下面任何一项不满足，一个都不删（`tests/test_vault_delete.py`）：
+
+- 没有加 `--yes` 时只预览。
+- 备份正在进行时不删（和每一轮用同一把锁），过一会儿再运行。
+- 宿主机的记录和 ZFS 对得上（和每一轮开头同一个检查）。对不上时先看页面上这台电脑的状态。
+- 每个名字都是这台电脑现有的时间点，没有写重复。
+- 不能删最新的时间点：保留规则总是留最新的一个，电脑也就总有一个时间点。要删它，先备份一次，等新的出来再删。
+- 时间点上除了 `vault` 没有别的锁（比如你自己加的 `zfs hold`）。
+
+删到一半失败（例如快照正被占用）时就停下：前面删掉的已经删了，失败的那个补回 `vault` 锁，后面的不动，宿主机记录仍然和 ZFS 一致。每删一个都记在宿主机日志里（`journalctl -t code-vault-snap`）。页面上的时间点列表按 ZFS 里实际还在的显示，删完就看不到了。
 
 数据和快照为什么不会丢：整个过程不运行 `zfs destroy`、`zfs release`、`zfs rollback`、`zfs set`；`snap.json` 只去掉旧版的三个保留和报告设置（改之前先备份）；不动同步容器原有的密钥和挂载；清理快照仍然只由 `code-vault-snap` 按保留规则做。安装脚本的测试核对了这一点（只出现 `zfs list`）。
 

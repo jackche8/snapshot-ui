@@ -22,10 +22,15 @@ Round 9 architecture (single contract source: vault-contract-r9.md):
          ages by monotonic host uptime (`age_clock`, downtime excluded), ordering strictly by `createtxg`.
      10) Write the round's record (compact, <=256KB, `backed_up` / `partial` / `failed` / `empty`) into the
          status file the PVE page reads.  Nothing is sent back to the computer.
+
+By hand on the PVE host (root): `list --source <name>` shows a source's time points; `delete --source <name>
+<time point>...` previews deleting them and `--yes` deletes them, under the same lock, after the same state-vs-ZFS
+check and through the same destroy_snapshot as the retention cleanup, so the next round still passes its check.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import fcntl
 import json
@@ -38,7 +43,7 @@ import stat
 import sys
 import time
 import uuid
-from typing import Any
+from typing import Any, Iterator
 
 sys.dont_write_bytecode = True
 _SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -1865,6 +1870,73 @@ def verify_host_state_matches_zfs(
     return ordered, []
 
 
+def destroy_snapshot(
+    zfs_bin: str,
+    dataset: str,
+    short_name: str,
+    state: dict[str, Any],
+    state_path: str,
+) -> tuple[str, str | None]:
+    """The one way a vault snapshot is destroyed, for the retention cleanup and the `delete` command alike.
+
+    Releases `vault`, destroys the snapshot and drops its host-state record, saving the state at every step, so
+    the state never claims a hold ZFS lacks or a snapshot ZFS no longer has: the next round's state-vs-ZFS check
+    passes.  A snapshot with any hold besides `vault` is left untouched; a failed destroy gets its `vault` hold back.
+
+    Returns ("destroyed", None), ("held", "<other tags>") or ("failed", why).
+    """
+    full_snap = f"{dataset}@{short_name}"
+    tags, hold_err = get_snapshot_holds(zfs_bin, full_snap)
+    if hold_err:
+        return "failed", hold_err
+
+    # B4: Check other holds BEFORE releasing `vault`; if any other hold exists, leave it without releasing!
+    other_holds = tags - {cvc.VAULT_HOLD_TAG}
+    if other_holds:
+        return "held", ",".join(sorted(other_holds))
+
+    rec = state.get("snapshots", {}).get(short_name)
+
+    def mark_held(held: bool) -> None:
+        if isinstance(rec, dict):
+            rec["held"] = held
+            save_host_state(state_path, state)
+
+    if cvc.VAULT_HOLD_TAG in tags:
+        # Mark held=False on disk BEFORE releasing so host state never claims held=True for an unheld snapshot.
+        mark_held(False)
+        rel_err = release_hold_if_present(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
+        if rel_err:
+            tags_after, after_err = get_snapshot_holds(zfs_bin, full_snap)
+            if after_err is None and cvc.VAULT_HOLD_TAG in tags_after:
+                mark_held(True)
+                return "failed", rel_err
+            rehold_err = add_hold_and_verify(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
+            if rehold_err is None:
+                mark_held(True)
+                return "failed", f"{rel_err} (vault hold verified/restored)"
+            mark_held(False)
+            return "failed", f"{rel_err}; failed to restore vault hold: {rehold_err}"
+
+    rc_d, _out_d, err_d, bound_d = cvc.run_bounded([zfs_bin, "destroy", full_snap], timeout=60)
+    if bound_d or rc_d != 0:
+        err_txt = bound_d or err_d.decode("utf-8", errors="replace").strip()
+        # B4: destroy failed after release -> immediately restore & verify `vault` hold!
+        rehold_err = add_hold_and_verify(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
+        if rehold_err is None:
+            mark_held(True)
+            return "failed", f"zfs destroy {full_snap} failed: {err_txt} (vault hold restored)"
+        mark_held(False)
+        return "failed", (
+            f"zfs destroy {full_snap} failed: {err_txt}; "
+            f"failed to restore vault hold (marked held=false for retry): {rehold_err}"
+        )
+
+    state["snapshots"].pop(short_name, None)
+    save_host_state(state_path, state)
+    return "destroyed", None
+
+
 def cleanup_code_snapshots(
     zfs_bin: str,
     logger_bin: str,
@@ -1911,67 +1983,17 @@ def cleanup_code_snapshots(
                 f"INFO: reached MAX_PRUNE_PER_RUN={MAX_PRUNE_PER_RUN} for {dataset}; deferring {remaining} expired snapshot(s) to next run",
             )
             break
-        full_snap = f"{dataset}@{short_name}"
-        tags, hold_err = get_snapshot_holds(zfs_bin, full_snap)
-        if hold_err:
-            return [hold_err]
-
-        # B4: Check other holds BEFORE releasing `vault`; if any other hold exists, skip without releasing!
-        other_holds = tags - {cvc.VAULT_HOLD_TAG}
-        if other_holds:
-            tag_str = ",".join(sorted(other_holds))
+        outcome, detail = destroy_snapshot(zfs_bin, dataset, short_name, state, state_path)
+        if outcome == "held":
             cvc.log_msg(
                 logger_bin,
                 "code-vault-snap",
-                f"INFO: skip destroy {full_snap}: held by other tags [{tag_str}] (keeping '{cvc.VAULT_HOLD_TAG}' hold intact)",
+                f"INFO: skip destroy {dataset}@{short_name}: held by other tags [{detail}] "
+                f"(keeping '{cvc.VAULT_HOLD_TAG}' hold intact)",
             )
             continue
-
-        rec = state.get("snapshots", {}).get(short_name)
-        if cvc.VAULT_HOLD_TAG in tags:
-            # Mark held=False on disk BEFORE releasing so host state never claims held=True for an unheld snapshot.
-            if isinstance(rec, dict):
-                rec["held"] = False
-                save_host_state(state_path, state)
-            rel_err = release_hold_if_present(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
-            if rel_err:
-                tags_after, after_err = get_snapshot_holds(zfs_bin, full_snap)
-                if after_err is None and cvc.VAULT_HOLD_TAG in tags_after:
-                    if isinstance(rec, dict):
-                        rec["held"] = True
-                        save_host_state(state_path, state)
-                    return [rel_err]
-                rehold_err = add_hold_and_verify(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
-                if rehold_err is None:
-                    if isinstance(rec, dict):
-                        rec["held"] = True
-                        save_host_state(state_path, state)
-                    return [f"{rel_err} (vault hold verified/restored)"]
-                if isinstance(rec, dict):
-                    rec["held"] = False
-                    save_host_state(state_path, state)
-                return [f"{rel_err}; failed to restore vault hold: {rehold_err}"]
-
-        rc_d, _out_d, err_d, bound_d = cvc.run_bounded([zfs_bin, "destroy", full_snap], timeout=60)
-        if bound_d or rc_d != 0:
-            err_txt = bound_d or err_d.decode("utf-8", errors="replace").strip()
-            # B4: destroy failed after release -> immediately restore & verify `vault` hold!
-            rehold_err = add_hold_and_verify(zfs_bin, full_snap, cvc.VAULT_HOLD_TAG)
-            if rehold_err is None:
-                if isinstance(rec, dict):
-                    rec["held"] = True
-                    save_host_state(state_path, state)
-                return [f"zfs destroy {full_snap} failed: {err_txt} (vault hold restored)"]
-            if isinstance(rec, dict):
-                rec["held"] = False
-                save_host_state(state_path, state)
-            return [
-                f"zfs destroy {full_snap} failed: {err_txt}; "
-                f"failed to restore vault hold (marked held=false for retry): {rehold_err}"
-            ]
-
-        state["snapshots"].pop(short_name, None)
-        save_host_state(state_path, state)
+        if outcome == "failed":
+            return [detail or f"zfs destroy {dataset}@{short_name} failed"]
         deleted_count += 1
 
     return []
@@ -3091,6 +3113,147 @@ def _process_one_source(
     return len(host_errors) == 0
 
 
+# ---- list / delete: the administrator removes time points by hand on the PVE host ------------------------------
+# Built only from what the rounds use: the same lock, the same state-vs-ZFS check and the same destroy_snapshot, so a
+# deletion leaves host state and ZFS in step and the next round goes on as usual.  The PVE page cannot delete.
+
+USAGE = (
+    "usage: code-vault-snap [run [--source <name>] [--no-prune]]\n"
+    "       code-vault-snap list --source <name>\n"
+    "       code-vault-snap delete --source <name> <time point> [<time point> ...] [--yes]"
+)
+
+
+def select_for_deletion(
+    ordered: list[dict[str, Any]], names: list[str]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Which of the verified time points (`ordered`) the typed names are, oldest first, and why not.
+
+    Returns (picked, problems); any problem means nothing is deleted.  The newest time point is never deletable:
+    the retention rule always keeps it, and a source is never left without one.
+    """
+    problems: list[str] = []
+    by_name = {item["name"]: item for item in ordered}
+    newest = max(ordered, key=lambda item: (item["createtxg"], item["name"]))["name"] if ordered else None
+    seen: set[str] = set()
+    for name in names:
+        if name in seen:
+            problems.append(f"名字重复：{name}")
+        elif not cvc.is_code_snapshot_name(name):
+            problems.append(f"不是时间点的名字：{name}")
+        elif name not in by_name:
+            problems.append(f"没有这个时间点：{name}")
+        elif name == newest:
+            problems.append(f"{name} 是最新的时间点，不能删（要删它，先备份一次，等新的时间点出来后再删）")
+        seen.add(name)
+    picked = sorted((by_name[n] for n in seen if n in by_name and n != newest),
+                    key=lambda item: (item["createtxg"], item["name"]))
+    return picked, problems
+
+
+def format_time_points(items: list[dict[str, Any]], newest: str | None = None) -> list[str]:
+    """One line per time point, as given: name, PVE local time, whether that round was complete."""
+    lines = []
+    for item in items:
+        when = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(item["creation"]))
+        done = {True: "完整", False: "不完整"}.get(item["complete"], "未知")
+        mark = "  最新，不能删" if item["name"] == newest else ""
+        lines.append(f"  {item['name']}  {when}  {done}{mark}")
+    return lines
+
+
+def cmd_list(cfg: dict[str, Any], source_name: str, zfs_bin: str) -> int:
+    """Read only: the source's time points in ZFS, newest first, with the names `delete` takes."""
+    dataset = cfg["sources"][source_name]["dataset"]
+    snaps, err = list_code_snapshots(zfs_bin, dataset)
+    if err:
+        print(f"[停止] 读不到 {source_name} 的时间点：{err}", file=sys.stderr)
+        return 1
+    newest_first = sorted(snaps, key=lambda s: (s["createtxg"], s["name"]), reverse=True)
+    print(f"{source_name} 共 {len(newest_first)} 个时间点（{dataset}，从新到旧）：")
+    newest = newest_first[0]["name"] if newest_first else None
+    print("\n".join(format_time_points(newest_first, newest)) or "  （没有）")
+    return 0
+
+
+def cmd_delete(
+    cfg: dict[str, Any], source_name: str, names: list[str], *, confirmed: bool, zfs_bin: str, logger_bin: str
+) -> int:
+    """Delete the named time points of one source: 0 deleted (or, without `confirmed`, previewed); 1 stopped.
+
+    Nothing is deleted unless every check passes for every name: the round lock is free, host state matches ZFS,
+    each name is one of the source's time points and not the newest, and no hold besides `vault` is on it.
+    """
+    dataset = cfg["sources"][source_name]["dataset"]
+    state_path = os.path.join(cfg["host_state_dir"], f"{source_name}.json")
+    with snap_lock(cfg) as locked:
+        if not locked:
+            print("[停止] 备份正在进行（code-vault-snap 在运行），什么都没删。过一会儿再运行", file=sys.stderr)
+            return 1
+        state, state_corrupt, _state_err = load_host_state(state_path)
+        ordered, verify_errs = verify_host_state_matches_zfs(
+            zfs_bin=zfs_bin, dataset=dataset, state=state, state_corrupt=state_corrupt
+        )
+        if verify_errs:
+            print(f"[停止] 宿主机记下的时间点和 ZFS 对不上，什么都没删。先在页面上看这台电脑的状态，正常后再删"
+                  f"（原因：{verify_errs[0]}）", file=sys.stderr)
+            return 1
+        picked, problems = select_for_deletion(ordered, names)
+        if not problems:
+            holds, holds_err = get_batch_snapshot_holds(zfs_bin, [f"{dataset}@{item['name']}" for item in picked])
+            if holds_err:
+                problems.append(f"读不到时间点上的锁：{holds_err}")
+            else:
+                for item in picked:
+                    other = holds.get(f"{dataset}@{item['name']}", set()) - {cvc.VAULT_HOLD_TAG}
+                    if other:
+                        problems.append(f"{item['name']} 上还有别的锁（{','.join(sorted(other))}），不是保险库加的，不删")
+        if problems:
+            print("\n".join(f"[停止] {p}" for p in problems), file=sys.stderr)
+            print(f"什么都没删。用 code-vault-snap list --source {source_name} 查看时间点的名字", file=sys.stderr)
+            return 1
+
+        print(f"{source_name}（{dataset}）要删除 {len(picked)} 个时间点：")
+        print("\n".join(format_time_points(picked)))
+        if not confirmed:
+            print("这次只是预览，什么都没删。核对无误后加 --yes 再运行一次")
+            return 0
+        for done, item in enumerate(picked):
+            try:
+                outcome, detail = destroy_snapshot(zfs_bin, dataset, item["name"], state, state_path)
+            except OSError as exc:
+                outcome, detail = "failed", f"host state write failed: {exc}"
+            if outcome == "held":
+                detail = f"上面有别的锁：{detail}"
+            if outcome != "destroyed":
+                cvc.log_msg(logger_bin, "code-vault-snap",
+                            f"ERROR: delete command stopped at {dataset}@{item['name']}: {outcome} {detail}")
+                later = len(picked) - done - 1
+                kept = f"它和后面的 {later} 个时间点都还在" if later else "它还在"
+                print(f"[停止] 删除 {item['name']} 没有成功（{detail}），{kept}；已经删了 {done} 个", file=sys.stderr)
+                return 1
+            cvc.log_msg(logger_bin, "code-vault-snap", f"INFO: delete command destroyed {dataset}@{item['name']}")
+            print(f"已删除 {item['name']}")
+        print(f"删完了：{source_name} 删除了 {len(picked)} 个时间点")
+        return 0
+
+
+@contextlib.contextmanager
+def snap_lock(cfg: dict[str, Any]) -> Iterator[bool]:
+    """code-vault-snap's one lock (rounds and `delete` never overlap; intake takes it too). Yields False when taken."""
+    lock_override = os.environ.get("CODE_VAULT_SNAP_LOCK")
+    lock_path = lock_override if lock_override else os.path.join(cfg["host_state_dir"], ".code-vault-snap.lock")
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    os.makedirs(cfg["host_state_dir"], mode=0o700, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
 def _order_sources_lru(cfg: dict[str, Any]) -> list[str]:
     """Ruling #10: Order sources least-recently-attempted first (None -> earliest, tie-break by name)."""
     ranked: list[tuple[int, str]] = []
@@ -3104,51 +3267,47 @@ def _order_sources_lru(cfg: dict[str, Any]) -> list[str]:
     return [name for _ts, name in ranked]
 
 
-def parse_cli_args(
-    argv: list[str],
-) -> tuple[str | None, str | None, bool, str | None]:
-    """Parse CLI args:
-    - (empty)                                  -> ('run', None, False, None)
-    - run [--source NAME] [--no-prune]         -> ('run', NAME|None, no_prune, None)
-    """
-    if not argv:
-        return "run", None, False, None
-    subcmd = argv[0]
-    rest = argv[1:]
-    if subcmd == "run":
-        source_name: str | None = None
-        no_prune = False
-        i = 0
-        while i < len(rest):
-            tok = rest[i]
-            if tok == "--no-prune":
-                no_prune = True
-                i += 1
-            elif tok == "--source":
-                if source_name is not None:
-                    return None, None, False, "duplicate --source argument"
-                if i + 1 >= len(rest):
-                    return None, None, False, "--source requires a value"
-                source_name = rest[i + 1]
-                i += 2
-            else:
-                return None, None, False, f"unknown argument for run: {tok}"
-        return "run", source_name, no_prune, None
+def parse_cli_args(argv: list[str]) -> tuple[dict[str, Any] | None, str | None]:
+    """(args, None) or (None, why).  args: cmd (run, list or delete), source, no_prune, names, yes.
 
-    return (
-        None,
-        None,
-        False,
-        "usage: code-vault-snap [run [--source <name>] [--no-prune]]",
-    )
+    - (empty) or run [--source NAME] [--no-prune]   a round (what the timer runs)
+    - list --source NAME                            the source's time points
+    - delete --source NAME SNAP [SNAP ...] [--yes]  delete them; without --yes only a preview
+    """
+    cmd = argv[0] if argv else "run"
+    flags = {"run": ("--no-prune",), "list": (), "delete": ("--yes",)}.get(cmd)
+    if flags is None:
+        return None, USAGE
+    args: dict[str, Any] = {"cmd": cmd, "source": None, "no_prune": False, "names": [], "yes": False}
+    rest = list(argv[1:])
+    while rest:
+        tok = rest.pop(0)
+        if tok == "--source":
+            if args["source"] is not None:
+                return None, "duplicate --source argument"
+            if not rest:
+                return None, "--source requires a value"
+            args["source"] = rest.pop(0)
+        elif tok in flags:
+            args[tok[2:].replace("-", "_")] = True
+        elif cmd == "delete" and not tok.startswith("-"):
+            args["names"].append(tok)
+        else:
+            return None, f"unknown argument for {cmd}: {tok}"
+    if cmd != "run" and args["source"] is None:
+        return None, f"{cmd} requires --source <name>"
+    if cmd == "delete" and not args["names"]:
+        return None, "delete requires at least one time point name"
+    return args, None
 
 
 def main(argv: list[str] | None = None) -> int:
-    cli_args = [] if argv is None else argv
-    subcmd, target_source, no_prune, cli_err = parse_cli_args(cli_args)
-    if cli_err or subcmd is None:
+    args, cli_err = parse_cli_args([] if argv is None else argv)
+    if cli_err or args is None:
         print(f"ERROR: {cli_err}", file=sys.stderr)
         return 2
+    target_source = args["source"]
+    no_prune = args["no_prune"]
 
     pct_bin = cvc.find_bin("PCT_BIN", "pct", ("/usr/sbin/pct", "/sbin/pct", "/usr/bin/pct"))
     zfs_bin = cvc.find_bin("ZFS_BIN", "zfs", ("/usr/sbin/zfs", "/sbin/zfs", "/usr/bin/zfs"))
@@ -3176,15 +3335,14 @@ def main(argv: list[str] | None = None) -> int:
         cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {msg}")
         return 2
 
-    lock_override = os.environ.get("CODE_VAULT_SNAP_LOCK")
-    lock_path = lock_override if lock_override else os.path.join(cfg["host_state_dir"], ".code-vault-snap.lock")
-    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
-    os.makedirs(cfg["host_state_dir"], mode=0o700, exist_ok=True)
+    if args["cmd"] == "list":
+        return cmd_list(cfg, target_source, zfs_bin)
+    if args["cmd"] == "delete":
+        return cmd_delete(cfg, target_source, args["names"], confirmed=args["yes"], zfs_bin=zfs_bin,
+                          logger_bin=logger_bin)
 
-    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with snap_lock(cfg) as locked:
+        if not locked:
             # Ruling #10: Skip overlapping run cleanly when previous instance is still running!
             msg = "code-vault-snap is already running; skipping overlapping run"
             print(f"INFO: {msg}", file=sys.stderr)
