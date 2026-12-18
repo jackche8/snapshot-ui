@@ -127,7 +127,7 @@ PY
       SRC) SOURCE_NAMES+=("$a"); SOURCE_DATASETS+=("$b") ;;
     esac
   done <<<"$snap_info"
-  ARCHIVE_PARENT="${VAULT_PARENT%%/*}/archive"
+  ARCHIVE_PARENT="${VAULT_PARENT%/*}/archive"  # same rule as code-vault-intake _archive_parent: the parent dataset's sibling
 }
 
 load_snap_json || stop_or_note "无法解析 /etc/code-vault/snap.json（原因见上面）"
