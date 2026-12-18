@@ -61,6 +61,9 @@ DEFAULT_HOST_PASSWD_PATH = "/etc/passwd"
 DEFAULT_PROC_ROOT = "/proc"
 DEFAULT_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 DEFAULT_SYNC_TIMEOUT_SECONDS = 900
+PCT_STATUS_TIMEOUT_SECONDS = 30
+PCT_START_TIMEOUT_SECONDS = 60
+DEFAULT_PCT_START_WAIT_SECONDS = 3.0
 WRITER_KILL_WAIT_SECONDS = 10.0
 MAX_CREATION_DRIFT_SECONDS = 300
 WALL_CLOCK_DRIFT_WARN_SECONDS = 600
@@ -2149,6 +2152,79 @@ def report_anomalies(anomalies: list[dict[str, Any]], eff_dirs: list[str],
             for a in anomalies if a["dir"] in eff_dir_set]
 
 
+def _pct_status_running(pct_bin: str, ctid: int) -> tuple[bool | None, str | None]:
+    """Query `pct status <ctid>`: (True, None) running, (False, None) not running, (None, err) on failure."""
+    rc, out_b, err_b, bound_err = cvc.run_bounded(
+        [pct_bin, "status", str(ctid)],
+        timeout=PCT_STATUS_TIMEOUT_SECONDS,
+    )
+    if bound_err or rc != 0:
+        detail = bound_err or err_b.decode("utf-8", errors="replace").strip() or f"exit code {rc}"
+        return None, f"pct status {ctid} failed: {detail}"
+    out = out_b.decode("utf-8", errors="replace").strip()
+    running = any(line.strip() == "status: running" for line in out.splitlines())
+    return running, None
+
+
+def ensure_sync_container_running(
+    pct_bin: str,
+    ctid: int,
+    logger_bin: str,
+) -> tuple[str, str] | None:
+    """Ensure the sync LXC container is running at round start; auto-start if stopped.
+
+    Returns None when running (or started & verified), or (host_error, client_error) on failure.
+    If `pct start` returns non-zero (e.g. boot-time concurrent start lock) but a follow-up `pct status`
+    confirms the container is running, treat it as healthy and proceed.
+    """
+    client_err = f"sync container could not be started (pct start {ctid}): sync_container_down"
+    running, status_err = _pct_status_running(pct_bin, ctid)
+    if status_err is not None:
+        return status_err, client_err
+    if running:
+        return None
+
+    rc, _out_b, err_b, bound_err = cvc.run_bounded(
+        [pct_bin, "start", str(ctid)],
+        timeout=PCT_START_TIMEOUT_SECONDS,
+    )
+    start_detail = (
+        bound_err
+        or err_b.decode("utf-8", errors="replace").strip()
+        or (f"exit code {rc}" if rc != 0 else "")
+    )
+    running_after, after_err = _pct_status_running(pct_bin, ctid)
+    if running_after:
+        if rc == 0 and not bound_err:
+            msg = f"INFO: sync container {ctid} was not running; started via pct start"
+        else:
+            msg = (
+                f"INFO: sync container {ctid} was not running; pct start returned error "
+                f"({start_detail}) but container is now running"
+            )
+        print(msg, file=sys.stderr)
+        cvc.log_msg(logger_bin, "code-vault-snap", msg)
+        raw_wait = os.environ.get("CODE_VAULT_PCT_START_WAIT")
+        try:
+            wait_sec = DEFAULT_PCT_START_WAIT_SECONDS if raw_wait is None else float(raw_wait)
+        except ValueError:
+            wait_sec = DEFAULT_PCT_START_WAIT_SECONDS
+        if math.isfinite(wait_sec) and wait_sec > 0:
+            time.sleep(min(wait_sec, 30.0))
+        return None
+
+    if after_err is not None:
+        host_err = (
+            f"sync container {ctid} failed to start ({start_detail or 'not running'}); "
+            f"recheck failed: {after_err}"
+        )
+    elif start_detail:
+        host_err = f"sync container {ctid} failed to start: {start_detail}"
+    else:
+        host_err = f"sync container {ctid} is still not running after pct start"
+    return host_err, client_err
+
+
 def run_container_sync(
     *,
     pct_bin: str,
@@ -2315,6 +2391,7 @@ def _process_one_source(
     allowed_uid_ranges: list[tuple[int, int]],
     host_passwd_uids: set[int],
     global_errors: list[str],
+    sync_ct_err: tuple[str, str] | None = None,
     pct_bin: str,
     zfs_bin: str,
     zpool_bin: str,
@@ -2342,6 +2419,11 @@ def _process_one_source(
     client_errors: list[str] = (
         ["host pre-check failed (see PVE host logs for details)"] if global_errors else []
     )
+    emit_report = False
+    if sync_ct_err is not None:
+        host_errors.append(sync_ct_err[0])
+        client_errors.append(sync_ct_err[1])
+        emit_report = True
 
     state: dict[str, Any] = {}
     state_corrupt = False
@@ -2491,7 +2573,6 @@ def _process_one_source(
         # 2b) B5: Pre-sync state-vs-ZFS consistency verification on EVERY round (including throttled,
         #     skipped_not_due, and --no-prune), strictly BEFORE throttling.  A failure stops sync and cleanup
         #     and is always written as this round's record for the PVE page.
-        emit_report = False
         if not host_errors and not state_corrupt:
             _pre_ordered, pre_consistency_errs = verify_host_state_matches_zfs(
                 zfs_bin=zfs_bin,
@@ -3087,7 +3168,10 @@ def _process_one_source(
                     applied_fields["selected_sizes"] = merge_selected_sizes(
                         previous.get("selected_sizes"), sync_res.get("selected_sizes") or {},
                         selected_paths(sync_res.get("effective_config"), host_input), cvc.iso_utc(run_start_ts))
-            pub_err = publish_web_status(source_name, report=final_rep, **applied_fields)
+            extra_status: dict[str, Any] = {}
+            if sync_ct_err is not None:
+                extra_status["last_round"] = {"at": cvc.iso_utc(run_start_ts), "outcome": "failed"}
+            pub_err = publish_web_status(source_name, report=final_rep, **applied_fields, **extra_status)
             if pub_err:
                 host_warnings.append(pub_err)
             if rep_used_fb:
@@ -3392,7 +3476,14 @@ def main(argv: list[str] | None = None) -> int:
                         )
 
         source_order = [target_source] if target_source is not None else _order_sources_lru(cfg)
-        all_ok = True
+        sync_ct_err: tuple[str, str] | None = None
+        if not global_errors:
+            sync_ct_err = ensure_sync_container_running(pct_bin, cfg["ctid"], logger_bin)
+            if sync_ct_err is not None and not source_order:
+                print(f"ERROR: {sync_ct_err[0]}", file=sys.stderr)
+                cvc.log_msg(logger_bin, "code-vault-snap", f"ERROR: {sync_ct_err[0]}")
+
+        all_ok = sync_ct_err is None
         for name in source_order:
             src_ok = _process_one_source(
                 cfg=cfg,
@@ -3402,6 +3493,7 @@ def main(argv: list[str] | None = None) -> int:
                 allowed_uid_ranges=allowed_uid_ranges,
                 host_passwd_uids=host_passwd_uids,
                 global_errors=global_errors,
+                sync_ct_err=sync_ct_err,
                 pct_bin=pct_bin,
                 zfs_bin=zfs_bin,
                 zpool_bin=zpool_bin,

@@ -78,11 +78,14 @@
 
 ## 部署（在 PVE 宿主机上，root）
 
-前提：PVE 8 或更新；有一个 Debian 12 或 13 的容器模板（`pveam list local` 能看到）；宿主机上有 `git`。
+前提：PVE 8 或更新；有一个 Debian 12 或 13 的容器模板（`pveam list local` 能看到）；PVE 宿主机不需要 `git`，按提交号下载 GitHub 源码包即可：
 
 ```bash
-git clone https://github.com/jackche8/snapshot-ui.git /root/snapshot-ui
-cd /root/snapshot-ui
+REV=<提交号>
+mkdir -p "/root/snapshot-ui-${REV}"
+curl -fsSL "https://github.com/jackche8/snapshot-ui/archive/${REV}.tar.gz" \
+  | tar -xz --strip-components=1 -C "/root/snapshot-ui-${REV}"
+cd "/root/snapshot-ui-${REV}"
 ```
 
 ### 已经有保险库（有 `/etc/code-vault/snap.json`）
@@ -139,7 +142,14 @@ bash deploy/pve/verify.sh
 
 可选的参数：`WEB_PORT`（默认 8080）、`BRIDGE`（默认 `vmbr0`）、`STORAGE`（容器磁盘放哪，默认 `local-lvm`）、`VAULT_PARENT`（默认 `vault/sources`）、`THINPOOL`（默认 `pve/data`；保险库每轮都会检查它的用量，没有精简池就无法运行）。
 
-脚本可以重复运行：已经做过的跳过，参数从 `/etc/code-vault/web.json` 取，密码不变。以后更新版本就是 `git pull` 后再运行一次。
+脚本可以重复运行：已经做过的跳过，参数从 `/etc/code-vault/web.json` 取，密码不变。以后更新版本就是按新提交号下载并解压源码包，再运行一次 `bash deploy/pve/install.sh`。
+
+### 暂停备份、掉线自愈与 24 小时提醒
+
+- **暂停备份必须停定时器**：运行 `systemctl disable --now code-vault-snap.timer`。恢复时运行 `systemctl enable --now code-vault-snap.timer`。
+- **同步容器掉线自愈**：`code-vault-snap` 每轮开始（通过宿主机安全预检后）会检查同步容器；单独执行 `pct stop <同步容器号>` 或宿主机刚开机尚未启动时，下一轮（5 分钟内）会自动 `pct start` 拉起并继续备份。若拉起失败，这一轮对每台电脑记录失败原因并提示 `pct start <同步容器号>`，不跑同步、不删除任何时间点。
+- **网页容器不会自动拉起**：打不开页面时，在 PVE 宿主机上运行 `pct start <网页容器号>`（例如 `pct start 121`）。
+- **超过 24 小时无成功备份提醒**：某台已勾选目录的电脑超过 24 小时没有完成一轮成功备份（包括离线、连续失败、或定时器停用），总览接口会给出提醒（最后成功时间与最近一次失败原因）。
 
 ### 还没有 vault 池
 
@@ -331,6 +341,37 @@ rm -f /etc/zfs-autosnap/vault-managed.json
 回退后旧的保留规则重新生效：每台电脑按它自己设置里的 `keep_all_days`、`keep_daily_days` 清理（不少于 `snap.json` 里的下限），新版本永久保留的每天一份超过这个天数的会被删掉。已经运行过 `deploy/pc/upgrade.py` 的电脑，设置里没有 `keep_all_days`、`keep_daily_days`，换回旧程序后它的每一轮都会失败（不删任何时间点），要把电脑上的程序和设置换回升级前的版本；仓库里没有做这件事的工具。没有运行过的电脑，只读拉取授权、`zfs-vault-agent` 和本机快照都不用动。本机页面是从电脑上的仓库直接运行的：把仓库换回升级前的版本并 `systemctl --user restart snapshot-ui.service`，保险库目录就恢复成可以编辑。
 
 想重新启用，再运行一次 `install.sh`。
+
+## 卸载与重装（在 PVE 宿主机上，root）
+
+需要把整套保险库清理干净再全新重装时，使用 `deploy/pve/uninstall.sh`。**务必先运行 `--check`（只读，什么都不改）核对每一步：**
+
+```bash
+bash deploy/pve/uninstall.sh --check
+bash deploy/pve/uninstall.sh
+```
+
+执行顺序：
+
+1. 停用触发器与常驻服务（`code-vault-snap.timer`、`code-vault-intake.path`、`code-vault-live.socket`、`code-vault-gate.service`），停止 `code-vault-live.service`，并等待在途的 `code-vault-snap.service` 和 `code-vault-intake.service` 自然结束（不直接打断正在处理的页面请求）。
+2. 若同步容器未运行先启动它，逐台调用源码包里的 `code-vault-intake remove --name <电脑名> --json`，把 `vault/sources/<电脑>` 只读封存到 `vault/archive/<电脑>-<日期>`（已有 `vault/archive` 直接复用，所有快照原样保留；封存记录写在 `/var/lib/code-vault/archive/`）。
+3. 核对 `vault/sources` 下再无未登记的子数据集（若有孤儿数据集立刻停下并列出名字，避免重装后空账本撞上旧快照导致每轮失败）。
+4. 停止同步容器和网页容器，逐个确认活跃 `mpN` 都是绝对路径绑定挂载后执行 `pct set --delete mpN` 解绑，再 `pct destroy`；若发现非绝对路径存储卷或 `lxc.mount.entry`，立即停下不销毁。半途失败后重跑时，若 `snap.json` 已无电脑且容器已销毁，会自动跳过该容器的主机名和挂载检查继续收尾。
+5. 将 `/usr/local/sbin/{code-vault-*,code_vault_common.py}`、`/etc/systemd/system/code-vault-*`（含 `code-vault-gate.service.d`）、`/etc/code-vault`、`/var/lib/code-vault`（含 `/var/lib/code-vault/archive/` 封存记录）整体移到 `/root/code-vault-old-<日期>/`（不覆写已有归档目录），重载 systemd 并删除系统账号 `cvgate`。
+
+`uninstall.sh` 本身只调用只读的 `zfs list`（`--check` 也绝不会执行 `pct start`），绝不删除 ZFS 存储池、`vault/sources` 父数据集或 `vault/archive/` 下的封存快照。
+
+**全新重装**：卸载完成后，在源码包目录里按「全新的 PVE」一节直接运行 `install.sh`（已有的 `vault/sources` 配额会自动保留跳过）：
+
+```bash
+WEB_CTID=121 WEB_IP=192.168.1.61/24 \
+SYNC_CTID=120 SYNC_IP=192.168.1.60/24 \
+GW=192.168.1.1 VAULT_QUOTA=180G \
+bash deploy/pve/install.sh
+bash deploy/pve/verify.sh
+```
+
+重装完成后，打开新页面重新点击「添加电脑」并在各台电脑上运行生成的命令（或先在电脑上运行 `sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py` 清理旧授权）。旧备份仍只读保留在 `vault/archive/` 下。
 
 ## 小接口的加固
 

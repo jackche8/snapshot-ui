@@ -66,6 +66,9 @@ elif ctid not in cts:
     rc = 2
 elif verb == "status":
     print("status: " + ("running" if cts[ctid]["running"] else "stopped"))
+elif verb == "start" and os.environ.get("FAKE_PCT_FAIL_START") == ctid:
+    print("startup for container '%s' failed" % ctid, file=sys.stderr)
+    rc = 1
 elif verb in ("start", "reboot"):
     cts[ctid]["running"] = True
 elif verb in ("shutdown", "stop"):
@@ -73,10 +76,19 @@ elif verb in ("shutdown", "stop"):
 elif verb == "config":
     print("\n".join(cts[ctid]["config"]))
 elif verb == "set":
-    if args[2] == "-mp0":
+    if args[2] == "--delete" and len(args) >= 4:
+        key = args[3]
+        cts[ctid]["config"] = [line for line in cts[ctid]["config"] if not line.startswith(key + ":")]
+    elif args[2] == "-mp0":
         cts[ctid]["config"].append("mp0: " + args[3])
     else:
         cts[ctid]["config"].append(" ".join(args[2:]))
+elif verb == "destroy":
+    if cts[ctid]["running"]:
+        print("unable to destroy CT %s - container is running" % ctid, file=sys.stderr)
+        rc = 255
+    else:
+        del cts[ctid]
 elif verb == "push" and os.environ.get("FAKE_PCT_FAIL_PUSH") == args[3]:
     print("failed to push " + args[3], file=sys.stderr)
     rc = 1
@@ -170,7 +182,15 @@ rc = 0
 if args[0] == "list" and "snapshot" in args:
     print("\n".join(state["snapshots"].get(args[-1], [])))
 elif args[0] == "list":
-    rc = 0 if args[-1] in state["datasets"] else 1
+    target = args[-1]
+    if target not in state["datasets"]:
+        rc = 1
+    elif "-d" in args and args[args.index("-d") + 1] == "1":
+        prefix = target + "/"
+        found = [d for d in sorted(state["datasets"]) if d == target or (d.startswith(prefix) and "/" not in d[len(prefix):])]
+        print("\n".join(found))
+    else:
+        print(target)
 elif args[0] == "get":
     print(state["datasets"].get(args[-1], {}).get(args[-2], "0"))
 elif args[0] == "create":
@@ -196,7 +216,16 @@ enabled = state.setdefault("enabled", {})
 if verb in ("enable", "disable"):
     enabled.update({u: verb == "enable" for u in units})
 if verb == "is-active":
-    rc = 0 if all(active.get(u) for u in units) else 3
+    countdown = state.get("active_countdown", {})
+    still = True
+    for u in units:
+        if u in countdown and countdown[u] > 0:
+            countdown[u] -= 1
+            if countdown[u] == 0:
+                active[u] = False
+        if not active.get(u):
+            still = False
+    rc = 0 if still else 3
 elif verb == "is-enabled":
     rc = 0 if all(enabled.get(u) for u in units) else 1
 elif verb in ("start", "restart") or (verb == "enable" and "--now" in args):
@@ -226,6 +255,12 @@ elif name == "id":
     rc = 0 if args[-1] in state["users"] else 1
 elif name == "useradd":
     state["users"].append(args[-1])
+elif name == "userdel":
+    if args[-1] in state["users"]:
+        state["users"] = [u for u in state["users"] if u != args[-1]]
+    else:
+        print("userdel: user '%s' does not exist" % args[-1], file=sys.stderr)
+        rc = 6
 elif name == "lvs":
     print("  41.20")
 elif name == "findmnt":
@@ -262,7 +297,7 @@ class Pve:
         self.bin.mkdir()
         for name, body in (("pct", FAKE_PCT), ("zfs", FAKE_ZFS), ("systemctl", FAKE_SYSTEMCTL), ("pveam", FAKE_SIMPLE),
                            ("pvesm", FAKE_SIMPLE), ("lvs", FAKE_SIMPLE), ("id", FAKE_SIMPLE), ("useradd", FAKE_SIMPLE),
-                           ("findmnt", FAKE_SIMPLE), ("umount", FAKE_SIMPLE)):
+                           ("userdel", FAKE_SIMPLE), ("findmnt", FAKE_SIMPLE), ("umount", FAKE_SIMPLE)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(0o755)
@@ -687,6 +722,21 @@ def test_no_deploy_script_contains_a_destructive_command() -> None:
         # umount only ever takes one exact path (rollback.sh's snapshot automounts): no -l, -a, -R, -f or other option
         assert set(re.findall(r"\bumount\s+(-\S*)", code)) <= {"--"}, f"{script}: an umount with an option"
         subprocess.run(["bash", "-n", str(DEPLOY / script)], check=True)
+    # uninstall.sh may destroy the disposable sync/web containers (after detaching bind mounts),
+    # but NEVER runs any mutating zfs command (only read-only `zfs list`; archiving belongs in code-vault-intake)
+    # and never rm -rf's host state or vault directories.
+    utext = (DEPLOY / "uninstall.sh").read_text(encoding="utf-8")
+    ucode = "\n".join(re.sub(r"\b(say|die|note|ok|bad|echo|print)\b.*$", "", line)
+                      for line in utext.splitlines() if not line.lstrip().startswith("#"))
+    uninstall_forbidden = ("zfs destroy", "zfs release", "zfs rollback", "zfs set", "zfs inherit", "zfs rename",
+                           "zfs create", "zfs umount", "zfs unmount", "zpool ", "keep_all_days\": 0", "lvremove",
+                           "rm -rf /vault", "rm -rf \"$STATE\"", "rm -rf /var/lib/code-vault", "rm -rf /etc/code-vault",
+                           "pct destroy --force", "pct destroy --purge")
+    for word in uninstall_forbidden:
+        assert word not in ucode, f"uninstall.sh: {word}"
+    zfs_verbs = set(re.findall(r"(?:^|[;|&(`]\s*)zfs\s+([a-z-]+)", ucode, re.M))
+    assert zfs_verbs == {"list"}, f"uninstall.sh zfs verbs must be read-only list only: {zfs_verbs}"
+    subprocess.run(["bash", "-n", str(DEPLOY / "uninstall.sh")], check=True)
     # gate-probe.py only talks to the gate's socket: it runs no command at all.
     probe = (DEPLOY / "gate-probe.py").read_text(encoding="utf-8")
     assert "subprocess" not in probe and "os.system" not in probe

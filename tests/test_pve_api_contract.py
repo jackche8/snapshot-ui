@@ -35,6 +35,8 @@ REQUIRED_STATES = {
     "folder_history", "history_truncated", "history_unknown", "history_empty",
     # 子任务 7 A 包：密码修改、移除电脑、认证失败区分、主机指纹替换、名字不一致拦截
     "password_change", "remove_computer", "remove_result", "auth_failed", "host_key_changed", "name_mismatch",
+    # 超过 24 小时无成功轮次提醒
+    "stale_alert",
 }
 # 页面上看得到、但样例里故意不给内容的文件夹（点开时假服务回「没有样例数据」）；其余文件夹和文件都能点开
 NOT_OPENED = {
@@ -410,6 +412,16 @@ BROKEN = {
     "join existing with fingerprints": ("join_status__name_mismatch", lambda fx: fx["response"]["body"].update(
         fingerprints=["SHA256:abc (ssh-ed25519)"])),
     "join existing on hello state": ("join_status__name_mismatch", lambda fx: fx["response"]["body"].update(state="hello")),
+    "stale alert on recent backup": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0].update(
+        stale_alert={"last_success": "2026-12-13T11:20:00Z", "last_error": None})),
+    "missing stale alert after 24h": ("overview__stale_alert", lambda fx: fx["response"]["body"]["computers"][1].update(
+        stale_alert=None)),
+    "stale alert last_success disagrees with last_backup": ("overview__stale_alert", lambda fx: fx["response"]["body"]["computers"][1]["stale_alert"].update(
+        last_success="2026-12-11T00:00:00Z")),
+    "stale alert on empty computer": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][4].update(
+        stale_alert={"last_success": None, "last_error": None})),
+    "stale alert with empty string error": ("overview__stale_alert", lambda fx: fx["response"]["body"]["computers"][1]["stale_alert"].update(
+        last_error="")),
 }
 
 

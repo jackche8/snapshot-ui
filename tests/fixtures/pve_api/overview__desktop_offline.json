@@ -47,7 +47,8 @@
      "every_minutes": 20,
      "backup_requested": false,
      "error_code": "offline",
-     "port": 22
+     "port": 22,
+     "stale_alert": null
     },
     {
      "name": "laptop",
@@ -79,7 +80,8 @@
      "every_minutes": 20,
      "backup_requested": false,
      "error_code": "offline",
-     "port": 22
+     "port": 22,
+     "stale_alert": null
     },
     {
      "name": "studio",
@@ -111,7 +113,8 @@
      "every_minutes": 20,
      "backup_requested": false,
      "error_code": "host_settings_invalid",
-     "port": 22
+     "port": 22,
+     "stale_alert": null
     },
     {
      "name": "newpc",
@@ -143,7 +146,8 @@
      "every_minutes": null,
      "backup_requested": true,
      "error_code": null,
-     "port": 22
+     "port": 22,
+     "stale_alert": null
     },
     {
      "name": "spare",
@@ -175,7 +179,8 @@
      "every_minutes": null,
      "backup_requested": false,
      "error_code": null,
-     "port": 22
+     "port": 22,
+     "stale_alert": null
     }
    ]
   }

@@ -48,7 +48,8 @@
      "every_minutes": 20,
      "backup_requested": false,
      "error_code": "rsync_auth",
-     "port": 22
+     "port": 22,
+     "stale_alert": null
     },
     {
      "name": "studio",
@@ -80,7 +81,8 @@
      "every_minutes": 20,
      "backup_requested": false,
      "error_code": "config_auth",
-     "port": 2222
+     "port": 2222,
+     "stale_alert": null
     },
     {
      "name": "laptop",
@@ -112,7 +114,8 @@
      "every_minutes": 20,
      "backup_requested": false,
      "error_code": "offline",
-     "port": 22
+     "port": 22,
+     "stale_alert": null
     }
    ]
   }

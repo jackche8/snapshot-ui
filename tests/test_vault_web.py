@@ -1673,3 +1673,161 @@ def test_folder_history_endpoint_end_to_end_via_gate_and_live(chain: Chain, monk
         live_srv.server_close()
         if os.path.exists(live_sock):
             os.unlink(live_sock)
+
+
+def test_overview_stale_alert_covers_24h_offline_failed_timer_stopped_new_and_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Computers with no successful round for >24h get `stale_alert` ({last_success, last_error});
+    recent backups, newly enrolled (<24h), and empty computers do not."""
+    from test_vault_sync import make_round_record
+
+    h = 3600
+    now = 1797240000  # 2026-12-14T...
+    host = Host(tmp_path / "host", monkeypatch)
+    # Register 6 sources covering all stale_alert branches.
+    names = ("recent", "old-off", "old-fail", "old-quiet", "new-fresh", "new-old", "empty-old")
+    snap = read_json(host.snap_json)
+    snap["sources"] = {
+        n: {
+            "dataset": f"{host.parent}/{n}",
+            "mountpoint": f"/{host.parent}/{n}",
+            "container_user": f"vs-{n}",
+            "host_uid": 101001 + i,
+            "container_mp": f"mp{i}",
+        }
+        for i, n in enumerate(names)
+    }
+    write_json(host.snap_json, snap)
+
+    def seed_source(name: str, *, enrolled_at: str | None = None, status: dict[str, Any] | None = None,
+                    dirs: list[str] | None = None) -> None:
+        info: dict[str, Any] = {"root": "/data", "host": "192.0.2.10", "port": 22}
+        if enrolled_at is not None:
+            info["enrolled_at"] = enrolled_at
+        write_json(host.web / "sources" / f"{name}.json", info)
+        if dirs is not None:
+            write_json(host.web / "config" / f"{name}.json", {
+                "schema": 2, "revision": 1, "updated_at": _iso(now - 48 * h),
+                "globals": {"exclude": [], "keep_env": True, "respect_gitignore": True},
+                "units": [{"path": d, "include": None, "exclude": []} for d in dirs],
+            })
+        if status is not None:
+            write_json(host.web / "status" / f"{name}.json", status)
+
+    def rep(name: str, *, status: str = "backed_up", last_ts: int | None, host_ts: int,
+            errors: list[str] | None = None) -> dict[str, Any]:
+        last_iso = _iso(last_ts) if last_ts is not None else None
+        snaps = [{"name": "code-20261212T000000Z-abcdefgh", "creation": last_iso, "complete": True}] if last_iso else []
+        return make_round_record(
+            source=name, status=status, ok=status == "backed_up",
+            host_time=_iso(host_ts), last_success=last_iso, last_snapshot=last_iso,
+            snapshots=snaps, errors=errors or [],
+        )
+
+    # 1) Exactly 24h ago (not > 24h) -> no stale_alert
+    seed_source("recent", dirs=["/data/projects"], status={
+        "source": "recent", "last_round": {"at": _iso(now - 24 * h), "outcome": "synced"},
+        "report": rep("recent", last_ts=now - 24 * h, host_ts=now - 24 * h),
+    })
+    # 2) Offline > 24h -> stale_alert with offline message
+    seed_source("old-off", dirs=["/data/projects"], status={
+        "source": "old-off", "last_round": {"at": _iso(now - 600), "outcome": "unreachable"},
+        "last_seen": _iso(now - 30 * h),
+        "report": rep("old-off", last_ts=now - 30 * h, host_ts=now - 30 * h),
+    })
+    # 3) Failed > 24h (sync container auto-start failed) -> stale_alert carries Chinese reason with pct start 120
+    seed_source("old-fail", dirs=["/data/projects"], status={
+        "source": "old-fail", "last_round": {"at": _iso(now - 300), "outcome": "failed"},
+        "report": rep("old-fail", status="failed", last_ts=now - 25 * h, host_ts=now - 300,
+                      errors=["sync container could not be started (pct start 120): sync_container_down"]),
+    })
+    # 4) Timer stopped > 24h (last round was backed_up, no error recorded) -> stale_alert with last_error=None
+    seed_source("old-quiet", dirs=["/data/projects"], status={
+        "source": "old-quiet", "last_round": {"at": _iso(now - 26 * h), "outcome": "synced"},
+        "report": rep("old-quiet", last_ts=now - 26 * h, host_ts=now - 26 * h),
+    })
+    # 5) Brand new (<24h since enrolled, never succeeded) -> no stale_alert
+    seed_source("new-fresh", enrolled_at=_iso(now - 2 * h), dirs=["/data/projects"])
+    # 6) Enrolled > 24h ago, never succeeded, failed round -> stale_alert with last_success=None and last_error
+    seed_source("new-old", enrolled_at=_iso(now - 25 * h), dirs=["/data/projects"], status={
+        "source": "new-old", "last_round": {"at": _iso(now - 600), "outcome": "failed"},
+        "report": rep("new-old", status="failed", last_ts=None, host_ts=now - 600,
+                      errors=["container sync failed (exit code 1): config_auth"]),
+    })
+    # 7) Empty computer enrolled 48h ago -> never alerts
+    seed_source("empty-old", enrolled_at=_iso(now - 48 * h))
+
+    web = Web(tmp_path / "web", monkeypatch, host.web, host.intake, now)
+    try:
+        b = web.browser().login()
+        status_code, body = b.get("/api/overview")
+        assert status_code == 200
+        by_name = {c["name"]: c for c in body["computers"]}
+        assert by_name["recent"]["stale_alert"] is None
+        assert by_name["old-off"]["stale_alert"] == {
+            "last_success": _iso(now - 30 * h),
+            "last_error": "电脑现在连不上（关机、断网或休眠）",
+        }
+        assert by_name["old-fail"]["stale_alert"] == {
+            "last_success": _iso(now - 25 * h),
+            "last_error": "同步容器没在运行，自动拉起也失败了（容器 120），请在 PVE 上排查后运行：pct start 120",
+        }
+        assert by_name["old-quiet"]["stale_alert"] == {
+            "last_success": _iso(now - 26 * h),
+            "last_error": None,
+        }
+        assert by_name["new-fresh"]["stale_alert"] is None
+        assert by_name["new-old"]["stale_alert"] is not None
+        assert by_name["new-old"]["stale_alert"]["last_success"] is None
+        assert "zfs-vault-agent" in (by_name["new-old"]["stale_alert"]["last_error"] or "")
+        assert by_name["empty-old"]["state"] == "empty" and by_name["empty-old"]["stale_alert"] is None
+    finally:
+        web.close()
+
+
+def test_overview_stale_alert_recognizes_adopted_at_and_migrated_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never-succeeded computers use `enrolled_at`, `migrated_at`, or `adopted_at` (from `code-vault-intake`
+    `_adopt_record`) as the 24h baseline for `stale_alert`."""
+    h = 3600
+    now = 1797240000
+    host = Host(tmp_path / "host_adopted", monkeypatch)
+    names = ("adopted-fresh", "adopted-old", "migrated-old")
+    snap = read_json(host.snap_json)
+    snap["sources"] = {
+        n: {
+            "dataset": f"{host.parent}/{n}",
+            "mountpoint": f"/{host.parent}/{n}",
+            "container_user": f"vs-{n}",
+            "host_uid": 101001 + i,
+            "container_mp": f"mp{i}",
+        }
+        for i, n in enumerate(names)
+    }
+    write_json(host.snap_json, snap)
+
+    def seed(name: str, ts_key: str, ts_val: int) -> None:
+        write_json(host.web / "sources" / f"{name}.json", {
+            "root": "/data", "host": "192.0.2.10", "port": 22, ts_key: _iso(ts_val),
+        })
+        write_json(host.web / "config" / f"{name}.json", {
+            "schema": 2, "revision": 1, "updated_at": _iso(ts_val),
+            "globals": {"exclude": [], "keep_env": True, "respect_gitignore": True},
+            "units": [{"path": "/data/projects", "include": None, "exclude": []}],
+        })
+
+    seed("adopted-fresh", "adopted_at", now - 2 * h)
+    seed("adopted-old", "adopted_at", now - 25 * h)
+    seed("migrated-old", "migrated_at", now - 25 * h)
+
+    web = Web(tmp_path / "web_adopted", monkeypatch, host.web, host.intake, now)
+    try:
+        b = web.browser().login()
+        status_code, body = b.get("/api/overview")
+        assert status_code == 200
+        by_name = {c["name"]: c for c in body["computers"]}
+        assert by_name["adopted-fresh"]["stale_alert"] is None
+        assert by_name["adopted-old"]["stale_alert"] == {"last_success": None, "last_error": None}
+        assert by_name["migrated-old"]["stale_alert"] == {"last_success": None, "last_error": None}
+    finally:
+        web.close()

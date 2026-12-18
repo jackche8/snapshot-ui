@@ -46,7 +46,8 @@
      "every_minutes": 20,
      "backup_requested": false,
      "error_code": null,
-     "port": 22
+     "port": 22,
+     "stale_alert": null
     }
    ]
   }

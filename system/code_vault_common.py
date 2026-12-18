@@ -918,6 +918,7 @@ SYNC_ERROR_CODES: dict[str, str] = {
     "rsync_failed": "拉取文件失败",
     "run_marker": "写入本轮运行标记失败",
     "unexpected_exception": "同步容器内部出错",
+    "sync_container_down": "同步容器没在运行，自动拉起也失败了",
 }
 SYNC_ERROR_TAG_RE = re.compile(r"^\[([a-z_]{1,40})\] ")
 
@@ -2548,6 +2549,8 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(p), t)
     for p, t in (
         # 宿主机
+        (r"^sync container could not be started \(pct start (\d+)\): (sync_container_down)$",
+         r"\2（容器 \1），请在 PVE 上排查后运行：pct start \1"),
         (r"^container sync failed \(exit code (-?\d+)\)$", r"同步容器执行失败（退出码 \1）"),
         (r"^container sync failed \(exit code (-?\d+)\): ([a-z_]+)$", r"同步容器执行失败（退出码 \1）：\2"),
         (r"^vault report exceeded (\d+) bytes hard limit \((\d+) bytes\)$", r"报告超过 \1 字节上限（实际 \2 字节），只保存了最简结果"),

@@ -57,7 +57,7 @@ def computer(name, **kw):
         "selection": {"revision": 7, "applied_revision": 7, "pending_revision": None, "items": 3,
                       "bytes": 8_412_331_008, "files": 212_440, "stats_at": T_PREV, "pending_items": 0},
         "vault_usage": {"used": 41_875_931_136, "quota": 53_687_091_200, "percent": 78.0, "warn": False, "stopped": False},
-        "last_seen": T, "every_minutes": 20, "backup_requested": False, "error_code": None, "port": 22,
+        "last_seen": T, "every_minutes": 20, "backup_requested": False, "error_code": None, "port": 22, "stale_alert": None,
     }
     for k, v in kw.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):
@@ -160,6 +160,32 @@ fx("overview__auth_failed", ["auth_failed", "failed", "offline"],
        computer("studio", state="failed", error_code="config_auth", port=2222,
                 reason="最近一次备份失败：同步容器执行失败（退出码 1）：取配置时电脑拒绝了连接或回传程序运行失败（检查电脑上的 zfs-vault-agent）"),
        computer("laptop", online=False, state="offline", error_code="offline", reason=OFFLINE_MSG, roots=["/home/alice"]),
+   ]})
+
+SYNC_CT_FAIL_MSG = cvc.reason_zh("sync container could not be started (pct start 120): sync_container_down")
+fx("overview__stale_alert", ["stale_alert", "offline", "failed"],
+   "超过 24 小时没有成功的一轮：laptop 离线超 24 小时、studio 因同步容器拉起失败超 24 小时、newpc 加入超 24 小时从未成功、"
+   "workstation 定时器停了超 24 小时（无失败记录）；desktop 正常不提醒",
+   "GET", "/api/overview", {}, 200, {"now": NOW, "retention": cvc.RETENTION_TEXT, "computers": [
+       computer("desktop"),
+       computer("laptop", online=False, state="offline", reason=OFFLINE_MSG, error_code="offline", roots=["/home/alice"],
+                last_backup="2026-12-11T23:00:00Z", last_seen="2026-12-11T23:15:00Z",
+                selection={"stats_at": "2026-12-11T23:00:00Z"},
+                stale_alert={"last_success": "2026-12-11T23:00:00Z", "last_error": OFFLINE_MSG}),
+       computer("studio", state="failed", error_code="sync_container_down", reason=f"最近一次备份失败：{SYNC_CT_FAIL_MSG}",
+                last_backup="2026-12-12T05:00:00Z", last_seen="2026-12-12T05:00:00Z",
+                selection={"stats_at": "2026-12-12T05:00:00Z"},
+                stale_alert={"last_success": "2026-12-12T05:00:00Z", "last_error": SYNC_CT_FAIL_MSG}),
+       computer("newpc", state="waiting", reason="还没有备份记录：PVE 还没有和这台电脑完成过一轮",
+                last_backup=None, last_seen=None, every_minutes=None,
+                selection={"revision": 1, "applied_revision": None, "pending_revision": 1, "items": 1,
+                           "bytes": None, "files": None, "stats_at": None, "pending_items": 1},
+                vault_usage={"used": 0, "quota": 53_687_091_200, "percent": 0.0},
+                stale_alert={"last_success": None, "last_error": None}),
+       computer("workstation", state="stale", reason="上次成功在 30 小时前，超过 75 分钟",
+                last_backup="2026-12-12T05:45:00Z", last_seen="2026-12-12T05:45:00Z",
+                selection={"stats_at": "2026-12-12T05:45:00Z"},
+                stale_alert={"last_success": "2026-12-12T05:45:00Z", "last_error": None}),
    ]})
 
 # ======================================================================= live ls (desktop, root /data)
