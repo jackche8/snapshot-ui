@@ -42,6 +42,19 @@ def layer(st: dict, key: str) -> dict:
     return next(p for p in st["protection"] if p["key"] == key)
 
 
+# ---------------- 假环境本身 ----------------
+@pytest.mark.parametrize("host_tz", ["America/New_York", "Asia/Shanghai", "UTC"])
+def test_env_snapshot_names_follow_env_zone_not_host(tmp_path: Path, host_tz: str) -> None:
+    """快照名按假环境的 ZONE 写：运行测试的机器换了时区（/etc/localtime 或 TZ），名字也不变。
+    浏览器测试按这些名字认快照，名字随机器时区变就会对不上。"""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); from snapui_env import Env; "
+            "print(*(n for n, _ in Env(sys.argv[2]).build(frequent=1, hourly=3, daily=1).snaps['rpool/DATA']))")
+    out = subprocess.run([sys.executable, "-I", "-c", code, str(PROJECT_ROOT / "tests"), str(tmp_path)],
+                         env={**os.environ, "TZ": host_tz}, capture_output=True, text=True, check=True).stdout.split()
+    assert out == ["auto-frequent-20261212-2230", "auto-hourly-20261212-2000", "auto-hourly-20261212-2100",
+                   "auto-hourly-20261212-2200", "auto-daily-20261212-1630"]
+
+
 # ---------------- 状态 ----------------
 def test_status_normal_and_roots(env: Env) -> None:
     st = status(env)

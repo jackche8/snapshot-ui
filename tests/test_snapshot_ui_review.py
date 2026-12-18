@@ -7,10 +7,12 @@ B6 异常数值不破坏状态接口、B9 已停止备份的数据集仍可浏�
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import os
 import resource
+import shutil
 import signal
 import sys
 import threading
@@ -169,21 +171,43 @@ def test_b3_missing_parent_still_means_deleted(env: Env) -> None:
 
 
 # ---------------- B4 选择上限与深目录 ----------------
+@contextlib.contextmanager
+def deep_chain(top: Path, levels: int):
+    """在 top 下逐级建 levels 层名为 d 的文件夹，用完删掉。
+    shutil.rmtree（pytest 清理临时目录也用它）每层要占一个描述符，层数超过 ulimit -n（常见 1024）就删不掉，
+    会一直留在 /tmp/pytest-of-<用户>/ 里，之后每次启动 pytest 都重试删除。所以由建它的地方负责删。"""
+    top.mkdir()
+    try:
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for _ in range(levels):  # os.makedirs 本身是递归实现，这里逐级创建
+                os.mkdir("d", dir_fd=fd)
+                nfd = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+        finally:
+            os.close(fd)
+        yield top
+    finally:
+        # 每次把第二层整体上移一层、删掉空出来的第一层：只用到 top 下两层的路径，不占额外描述符
+        hop = top / "hop"
+        while (top / "d").exists():
+            if (top / "d" / "d").exists():
+                os.rename(top / "d" / "d", hop)
+            os.rmdir(top / "d")
+            if hop.exists():
+                os.rename(hop, top / "d")
+        shutil.rmtree(top)
+
+
 def test_b4_deep_tree_reaches_visible_terminal_state(env: Env) -> None:
     ctx = ctx_at(env, "rpool/DATA", NOW)
-    deep = Path(ctx.snap_root) / "desktop" / "deep"
-    deep.mkdir()
-    fd = os.open(deep, os.O_RDONLY | os.O_DIRECTORY)
-    for _ in range(1020):  # os.makedirs 本身是递归实现，这里逐级创建
-        os.mkdir("d", dir_fd=fd)
-        nfd = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
-        os.close(fd)
-        fd = nfd
-    os.close(fd)
-    (deep / "top.txt").write_text("top\n", encoding="utf-8")
-    pub = finish(restore.Restorer(str(env.restore)).start(ctx, ["desktop/deep"]), seconds=60)
+    with deep_chain(Path(ctx.snap_root) / "desktop" / "deep", 1020) as deep:
+        (deep / "top.txt").write_text("top\n", encoding="utf-8")
+        pub = finish(restore.Restorer(str(env.restore)).start(ctx, ["desktop/deep"]), seconds=60)
     assert pub["state"] in ("done", "failed") and pub["failed"] >= 1
     assert any("层" in e for e in pub["errors"]), pub["errors"]
+    assert not deep.exists()
 
 
 def test_b4_limit_is_published_for_the_ui(env: Env) -> None:

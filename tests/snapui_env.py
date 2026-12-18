@@ -12,6 +12,7 @@ import shutil
 import sys
 import zlib
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 TESTS_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = TESTS_DIR.parent
@@ -28,7 +29,9 @@ FAKEADMIN_BIN = str(TESTS_DIR / "fakeadmin.py")
 GIB = 1024 ** 3
 MIB = 1024 ** 2
 
-# 固定的“现在”：2026-12-12 22:37（美国太平洋时间，与本机时区一致）
+# 假环境自己的时区：快照名里的时间、服务进程的 TZ、浏览器的时区都按它，与运行测试的机器的时区无关
+ZONE = "America/Los_Angeles"
+# 固定的“现在”：ZONE 时间 2026-12-12 22:37
 NOW = 1797143820
 H = 3600
 OLD_MTIME = NOW - 3 * 86400
@@ -39,7 +42,8 @@ LONG_NAME = "二〇二六年第四季度项目复盘与下一阶段计划（含�
 
 
 def stamp(t: int) -> str:
-    return datetime.datetime.fromtimestamp(t).strftime("%Y%m%d-%H%M")
+    """快照名里的时间：和 zfs-autosnap 一样写本地时间，这里的“本地”是假环境的 ZONE。"""
+    return datetime.datetime.fromtimestamp(t, ZoneInfo(ZONE)).strftime("%Y%m%d-%H%M")
 
 
 def iso(t: int) -> str:
@@ -288,7 +292,7 @@ class Env:
             "FAKE_PKEXEC_CTL": str(self.pk_ctl),
             "FAKE_PKEXEC_LOG": str(self.pk_log),
             "FAKE_XDG_LOG": str(self.xdg_log),
-            "TZ": "America/Los_Angeles",
+            "TZ": ZONE,
         }
 
 
