@@ -12,13 +12,16 @@ import functools
 import hashlib
 import json
 import os
+import pty
 import re
+import select
 import shutil
 import socket
 import stat
 import subprocess
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -33,7 +36,7 @@ CVC = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_pve_deploy")
 DEPLOY = PROJECT_ROOT / "deploy" / "pve"
 
 FAKE_PCT = r'''#!/usr/bin/env python3
-import fcntl, json, os, select, shutil, sys
+import fcntl, json, os, shutil, sys
 state_path = os.environ["FAKE_STATE"]
 state = json.load(open(state_path))
 args = sys.argv[1:]
@@ -111,6 +114,7 @@ elif verb == "pull":
     else:
         rc = 1
 elif verb == "exec":
+    state.setdefault("exec_ttys", []).append([ctid, *args[3:5], [os.isatty(fd) for fd in (0, 1, 2)]])
     cmd = args[3:]
     ct_root = os.path.join(os.environ["FAKE_CT_ROOT"], ctid)
     if cmd[:2] == ["/bin/bash", "-c"] and cmd[3:5] == ["code-vault-enroll", ""]:   # code-vault-intake's CT_HELPER
@@ -147,10 +151,6 @@ elif verb == "exec":
         else:
             rc = 2
     elif cmd[:2] == ["mv", "-fT"]:
-        if select.select([0], [], [], 0)[0]:                              # what the caller's stdin hands the container
-            got = os.read(0, 4096).decode(errors="replace")
-            if got:
-                state.setdefault("stdin_read", []).append(got)
         os.replace(os.path.join(ct_root, cmd[2].lstrip("/")), os.path.join(ct_root, cmd[3].lstrip("/")))
         state.setdefault("writes", []).append(["mv", ctid, cmd[2], cmd[3], snap_lock_held()])
         trace("mv", ctid, cmd[2], cmd[3])
@@ -377,13 +377,34 @@ class Pve:
             state["active"]["code-vault-snap.timer"] = state["enabled"]["code-vault-snap.timer"] = True
         self.edit(seed)
 
-    def run(self, script: str, *args: str, stdin_text: str | None = None, **env: str) -> subprocess.CompletedProcess:
-        full = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.root), "LANG": "C.UTF-8",
+    def env(self, **env: str) -> dict[str, str]:
+        return {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.root), "LANG": "C.UTF-8",
                 "CODE_VAULT_DEPLOY_ROOT": str(self.root), "CODE_VAULT_DEPLOY_SLEEP": "0",
                 "FAKE_STATE": str(self.state_path), "FAKE_CT_ROOT": str(self.root / "ct"),
                 "FAKE_SNAP_LOCK": str(self.snap_lock), **env}
-        return subprocess.run(["bash", str(DEPLOY / script), *args], env=full, capture_output=True, text=True, timeout=120,
-                              input=stdin_text)
+
+    def run(self, script: str, *args: str, **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(DEPLOY / script), *args], env=self.env(**env), capture_output=True, text=True,
+                              timeout=120)
+
+    def run_in_terminal(self, script: str, *args: str, **env: str) -> tuple[int, str]:
+        """Like the PVE web shell: the script's stdin, stdout and stderr are a terminal, which is also its controlling tty."""
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvpe("bash", ["bash", str(DEPLOY / script), *args], self.env(**env))
+        out, deadline = b"", time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if not select.select([fd], [], [], 1)[0]:
+                continue
+            try:
+                data = os.read(fd, 65536)
+            except OSError:   # the script and everything it started closed the terminal
+                break
+            if not data:
+                break
+            out += data
+        os.close(fd)
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), out.decode(errors="replace")
 
     def install(self, *args: str, **env: str) -> subprocess.CompletedProcess:
         return self.run("install.sh", *args, **{"WEB_CTID": "121", "WEB_IP": "192.168.1.61/24", "GW": "192.168.1.1", **env})
@@ -406,15 +427,15 @@ class Pve:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-
-def test_the_deploy_scripts_never_hand_the_callers_input_to_a_container(pve: Pve) -> None:
-    """pct exec 见到终端就把它接进容器：网页 Shell 里粘贴在后面的命令被容器里的命令读走（2026-12-18）。
-    install.sh 的标准输入接 /dev/null，容器里的命令读不到调用者的输入；设密码照旧从管道读到。"""
+def test_no_container_command_of_install_gets_the_terminal(pve: Pve) -> None:
+    """lxc-attach 见到标准输入、输出、错误里任何一个是终端，就接管会话的终端，读走用户在网页 Shell 里粘贴在后面的命令
+    （2026-12-18 两次 install.sh 停在 ct_put）。在终端里跑 install.sh：每一次 pct exec 拿到的都不是终端，设密码照旧从管道读到。"""
     pve.existing_vault()
-    res = pve.install(stdin_text="bash deploy/pve/verify.sh\n")
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert [w for w in pve.state["writes"] if w[0] == "mv"], "the programs were put into the sync container"
-    assert pve.state.get("stdin_read", []) == []
+    rc, out = pve.run_in_terminal("install.sh", WEB_CTID="121", WEB_IP="192.168.1.61/24", GW="192.168.1.1")
+    assert rc == 0, out
+    execs = pve.state["exec_ttys"]
+    assert any(e[1:3] == ["mv", "-fT"] for e in execs), "the programs were put into the sync container"
+    assert [e for e in execs if any(e[-1])] == []
     assert pve.state["cts"]["121"]["password"]
 
 
