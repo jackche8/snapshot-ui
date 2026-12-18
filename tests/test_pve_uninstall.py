@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import socket
 from pathlib import Path
 from typing import Any
@@ -198,9 +199,32 @@ def test_uninstall_check_never_starts_stopped_sync_container(pve: Pve) -> None:
     assert pve.files() == before_files
 
 
+def _parse_reinstall_cmd(stdout: str) -> tuple[str, dict[str, str]]:
+    """Extract the printed `... bash deploy/pve/install.sh` line and its leading VAR=VAL env map."""
+    lines = stdout.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == "要全新重装，运行：" and i + 1 < len(lines):
+            cmd = lines[i + 1].strip()
+            tokens = shlex.split(cmd)
+            assert tokens[-2:] == ["bash", "deploy/pve/install.sh"], cmd
+            env: dict[str, str] = {}
+            for tok in tokens[:-2]:
+                assert "=" in tok, (tok, cmd)
+                k, v = tok.split("=", 1)
+                env[k] = v
+            return cmd, env
+    raise AssertionError(f"reinstall command not found in output:\n{stdout}")
+
+
 def test_uninstall_runs_in_safe_order_archives_all_sources_and_allows_fresh_reinstall(pve: Pve) -> None:
     pve.existing_vault()
-    assert pve.install().returncode == 0
+    # Give CT 120 and the web CT custom non-default network/port/ctid values (none matching old hardcoded examples).
+    pve.edit(lambda s: s["cts"]["120"]["config"].append(
+        "net0: name=eth0,bridge=vmbr0,gw=198.51.100.1,hwaddr=BC:24:11:00:00:10,ip=198.51.100.60/24,type=veth"
+    ))
+    assert pve.install(
+        WEB_CTID="131", WEB_IP="198.51.100.61/24", GW="198.51.100.1", WEB_PORT="8443",
+    ).returncode == 0
     _add_laptop(pve)
     # Also create a real Unix socket at gate-sock/gate.sock to verify it is cleaned cleanly before moving $STATE.
     sock_path = pve.var / "gate-sock" / "gate.sock"
@@ -208,6 +232,10 @@ def test_uninstall_runs_in_safe_order_archives_all_sources_and_allows_fresh_rein
     srv.bind(str(sock_path))
     srv.close()
     assert sock_path.is_socket()
+
+    chk = _uninstall(pve, "--check")
+    assert chk.returncode == 0, chk.stdout + chk.stderr
+    chk_cmd, chk_env = _parse_reinstall_cmd(chk.stdout)
 
     snaps_desk = list(pve.state["snapshots"]["vault/sources/desktop"])
     snaps_lap = list(pve.state["snapshots"]["vault/sources/laptop"])
@@ -238,13 +266,13 @@ def test_uninstall_runs_in_safe_order_archives_all_sources_and_allows_fresh_rein
     assert len(state["snapshots"]["vault/archive/desktop-20261218"]) == len(snaps_desk)
     assert len(state["snapshots"]["vault/archive/laptop-20261218"]) == len(snaps_lap)
 
-    # 3) Containers 120 & 121 had their remaining bind mounts detached before pct destroy.
+    # 3) Containers 120 & 131 had their remaining bind mounts detached before pct destroy.
     assert state["cts"] == {}
     pct_log = state["pct_log"]
     assert ["set", "120", "--delete", "mp1"] in pct_log and ["destroy", "120"] in pct_log
     assert pct_log.index(["set", "120", "--delete", "mp1"]) < pct_log.index(["destroy", "120"])
-    assert ["set", "121", "--delete", "mp0"] in pct_log and ["destroy", "121"] in pct_log
-    assert pct_log.index(["set", "121", "--delete", "mp0"]) < pct_log.index(["destroy", "121"])
+    assert ["set", "131", "--delete", "mp0"] in pct_log and ["destroy", "131"] in pct_log
+    assert pct_log.index(["set", "131", "--delete", "mp0"]) < pct_log.index(["destroy", "131"])
 
     # 4) Host files (including sibling /var/lib/code-vault/archive/<tag>/) moved under test-prefixed
     #    <R>/root/code-vault-old-20261218/, originals gone, cvgate removed.
@@ -266,12 +294,29 @@ def test_uninstall_runs_in_safe_order_archives_all_sources_and_allows_fresh_rein
     assert not list(pve.units.glob("code-vault-*"))
     assert "cvgate" not in state["users"]
 
-    # 5) Fresh reinstall right after uninstall succeeds and reuses existing vault/sources quota!
-    reinstall = pve.install(SYNC_CTID="120", SYNC_IP="192.168.1.60/24")
+    # 5) Printed reinstall command matches `--check`, uses real config values, omits VAULT_QUOTA (vault/sources still exists),
+    #    and runs fresh install.sh directly with ZERO hardcoded defaults!
+    real_cmd, real_env = _parse_reinstall_cmd(res.stdout)
+    assert real_cmd == chk_cmd
+    assert real_env == chk_env == {
+        "WEB_CTID": "131",
+        "WEB_IP": "198.51.100.61/24",
+        "GW": "198.51.100.1",
+        "WEB_PORT": "8443",
+        "SYNC_CTID": "120",
+        "SYNC_IP": "198.51.100.60/24",
+    }
+    assert "VAULT_QUOTA" not in real_cmd and "192.168.1." not in real_cmd and "<" not in real_cmd
+    reinstall = pve.run("install.sh", **real_env)
     assert reinstall.returncode == 0, reinstall.stdout + reinstall.stderr
     assert "[跳过] 数据集 vault/sources 已存在" in reinstall.stdout
     assert read_json(pve.conf / "snap.json")["sources"] == {}
-    assert read_json(pve.conf / "web.json")["installed_as"] == "fresh"
+    assert read_json(pve.conf / "snap.json")["ctid"] == 120
+    web_rec = read_json(pve.conf / "web.json")
+    assert web_rec["installed_as"] == "fresh"
+    assert (web_rec["web_ctid"], web_rec["web_ip"], web_rec["gw"], web_rec["web_port"]) == (
+        131, "198.51.100.61/24", "198.51.100.1", 8443,
+    )
     assert "vault/archive/desktop-20261218" in pve.state["datasets"]
 
 
@@ -452,5 +497,73 @@ def test_uninstall_resumes_after_halfway_run_skipping_destroyed_containers(pve: 
         assert res2.returncode == 0, res2.stdout + res2.stderr
         assert (pve2.root / "root" / "code-vault-old-20261218" / "etc-code-vault" / "snap.json").is_file()
         assert "cvgate" not in pve2.state["users"]
+    finally:
+        pve2.close()
+
+
+def test_uninstall_reinstall_cmd_placeholders_vault_quota_and_non_default_options(pve: Pve) -> None:
+    """When values cannot be read (pre-v2 host with no web.json, dhcp/missing net0 on sync CT), the printed
+    reinstall command uses `<NAME>` placeholders with hints pointing to `/root/code-vault-old-<date>/`;
+    `VAULT_QUOTA` is included only when `VAULT_PARENT` does not exist; non-default BRIDGE/STORAGE/THINPOOL/
+    VAULT_PARENT are preserved in the printed command."""
+    # Case A: Pre-v2 host (no web.json), sync CT uses dhcp (no static CIDR), vault/sources exists -> no VAULT_QUOTA.
+    pve.existing_vault()
+    pve.edit(lambda s: s["cts"]["120"]["config"].append("net0: name=eth0,bridge=vmbr0,ip=dhcp,type=veth"))
+    chk_a = _uninstall(pve, "--check")
+    assert chk_a.returncode == 0, chk_a.stdout + chk_a.stderr
+    cmd_a_chk, env_a_chk = _parse_reinstall_cmd(chk_a.stdout)
+    assert env_a_chk == {
+        "WEB_CTID": "<WEB_CTID>",
+        "WEB_IP": "<WEB_IP>",
+        "GW": "<GW>",
+        "SYNC_CTID": "120",
+        "SYNC_IP": "<SYNC_IP>",
+    }
+    assert "VAULT_QUOTA" not in cmd_a_chk
+    assert "/root/code-vault-old-20261218/etc-code-vault/web.json" in chk_a.stdout
+    assert "SYNC_IP：" in chk_a.stdout
+
+    res_a = _uninstall(pve)
+    assert res_a.returncode == 0, res_a.stdout + res_a.stderr
+    cmd_a_real, _ = _parse_reinstall_cmd(res_a.stdout)
+    assert cmd_a_real == cmd_a_chk
+    assert "/root/code-vault-old-20261218/" in res_a.stdout
+
+    # Case B: Parent dataset does not exist + custom BRIDGE/STORAGE/THINPOOL/VAULT_PARENT -> VAULT_QUOTA=<VAULT_QUOTA>
+    #         and all custom options are included in both --check and formal output.
+    pve2 = Pve()
+    try:
+        pve2.existing_vault()
+        assert pve2.install(
+            WEB_CTID="141", WEB_IP="198.51.100.41/24", GW="198.51.100.1", WEB_PORT="9090",
+            BRIDGE="vmbr1", STORAGE="nvme-lvm",
+        ).returncode == 0
+        pve2.edit_snap_json(sources={}, parent_dataset="tank/sources", thinpool="nvme/thin")
+        pve2.edit(lambda s: (
+            s["datasets"].pop("vault/sources/desktop", None),
+            s["datasets"].pop("vault/sources", None),
+            s["cts"]["120"]["config"].append("net0: name=eth0,bridge=vmbr1,gw=198.51.100.1,ip=198.51.100.40/24,type=veth"),
+        ))
+        chk_b = _uninstall(pve2, "--check")
+        assert chk_b.returncode == 0, chk_b.stdout + chk_b.stderr
+        cmd_b_chk, env_b_chk = _parse_reinstall_cmd(chk_b.stdout)
+        assert env_b_chk == {
+            "WEB_CTID": "141",
+            "WEB_IP": "198.51.100.41/24",
+            "GW": "198.51.100.1",
+            "WEB_PORT": "9090",
+            "SYNC_CTID": "120",
+            "SYNC_IP": "198.51.100.40/24",
+            "VAULT_QUOTA": "<VAULT_QUOTA>",
+            "BRIDGE": "vmbr1",
+            "STORAGE": "nvme-lvm",
+            "VAULT_PARENT": "tank/sources",
+            "THINPOOL": "nvme/thin",
+        }
+        assert "VAULT_QUOTA：" in chk_b.stdout
+        res_b = _uninstall(pve2)
+        assert res_b.returncode == 0, res_b.stdout + res_b.stderr
+        cmd_b_real, _ = _parse_reinstall_cmd(res_b.stdout)
+        assert cmd_b_real == cmd_b_chk
     finally:
         pve2.close()

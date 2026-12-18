@@ -59,8 +59,12 @@ cts = state["cts"]
 rc = 0
 if verb == "create":
     opts = dict(zip(args[3::2], args[4::2]))
-    cts[ctid] = {"running": False, "config": ["hostname: " + opts["--hostname"], "unprivileged: " + opts["--unprivileged"],
-                                             "rootfs: local-lvm:vm-%s-disk-0,size=2G" % ctid]}
+    storage = opts.get("--rootfs", "local-lvm:2").split(":", 1)[0]
+    cfg = ["hostname: " + opts["--hostname"], "unprivileged: " + opts["--unprivileged"],
+           "rootfs: %s:vm-%s-disk-0,size=2G" % (storage, ctid)]
+    if "--net0" in opts:
+        cfg.append("net0: " + opts["--net0"])
+    cts[ctid] = {"running": False, "config": cfg}
 elif ctid not in cts:
     print("Configuration file 'nodes/pve/lxc/%s.conf' does not exist" % ctid, file=sys.stderr)
     rc = 2

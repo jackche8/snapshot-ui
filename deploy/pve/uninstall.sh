@@ -64,8 +64,15 @@ for u in "${UNIT_ITEMS[@]}"; do [[ ! -e "$UNITS/$u" ]] || FOUND_ANY=1; done
 
 SYNC_CTID=""
 WEB_CTID=""
+WEB_IP=""
+GW=""
+WEB_PORT=""
+SYNC_IP=""
+BRIDGE=""
+STORAGE=""
 VAULT_PARENT="vault/sources"
 ARCHIVE_PARENT="vault/archive"
+THINPOOL=""
 SOURCE_NAMES=()
 SOURCE_DATASETS=()
 
@@ -73,12 +80,13 @@ load_snap_json() {
   SYNC_CTID=""
   VAULT_PARENT="vault/sources"
   ARCHIVE_PARENT="vault/archive"
+  THINPOOL=""
   SOURCE_NAMES=()
   SOURCE_DATASETS=()
   [[ -f "$CONF/snap.json" ]] || return 0
   local snap_info
   snap_info="$(python3 -B - "$REPO/system" "$CONF/snap.json" <<'PY'
-import json, sys
+import json, re, sys
 sys.path.insert(0, sys.argv[1])
 import code_vault_common as cvc
 try:
@@ -98,6 +106,9 @@ if not isinstance(sources, dict):
     sys.exit(f"{sys.argv[2]} 里的 sources 不是对象")
 print(f"CTID\t{ctid}")
 print(f"PARENT\t{parent}")
+thinpool = cfg.get("thinpool")
+if isinstance(thinpool, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", thinpool):
+    print(f"THINPOOL\t{thinpool}")
 for name, entry in sorted(sources.items()):
     if cvc.validate_source_name(name)[1]:
         sys.exit(f"{sys.argv[2]} 里有不合法的电脑名：{name!r}")
@@ -112,6 +123,7 @@ PY
     case "$kind" in
       CTID) SYNC_CTID="$a" ;;
       PARENT) VAULT_PARENT="$a" ;;
+      THINPOOL) THINPOOL="$a" ;;
       SRC) SOURCE_NAMES+=("$a"); SOURCE_DATASETS+=("$b") ;;
     esac
   done <<<"$snap_info"
@@ -122,7 +134,7 @@ load_snap_json || stop_or_note "无法解析 /etc/code-vault/snap.json（原因�
 
 if [[ -f "$CONF/web.json" ]]; then
   WEB_INFO="$(python3 -B - "$CONF/web.json" <<'PY'
-import json, sys
+import json, re, sys
 try:
     rec = json.load(open(sys.argv[1], encoding="utf-8"))
 except (OSError, ValueError) as exc:
@@ -133,14 +145,97 @@ ctid = rec.get("web_ctid")
 if ctid is not None:
     if isinstance(ctid, bool) or not isinstance(ctid, int) or ctid < 1 or ctid > 999999999:
         sys.exit(f"{sys.argv[1]} 里的 web_ctid 不合法：{ctid!r}")
-    print(ctid)
+    print(f"CTID\t{ctid}")
+web_ip = rec.get("web_ip")
+if isinstance(web_ip, str) and re.fullmatch(r"([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}", web_ip):
+    print(f"IP\t{web_ip}")
+gw = rec.get("gw")
+if isinstance(gw, str) and re.fullmatch(r"([0-9]{1,3}\.){3}[0-9]{1,3}", gw):
+    print(f"GW\t{gw}")
+port = rec.get("web_port")
+if not isinstance(port, bool) and isinstance(port, (int, str)) and re.fullmatch(r"[0-9]{2,5}", str(port)):
+    print(f"PORT\t{port}")
 PY
 )" || stop_or_note "无法解析 /etc/code-vault/web.json（原因见上面）"
-  WEB_CTID="$WEB_INFO"
+  while IFS=$'\t' read -r kind val; do
+    case "$kind" in
+      CTID) WEB_CTID="$val" ;;
+      IP) WEB_IP="$val" ;;
+      GW) GW="$val" ;;
+      PORT) WEB_PORT="$val" ;;
+    esac
+  done <<<"$WEB_INFO"
 fi
 
 if [[ -n "$SYNC_CTID" && -n "$WEB_CTID" && "$SYNC_CTID" == "$WEB_CTID" ]]; then
   stop_or_note "同步容器与网页容器编号相同（$SYNC_CTID），配置异常"
+fi
+
+# 停服务、销毁容器前从 pct config 只读补齐网络与存储信息（用于生成可直接照抄的重装命令）
+read_ct_net() { # read_ct_net <ctid> ：只读输出 KEY\tVALUE（IP/GW/BRIDGE/STORAGE）
+  local ctid="$1" cfg
+  [[ -n "$ctid" ]] && ct_exists "$ctid" || return 0
+  cfg="$(pct config "$ctid" 2>/dev/null)" || return 0
+  python3 -B - "$cfg" <<'PY'
+import re, sys
+cidr_re = re.compile(r"^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$")
+ip_re = re.compile(r"^([0-9]{1,3}\.){3}[0-9]{1,3}$")
+name_re = re.compile(r"^[A-Za-z0-9_.-]+$")
+ip = gw = bridge = storage = ""
+for raw in sys.argv[1].splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("[") and line.endswith("]"):
+        break
+    if line.startswith("net0:"):
+        for part in line.split(":", 1)[1].split(","):
+            part = part.strip()
+            if part.startswith("ip=") and cidr_re.fullmatch(part[3:].strip()):
+                ip = part[3:].strip()
+            elif part.startswith("gw=") and ip_re.fullmatch(part[3:].strip()):
+                gw = part[3:].strip()
+            elif part.startswith("bridge=") and name_re.fullmatch(part[7:].strip()):
+                bridge = part[7:].strip()
+    elif line.startswith("rootfs:"):
+        spec = line.split(":", 1)[1].strip()
+        first = spec.split(",", 1)[0].strip()
+        if first.startswith("volume="):
+            first = first[7:].strip()
+        if ":" in first:
+            cand = first.split(":", 1)[0].strip()
+            if name_re.fullmatch(cand):
+                storage = cand
+if ip:
+    print(f"IP\t{ip}")
+if gw:
+    print(f"GW\t{gw}")
+if bridge:
+    print(f"BRIDGE\t{bridge}")
+if storage:
+    print(f"STORAGE\t{storage}")
+PY
+}
+
+if [[ -n "$WEB_CTID" ]]; then
+  while IFS=$'\t' read -r k v; do
+    case "$k" in
+      IP) [[ -n "$WEB_IP" ]] || WEB_IP="$v" ;;
+      GW) [[ -n "$GW" ]] || GW="$v" ;;
+      BRIDGE) [[ -n "$BRIDGE" ]] || BRIDGE="$v" ;;
+      STORAGE) [[ -n "$STORAGE" ]] || STORAGE="$v" ;;
+    esac
+  done < <(read_ct_net "$WEB_CTID")
+fi
+if [[ -n "$SYNC_CTID" ]]; then
+  while IFS=$'\t' read -r k v; do
+    case "$k" in
+      IP) [[ -n "$SYNC_IP" ]] || SYNC_IP="$v" ;;
+      GW) [[ -n "$GW" ]] || GW="$v" ;;
+      BRIDGE) [[ -n "$BRIDGE" ]] || BRIDGE="$v" ;;
+      STORAGE) [[ -n "$STORAGE" ]] || STORAGE="$v" ;;
+    esac
+  done < <(read_ct_net "$SYNC_CTID")
 fi
 
 # 检查容器主机名与活跃挂载点：只允许绝对路径绑定挂载（拒绝非绝对路径存储卷和 lxc.mount.entry）
@@ -232,7 +327,9 @@ else
 fi
 
 # 检查 vault/sources 下是否有未登记在 snap.json 里的孤儿数据集（只读 zfs list）
+VAULT_PARENT_EXISTS=0
 if zfs list -H -o name "$VAULT_PARENT" >/dev/null 2>&1; then
+  VAULT_PARENT_EXISTS=1
   ORPHANS=()
   while IFS= read -r ds; do
     [[ -n "$ds" && "$ds" != "$VAULT_PARENT" ]] || continue
@@ -252,6 +349,60 @@ check_container "$WEB_CTID" "vault-web" "网页容器"
 
 OLD="$ROOT_DIR/code-vault-old-$TODAY"
 n=1; while [[ -e "$OLD" ]]; do n=$((n + 1)); OLD="$ROOT_DIR/code-vault-old-$TODAY-$n"; done
+
+REINSTALL_CMD=""
+REINSTALL_HINTS=()
+build_reinstall_cmd() {
+  local w_ctid w_ip gw s_ctid s_ip
+  local parts=()
+  local missing_web=()
+  REINSTALL_HINTS=()
+
+  if [[ -n "$WEB_CTID" ]]; then w_ctid="$WEB_CTID"; else w_ctid="<WEB_CTID>"; missing_web+=("WEB_CTID"); fi
+  if [[ -n "$WEB_IP" ]]; then w_ip="$WEB_IP"; else w_ip="<WEB_IP>"; missing_web+=("WEB_IP"); fi
+  if [[ -n "$GW" ]]; then gw="$GW"; else gw="<GW>"; missing_web+=("GW"); fi
+  if [[ -n "$SYNC_CTID" ]]; then s_ctid="$SYNC_CTID"; else s_ctid="<SYNC_CTID>"; fi
+  if [[ -n "$SYNC_IP" ]]; then s_ip="$SYNC_IP"; else s_ip="<SYNC_IP>"; fi
+
+  parts+=("WEB_CTID=$w_ctid" "WEB_IP=$w_ip" "GW=$gw")
+  [[ -z "$WEB_PORT" ]] || parts+=("WEB_PORT=$WEB_PORT")
+  parts+=("SYNC_CTID=$s_ctid" "SYNC_IP=$s_ip")
+  if [[ $VAULT_PARENT_EXISTS == 0 ]]; then
+    parts+=("VAULT_QUOTA=<VAULT_QUOTA>")
+  fi
+  [[ -z "$BRIDGE" || "$BRIDGE" == "vmbr0" ]] || parts+=("BRIDGE=$BRIDGE")
+  [[ -z "$STORAGE" || "$STORAGE" == "local-lvm" ]] || parts+=("STORAGE=$STORAGE")
+  [[ -z "$VAULT_PARENT" || "$VAULT_PARENT" == "vault/sources" ]] || parts+=("VAULT_PARENT=$VAULT_PARENT")
+  [[ -z "$THINPOOL" || "$THINPOOL" == "pve/data" ]] || parts+=("THINPOOL=$THINPOOL")
+  parts+=("bash deploy/pve/install.sh")
+  REINSTALL_CMD="${parts[*]}"
+
+  local old_disp="${OLD#"$R"}"
+  if [[ ${#missing_web[@]} -gt 0 ]]; then
+    REINSTALL_HINTS+=("${missing_web[*]}：未从当前配置读到；旧配置在 ${old_disp}/etc-code-vault/web.json（若原为未装网页的旧版，按 PVE 局域网网段新选容器号和静态 IP，网关用 ip route 查看）")
+  fi
+  if [[ -z "$SYNC_CTID" ]]; then
+    REINSTALL_HINTS+=("SYNC_CTID：未从当前配置读到；旧配置在 ${old_disp}/etc-code-vault/snap.json 的 ctid 字段，或选一个未占用的容器号")
+  fi
+  if [[ -z "$SYNC_IP" ]]; then
+    REINSTALL_HINTS+=("SYNC_IP：未从同步容器配置（pct config ${SYNC_CTID:-<ctid>} 的 net0）读到静态 CIDR；请按当前网段填写，或在电脑 authorized_keys 的 from=\"...\" 里核对原 IP，旧配置在 ${old_disp}/etc-code-vault/")
+  fi
+  if [[ $VAULT_PARENT_EXISTS == 0 ]]; then
+    REINSTALL_HINTS+=("VAULT_QUOTA：数据集 ${VAULT_PARENT} 不存在，全新安装时需指定总配额（例如 180G，按存储池剩余容量填写）")
+  fi
+}
+
+print_reinstall_cmd() {
+  echo "要全新重装，运行："
+  echo "  $REINSTALL_CMD"
+  if [[ ${#REINSTALL_HINTS[@]} -gt 0 ]]; then
+    echo "其中 <...> 占位项查询方式（旧配置在 ${OLD#"$R"}/）："
+    printf '  - %s\n' "${REINSTALL_HINTS[@]}"
+  fi
+}
+
+build_reinstall_cmd
+
 say 计划 "停用触发器与常驻服务：${DISABLE_UNITS[*]}，停止 ${STOP_UNITS[*]}，等待在途的 code-vault-snap.service 和 code-vault-intake.service 自然结束"
 say 计划 "宿主机程序、systemd 单元、/etc/code-vault、/var/lib/code-vault 挪到 ${OLD#"$R"}/"
 if id cvgate >/dev/null 2>&1; then
@@ -261,6 +412,7 @@ else
 fi
 
 if [[ $CHECK == 1 ]]; then
+  print_reinstall_cmd
   if [[ ${#STOPS[@]} -eq 0 ]]; then
     say 检查 "可以卸载。什么都没有改"
     exit 0
@@ -412,5 +564,5 @@ if [[ ${#ARCHIVED_LIST[@]} -gt 0 ]]; then
   printf '  - %s\n' "${ARCHIVED_LIST[@]}"
 fi
 echo "旧程序、配置和状态保留在：${OLD#"$R"}/"
-echo "ZFS 存储池和 $ARCHIVE_PARENT 未删除。要全新重装，运行："
-echo "  WEB_CTID=121 WEB_IP=192.168.1.61/24 SYNC_CTID=120 SYNC_IP=192.168.1.60/24 GW=192.168.1.1 VAULT_QUOTA=180G bash deploy/pve/install.sh"
+echo "ZFS 存储池和 $ARCHIVE_PARENT 未删除。"
+print_reinstall_cmd
