@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from snapui_env import LONG_NAME, NOW, PROJECT_ROOT, Env
+from snapui_env import LONG_NAME, NOW, PROJECT_ROOT, ZONE, Env
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -102,7 +102,7 @@ class Page:
     """打开页面，收集控制台错误；测试结束时断言没有错误、没有横向溢出。"""
 
     def __init__(self, browser, url: str, width: int = 1280, height: int = 820, query: str = ""):
-        self.ctx = browser.new_context(viewport={"width": width, "height": height}, locale="zh-CN", timezone_id="America/Los_Angeles")
+        self.ctx = browser.new_context(viewport={"width": width, "height": height}, locale="zh-CN", timezone_id=ZONE)
         self.page = self.ctx.new_page()
         self.errors: list[str] = []
         self.page.on("console", lambda m: self.errors.append(m.text) if m.type == "error" else None)
@@ -242,7 +242,7 @@ def test_switch_snapshots_and_roots(env: Env, open_page) -> None:
     pg.keyboard.press("ArrowLeft")
     earlier = snap_before(env, "rpool/DATA", "hourly", NOW - 7 * H)
     pg.wait_for_selector(f'#fInfo:has-text("{earlier}")')
-    # 按日期和时间跳转：落到不晚于该时间的最近快照
+    # 按日期和时间跳转（浏览器和快照名都按假环境的 ZONE）：落到不晚于该时间的最近快照
     pg.fill("#jDate", "2026-12-12")
     pg.fill("#jTime", "20:07")
     pg.click("button[data-action=jump]")
