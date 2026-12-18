@@ -1604,7 +1604,7 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         "container_cgroup_prefix",
         "lxc-info",
         ".code-vault-run",
-        "不做报告签名",
+        "不做结果签名",
         "TimeoutStartSec=2400",
         '"sync_timeout_seconds": 900',
         "codevault:complete",
@@ -2043,13 +2043,13 @@ def test_r12_oversized_pct_conf_snap_json_and_admin_param_fail_closed(
     assert corrupt is True and err is not None and "exceeds" in err.lower()
 
 
-def test_r13_host_state_size_limit_and_readme_desktop_user_precheck(
+def test_r13_host_state_size_limit_and_readme_has_no_pc_report_or_retention_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Round 13:
     1) Host state write enforces MAX_HOST_STATE_BYTES: exact limit succeeds & reloads cleanly; +1B fails & preserves file.
-    2) README.md Step 1C checks DESKTOP_USER and resolves actual primary group via `id -gn "$DESKTOP_USER"`
-       STRICTLY BEFORE useradd / safe_mkdir_tracked.
+    2) README.md matches the design: Step 1C makes no report or request folder on the computer, and neither the
+       computer's config nor snap.json carries retention or report settings (retention is fixed in the code).
     """
     snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r13_mod")
 
@@ -2077,62 +2077,14 @@ def test_r13_host_state_size_limit_and_readme_desktop_user_precheck(
         loaded, corrupt, err = snap_mod.load_host_state(str(st_path))
     assert not corrupt and err is None and loaded["last_run_id"] == "run_r13_host"
 
-    # 2) README.md Step 1C: DESKTOP_USER + primary group check MUST precede useradd & safe_mkdir_tracked!
+    # 2) README.md: no report or request folder on the computer; no retention or report settings anywhere.
     readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
     step_1c = readme.split("### 步骤 1C：", 1)[1].split("### 步骤 2：", 1)[0]
-    idx_desk_req = step_1c.find("DESKTOP_USER=")
-    idx_desk_id = step_1c.find('id "$DESKTOP_USER"')
-    idx_desk_grp = step_1c.find('id -gn "$DESKTOP_USER"')
-    idx_useradd = step_1c.find("useradd ")
-    idx_mkdir = step_1c.find("safe_mkdir_tracked ")
-    assert idx_desk_req > 0 and idx_desk_id > idx_desk_req and idx_desk_grp > idx_desk_id
-    assert idx_desk_grp < idx_useradd and idx_desk_grp < idx_mkdir
-
-    # Real bash check of the Step 1C DESKTOP_USER precheck snippet: unset fails, nonexistent fails, real user resolves group!
-    bash_block = step_1c.split("```bash\n", 1)[1].split("\n```", 1)[0]
-    precheck_lines = []
-    for ln in bash_block.splitlines():
-        if ln.startswith("if [[ -e /var/lib/zfs-autosnap/install-manifest.json"):
-            break
-        precheck_lines.append(ln)
-    precheck_snippet = "\n".join(precheck_lines) + '\nprintf "%s:%s\\n" "$DESKTOP_USER" "$DESKTOP_GROUP"\n'
-
-    r_unset = subprocess.run(
-        ["/usr/bin/bash", "-c", precheck_snippet],
-        env={"PATH": "/usr/bin:/bin"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_unset.returncode != 0 and "DESKTOP_USER" in r_unset.stderr
-
-    r_baduser = subprocess.run(
-        ["/usr/bin/bash", "-c", precheck_snippet],
-        env={"PATH": "/usr/bin:/bin", "DESKTOP_USER": "nonexistent_snapui_user_99999"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_baduser.returncode != 0
-
-    # Real user with primary group differing from username (e.g. `nobody` -> `nogroup` on Debian/Ubuntu) or current user
-    import grp
-    import pwd
-
-    pw_cur = pwd.getpwuid(os.getuid())
-    expected_grp = grp.getgrgid(pw_cur.pw_gid).gr_name
-    r_ok = subprocess.run(
-        ["/usr/bin/bash", "-c", precheck_snippet],
-        env={"PATH": "/usr/bin:/bin", "DESKTOP_USER": pw_cur.pw_name},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_ok.returncode == 0, r_ok.stderr
-    assert r_ok.stdout.strip() == f"{pw_cur.pw_name}:{expected_grp}"
+    assert "safe_mkdir_tracked /var/lib/zfsbackup " in step_1c
+    for gone in ("/var/lib/zfs-autosnap/vault ", "vault-request", "DESKTOP_USER"):
+        assert gone not in step_1c, gone
+    for gone in ("keep_all_days", "keep_daily_days", "report_timeout_seconds", "vault.json", "zfs-vault-agent report"):
+        assert gone not in readme, gone
 
 
 def test_r17_wall_clock_jumps_keep_history_log_drift_and_stay_backed_up(

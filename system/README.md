@@ -11,11 +11,11 @@
 ```text
 多台 Linux 电脑（主电脑名默认 desktop，其他电脑如 laptop，电脑名满足 ^[a-z0-9][a-z0-9-]{0,31}$）
   ├── zfs-autosnap + zfs-autosnap-admin（按 vault.root 校验，默认 /data，其他电脑可用 /home/<用户>）
-  ├── zfs-vault-agent（zfsbackup 受限账号：config / report；report 强制核对本机 vault.source_name）
+  ├── zfs-vault-agent（zfsbackup 受限账号：只有 config，打印本机校验过的 vault 设置；电脑上不写任何东西）
   ├── code_vault_common.py（admin 与 agent 共用的保险库校验规则，与 PVE 宿主机、容器内是同一份）
   └── root 专用密钥：command="/usr/bin/rrsync -ro <rrsync_root>",from="<CT_IP>",restrict
         ▲                                     │
-        │ (步骤 4：汇报确认后的 vault.json)    ▼ (步骤 1：SSH 只读拉取)
+        │                                     ▼ (步骤 1：SSH 取设置 + 只读拉取)
 PVE 非特权 LXC 容器 code-vault-sync (<CT_IP>，容器内【无任何 systemd timer】，无 ZFS 工具)
   ├── /usr/local/bin/code-vault-sync + code_vault_common.py（仅由宿主机 pct exec 同步调用）
   ├── 每台电脑独立容器用户 vs-<name>（独立 UID、独立 ~/.ssh 密钥目录、独立私有状态目录 0700）
@@ -25,14 +25,14 @@ PVE 非特权 LXC 容器 code-vault-sync (<CT_IP>，容器内【无任何 system
 PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分钟按电脑顺序执行)
   ├── 父数据集 vault/sources（总 quota 180G），子数据集 vault/sources/<name>（独立 quota，snapdir=hidden）
   ├── 校验 zfs_admin_snapshot == 0、thinpool、父/子配额、挂载/findmnt、0700+UID+LXC mp 三者一致
-  ├── 1) 每轮先按 `max(状态值, 数据集 codevault:age_hw)` 推进单调运行时间 `age_clock`（不以快照属性为种子）并写回数据集 `codevault:age_hw` 读回核对（写入失败本轮不清理并报 `failed`），再对遗留 `held=false` 补锁，随后在限流与未送达报告重发之前执行宿主机状态与 ZFS 的一致性核对（guid、createtxg、creation、complete、age_clock、vault hold；限流轮、skipped_not_due 轮、--no-prune 轮均执行）。核对不通过即判 failed，不同步、不清理，清除旧的未送达报告并立即生成新的 failed 报告（持续同一不一致时沿用该 failed 报告重发，不重复生成）。通过后再按 fail-closed 扫描 /proc（同时匹配 host_uid 与 container_cgroup_prefix cgroup v2 路径），扫不清或发现残留即判 failed；随后校验 min_interval_minutes 限流（限流轮次绝不调用 sync，仅在待发报告 `host_seq` 等于数据集 `codevault:report_hw` 时重发 report，否则丢弃过期待发报告）
+  ├── 1) 每轮先按 `max(状态值, 数据集 codevault:age_hw)` 推进单调运行时间 `age_clock`（不以快照属性为种子）并写回数据集 `codevault:age_hw` 读回核对（写入失败本轮不清理并报 `failed`），再对遗留 `held=false` 补锁，随后在限流之前执行宿主机状态与 ZFS 的一致性核对（guid、createtxg、creation、complete、age_clock、vault hold；限流轮、skipped_not_due 轮、--no-prune 轮均执行）。核对不通过即判 failed，不同步、不清理，并写下这一轮的 failed 记录。通过后再按 fail-closed 扫描 /proc（同时匹配 host_uid 与 container_cgroup_prefix cgroup v2 路径），扫不清或发现残留即判 failed；随后校验 min_interval_minutes 限流（限流轮次绝不调用 sync，也不写记录）
   ├── 2) pct exec <ctid> -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 runuser -u vs-<name> -- code-vault-sync sync --source <name> --run-id <id>（mirror 固定为代码常量 /mirror/<name>，无生产环境覆盖开关；同步结束前原子写入并 fsync /mirror/<name>/.code-vault-run）
   ├── 3) 退出后立即再扫 /proc+cgroup 清零残留进程；pct 非 0 退出码一律判 failed；严格校验 stdout JSON（拒重复键/孤立代理字符、run_id 与全部来源字段一致、结构化异常与固定枚举 truncated_fields、目录与统计齐全）
-  ├── 4) 拍快照前复核零写入进程并核对宿主机 <mountpoint>/.code-vault-run 与本轮 run_id 一致，随后以 UTC 唯一命名 code-YYYYmmddTHHMMSSZ-<run_id 前 8 位> 拍快照（创建前校验状态与 ZFS 无同名，兼容旧版 code-YYYYmmdd-HHMMSS 快照的核对与保留），建快照时原子写入 ZFS 属性 codevault:complete=1|0、codevault:run_id=<id> 与创建前下界 codevault:age_lo=<创建前累计秒数>，先落盘 held=false 与 stamp_pending=true，确认快照存在后再推进一次计数得到上界 P 并写入核对 codevault:age_clock=P（失败则保留 stamp_pending=true 下轮重试并报 failed），同时加 hold vault 并改为 held=true，随后核对一致性；保留期按创建后读数 codevault:age_clock 计算（停机不计，实际保留时间可能比 7 天、30 天更长；跨单调日边界即 floor(age_lo/86400)!=floor(age_clock/86400) 的快照，以及带永久标记 codevault:day_uncertain=1 的快照，归属日不确定，在按天保留窗口内一律保留且不挤占单日名额），清理前若存在其他 hold 直接跳过不解锁，destroy 失败立即补回 vault 锁
-  └── 5) 正常仅在尝试过同步的轮次经 code-vault-sync report 发回 v3 契约报告（`schema_version=3`，新报告携带严格递增的单调序号 `host_seq = max(age_clock 秒数, 状态 last_report_seq + 1, 数据集 codevault:report_hw + 1)`，发前写入并核对数据集 `codevault:report_hw` 与状态 `last_report_seq`，数据集写入失败时报告标为 `failed` 照样发送；`snapshots[]` 按 `createtxg` 从新到旧排列；`backed_up | partial | failed`，异常理由由宿主机按固定模板生成，紧凑 JSON ≤256KB；agent 写盘全程持有 .vault.lock 互斥锁，按 `host_seq` 判断先后）；**契约补充**：当轮首状态一致性核对不通过时，即使本轮未尝试同步（包括限流或原本会 skipped_not_due 的轮次），宿主机也会立即生成并发送 failed 报告，且绝不重发或保留旧的 backed_up 报告
+  ├── 4) 拍快照前复核零写入进程并核对宿主机 <mountpoint>/.code-vault-run 与本轮 run_id 一致，随后以 UTC 唯一命名 code-YYYYmmddTHHMMSSZ-<run_id 前 8 位> 拍快照（创建前校验状态与 ZFS 无同名，兼容旧版 code-YYYYmmdd-HHMMSS 快照的核对与保留），建快照时原子写入 ZFS 属性 codevault:complete=1|0、codevault:run_id=<id> 与创建前下界 codevault:age_lo=<创建前累计秒数>，先落盘 held=false 与 stamp_pending=true，确认快照存在后再推进一次计数得到上界 P 并写入核对 codevault:age_clock=P（失败则保留 stamp_pending=true 下轮重试并报 failed），同时加 hold vault 并改为 held=true，随后核对一致性；保留规则固定在代码里（`code_vault_common.select_snapshots_to_keep`，没有设置能改）：最近 7 天的快照全部保留，更早的每个单调日保留最新的一个完整快照（没有完整的就留最新的一个），永久保留；最新的快照总是保留。年龄按创建后读数 codevault:age_clock 计算（停机不计，实际保留时间可能比 7 天更长；跨单调日边界即 floor(age_lo/86400)!=floor(age_clock/86400) 的快照，以及带永久标记 codevault:day_uncertain=1 的快照，归属日不确定，一律保留且不挤占单日名额；age_clock 或 age_lo 缺失、无效、超前的快照也一律保留），清理前若存在其他 hold 直接跳过不解锁，destroy 失败立即补回 vault 锁
+  └── 5) 把这一轮的记录（`schema_version=4`，`backed_up | partial | failed | empty`，`snapshots[]` 按 `createtxg` 从新到旧排列，异常理由由宿主机按固定模板生成，紧凑 JSON ≤256KB，超出时改写成只有结论的 failed 记录）写进 PVE 页面读取的状态文件 `/var/lib/code-vault/web/status/<name>.json`，**不发回电脑**。尝试过同步的轮次、empty 轮次、轮首一致性核对失败（即使限流或原本 skipped_not_due）和 age_hw 写入失败的轮次写记录；unreachable、skipped_not_due 和限流的轮次不写记录。每次运行过容器的轮次另外更新 `last_round`（时间和结果）、电脑用自己的设置应答时更新 `last_seen`、处理了页面的「立即备份」请求时更新 `served_request`。没有安装 PVE 页面（没有 web 目录）时什么都不写
 ```
 
-> **残余风险说明（B4 / 报告无签名）**：每台电脑在容器内使用独立的非特权用户 `vs-<name>`、独立的拉取/汇报密钥以及 `0700` 权限的 `/mirror/<name>` 挂载点，且宿主机校验 `host_uid` 属于容器非特权映射区间并不与宿主机 `/etc/passwd` 冲突，普通同步用户彼此无法越权读写；但若容器内部 `root` 被攻破，攻击者仍可跨 `vs-<name>` 用户访问容器内各电脑的镜像与 SSH 密钥，亦可能伪造发回本机的 `vault.json` 报告（本方案不做报告签名，属于已接受的容器 root 风险）。即便如此，**历史 ZFS 快照与 `vault` hold 均由离线宿主机控制**（且 `zfs_admin_snapshot=0`、`snapdir=hidden`、容器无 ZFS 工具），容器内即使拿到 root 也无法删除任何历史快照。
+> **残余风险说明（B4 / 同步结果无签名）**：每台电脑在容器内使用独立的非特权用户 `vs-<name>`、独立的拉取密钥和取设置密钥以及 `0700` 权限的 `/mirror/<name>` 挂载点，且宿主机校验 `host_uid` 属于容器非特权映射区间并不与宿主机 `/etc/passwd` 冲突，普通同步用户彼此无法越权读写；但若容器内部 `root` 被攻破，攻击者仍可跨 `vs-<name>` 用户访问容器内各电脑的镜像与 SSH 密钥，亦可能伪造交给宿主机的同步结果，让 PVE 页面显示错误的备份状态（本方案不做结果签名，属于已接受的容器 root 风险；两把密钥在电脑上只能只读拉取和读取 vault 设置）。即便如此，**历史 ZFS 快照与 `vault` hold 均由离线宿主机控制**（且 `zfs_admin_snapshot=0`、`snapdir=hidden`、容器无 ZFS 工具），容器内即使拿到 root 也无法删除任何历史快照。
 
 ### 1. 本机（主电脑 `desktop`，IP `<PC_IP>`，桌面用户 `<desktop-user>`）
 
@@ -41,10 +41,10 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | `system/zfs-autosnap` | `/usr/local/sbin/zfs-autosnap` | `root:root` | `0755` | 本机自动快照脚本（只读 `config.json` 可信映射） |
 | `system/zfs-autosnap-admin` | `/usr/local/sbin/zfs-autosnap-admin` | `root:root` | `0755` | 配置助手（写命令需 `pkexec` root；`vault-check-dir` / `vault-preview` 无需 root；`seed-map` 识别未挂载子数据集并校验 `findmnt`） |
 | `system/org.ppbox.zfs-autosnap.policy` | `/usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy` | `root:root` | `0644` | Polkit 策略（`auth_admin`，无 keep） |
-| `system/zfs-vault-agent` | `/usr/local/sbin/zfs-vault-agent` | `root:root` | `0755` | `zfsbackup` 的 SSH forced command（仅 `config` / `report`，强校验 `vault.source_name`） |
-| `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 保险库配置与报告的校验规则，`zfs-autosnap-admin` 和 `zfs-vault-agent` 启动时从同目录导入；与宿主机、容器内是同一份 |
+| `system/zfs-vault-agent` | `/usr/local/sbin/zfs-vault-agent` | `root:root` | `0755` | `zfsbackup` 的 SSH forced command（仅 `config`：校验并打印本机 `vault` 设置；不在电脑上写任何东西） |
+| `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 保险库配置的校验规则和保留规则，`zfs-autosnap-admin` 和 `zfs-vault-agent` 启动时从同目录导入；与宿主机、容器内是同一份 |
 
-> **升级已有安装时注意**：`zfs-autosnap-admin` 和 `zfs-vault-agent` 不再自带校验代码，必须与 `code_vault_common.py` 放在同一目录、同时更新。缺少该文件时两个程序都会在启动时报 `ModuleNotFoundError` 并退出：配置无法修改，保险库的配置拉取与报告回传会失败（不会写入任何未经校验的内容）。
+> **升级已有安装时注意**：`zfs-autosnap-admin` 和 `zfs-vault-agent` 不再自带校验代码，必须与 `code_vault_common.py` 放在同一目录、同时更新。缺少该文件时两个程序都会在启动时报 `ModuleNotFoundError` 并退出：配置无法修改，保险库取不到这台电脑的设置（同步容器改用缓存的上次设置照常备份，不会写入任何未经校验的内容）。
 
 本机运行时目录与文件：
 
@@ -53,16 +53,13 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | `/etc/zfs-autosnap/config.json` | `root:root` | `0644` | 本机快照、可信 `dir_datasets` 与 `vault`（含 `source_name`、`root`）配置 |
 | `/var/lib/zfs-autosnap/install-manifest.json` | `root:root` | `0644` | 客户端安装清单（记录本次新建账号标识、新建文件 SHA256、新建空目录和追加的授权行，供精确回退使用） |
 | `/var/lib/zfs-autosnap/status.json` | `root:root` | `0644` | `zfs-autosnap` 运行状态 |
-| `/var/lib/zfs-autosnap/vault` | `zfsbackup:zfsbackup` | `0755` | 保险库回传报告目录 |
-| `/var/lib/zfs-autosnap/vault/vault.json` | `zfsbackup:zfsbackup` | `0644` | `zfs-vault-agent report` 原子写入的本电脑专属保险库报告 |
-| `/var/lib/zfs-autosnap/vault-request` | `<desktop-user>:<主组>` | `0755` | 免密码立即备份请求目录（桌面用户原子写入 `request` nonce，≤64 字节） |
 
 ### 2. PVE 宿主机（驱动与快照端，无任何客户端 SSH 私钥）
 
 | 仓库路径 | 安装目标路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- | --- |
-| `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 共享校验函数、硬编码保底常量、契约 schema 与受限子进程封装 |
-| `system/code-vault-snap` | `/usr/local/sbin/code-vault-snap` | `root:root` | `0755` | 顺序驱动 `pct exec` 同步、严格校验、拍快照加锁、按 PVE 单调运行时间（`codevault:age_clock`）清理并汇报 |
+| `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 共享校验函数、写死的保留规则、记录 schema 与受限子进程封装 |
+| `system/code-vault-snap` | `/usr/local/sbin/code-vault-snap` | `root:root` | `0755` | 顺序驱动 `pct exec` 同步、严格校验、拍快照加锁、按 PVE 单调运行时间（`codevault:age_clock`）和固定保留规则清理，把每轮记录写给 PVE 页面（不发回电脑） |
 | `system/code-vault-snap.service` | `/etc/systemd/system/code-vault-snap.service` | `root:root` | `0644` | `TimeoutStartSec=2400`、`MemoryMax=512M`、`TasksMax=64`（匹配默认 `sync_timeout_seconds=900`） |
 | `system/code-vault-snap.timer` | `/etc/systemd/system/code-vault-snap.timer` | `root:root` | `0644` | 唯一系统定时器：`OnCalendar=*:0/5`、`Persistent=true` |
 
@@ -81,13 +78,13 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
 | 仓库路径 | 容器内安装路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- | --- |
 | `system/code_vault_common.py` | `/usr/local/bin/code_vault_common.py` | `root:root` | `0644` | 与宿主机同一份共享校验模块 |
-| `system/code-vault-sync` | `/usr/local/bin/code-vault-sync` | `root:root` | `0755` | `sync`/`report` 子命令，仅由宿主机 `pct exec -- runuser -u vs-<name>` 调用 |
+| `system/code-vault-sync` | `/usr/local/bin/code-vault-sync` | `root:root` | `0755` | `sync` 子命令（仅由宿主机 `pct exec -- runuser -u vs-<name>` 调用）和实时浏览用的 `browse` 子命令（以 `vb-<name>` 运行） |
 
 容器内每台电脑独立用户与密钥目录（不共用密钥、不共用可写状态目录）：
 - 配置：`/etc/code-vault/sync.json`（`root:root`, `0644`；拒绝重复 `host:port` 与重复密钥路径）
 - 电脑 `desktop`（UID/GID `1001:1001` → 宿主机 `101001:101001`）：
   - `/var/lib/code-vault-sync/desktop`（`vs-desktop:vs-desktop`, `0700`）
-  - `/var/lib/code-vault-sync/desktop/.ssh/{pull_key,report_key,known_hosts}`（`0700`/`0600`/`0644`）
+  - `/var/lib/code-vault-sync/desktop/.ssh/{pull_key,report_key,known_hosts}`（`0700`/`0600`/`0644`；`report_key` 沿用旧名，现在只用来调用电脑上的 `zfs-vault-agent config` 取设置）
 
 ---
 
@@ -447,14 +444,11 @@ cat <<'EOF' > "${HOST_STAGE}/snap.json"
   "container_cgroup_prefix": "/lxc/120",
   "container_sync_bin": "/usr/local/bin/code-vault-sync",
   "sync_timeout_seconds": 900,
-  "report_timeout_seconds": 60,
   "parent_dataset": "vault/sources",
   "thinpool": "pve/data",
   "thinpool_stop_percent": 90,
   "pool_stop_percent": 95,
   "quota_stop_percent": 95,
-  "keep_all_days": 7,
-  "keep_daily_days_floor": 30,
   "min_interval_minutes": 10,
   "host_state_dir": "/var/lib/code-vault/sources",
   "sources": {
@@ -582,7 +576,7 @@ chmod 0644 /etc/code-vault/sync.json
 
 echo "=== desktop PULL PUBKEY (配置到 desktop /root/.ssh/authorized_keys，from=<CT_IP>) ==="
 cat /var/lib/code-vault-sync/desktop/.ssh/pull_key.pub
-echo "=== desktop REPORT PUBKEY (配置到 desktop /var/lib/zfsbackup/.ssh/authorized_keys，from=<CT_IP>) ==="
+echo "=== desktop CONFIG PUBKEY（report_key，取设置用；配置到 desktop /var/lib/zfsbackup/.ssh/authorized_keys，from=<CT_IP>）==="
 cat /var/lib/code-vault-sync/desktop/.ssh/report_key.pub
 '
 ```
@@ -599,17 +593,7 @@ cat /var/lib/code-vault-sync/desktop/.ssh/report_key.pub
 set -euo pipefail
 # 先加载上方「通用安全安装辅助函数」后再执行本节
 
-# 1) 预检桌面用户与实际主组、清单文件、zfsbackup 账号/遗留家目录/遗留 authorized_keys（任一不满足即停止，不做任何改动！）
-DESKTOP_USER="${DESKTOP_USER:?先设置 DESKTOP_USER=<本机桌面用户名>}"
-if ! id "$DESKTOP_USER" >/dev/null 2>&1; then
-  echo "ERROR: desktop user does not exist: ${DESKTOP_USER}" >&2
-  exit 1
-fi
-DESKTOP_GROUP="$(id -gn "$DESKTOP_USER")"
-if [[ -z "$DESKTOP_GROUP" ]]; then
-  echo "ERROR: failed to determine primary group for desktop user: ${DESKTOP_USER}" >&2
-  exit 1
-fi
+# 1) 预检清单文件、zfsbackup 账号/遗留家目录/遗留 authorized_keys（任一不满足即停止，不做任何改动！）
 if [[ -e /var/lib/zfs-autosnap/install-manifest.json || -L /var/lib/zfs-autosnap/install-manifest.json ]]; then
   echo "ERROR: /var/lib/zfs-autosnap/install-manifest.json already exists; roll back or inspect previous install" >&2
   exit 1
@@ -666,9 +650,7 @@ cat <<'EOF' > "${CLIENT_STAGE}/config.json"
     "dir_excludes": {},
     "keep_env": true,
     "respect_gitignore": true,
-    "every_minutes": 20,
-    "keep_all_days": 7,
-    "keep_daily_days": 30
+    "every_minutes": 20
   }
 }
 EOF
@@ -690,15 +672,13 @@ prepare_seeded_config "${CLIENT_STAGE}/config.json" system/zfs-autosnap-admin "$
 
 # 4) 创建 zfsbackup 系统账号（不自动建家目录，家目录由 safe_mkdir_tracked 显式建并记入清单）
 useradd --system --no-create-home --home-dir /var/lib/zfsbackup \
-  --shell /bin/sh --comment "Restricted ZFS vault config/report agent" zfsbackup
+  --shell /bin/sh --comment "Restricted ZFS vault config agent" zfsbackup
 passwd -l zfsbackup
 printf 'zfsbackup\ttrue\n' >> "$CLIENT_USERS_LOG"
 
 # 5) 创建本次新建目录（仅记录本次实际新建目录，供回退时按空目录 rmdir）
 safe_mkdir_tracked /etc/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
-safe_mkdir_tracked /var/lib/zfs-autosnap/vault 0755 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
-safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 "$DESKTOP_USER" "$DESKTOP_GROUP" "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup 0750 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup/.ssh 0700 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 
@@ -748,13 +728,13 @@ write_install_manifest /var/lib/zfs-autosnap/install-manifest.json \
    cat /var/lib/zfs-autosnap/status.json
    /usr/local/sbin/zfs-autosnap-admin vault-preview /data/projects --depth 2
    ```
-2. **在 PVE 宿主机**手动运行一次 `code-vault-snap`（它将顺序驱动容器拉取 → 拍快照加锁 → 发回报告）：
+2. **在 PVE 宿主机**手动运行一次 `code-vault-snap`（它将顺序驱动容器拉取 → 拍快照加锁 → 按保留规则清理）：
    ```bash
    /usr/local/sbin/code-vault-snap
    zfs list -t snapshot -o name,creation,createtxg,guid,codevault:complete,codevault:run_id,codevault:age_lo,codevault:age_clock,codevault:day_uncertain -s createtxg -d 1 vault/sources/desktop
    zfs holds -H "$(zfs list -H -t snapshot -o name -s createtxg -d 1 vault/sources/desktop | tail -n 1)"
    ```
-3. **在主电脑**核对 `/var/lib/zfs-autosnap/vault/vault.json`：确认 `"schema_version": 3`、`"host_seq"` 为非负整数、`"source": "desktop"`、`"status": "backed_up"`、`"ok": true`、`last_success` 非空且 `snapshots` 按 `createtxg` 从新到旧排列。
+3. **在 PVE 宿主机**核对这一轮的结果：`code-vault-snap` 退出码为 0，输出和 `journalctl -t code-vault-snap` 里没有 `ERROR:`，最新快照带 `vault` 锁。装了 PVE 页面时，另核对 `/var/lib/code-vault/web/status/desktop.json` 的 `report`：`"schema_version": 4`、`"source": "desktop"`、`"status": "backed_up"`、`"ok": true`、`last_success` 非空且 `snapshots` 按 `createtxg` 从新到旧排列。电脑上不会出现任何记录文件。
 4. **执行一次恢复验收**：按「六、从宿主机 `.zfs/snapshot` 手动找回文件」演练恢复一个小目录到本机 `/data/restore/vault-<快照名>/`，核对无误后清理该演练目录。
 
 ### 步骤 4：最后启用宿主机定时器（容器内无 timer）
@@ -841,14 +821,14 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
 
 ### 4. 在新电脑上安装 `zfs-vault-agent` 与 `authorized_keys`，并核对主机指纹
 
-1. **在新电脑 (`<LAPTOP_IP>`)** 按步骤 1C 安装 `rsync`（确认 `/usr/bin/rrsync`）、`zfs-vault-agent`、同目录的 `code_vault_common.py` 与目录，写 `/etc/zfs-autosnap/config.json`：
-   - `"source_name": "laptop"`（强制绑定本机身份，防跨机报告写入）；
+1. **在新电脑 (`<LAPTOP_IP>`)** 按步骤 1C 安装 `rsync`（确认 `/usr/bin/rrsync`）、`zfs-vault-agent`、同目录的 `code_vault_common.py` 与目录（只有 `/var/lib/zfsbackup` 和它的 `.ssh`），写 `/etc/zfs-autosnap/config.json`：
+   - `"source_name": "laptop"`（强制绑定本机身份：容器取到的设置里电脑名对不上就停下，不会拿别台电脑的设置备份）；
    - `"root": "/home/alice"`，且 `dirs` 均位于 `/home/alice/` 之下（如 `["/home/alice/code"]`）。
 2. **在新电脑**使用 `safe_append_marked_auth_line` 配置 `laptop` 专属公钥：
    - `/var/lib/zfsbackup/.ssh/authorized_keys`：`from="<CT_IP>",command="/usr/local/sbin/zfs-vault-agent",...,restrict <laptop report_key.pub> # snapshot-ui:code-vault`
    - `/root/.ssh/authorized_keys`：`command="/usr/bin/rrsync -ro /home/alice",from="<CT_IP>",restrict <laptop pull_key.pub> # snapshot-ui:code-vault`
 3. **独立核对主机指纹**并写入 `/var/lib/code-vault-sync/laptop/.ssh/known_hosts`。
-4. **在 PVE 宿主机**手动执行 `/usr/local/sbin/code-vault-snap`，确认 `vault/sources/laptop` 已生成带 `vault` 锁快照且新电脑 `vault.json` 的 `status` 为 `"backed_up"`、`source` 为 `"laptop"`。
+4. **在 PVE 宿主机**手动执行 `/usr/local/sbin/code-vault-snap`，确认 `vault/sources/laptop` 已生成带 `vault` 锁快照、退出码为 0 且没有 `ERROR:`；装了 PVE 页面时，`/var/lib/code-vault/web/status/laptop.json` 的 `report` 里 `status` 为 `"backed_up"`、`source` 为 `"laptop"`。
 
 ---
 
@@ -1113,13 +1093,14 @@ systemctl daemon-reload
 
 ## 八、保留期与时钟说明
 
-- **保留期按 PVE 实际运行时间计算（创建后读数 + 跨日保守保留）**：保险库快照的保留期（默认 7 天内全部保留、30 天内每天保留一个，均受宿主机下限保护）按 PVE 宿主机单调累计运行时间计算，**停机时间一律不计入**，因此快照在日历上的实际保留时间可能比 7 天、30 天更长。拍快照时原子写入创建前下界 `codevault:age_lo`，确认快照创建后再读取并写入上界 `codevault:age_clock`（实际创建时刻位于 `[age_lo, age_clock]`）；保留判断以创建后读数 `codevault:age_clock` 计算年龄，使年龄只会偏小、不会因同步或写盘/ZFS 耗时提前删除。若某快照创建过程跨越单调日边界（`floor(age_lo / 86400) != floor(age_clock / 86400)`）或缺少 `age_lo`，归属日不确定，在按天保留窗口内一律保留且不参与单日筛选；若创建后读数或写属性失败，快照标记待补写（年龄按 0 保留），下轮清理前用更高计数补写，本轮报 `failed`。
-- **日期不确定标记 `codevault:day_uncertain=1`**：只有一种情况能确定快照创建在哪一个单调日——创建前后两次读数在同一个 boot_id 下连续可读，并且本轮创建后立即写成功 `codevault:age_clock`。其余情况（`stamp_pending` 落盘后断电重启、创建前或创建后读不到 boot_id 或 CLOCK_BOOTTIME、写属性失败后下轮补写）宿主机都丢失了一段实际运行时间，补写出来的日期可能比真实创建日更早，因此一律给快照写上 ZFS 用户属性 `codevault:day_uncertain=1`，并在宿主机状态里记录 `day_uncertain=true`。标记永不清除；一致性核对会比对状态与 ZFS 上的标记（ZFS 上只允许未设置或 `1`），不一致即停止自动清理并报 `failed`。带标记的快照在按天保留窗口内一律保留，不参与单日筛选，超出按天保留窗口后照常过期。不要手工在数据集或快照上设置或清除这个属性。
-- **PVE 时钟异常不需要人工核准或重置**：PVE 宿主机墙上时钟错误（跳前或回拨）只影响快照名和报告中显示的时间，**不影响快照保留策略，也不会让同步和拍快照停下来**。只需把 PVE 时钟校准即可，不需要人工核准或重置宿主机状态。
+- **保留规则写死在代码里，没有设置能改**：最近 7 天的快照全部保留；更早的，每个单调日保留最新的一个完整快照（这一天没有完整的就留最新的一个），永久保留；最新的快照总是保留（`code_vault_common.select_snapshots_to_keep`，`KEEP_ALL_DAYS = 7`）。`snap.json`、电脑配置和 PVE 页面里都没有保留期设置，网页和电脑都删不了快照；保险库用量到了 `snap.json` 的上限就停下并报 `failed`，不会为了腾空间自动删快照。
+- **年龄按 PVE 实际运行时间计算（创建后读数 + 跨日保守保留）**：年龄按 PVE 宿主机单调累计运行时间计算，**停机时间一律不计入**，因此快照在日历上全部保留的时间可能比 7 天更长。拍快照时原子写入创建前下界 `codevault:age_lo`，确认快照创建后再读取并写入上界 `codevault:age_clock`（实际创建时刻位于 `[age_lo, age_clock]`）；保留判断以创建后读数 `codevault:age_clock` 计算年龄，使年龄只会偏小、不会因同步或写盘/ZFS 耗时提前删除。若某快照创建过程跨越单调日边界（`floor(age_lo / 86400) != floor(age_clock / 86400)`）或 `age_lo`、`age_clock` 缺失、无效、超前，归属日不确定，一律保留且不参与单日筛选；若创建后读数或写属性失败，快照标记待补写（一律保留），下轮清理前用更高计数补写，本轮报 `failed`。
+- **日期不确定标记 `codevault:day_uncertain=1`**：只有一种情况能确定快照创建在哪一个单调日——创建前后两次读数在同一个 boot_id 下连续可读，并且本轮创建后立即写成功 `codevault:age_clock`。其余情况（`stamp_pending` 落盘后断电重启、创建前或创建后读不到 boot_id 或 CLOCK_BOOTTIME、写属性失败后下轮补写）宿主机都丢失了一段实际运行时间，补写出来的日期可能比真实创建日更早，因此一律给快照写上 ZFS 用户属性 `codevault:day_uncertain=1`，并在宿主机状态里记录 `day_uncertain=true`。标记永不清除；一致性核对会比对状态与 ZFS 上的标记（ZFS 上只允许未设置或 `1`），不一致即停止自动清理并报 `failed`。带标记的快照一律保留，不参与单日筛选，也不挤占那一天的名额。不要手工在数据集或快照上设置或清除这个属性。
+- **PVE 时钟异常不需要人工核准或重置**：PVE 宿主机墙上时钟错误（跳前或回拨）只影响快照名和记录中显示的时间，**不影响快照保留策略，也不会让同步和拍快照停下来**。只需把 PVE 时钟校准即可，不需要人工核准或重置宿主机状态。
 - **快照命名与兼容性**：新快照统一使用 UTC 唯一名称 `code-YYYYmmddTHHMMSSZ-<run_id 前 8 位>`（避免夏令时回拨或同秒重名覆盖）；旧格式 `code-YYYYmmdd-HHMMSS` 快照继续参与一致性核对与保留清理。
-- **报告发送规则补充（一致性核对失败）**：除契约默认的「仅在尝试同步的轮次发报告」外，宿主机在每轮推进 `age_clock` 与补锁之后、限流判断及旧报告重发之前就会执行状态与 ZFS 的一致性核对（覆盖限流、`skipped_not_due`、`--no-prune` 等所有轮次）。一旦发现不一致，宿主机立即判 `failed`、跳过同步与清理、丢弃尚未送达的旧报告（绝不重发旧的 `backed_up`），并生成新的 `failed` 报告发回本机；同一不一致持续存在时沿用已生成的 `failed` 报告重发，不每轮重复生成。
-- **报告顺序按单调序号 `host_seq` 与数据集高水位判断（校准时钟后自动恢复）**：报告采用 `schema_version=3`，每台电脑对应的数据集记录两个只增不减的本地 ZFS 用户属性——年龄高水位 `codevault:age_hw`（不再以快照属性 `codevault:age_clock` 为种子，快照属性仅用于计算单条快照年龄）与报告序号高水位 `codevault:report_hw`（全新安装状态和数据集均无记录时从 `0` 开始）。生成新报告时 `host_seq = max(age_clock 秒数, 状态 last_report_seq + 1, 数据集 codevault:report_hw + 1)`，发送前先写回数据集 `codevault:report_hw` 并读回核对（写入失败时该报告标为 `failed` 照样发送）；重发待发报告时先比对它的 `host_seq` 与数据集 `codevault:report_hw`：相等就直接重发；待发报告的 `host_seq` 大于高水位（上一轮写高水位失败、同时投递也失败）时，先把高水位补写到这个 `host_seq` 并读回核对，再重发，补写失败就保留这份报告等下一轮，不发送也不丢弃；小于高水位的过期旧报告直接丢弃。`snapshots[]`、`last_snapshot` 与 `last_success` 均按 `createtxg` 从新到旧取值。本机 `zfs-vault-agent` 仅按 `host_seq` 判断报告先后（`host_seq` 更大接收，相等且 `run_id` 相同视为重发接收，其余拒收），不再按 `host_time` 比较；因此 PVE 时钟跳快后再校准回来，不需要手工删除本机 `vault.json`，下一轮正常备份后报告即会被自动接收且界面恢复正常显示。
-- **状态文件丢失或回滚后的高水位保护**：由于年龄高水位 `codevault:age_hw` 与报告序号高水位 `codevault:report_hw` 持久化在对应电脑的 ZFS 数据集上，宿主机状态 JSON 丢失后不会让计数或报告序号倒退（新生成的 `failed` 报告序号严格高于已发出的高水位，可立即被本机接收），将旧状态 JSON 恢复回去也不会重发已过期的旧报告覆盖更新的报告；仅当数据集与状态同时重置时，才会退回待单调计数自然追上后自动恢复接收，无需人工干预。
-- **保险库可以没有目录（`empty`）**：本机配置里的 `vault.dirs` 允许为空（0 到 50 个），界面和 `zfs-autosnap-admin vault-remove-dir` 都可以移除最后一个目录。目录为空时容器不同步，`code-vault-sync` 返回 `outcome=empty`；宿主机不拍快照、不清理旧快照，只在「刚变为空」和「收到新的立即备份请求」这两种轮次发一份 `status=empty`（`ok=false`、`effective_config.dirs` 为空、无错误）的报告，之后不每轮重复。已有的快照照常留在保险库里并继续被锁保护；清理只在拍过新快照的轮次进行，所以保险库为空期间不会删除任何历史。界面以本机配置为准：目录为空就显示「保险库为空，拖入文件夹开始备份」，不显示「正常」，也不接受「立即备份」；重新加入目录后显示「等待同步」，PVE 超过期限仍未同步则显示超时。`empty` 是报告契约（`schema_version=3`）新增的状态值，PVE 宿主机、同步容器和本机的 `code_vault_common.py` 必须一起升级，旧版本机会拒收这份报告。空目录轮次如果同时出现宿主机错误（例如高水位写入失败），报告仍为 `failed`。
+- **每轮记录只给 PVE 页面，不发回电脑**：记录（`schema_version=4`）写进 `/var/lib/code-vault/web/status/<name>.json` 的 `report`，没装 PVE 页面时不写。尝试过同步的轮次、`empty` 轮次写记录；`unreachable`、`skipped_not_due` 和限流的轮次不写。宿主机在每轮推进 `age_clock` 与补锁之后、限流判断之前执行状态与 ZFS 的一致性核对（覆盖限流、`skipped_not_due`、`--no-prune` 等所有轮次）：一旦不一致，立即判 `failed`、跳过同步与清理，并写下这一轮的 `failed` 记录，页面上不会再显示之前的 `backed_up`。
+- **`codevault:report_hw` 和状态里的 `last_report_seq` 不再使用**：不给电脑发报告，也就不需要报告序号。它们原样留在数据集和宿主机状态里，只为回退到旧版本时旧程序还能接着用；不要手工删除。
+- **状态文件丢失或回滚后的高水位保护**：年龄高水位 `codevault:age_hw` 持久化在对应电脑的 ZFS 数据集上，宿主机状态 JSON 丢失或被换成旧的，单调计数也不会倒退（每轮按 `max(状态值, 数据集 codevault:age_hw)` 推进）。
+- **保险库可以没有目录（`empty`）**：电脑配置里的 `vault.dirs` 允许为空（0 到 50 个）。目录为空时容器不同步，`code-vault-sync` 返回 `outcome=empty`；宿主机不拍快照、不清理旧快照，写一份 `status=empty`（`ok=false`、`effective_config.dirs` 为空、无错误）的记录。已有的快照照常留在保险库里并继续被锁保护；清理只在拍过新快照的轮次进行，所以保险库为空期间不会删除任何历史。空目录轮次如果同时出现宿主机错误（例如高水位写入失败），记录为 `failed`。
 - **补写时间戳未确认时的限流与状态核对**：快照的 `codevault:age_clock` 写入成功但读回失败时，这次写入没有被确认（状态里仍是 `stamp_pending=true`），下一轮限流不再用这个未确认的属性，而用创建前下界 `codevault:age_lo` 计算距上次快照的间隔。状态里凡是带 `age_lo` 的快照记录，必须同时有布尔值 `stamp_pending` 和 `age_clock` 字段（已确认的记录要求是非负整数），缺失或类型不对即判状态不一致：停止自动清理并报 `failed`。
-- **界面上的时间与原因**：界面按报告里的顺序（宿主机按 `createtxg` 从新到旧）列出快照，不再按墙上时钟重排；大规模删除提示不显示按墙上时钟推算的精确找回期限，只说明删除前的快照还在、PVE 至少保留多少天；超过一年的时间差显示「一年以上」。宿主机、校验器和管理命令给出的英文原因由 `code_vault_common.reason_zh` 统一译成中文后显示（日志里仍是英文原文），报告契约的校验只有 `code_vault_common.py` 一份，`zfs-vault-agent` 和界面都直接引用它。
+- **页面上的时间与原因**：记录里的 `snapshots[]`、`last_snapshot` 与 `last_success` 由宿主机按 `createtxg` 从新到旧取值，不按墙上时钟排；页面上超过一年的时间差显示「一年以上」。宿主机、校验器和管理命令给出的英文原因由 `code_vault_common.reason_zh` 统一译成中文后显示（日志里仍是英文原文）。记录和配置的校验只有 `code_vault_common.py` 一份，宿主机、同步容器、`zfs-vault-agent` 和 PVE 页面都直接引用它。
