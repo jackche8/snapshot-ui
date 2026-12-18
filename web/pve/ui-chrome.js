@@ -1,15 +1,18 @@
-// 备份保险库（第一期 · 模板 D）外壳纯展示组件：登录、顶栏、电脑菜单、状态行、三栏与手机骨架。
-// 对接现有 /api/overview 字段（不编造没有的数据，去掉第一期不做的首次设密码和设置按钮）。
+// 备份保险库（模板 D）外壳纯展示组件：登录、顶栏、电脑菜单与「⋯」管理菜单、顶部横幅、状态行、三栏与手机骨架。
+// 对接 /api/overview 字段（不编造没有的数据）；管理入口按样式稿 A（ppwiki #43）就地放在电脑名旁边。
 
 import {
+  PVE_TIMER_CMDS,
+  SSH_RESTART_CMD,
   fmtAgoParen,
   fmtEvery,
   fmtShortWhen,
+  pcNotice,
   pcRoot,
   stateInfo,
   usageInfo,
 } from './logic.js'
-import { btn, h, icoBtn, icon } from './dom.js'
+import { btn, cmdBox, h, icoBtn, icon } from './dom.js'
 
 // ---------- 登录（沿用现有 /api/session + /api/login） ----------
 
@@ -53,31 +56,32 @@ export function LoginView(props, callbacks) {
 
 // ---------- 顶栏与电脑菜单 ----------
 
+// 菜单的键盘操作：上下键、Home/End 在菜单项之间移动，Esc 关闭
+const menuKeys = (onCloseMenu) => (ev) => {
+  const items = [...ev.currentTarget.querySelectorAll('button[role="menuitem"]')]
+  if (!items.length) return
+  const idx = items.indexOf(document.activeElement)
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault()
+    items[(idx + 1 + items.length) % items.length].focus()
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault()
+    items[(idx - 1 + items.length) % items.length].focus()
+  } else if (ev.key === 'Home') {
+    ev.preventDefault()
+    items[0].focus()
+  } else if (ev.key === 'End') {
+    ev.preventDefault()
+    items[items.length - 1].focus()
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault()
+    if (onCloseMenu) onCloseMenu()
+  }
+}
+
 export function PcMenu(props, callbacks) {
   const { computers = [], currentPc = null, nowSec = null } = props
   const { onSelectPc, onOpenAddPc, onCloseMenu } = callbacks
-
-  const onMenuKeyDown = (ev) => {
-    const items = [...ev.currentTarget.querySelectorAll('button[role="menuitem"]')]
-    if (!items.length) return
-    const idx = items.indexOf(document.activeElement)
-    if (ev.key === 'ArrowDown') {
-      ev.preventDefault()
-      items[(idx + 1 + items.length) % items.length].focus()
-    } else if (ev.key === 'ArrowUp') {
-      ev.preventDefault()
-      items[(idx - 1 + items.length) % items.length].focus()
-    } else if (ev.key === 'Home') {
-      ev.preventDefault()
-      items[0].focus()
-    } else if (ev.key === 'End') {
-      ev.preventDefault()
-      items[items.length - 1].focus()
-    } else if (ev.key === 'Escape') {
-      ev.preventDefault()
-      if (onCloseMenu) onCloseMenu()
-    }
-  }
 
   const rows = computers.map((c) => {
     const info = stateInfo(c.online ? c.state : 'offline')
@@ -101,7 +105,7 @@ export function PcMenu(props, callbacks) {
 
   return h(
     'div',
-    { class: 'menu', role: 'menu', 'aria-label': '切换电脑', onkeydown: onMenuKeyDown },
+    { class: 'menu', role: 'menu', 'aria-label': '切换电脑', onkeydown: menuKeys(onCloseMenu) },
     rows.length ? rows : h('div', { class: 'menu-empty' }, '还没有电脑'),
     h('hr'),
     h(
@@ -113,16 +117,33 @@ export function PcMenu(props, callbacks) {
   )
 }
 
+// 「⋯」：当前电脑的低频管理动作（修复、移除），都打开弹窗
+export function MoreMenu(props, callbacks) {
+  const { pcName } = props
+  const { onOpenFix, onOpenRemove, onCloseMenu } = callbacks
+  const item = (cls, key, ic, label, sub, onclick) =>
+    h('button', { type: 'button', class: cls, role: 'menuitem', key, onclick }, icon(ic, 's'), h('span', null, label), h('small', null, sub))
+  return h(
+    'div',
+    { class: 'menu', role: 'menu', 'aria-label': `${pcName} 的更多操作`, onkeydown: menuKeys(onCloseMenu) },
+    h('div', { class: 'mh', 'aria-hidden': 'true' }, pcName),
+    item('mi', 'menu:fix', 'i-wrench', `修复 ${pcName}…`, '生成一次性的重新加入命令', () => onOpenFix()),
+    h('hr'),
+    item('mi danger', 'menu:remove', 'i-archive', `移除 ${pcName}…`, '历史封存为只读，不删除', () => onOpenRemove()),
+  )
+}
+
 export function TopBar(props, callbacks) {
   const {
     computers = [],
     current = null,
-    menuOpen = false,
+    menu = null, // null | 'pc' | 'more'
     tab = 'browse',
     backupSending = false,
     nowSec = null,
   } = props
-  const { onToggleMenu, onSelectPc, onOpenAddPc, onCloseMenu, onSwitchTab, onBackupNow, onLogout } = callbacks
+  const { onToggleMenu, onSelectPc, onOpenAddPc, onCloseMenu, onSwitchTab, onBackupNow, onLogout, onOpenFix, onOpenRemove, onOpenSettings } =
+    callbacks
 
   const info = current ? stateInfo(current.online ? current.state : 'offline') : { tone: 'mute', label: '' }
   const rooted = !!pcRoot(current)
@@ -155,18 +176,30 @@ export function TopBar(props, callbacks) {
           class: 'pcbtn',
           key: 'top:pc',
           'aria-haspopup': 'menu',
-          'aria-expanded': String(!!menuOpen),
+          'aria-expanded': String(menu === 'pc'),
           title: '切换电脑',
           'aria-label': current ? `切换电脑，当前 ${current.name}` : '切换电脑',
-          onclick: () => onToggleMenu(),
+          onclick: () => onToggleMenu('pc'),
         },
         icon('i-pc', 's'),
         h('span', { class: 'ell' }, current ? current.name : '没有电脑'),
         current ? h('span', { class: `dot ${info.tone}`, title: info.label }) : null,
         icon('i-down', 's'),
       ),
-      menuOpen ? PcMenu({ computers, currentPc: current ? current.name : null, nowSec }, { onSelectPc, onOpenAddPc, onCloseMenu }) : null,
+      menu === 'pc' ? PcMenu({ computers, currentPc: current ? current.name : null, nowSec }, { onSelectPc, onOpenAddPc, onCloseMenu }) : null,
     ),
+    current
+      ? h(
+          'div',
+          { class: 'morewrap' },
+          icoBtn('i-more', `${current.name} 的更多操作`, () => onToggleMenu('more'), {
+            key: 'top:more',
+            'aria-haspopup': 'menu',
+            'aria-expanded': String(menu === 'more'),
+          }),
+          menu === 'more' ? MoreMenu({ pcName: current.name }, { onOpenFix, onOpenRemove, onCloseMenu }) : null,
+        )
+      : null,
     h(
       'nav',
       { class: 'tabs', role: 'tablist', 'aria-label': '页面' },
@@ -203,15 +236,37 @@ export function TopBar(props, callbacks) {
       icon(backupSending ? 'i-loader' : requested ? 'i-wait' : 'i-upload', backupSending ? 'spin' : ''),
       h('span', { class: 'lbl' }, backupLabel),
     ),
+    icoBtn('i-gear', '设置', () => onOpenSettings(), { class: 'btn ico plain', key: 'top:settings', title: '设置：修改登录密码' }),
     icoBtn('i-out', '退出登录', () => onLogout(), { class: 'btn ico plain', key: 'top:logout' }),
   )
 }
 
-// ---------- 状态行（严格只展示现有 overview 真实字段，不编造下一轮时间） ----------
+// ---------- 顶部横幅：所有电脑一起受影响的问题（同步容器停了） ----------
+
+export function AlertBar(props, callbacks) {
+  const { alert = null } = props
+  const { onCopy } = callbacks
+  if (!alert) return null
+  return h(
+    'div',
+    { class: 'alertbar' },
+    h(
+      'div',
+      { class: 'ab bad', role: 'alert' },
+      icon('i-server'),
+      h('span', { class: 'txt' }, h('b', null, '同步容器停了，所有电脑都暂停备份。'), '已有的时间点不受影响。', alert.reason ? ` PVE 的原因：${alert.reason}` : ''),
+      alert.command
+        ? h('div', { class: 'sub' }, h('span', null, '在 PVE 主机的终端（Shell）里运行：'), cmdBox(alert.command, onCopy, { sm: true }))
+        : null,
+    ),
+  )
+}
+
+// ---------- 状态行（严格只展示 overview 真实字段，不编造下一轮时间） ----------
 
 export function StatusBar(props, callbacks) {
   const { loading = false, current = null, retention = '', backupItems = [], snapsCount = 0, backupSending = false, nowSec = null } = props
-  const { onRetryBackup } = callbacks
+  const { onRetryBackup, onOpenFix, onCopy } = callbacks
 
   if (loading && !current) {
     return h(
@@ -253,35 +308,23 @@ export function StatusBar(props, callbacks) {
     )
   }
 
-  if (!current.online) {
-    const seen = current.last_seen ? `从 ${fmtShortWhen(current.last_seen, nowSec)} 后没联系上，` : ''
-    const extra = rooted ? '已有的时间点照常能看、能恢复；可以取消已勾选的内容，新增勾选要等电脑上线。' : ''
+  const note = pcNotice(current, nowSec, { rooted, snapsCount, quotaStopped: !!(use && use.tone === 'bad') })
+  if (note) {
+    const sub = (label, cmds) => h('div', { class: 'sub' }, h('span', null, label), cmds.map((c) => cmdBox(c, onCopy, { sm: true })))
+    let act = null
+    if (note.action === 'retry') act = retryBtn('立即重试', 'status:retry')
+    else if (note.action === 'backup') act = retryBtn('立即备份', 'status:backup')
+    else if (note.action === 'fix') act = btn('pri sm', 'i-wrench', '生成修复命令', () => onOpenFix(), { key: 'status:fix' })
+    else if (note.action === 'ssh') act = sub(`电脑开机联网了还是连不上？在 ${current.name} 的终端里运行：`, [SSH_RESTART_CMD])
+    else if (note.action === 'pve') act = sub('在 PVE 主机的终端里看定时备份在不在跑：', PVE_TIMER_CMDS)
     notes.push(
       h(
         'div',
-        { class: 'why why-off' },
-        icon('i-plug', 's'),
-        h('span', { class: 'txt' }, h('b', null, `${current.name} 离线。`), current.reason ? `${current.reason}。` : '', seen, extra),
+        { class: `why why-${note.tone}` },
+        icon(note.icon, 's'),
+        h('span', { class: 'txt' }, note.title ? h('b', null, note.title) : null, note.text),
+        act,
       ),
-    )
-  } else if (['failed', 'partial', 'stale'].includes(current.state) && !(use && use.tone === 'bad')) {
-    const reason = current.reason || ''
-    const punct = reason && !/[。！？]$/.test(reason) ? '。' : ''
-    const tail = snapsCount ? `已有的 ${snapsCount} 个时间点不受影响。` : ''
-    notes.push(
-      h(
-        'div',
-        { class: `why why-${info.tone}` },
-        icon(info.icon, 's'),
-        h('span', { class: 'txt' }, h('b', null, `${info.label}：`), `${reason}${punct}${tail}`),
-        retryBtn('立即重试', 'status:retry'),
-      ),
-    )
-  } else if (current.state === 'waiting') {
-    const why = current.reason || '等待第一轮备份'
-    const punct = !/[。！？]$/.test(why) ? '。' : ''
-    notes.push(
-      h('div', { class: 'why why-mute' }, icon('i-wait', 's'), h('span', { class: 'txt' }, `${why}${punct}`), retryBtn('立即备份', 'status:backup')),
     )
   }
 
@@ -320,7 +363,7 @@ export function StatusBar(props, callbacks) {
 // ---------- 桌面三栏与手机骨架 ----------
 
 export function ShellLayout(props, callbacks) {
-  const { tab = 'browse', mview = 'list', hasPcs = true, topBar, statusBar, slots = {} } = props
+  const { tab = 'browse', mview = 'list', hasPcs = true, topBar, alertBar = null, statusBar, slots = {} } = props
   const { onOpenAddPc } = callbacks
 
   let mainBody
@@ -352,5 +395,5 @@ export function ShellLayout(props, callbacks) {
     )
   }
 
-  return h('div', { class: 'shell', 'data-mview': mview }, topBar, statusBar, h('main', { class: 'main' }, mainBody))
+  return h('div', { class: 'shell', 'data-mview': mview }, topBar, alertBar, statusBar, h('main', { class: 'main' }, mainBody))
 }

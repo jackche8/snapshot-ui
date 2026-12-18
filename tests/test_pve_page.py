@@ -525,7 +525,7 @@ def test_browse_folder_history_and_two_click_restore(fake: Any, ui: Any) -> None
     assert "正常" in bar and "上次备份 11:20" in bar and "频率 每 20 分钟一轮" in bar and "保险库已用 39 GB" in bar
     assert "docs、notes、projects" in bar
     assert pg.locator('[data-key="top:logout"]').count() == 1
-    assert pg.locator('[aria-label="设置"]').count() == 0
+    assert pg.locator('[aria-label="设置"]').count() == 1 and pg.locator('[data-key="top:more"]').count() == 1
     t.no_overflow("desktop browse home")
     assert t.unnamed_buttons() == [] and t.duplicate_keys() == []
 

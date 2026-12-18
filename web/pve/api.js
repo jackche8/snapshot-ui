@@ -138,6 +138,9 @@ export function createApiClient({
     getSession: () => get('/api/session'),
     login: (password) => post('/api/login', { password }),
     logout: () => post('/api/logout', {}),
+    changePassword: (current, next) => post('/api/password', { current, new: next }),
+    removePc: (source, confirm) => post('/api/remove', { source, confirm }),
+    removeResult: (id) => get('/api/remove/result', { id }),
     getOverview: () => get('/api/overview'),
     liveLs: (source, path, cursor) => get('/api/live/ls', { source, root: '0', path, cursor }),
     livePreview: (source, path) => get('/api/live/preview', { source, root: '0', path }),
@@ -154,7 +157,8 @@ export function createApiClient({
     postBackupNow: (source) => post('/api/backup-now', { source }),
     joinStart: (body) => post('/api/join', body),
     joinStatus: (code) => get('/api/join', { code }),
-    joinConfirm: (code) => post('/api/join/confirm', { code }),
+    // 主机指纹变了时，用户明确点了「替换并继续」才带 replace_host_key
+    joinConfirm: (code, replaceHostKey = false) => post('/api/join/confirm', replaceHostKey ? { code, replace_host_key: true } : { code }),
     joinCancel: (code) => post('/api/join/cancel', { code }),
   }
 }

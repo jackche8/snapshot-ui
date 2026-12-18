@@ -263,6 +263,35 @@ async function main() {
   eq(P.entryIcon({ type: 'file', name: 'x.PNG' }), 'i-image'); eq(P.entryIcon({ type: 'file', name: 'x.md' }), 'i-text')
   eq(P.entryIcon({ type: 'link', name: 'x' }), 'i-link'); eq(P.entryIcon({ type: 'file', name: 'x.bin' }), 'i-file')
 
+  // 状态行里「问题和该做什么」（ppwiki #43）：离线给 restart ssh，拒绝连接给修复命令，同步容器停了走顶部横幅
+  const AUTH = FX('overview__auth_failed')
+  const byPc = (ov, name) => ov.computers.find((c) => c.name === name)
+  const refused = P.pcNotice(byPc(AUTH, 'desktop'), AUTH.now)
+  eq([refused.tone, refused.action, refused.title], ['bad', 'fix', 'desktop 拒绝了 PVE 的连接。'])
+  assert(refused.text.startsWith(byPc(AUTH, 'desktop').reason), 'the backend reason comes first')
+  eq(P.pcNotice(byPc(AUTH, 'studio'), AUTH.now).action, 'fix')
+  const off = P.pcNotice(byPc(AUTH, 'laptop'), AUTH.now)
+  eq([off.tone, off.action], ['off', 'ssh'])
+  assert(off.text.includes('从 11:40 后没联系上') && off.text.includes('开机、联网'), off.text)
+  eq(P.pcNotice(byPc(OV, 'studio'), OV.now, { snapsCount: 2 }).action, 'retry')
+  eq(P.pcNotice(byPc(OV, 'studio'), OV.now, { quotaStopped: true }), null)
+  eq(P.pcNotice(desk, OV.now), null)
+  eq(P.containerAlert(AUTH.computers), null)
+  eq(P.containerAlert([{ ...byPc(AUTH, 'desktop'), error_code: 'sync_container_down', reason: '最近一次备份失败：同步容器 120 未运行且自动拉起失败，请在 PVE 上排查后运行：pct start 120' }]).command, 'pct start 120')
+  eq(P.pcNotice({ ...byPc(AUTH, 'desktop'), error_code: 'sync_container_down' }, AUTH.now), null)
+
+  // 超过一天没成功（后端给 stale_alert）：写多久没成功、上次成功时间和最近一次原因；没有失败记录时请看 PVE 上的定时备份
+  const STALE = FX('overview__stale_alert')
+  const sLaptop = P.pcNotice(byPc(STALE, 'laptop'), STALE.now)
+  eq([sLaptop.title, sLaptop.action, sLaptop.icon], ['已经 36 小时没有备份成功。', 'ssh', 'i-clock'])
+  assert(sLaptop.text.startsWith('上次成功 12月11日 23:00。最近一次原因：电脑现在连不上'), sLaptop.text)
+  const sWork = P.pcNotice(byPc(STALE, 'workstation'), STALE.now)
+  eq([sWork.title, sWork.action], ['已经 30 小时没有备份成功。', 'pve'])
+  assert(sWork.text.includes('没有失败记录'), sWork.text)
+  eq(P.pcNotice(byPc(STALE, 'newpc'), STALE.now).title, 'newpc 加入以来还没有备份成功过。')
+  eq(P.pcNotice(byPc(STALE, 'desktop'), STALE.now), null)
+  eq([P.fmtSpan(59), P.fmtSpan(3600 * 47 + 59), P.fmtSpan(3600 * 50), P.fmtSpan(-1)], ['1 分钟', '47 小时', '2 天', ''])
+
   // OrderedGate & AsyncGuard from api.js
   const gate = new API.OrderedGate()
   const s1 = gate.next(), s2 = gate.next()

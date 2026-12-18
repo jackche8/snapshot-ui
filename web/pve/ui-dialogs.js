@@ -1,8 +1,9 @@
-// 备份保险库（第一期 · 模板 D）弹窗：恢复弹窗（另存一份）、保存确认/冲突/离线拒绝/切电脑保护、添加电脑向导。
+// 备份保险库（模板 D）弹窗：恢复弹窗（另存一份）、保存确认/冲突/离线拒绝/切电脑保护、添加电脑与修复向导、改密码、移除电脑。
 
 import {
   baseName,
   expiryText,
+  fmtHm,
   joinedInfo,
   retentionText,
   noticeText,
@@ -10,21 +11,7 @@ import {
   snapLabel,
   wizardSteps,
 } from './logic.js'
-import { btn, h, icoBtn, icon, pathNodes } from './dom.js'
-
-function cmdBox(text, onCopy) {
-  return h(
-    'div',
-    { class: 'cmd' },
-    h('code', { tabindex: '0' }, text),
-    h(
-      'button',
-      { type: 'button', class: 'btn', title: '复制命令', 'aria-label': '复制命令', onclick: () => onCopy(text) },
-      icon('i-copy', 's'),
-      h('span', null, '复制'),
-    ),
-  )
-}
+import { btn, cmdBox, h, icoBtn, icon, pathNodes } from './dom.js'
 
 // ---------- 第一期恢复弹窗（沿用现有 POST /api/restore-command，另存一份到 /data/restore/） ----------
 
@@ -264,15 +251,20 @@ export function openSwitchGuardDialog({ dialogs, fromPc, toPc, count, onDiscard 
   return dlg
 }
 
-// ---------- 添加电脑向导（沿用现有 /api/join 4 步，换模板 D 样式） ----------
+// ---------- 添加电脑向导（/api/join 4 步）；修复 = 同一个向导，按原来的名字和根目录自动生成命令 ----------
+// fix：{ name, root, port } 时是「修复 <name>」，打开就按原来的名字和根目录生成命令（PVE 不知道根目录时先填表）；
+// 完成后不再给卸载命令。
 
-export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, nowSec, onCopy, onRefreshOverview, onOpenComputer, onToast, backKey }) {
+export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, nowSec, onCopy, onRefreshOverview, onOpenComputer, onToast, backKey, fix = null }) {
   let timer = null
   let closed = false
+  let lastStart = null // 上一次 POST /api/join 的请求体：「改用电脑上的名字」时沿用地址和端口
+  let starting = false
+  let startError = ''
 
   const dlg = dialogs.open({
-    title: '添加电脑',
-    icon: 'i-pc',
+    title: fix ? `修复 ${fix.name}` : '添加电脑',
+    icon: fix ? 'i-wrench' : 'i-pc',
     backKey,
     onClose: () => {
       closed = true
@@ -282,6 +274,22 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
     body: null,
     footer: null,
   })
+
+  async function startJoin(body, extra = {}) {
+    lastStart = body
+    starting = true
+    startError = ''
+    draw()
+    try {
+      const res = await api.joinStart(body)
+      if (closed) return
+      setJoin({ ...res, ...extra })
+    } catch (e) {
+      startError = e.message
+    }
+    starting = false
+    draw()
+  }
 
   function joinUpdate(view) {
     const was = getJoin()
@@ -299,6 +307,30 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
     draw()
   }
 
+  async function confirm(j, replaceHostKey) {
+    try {
+      joinUpdate(await api.joinConfirm(j.code, replaceHostKey))
+    } catch (e) {
+      onToast(e.message, true)
+      // 例如 409：指纹变了但页面还没看到，重新读一次进度就会显示新旧指纹
+      try {
+        joinUpdate(await api.joinStatus(j.code))
+      } catch (_) {
+        // 已失效
+      }
+    }
+  }
+
+  async function cancel(j) {
+    try {
+      await api.joinCancel(j.code)
+    } catch (_) {
+      // 已失效
+    }
+    setJoin({ ...j, state: 'failed', error: '已取消' })
+    draw()
+  }
+
   function draw() {
     if (closed) return
     const j = getJoin()
@@ -307,18 +339,29 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
     const step = (i, title, ...body) =>
       h('li', { class: st[i] === 'todo' ? '' : st[i], 'aria-current': st[i] === 'now' ? 'step' : null }, num(i), h('div', { class: 'sb' }, h('b', null, title), ...body))
     const restart = () =>
-      btn('', 'i-restore', '重新开始', () => {
+      btn('', 'i-restore', fix ? '重新生成命令' : '重新开始', () => {
         setJoin(null)
-        draw()
+        if (fix && fix.root) startJoin({ ...lastStart, name: fix.name, root: fix.root })
+        else draw()
       })
 
     let s1
-    if (!j) {
+    if (!j && fix && fix.root) {
+      s1 = step(
+        0,
+        '修复内容',
+        h('div', { class: 'mute' }, `${fix.name} · 可浏览 ${fix.root}`),
+        fixAfter(fix),
+        starting ? h('ul', { class: 'checks' }, h('li', null, icon('i-loader', 's spin'), '正在生成修复命令…')) : null,
+        startError ? h('div', { class: 'err', role: 'alert' }, startError) : null,
+        startError ? btn('', 'i-restore', '重试', () => startJoin(lastStart), { 'data-focus': true }) : null,
+      )
+    } else if (!j) {
       const err = h('div', { class: 'err', role: 'alert' })
-      const name = h('input', { id: 'j-name', class: 'inp', type: 'text', placeholder: 'laptop', spellcheck: 'false', autocomplete: 'off', maxlength: '32', required: true })
+      const name = h('input', { id: 'j-name', class: 'inp', type: 'text', placeholder: 'laptop', spellcheck: 'false', autocomplete: 'off', maxlength: '32', required: true, value: fix ? fix.name : null })
       const root = h('input', { id: 'j-root', class: 'inp mono', type: 'text', placeholder: '/data', spellcheck: 'false', autocomplete: 'off', required: true })
       const host = h('input', { id: 'j-host', class: 'inp', type: 'text', placeholder: '留空自动识别', spellcheck: 'false', autocomplete: 'off' })
-      const port = h('input', { id: 'j-port', class: 'inp', type: 'number', min: '1', max: '65535', value: '22' })
+      const port = h('input', { id: 'j-port', class: 'inp', type: 'number', min: '1', max: '65535', value: String((fix && fix.port) || 22) })
       s1 = step(
         0,
         '填写电脑信息',
@@ -328,14 +371,16 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
             onsubmit: async (ev) => {
               ev.preventDefault()
               err.textContent = ''
+              const body = {
+                name: name.value.trim(),
+                root: root.value.trim().replace(/(.)\/+$/, '$1'),
+                host: host.value.trim() || null,
+                port: parseInt(port.value, 10) || 22,
+              }
               try {
-                const res = await api.joinStart({
-                  name: name.value.trim(),
-                  root: root.value.trim().replace(/(.)\/+$/, '$1'),
-                  host: host.value.trim() || null,
-                  port: parseInt(port.value, 10) || 22,
-                })
+                const res = await api.joinStart(body)
                 if (closed) return
+                lastStart = body
                 setJoin(res)
                 draw()
               } catch (e) {
@@ -363,40 +408,44 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
     } else {
       s1 = step(
         0,
-        '填写电脑信息',
-        h('div', { class: 'mute' }, [j.name, j.host, `可浏览 ${j.root}`].filter(Boolean).join(' · ')),
-        j.already_registered ? h('div', { class: 'mute' }, '这个名字已经登记过：主机密钥对得上才会继续，按同一台电脑处理，不新建、不换密钥。') : null,
+        fix ? '修复内容' : '填写电脑信息',
+        h('div', { class: 'mute' }, [j.name, j.host, `可浏览 ${j.root}`].filter(Boolean).join(' · ') + (j.corrected ? '（已按这台电脑上登记的改正）' : '')),
+        fix ? fixAfter(fix) : null,
+        !fix && j.already_registered ? h('div', { class: 'mute' }, '这个名字已经登记过：按同一台电脑重新接入，不新建；主机指纹和原来不一样时会先请你核对。') : null,
       )
     }
 
     const s2kids = []
-    if (j && j.command) {
+    // 命令只在等电脑报到时显示；报到以后它已经在电脑上跑了，留着只会让人以为还要再运行
+    if (j && st[1] === 'now' && j.command) {
+      if (j.corrected) s2kids.push(h('div', { class: 'banner ok', role: 'status' }, icon('i-info', 's'), h('span', { class: 'txt' }, `已改用 ${j.name}。这是新的命令，请在这台电脑上再运行一次。`)))
       s2kids.push(cmdBox(j.command, onCopy))
       s2kids.push(h('div', { class: 'mute' }, `加入码 ${expiryText(j.expires, nowSec())}，只能用一次。命令可以重复运行，已装好的部分会跳过。`))
-      if (st[1] === 'now') s2kids.push(h('ul', { class: 'checks' }, h('li', null, icon('i-loader', 's spin'), '等待这台电脑报到…')))
-      if (st[1] === 'done') {
-        s2kids.push(
-          h(
-            'ul',
-            { class: 'checks' },
-            h('li', null, icon('i-ok', 's c-ok'), j.hostname ? `电脑已报到（${j.hostname}）` : '电脑已报到'),
-            h(
-              'li',
-              null,
-              icon(j.has_zfs ? 'i-ok' : 'i-info', j.has_zfs ? 's c-ok' : 's mute'),
-              j.has_zfs ? '检测到 ZFS：安装本机快照，并加入保险库' : '没有 ZFS：只加入保险库',
-            ),
-          ),
-        )
-      }
-    } else if (j) {
+      s2kids.push(h('ul', { class: 'checks' }, h('li', null, icon('i-loader', 's spin'), '等待这台电脑报到…（运行完这里会自动更新）')))
+    } else if (j && st[1] === 'now') {
       s2kids.push(h('div', { class: 'mute' }, '命令只在生成时显示一次。要再看，请重新开始。'))
+    } else if (j && st[1] === 'done') {
+      s2kids.push(
+        h(
+          'ul',
+          { class: 'checks' },
+          h('li', null, icon('i-ok', 's c-ok'), j.hostname ? `电脑已报到（${j.hostname}）` : '电脑已报到'),
+          h('li', null, icon(j.has_zfs ? 'i-ok' : 'i-info', j.has_zfs ? 's c-ok' : 's mute'), j.has_zfs ? '检测到 ZFS：安装本机快照，并加入保险库' : '没有 ZFS：只加入保险库'),
+        ),
+      )
     }
-    if (j && st[1] === 'bad') s2kids.push(h('div', { class: 'err' }, j.state === 'expired' ? '加入码已过期。' : j.error || '失败'), restart())
+    if (j && st[1] === 'bad') {
+      if (j.existing) s2kids.push(h('ul', { class: 'checks' }, h('li', null, icon('i-ok', 's c-ok'), j.hostname ? `电脑已报到（${j.hostname}）` : '电脑已报到')), nameMismatch(j))
+      else s2kids.push(h('div', { class: 'err' }, j.state === 'expired' ? '加入码已过期。' : j.error || '失败'), restart())
+    }
     const s2 = step(1, '在这台电脑的终端里运行一次', ...s2kids)
 
     const s3kids = []
-    if (j && (j.fingerprints || []).length) {
+    if (j && j.existing && st[1] === 'bad') {
+      s3kids.push(h('div', null, '名字对上以后才到这一步'))
+    } else if (j && j.host_key_changed && st[2] === 'now') {
+      s3kids.push(hostKeyChanged(j))
+    } else if (j && (j.fingerprints || []).length) {
       s3kids.push(...j.fingerprints.map((f) => h('code', { class: 'fp' }, f)))
       if (st[2] === 'now') {
         s3kids.push(h('div', { class: 'mute' }, '和终端里显示的指纹一样，再点确认。确认之前 PVE 上不会做任何登记。'))
@@ -404,32 +453,17 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
           h(
             'div',
             { class: 'acts' },
-            btn(
-              'pri',
-              'i-check',
-              '一致，继续',
-              async () => {
-                try {
-                  joinUpdate(await api.joinConfirm(j.code))
-                } catch (e) {
-                  onToast(e.message, true)
-                }
-              },
-              { 'data-focus': true },
-            ),
-            btn('', 'i-x', '不一致', async () => {
-              try {
-                await api.joinCancel(j.code)
-              } catch (_) {
-                // 已失效
-              }
-              setJoin({ ...j, state: 'failed', error: '已取消' })
-              draw()
-            }),
+            btn('pri', 'i-check', '一致，继续', () => confirm(j, false), { 'data-focus': true }),
+            btn('', 'i-x', '不一致', () => cancel(j)),
           ),
         )
       }
-      if (st[2] === 'bad') s3kids.push(h('div', { class: 'err' }, '指纹不一致，已取消，PVE 上没有做任何登记。请确认命令是在正确的电脑上运行的。'), restart())
+      if (st[2] === 'bad') {
+        const why = j.host_key_changed
+          ? '没有替换主机指纹，已取消。PVE 上原来的登记和信任的指纹都没变。'
+          : '指纹不一致，已取消，PVE 上没有做任何登记。请确认命令是在正确的电脑上运行的。'
+        s3kids.push(h('div', { class: 'err' }, why), restart())
+      }
     }
     const s3 = step(2, '核对主机指纹', ...s3kids)
 
@@ -445,7 +479,13 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
       )
     }
     if (j && st[3] === 'bad') s4kids.push(h('div', { class: 'err' }, j.state === 'expired' ? '加入码已过期。' : j.error || '登记失败'), restart())
-    if (j && j.state === 'done') {
+    if (j && j.state === 'done' && fix) {
+      s4kids.push(
+        h('ul', { class: 'checks' }, h('li', null, icon('i-ok', 's c-ok'), '已写入只读拉取授权（只允许 PVE 的同步容器读取）')),
+        h('div', { class: 'banner ok', role: 'status' }, icon('i-ok', 's'), h('span', { class: 'txt' }, h('b', null, '已修复。'), `${j.name} 已重新接入，下一轮备份照常进行。`)),
+        h('div', { class: 'acts' }, btn('pri', null, '完成', () => dlg.close(), { 'data-focus': true })),
+      )
+    } else if (j && j.state === 'done') {
       const pc = getComputers().find((x) => x.name === j.name) || null
       const info = pc || !j.checked ? joinedInfo(pc) : { text: '总览里还没有这台电脑，稍后刷新页面查看', items: null }
       s4kids.push(
@@ -479,6 +519,64 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
     const s4 = step(3, j && j.state === 'done' ? '完成' : '登记并写入只读授权', ...s4kids)
 
     dlg.setContent(h('ol', { class: 'steps' }, s1, s2, s3, s4), j && j.state === 'done' ? [] : [btn('', null, '取消', () => dlg.close())])
+    refocus(dlg)
+  }
+
+  // 电脑上已经登记了别的名字或根目录：停在第 2 步，给「改用电脑上的名字」，生成新命令再运行一次
+  function nameMismatch(j) {
+    const ex = j.existing
+    const row = (label, mine, theirs) => h('tr', { class: mine === theirs ? '' : 'diff' }, h('td', null, label), h('td', { class: 'mono' }, theirs), h('td', { class: 'mono' }, mine))
+    const head =
+      ex.name !== j.name ? `这台电脑已经登记为 ${ex.name}，不能再用 ${j.name} 加入` : `这台电脑登记的根目录是 ${ex.root}，和这里填的不一样`
+    return h(
+      'div',
+      { class: 'mismatch', role: 'alert' },
+      h('b', null, icon('i-alert', 's'), head),
+      h(
+        'table',
+        { class: 'cmp' },
+        h('thead', null, h('tr', null, h('th', null, ''), h('th', null, '这台电脑上登记的'), h('th', null, '这里填的'))),
+        h('tbody', null, row('电脑名', j.name, ex.name), row('根目录', j.root, ex.root)),
+      ),
+      h('span', null, '一台电脑只用一个名字，不然同一台电脑会有两份历史。已经停下，PVE 上什么都没登记。'),
+      startError ? h('div', { class: 'err', role: 'alert' }, startError) : null,
+      h(
+        'div',
+        { class: 'acts' },
+        btn('pri', 'i-check', `改用 ${ex.name}`, () => startJoin({ host: null, port: j.port || 22, ...lastStart, name: ex.name, root: ex.root }, { corrected: true }), {
+          'data-focus': true,
+          disabled: starting,
+        }),
+        btn('', 'i-restore', '重新开始', () => {
+          setJoin(null)
+          if (fix && fix.root) startJoin({ ...lastStart, name: fix.name, root: fix.root })
+          else draw()
+        }),
+      ),
+    )
+  }
+
+  // 已登记的电脑报到时主机指纹变了：并排列出原来的和这次的，用户明确点「替换并继续」才带 replace_host_key
+  function hostKeyChanged(j) {
+    const list = (fps, cls) => fps.map((f) => h('div', { class: cls }, f))
+    return h(
+      'div',
+      { class: 'mismatch', role: 'alert' },
+      h('b', null, icon('i-alert', 's'), `${j.name} 的主机指纹和原来登记的不一样`),
+      h(
+        'table',
+        { class: 'cmp keys' },
+        h('thead', null, h('tr', null, h('th', null, '原来登记的'), h('th', null, '这次报到的'))),
+        h('tbody', null, h('tr', null, h('td', { class: 'mono old' }, list(j.old_fingerprints || [], '')), h('td', { class: 'mono' }, list(j.fingerprints || [], '')))),
+      ),
+      h('span', null, '电脑重装过系统才会这样；不是你本人操作就不要替换。替换前先核对：「这次报到的」要和终端里显示的一样。'),
+      h(
+        'div',
+        { class: 'acts' },
+        btn('warn', 'i-key', '替换并继续', () => confirm(j, true), { key: 'dlg:replace-key' }),
+        btn('', 'i-x', '不替换，取消', () => cancel(j), { 'data-focus': true }),
+      ),
+    )
   }
 
   timer = setInterval(async () => {
@@ -488,7 +586,8 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
       const view = await api.joinStatus(j.code)
       const cur = getJoin()
       if (!closed && cur && cur.code === view.code) {
-        const changed = view.state !== cur.state || (view.fingerprints || []).length !== (cur.fingerprints || []).length
+        const changed =
+          view.state !== cur.state || (view.fingerprints || []).length !== (cur.fingerprints || []).length || !!view.host_key_changed !== !!cur.host_key_changed
         if (changed) joinUpdate(view)
         else setJoin({ ...cur, ...view })
       }
@@ -496,6 +595,285 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
       // 下次轮询重试
     }
   }, 2000)
+
+  if (fix && fix.root && !getJoin()) startJoin({ name: fix.name, root: fix.root, host: null, port: fix.port || 22 })
+  else draw()
+  return dlg
+}
+
+function fixAfter(fix) {
+  return h(
+    'ul',
+    { class: 'after' },
+    h('li', null, icon('i-check', 's'), h('span', null, `在 ${fix.name} 上重新装好备份程序和 PVE 的拉取授权，按原来的名字和根目录重新接入`)),
+    h('li', null, icon('i-check', 's'), h('span', null, '已有的历史不受影响，照常能看、能恢复')),
+  )
+}
+
+// ---------- 设置 · 修改登录密码（POST /api/password；密码规则由后端判断，这里只核对两次输入一致） ----------
+
+export function openPasswordDialog({ dialogs, api, backKey }) {
+  let sending = false
+  const dlg = dialogs.open({ title: '设置 · 修改登录密码', icon: 'i-key', cls: 'narrow', backKey, body: null, footer: null })
+
+  const field = (id, label, auto, hint) => {
+    const input = h('input', { id, class: 'inp', type: 'password', autocomplete: auto, required: true, 'aria-describedby': `${id}-e` })
+    const err = h('div', { class: 'err', id: `${id}-e`, role: 'alert' })
+    const small = hint ? h('small', null, hint) : null
+    return { input, err, el: h('div', { class: 'field' }, h('label', { for: id }, label), input, small, err) }
+  }
+  const cur = field('pw-cur', '现在的密码', 'current-password')
+  const nw = field('pw-new', '新密码', 'new-password', '至少 10 个字符')
+  const again = field('pw-again', '再输一次新密码', 'new-password')
+  const general = h('div', { class: 'err', role: 'alert' })
+  const submit = h('button', { type: 'submit', form: 'pw-form', class: 'btn pri', key: 'dlg:password' }, icon('i-check', 's'), h('span', null, '修改密码'))
+
+  const mark = (f, msg) => {
+    f.err.textContent = msg
+    f.input.classList.toggle('bad', !!msg)
+    if (msg) f.input.setAttribute('aria-invalid', 'true')
+    else f.input.removeAttribute('aria-invalid')
+  }
+  const busy = (on) => {
+    sending = on
+    submit.disabled = on
+    submit.replaceChildren(icon(on ? 'i-loader' : 'i-check', on ? 's spin' : 's'), h('span', null, on ? '正在修改…' : '修改密码'))
+  }
+
+  const form = h(
+    'form',
+    {
+      id: 'pw-form',
+      class: 'pwf',
+      novalidate: true,
+      onsubmit: async (ev) => {
+        ev.preventDefault()
+        if (sending) return
+        for (const f of [cur, nw, again]) mark(f, '')
+        general.textContent = ''
+        if (!cur.input.value) return focusOn(cur, '先输入现在的密码')
+        if (nw.input.value !== again.input.value) return focusOn(again, '两次输入的不一样')
+        busy(true)
+        try {
+          const res = await api.changePassword(cur.input.value, nw.input.value)
+          done(res)
+        } catch (e) {
+          busy(false)
+          if (e.code === 'wrong_current_password') focusOn(cur, '现在的密码不对，再试一次')
+          else if (e.code === 'invalid') focusOn(nw, e.message)
+          else general.textContent = e.message
+        }
+      },
+    },
+    cur.el,
+    nw.el,
+    again.el,
+    h('p', { class: 'note' }, '改好以后，这个浏览器保持登录，其他地方要用新密码重新登录。'),
+    general,
+  )
+  function focusOn(f, msg) {
+    mark(f, msg)
+    f.input.focus()
+    f.input.select()
+  }
+  function done(res) {
+    dlg.setContent(
+      h('div', { class: 'banner ok', role: 'status' }, icon('i-ok', 's'), h('span', { class: 'txt' }, h('b', null, '密码已修改。'), sentenceOf(res.note), '下次登录用新密码。')),
+      [btn('pri', null, '完成', () => dlg.close(), { key: 'dlg:done', 'data-focus': true })],
+    )
+    dlg.focusDefault()
+  }
+  dlg.setContent(form, [btn('', null, '取消', () => dlg.close(), { key: 'dlg:cancel' }), submit])
+  dlg.focusDefault()
+  return dlg
+}
+
+// 弹窗内容换了一屏（焦点所在的按钮被换掉，或焦点还停在右上角的关闭按钮）时，把焦点放到这一屏的默认操作上
+function refocus(dlg) {
+  const a = document.activeElement
+  if (!dlg.bodyEl.contains(a) && !dlg.footEl.contains(a)) dlg.focusDefault()
+}
+
+const sentenceOf = (s) => (s ? (/[。！？]$/.test(s) ? s : `${s}。`) : '')
+
+// ---------- 移除电脑（POST /api/remove，可能 202 排队后轮询 /api/remove/result）：历史封存为只读，不删除 ----------
+
+export function openRemoveDialog({ dialogs, api, pcName, snapsCount = 0, nowSec, onCopy, onSubmitted, onFailed, onRemoved, backKey }) {
+  let timer = null
+  let closed = false
+  let st = { phase: 'confirm', error: '' } // confirm | sending | queued | done | failed
+  const stamps = {}
+  const hm = () => fmtHm(nowSec())
+
+  const dlg = dialogs.open({
+    title: `移除电脑 ${pcName}`,
+    icon: 'i-archive',
+    cls: 'danger-dlg',
+    backKey,
+    onClose: () => {
+      closed = true
+      stopPoll()
+    },
+    body: null,
+    footer: null,
+  })
+  const stopPoll = () => {
+    if (timer) clearInterval(timer)
+    timer = null
+  }
+
+  const input = h('input', {
+    id: 'rm-name',
+    class: 'inp mono',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    placeholder: pcName,
+    'aria-describedby': 'rm-name-e',
+    oninput: () => {
+      goBtn.disabled = input.value.trim() !== pcName
+    },
+    onkeydown: (ev) => {
+      if (ev.key === 'Enter' && !goBtn.disabled) {
+        ev.preventDefault()
+        submit()
+      }
+    },
+  })
+  const goBtn = h('button', { type: 'button', class: 'btn danger', key: 'dlg:remove', disabled: true, onclick: () => submit() }, icon('i-archive', 's'), h('span', null, `移除 ${pcName}`))
+
+  async function submit() {
+    const typed = input.value.trim()
+    stopPoll()
+    stamps.sent = hm()
+    set({ phase: 'sending' })
+    onSubmitted(pcName)
+    try {
+      finish(await api.removePc(pcName, typed))
+    } catch (e) {
+      if (e.status === 202 && e.requestId) {
+        set({ phase: 'queued' })
+        timer = setInterval(() => poll(e.requestId), 2000)
+      } else if (e.code === 'invalid') {
+        onFailed(pcName)
+        set({ phase: 'confirm', error: e.message })
+      } else {
+        fail(e.message)
+      }
+    }
+  }
+  async function poll(id) {
+    try {
+      const r = await api.removeResult(id)
+      if (closed || r.state === 'pending') return
+      stopPoll()
+      if (r.state === 'done' && r.result) finish(r.result)
+      else if (r.state === 'refused') fail((r.refused && r.refused.message) || 'PVE 拒绝了这次移除')
+      else fail(`查不到这次移除的结果。刷新页面看看 ${pcName} 还在不在电脑列表里；还在的话可以再移除一次。`)
+    } catch (_) {
+      // 下次轮询重试
+    }
+  }
+  function finish(res) {
+    stamps.done = hm()
+    set({ phase: 'done', res })
+    onRemoved(pcName)
+  }
+  function fail(msg) {
+    stamps.failed = hm()
+    onFailed(pcName)
+    set({ phase: 'failed', error: msg })
+  }
+  function set(next) {
+    st = next
+    if (!closed) draw()
+  }
+
+  function draw() {
+    const okI = () => icon('i-ok', 's c-ok')
+    const step = (cls, ic, title, when) => h('li', { class: cls }, ic, h('b', null, title), h('small', null, when || ''))
+    let body
+    let foot
+    if (st.phase === 'confirm') {
+      const item = (cls, ic, ...kids) => h('li', { class: cls }, icon(ic, 's'), h('span', null, ...kids))
+      body = h(
+        'div',
+        null,
+        h('p', { class: 'lead' }, `移除 ${pcName} 会发生这些事：`),
+        h(
+          'ul',
+          { class: 'what' },
+          item('', 'i-lock', `PVE 上 ${pcName} 的历史`, h('b', null, '封存为只读'), snapsCount ? `：${snapsCount} 个时间点，` : '：已有的时间点', h('b', null, '一个都不删'), '。'),
+          item('', 'i-ban', '这台电脑', h('b', null, '不再备份'), '，它的登记撤掉，页面上不再显示它。'),
+          item('', 'i-undo', `以后可以用同一个名字 ${pcName} 重新添加，那时`, h('b', null, '从头开始备份'), '；封存的历史在 PVE 上另外保留。'),
+          item('warnish', 'i-term', '电脑上的备份程序不会自动卸载。移除完成后，这里给你一条卸载命令。'),
+        ),
+        h('div', { class: 'confirm-in' }, h('label', { for: 'rm-name' }, '输入电脑名 ', h('code', null, pcName), ' 确认'), input, h('div', { class: 'err', id: 'rm-name-e', role: 'alert' }, st.error)),
+      )
+      goBtn.disabled = input.value.trim() !== pcName
+      foot = [btn('', null, '取消', () => dlg.close(), { key: 'dlg:cancel' }), goBtn]
+    } else if (st.phase === 'sending' || st.phase === 'queued') {
+      const queued = st.phase === 'queued'
+      body = h(
+        'div',
+        null,
+        h(
+          'ol',
+          { class: 'prog' },
+          step('', queued ? okI() : icon('i-loader', 's spin c-teal'), '已提交', stamps.sent),
+          step(queued ? 'now' : 'todo', queued ? icon('i-loader', 's spin c-teal') : icon('i-wait', 's'), '排队中，等 PVE 处理…'),
+          step('todo', icon('i-wait', 's'), '封存历史、撤掉登记'),
+        ),
+        h('p', { class: 'mute' }, '关掉这个窗口不会中断处理。完成后卸载命令显示在这里，电脑列表里也就没有 ' + pcName + ' 了。'),
+      )
+      foot = [btn('', null, '关闭', () => dlg.close(), { key: 'dlg:close', 'data-focus': true })]
+    } else if (st.phase === 'failed') {
+      body = h(
+        'div',
+        null,
+        h('ol', { class: 'prog' }, step('', okI(), '已提交', stamps.sent), step('', icon('i-bad', 's c-red'), '没有移除成功', stamps.failed)),
+        h(
+          'div',
+          { class: 'banner bad', role: 'alert' },
+          icon('i-alert', 's'),
+          h('span', { class: 'txt' }, h('b', null, '移除没有完成：'), sentenceOf(st.error), `${pcName} 的历史一个时间点都没动。`),
+        ),
+      )
+      foot = [btn('', null, '关闭', () => dlg.close(), { key: 'dlg:close' }), btn('pri', 'i-restore', '重试', () => submit(), { key: 'dlg:retry', 'data-focus': true })]
+    } else {
+      const res = st.res
+      body = h(
+        'div',
+        null,
+        h('ol', { class: 'prog' }, step('', okI(), '已提交', stamps.sent), step('', okI(), '完成', stamps.done)),
+        h(
+          'div',
+          { class: 'stack' },
+          h(
+            'div',
+            { class: 'banner ok', role: 'status' },
+            icon('i-ok', 's'),
+            h('span', { class: 'txt' }, h('b', null, `${pcName} 已移除。`), '已有的时间点在 PVE 上封存为只读，一个没删；登记已撤掉。', res.archived_dataset ? h('span', { class: 'mono' }, `（${res.archived_dataset}）`) : null),
+          ),
+          h(
+            'div',
+            { class: 'rs-sec' },
+            h('div', { class: 'lbl' }, `最后一步：在 ${pcName} 的终端里运行卸载命令`),
+            cmdBox(res.uninstall, onCopy),
+            h(
+              'ul',
+              { class: 'after', style: 'margin-top:8px' },
+              h('li', null, icon('i-check', 's'), h('span', null, '只撤掉加入时装的程序、账号和授权，不动这台电脑上的文件和本机快照')),
+              h('li', null, icon('i-check', 's'), h('span', null, '这台电脑已经不用了、开不了机，可以不运行')),
+            ),
+          ),
+        ),
+      )
+      foot = [btn('pri', null, '完成', () => dlg.close(), { key: 'dlg:done', 'data-focus': true })]
+    }
+    dlg.setContent(body, foot)
+    refocus(dlg)
+  }
 
   draw()
   return dlg

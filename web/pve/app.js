@@ -9,6 +9,7 @@ import {
   canonSel,
   changeLists,
   cloneSel,
+  containerAlert,
   isUnder,
   joinPath,
   parentPath,
@@ -21,7 +22,7 @@ import {
 } from './logic.js'
 import { AsyncGuard, OrderedGate, createApiClient } from './api.js'
 import { byKey, copyText, createDialogHost, createToastHost, fixIndeterminate } from './dom.js'
-import { LoginView, ShellLayout, StatusBar, TopBar } from './ui-chrome.js'
+import { AlertBar, LoginView, ShellLayout, StatusBar, TopBar } from './ui-chrome.js'
 import { BrowseMiddle, DirectoryTree, FileVersionsPanel, HistoryPanel } from './ui-browse.js'
 import { ScopeDirs, ScopeRulesPanel, ScopeSaveBar, ScopeTreePanel } from './ui-scope.js'
 import {
@@ -29,6 +30,8 @@ import {
   openConfirmSaveDialog,
   openConflictDialog,
   openOfflineRefusedDialog,
+  openPasswordDialog,
+  openRemoveDialog,
   openRestoreDialog,
   openSwitchGuardDialog,
 } from './ui-dialogs.js'
@@ -61,7 +64,7 @@ const S = {
   pc: null,
   root: null,
   tab: 'browse', // 'browse' | 'scope'
-  menuOpen: false,
+  menu: null, // null | 'pc'（切换电脑） | 'more'（当前电脑的「⋯」）
   mview: 'list', // 手机端浏览页：'list'（文件列表） | 'recs'（更改记录 / 文件详情）
 
   // 共享数据与异步保存状态机
@@ -77,6 +80,8 @@ const S = {
   snapsError: null,
   backupSending: false,
   join: null,
+  fixJoin: null, // 「修复」用的加入进度，和「添加电脑」分开
+  removing: new Set(), // 已提交移除的电脑：总览里消失时是预期的，不报错
 
   // 浏览页状态
   browseCwd: '',
@@ -172,8 +177,10 @@ function applyOverview(data) {
     const gone = S.pc
     const hadFreeze = !!S.freeze
     const nextPc = S.computers.length ? S.computers[0].name : null
-    openPc(nextPc, { why: `未保存：PVE 上已经没有 ${gone} 这台电脑` })
-    if (!hadFreeze) toast(`PVE 上已经没有 ${gone} 这台电脑`, true)
+    const removed = S.removing.delete(gone)
+    openPc(nextPc, { why: removed ? `未保存：${gone} 已移除` : `未保存：PVE 上已经没有 ${gone} 这台电脑` })
+    if (removed) toast(`${gone} 已移除，历史已封存为只读`)
+    else if (!hadFreeze) toast(`PVE 上已经没有 ${gone} 这台电脑`, true)
     return
   }
   if (c && pcRoot(c) !== S.root) {
@@ -354,7 +361,7 @@ async function retrySnaps() {
 // ---------- 电脑切换与页签切换 ----------
 
 function selectPc(name) {
-  S.menuOpen = false
+  S.menu = null
   if (name === S.pc && S.sel) {
     S.mview = 'list'
     render()
@@ -425,7 +432,7 @@ async function openPc(name, { mview = 'list', why = null } = {}) {
 function switchTab(nextTab) {
   if (S.tab === nextTab) return
   S.tab = nextTab
-  S.menuOpen = false
+  S.menu = null
   S.mview = 'list'
   render()
   if (nextTab === 'scope' && S.root) {
@@ -992,7 +999,7 @@ async function backupNow() {
 }
 
 function openAddPc(backKey) {
-  S.menuOpen = false
+  S.menu = null
   render()
   openAddPcWizard({
     dialogs,
@@ -1012,6 +1019,57 @@ function openAddPc(backKey) {
     onToast: (msg, bad) => toast(msg, bad),
     backKey,
   })
+}
+
+// 修复：复用加入向导，按这台电脑原来的名字、根目录和端口生成一次性命令
+function openFix(backKey) {
+  const c = comp()
+  if (!c) return
+  S.menu = null
+  render()
+  const j = S.fixJoin
+  if (!(j && j.name === c.name && ['new', 'hello', 'queued', 'ready'].includes(j.state))) S.fixJoin = null
+  openAddPcWizard({
+    dialogs,
+    api,
+    getJoin: () => S.fixJoin,
+    setJoin: (v) => {
+      S.fixJoin = v
+    },
+    getComputers: () => S.computers,
+    nowSec,
+    onCopy: doCopy,
+    onRefreshOverview: () => loadOverview(),
+    onOpenComputer: openPc,
+    onToast: (msg, bad) => toast(msg, bad),
+    backKey,
+    fix: { name: c.name, root: pcRoot(c), port: c.port },
+  })
+}
+
+function openRemove(backKey) {
+  const c = comp()
+  if (!c) return
+  S.menu = null
+  render()
+  openRemoveDialog({
+    dialogs,
+    api,
+    pcName: c.name,
+    snapsCount: S.snaps.length,
+    nowSec,
+    onCopy: doCopy,
+    onSubmitted: (nm) => S.removing.add(nm),
+    onFailed: (nm) => S.removing.delete(nm),
+    onRemoved: () => loadOverview(),
+    backKey,
+  })
+}
+
+function openSettings() {
+  S.menu = null
+  render()
+  openPasswordDialog({ dialogs, api, backKey: 'top:settings' })
 }
 
 async function doCopy(text) {
@@ -1042,7 +1100,7 @@ function showLogin(passwordSet = true) {
   S.passwordSet = passwordSet
   S.loginSubmitting = false
   S.loginError = ''
-  S.menuOpen = false
+  S.menu = null
   dropSave()
   dialogs.closeAll()
   stopPoll()
@@ -1128,29 +1186,29 @@ function render() {
     {
       computers: S.computers,
       current: c,
-      menuOpen: S.menuOpen,
+      menu: S.menu,
       tab: S.tab,
       backupSending: S.backupSending,
       nowSec: now,
     },
     {
-      onToggleMenu: () => {
-        S.menuOpen = !S.menuOpen
+      onToggleMenu: (which) => {
+        S.menu = S.menu === which ? null : which
         render()
       },
       onSelectPc: selectPc,
       onOpenAddPc: () => openAddPc('top:pc'),
-      onCloseMenu: () => {
-        S.menuOpen = false
-        render()
-        const b = byKey(appEl, 'top:pc')
-        if (b) b.focus()
-      },
+      onCloseMenu: closeMenu,
       onSwitchTab: switchTab,
       onBackupNow: backupNow,
       onLogout: handleLogout,
+      onOpenFix: () => openFix('top:more'),
+      onOpenRemove: () => openRemove('top:more'),
+      onOpenSettings: openSettings,
     },
   )
+
+  const alertBar = AlertBar({ alert: containerAlert(S.computers) }, { onCopy: doCopy })
 
   const statusBar = StatusBar(
     {
@@ -1162,7 +1220,7 @@ function render() {
       backupSending: S.backupSending,
       nowSec: now,
     },
-    { onRetryBackup: backupNow },
+    { onRetryBackup: backupNow, onOpenFix: () => openFix('status:fix'), onCopy: doCopy },
   )
 
   let slots = {}
@@ -1330,6 +1388,7 @@ function render() {
       mview: S.mview,
       hasPcs: S.overviewLoading || S.computers.length > 0,
       topBar,
+      alertBar,
       statusBar,
       slots,
     },
@@ -1351,20 +1410,24 @@ function render() {
 
 // ---------- 全局事件与启动 ----------
 
+// 关菜单后把焦点还给打开它的按钮
+function closeMenu() {
+  const which = S.menu
+  S.menu = null
+  render()
+  const b = byKey(appEl, which === 'more' ? 'top:more' : 'top:pc')
+  if (b) b.focus()
+}
+
 document.addEventListener('click', (ev) => {
-  if (S.menuOpen && !ev.target.closest('.pcwrap')) {
-    S.menuOpen = false
+  if (S.menu && !ev.target.closest('.pcwrap, .morewrap')) {
+    S.menu = null
     render()
   }
 })
 
 document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape' && S.menuOpen && !dialogs.hasOpen()) {
-    S.menuOpen = false
-    render()
-    const b = byKey(appEl, 'top:pc')
-    if (b) b.focus()
-  }
+  if (ev.key === 'Escape' && S.menu && !dialogs.hasOpen()) closeMenu()
 })
 
 async function boot() {
