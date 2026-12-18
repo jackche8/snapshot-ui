@@ -228,6 +228,26 @@ def test_every_file_is_checked_exactly_when_the_backup_takes_it(pc: PC, unit_pat
     assert set(files) >= taken
 
 
+
+def test_a_projects_pp_is_backed_up_although_its_gitignore_drops_it(pc: PC) -> None:
+    """Decision #45: a project's .pp/ (ppwiki's decisions, tasks, wiki, worktrees) is backed up even where the
+    project's .gitignore drops it, .gitignore's other rules included; .pp/tmp, gate, logs and cache are left out and
+    the global excludes still win inside it.  The page checks exactly what the backup takes."""
+    pc.put("projects/app/.gitignore", ".pp/\n")
+    for rel in ("wiki/a.md", "decisions.db", "wt/w/code.py", "wt/w/debug.log", "wt/w/node_modules/m.js", "tmp/t.txt",
+                "gate/g.log", "logs/l.txt", "cache/c.bin"):
+        pc.put(f"projects/app/.pp/{rel}")
+    taken = _backed_up(pc, SELECTION, "/data/projects")
+    assert {f for f in taken if "/.pp/" in f} == {f"projects/app/.pp/{rel}" for rel in (
+        "wiki/a.md", "decisions.db", "wt/w/code.py", "wt/w/debug.log")}
+    assert "projects/app/debug.log" not in taken, ".gitignore still applies outside .pp/"
+    files: dict[str, str] = {}
+    _walk(pc, "projects", SELECTION, files)
+    assert {f for f, check in files.items() if check == "all"} == taken
+    got = pc.ls("projects/app/.pp")
+    assert _view(got["wiki"])[0] == "all" and _view(got["wt"])[0] == "all"
+    assert _view(got["gate"]) == ("blocked", "builtin", {"by": "builtin", "rule": ".pp/gate/"})
+
 def test_a_file_named_star_is_only_itself(pc: PC) -> None:
     """Review B4.1: a folder whose own entry is hidden lends its reason to everything in it.  That is kept apart from
     the names in the folder: unchecking a file named `*` unchecks that file only."""

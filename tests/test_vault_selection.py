@@ -127,7 +127,9 @@ def test_unit_rules_are_anchored_at_the_unit_and_keep_the_directory_slash() -> N
     # Decision #18: what the user unchecked comes first (rsync: first match wins), then keep_env, then the rest.
     assert cvc.build_rsync_filter_args(vault, "/data/p", rules) == [
         "--filter=- /old/", "--filter=- /a\\[1\\].log", "--filter=- /x/y z/", "--filter=+ .env", "--filter=+ .env.*",
-        "--filter=- node_modules/", "--filter=:- .gitignore"], "unit rules replace the computer's dir_excludes"
+        "--filter=- node_modules/", "--filter=- .pp/tmp/", "--filter=- .pp/gate/", "--filter=- .pp/logs/",
+        "--filter=- .pp/cache/", "--filter=+ .pp/***", "--filter=:- .gitignore"], \
+        "unit rules replace the computer's dir_excludes; .pp/ comes before .gitignore (decision #45)"
 
 
 def test_selection_vault_takes_only_identity_and_schedule_from_the_computer() -> None:

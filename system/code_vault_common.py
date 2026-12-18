@@ -1789,12 +1789,20 @@ def validate_request_nonce(raw: Any) -> str | None:
     return cleaned
 
 
+# A project's .pp/ holds its ppwiki memory (decisions, tasks, wiki, worktrees): backed up even where the project's
+# .gitignore drops it, except what can be made again (decision #45).  After the global excludes, before .gitignore.
+PP_EXCLUDES = (".pp/tmp/", ".pp/gate/", ".pp/logs/", ".pp/cache/")
+PP_KEEP = ".pp/***"
+
+
 def build_rsync_filter_args(vault_cfg: dict[str, Any], src_dir: str, unit_rules: list[str] | None = None) -> list[str]:
-    """Filter order (rsync: first match wins): per-dir '-' -> keep_env '+' -> global '-' -> ':- .gitignore'.
+    """Filter order (rsync: first match wins): per-dir '-' -> keep_env '+' -> global '-' -> .pp '-' -> .pp '+'
+    -> ':- .gitignore'.
 
     What the user excluded in this very directory (decision #18: an explicit uncheck) wins over keep_env;
-    keep_env still wins over the global excludes and .gitignore.  `unit_rules` (compiled from a PVE
-    selection unit) take the place of the computer's dir_excludes.
+    keep_env still wins over the global excludes and .gitignore.  The global excludes (node_modules/ in a
+    worktree under .pp/wt/) still win inside .pp/; .gitignore does not reach into it.  `unit_rules`
+    (compiled from a PVE selection unit) take the place of the computer's dir_excludes.
     """
     if unit_rules is not None:
         args = [f"--filter={rule}" for rule in unit_rules]
@@ -1805,6 +1813,8 @@ def build_rsync_filter_args(vault_cfg: dict[str, Any], src_dir: str, unit_rules:
         args.append("--filter=+ .env.*")
     for pat in vault_cfg["exclude"]:
         args.append(f"--filter=- {pat}")
+    args += [f"--filter=- {pat}" for pat in PP_EXCLUDES]
+    args.append(f"--filter=+ {PP_KEEP}")
     if vault_cfg["respect_gitignore"]:
         args.append("--filter=:- .gitignore")
     return args

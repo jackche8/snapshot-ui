@@ -1815,7 +1815,7 @@ def _hidden(br: Browser, selection: dict[str, Any],
         raise BrowseRefused("too_complex", "the output that tells why items are hidden is too large to read whole")
     own = "*"      # of our rules only `- *` hides anything (`+ /old/` prints like the user's `- /old/`)
     unit_names = cvc.unit_exclude_patterns(unit)
-    global_patterns = set(glob["exclude"])
+    global_patterns = set(glob["exclude"]) | set(cvc.PP_EXCLUDES)
     hits: dict[str, dict[str, str]] = {}
     for line in (out + b"\n" + err).split(b"\n"):
         m = FILTER_LINE_RE.match(line)
