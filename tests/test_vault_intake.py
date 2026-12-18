@@ -66,6 +66,12 @@ elif a[0] == "exec":
         if rest[0] not in st.get("sync_states", {}):
             sys.exit(1)
         out = json.dumps(st["sync_states"][rest[0]])
+    elif verb == "write-state":
+        if rest[0] not in st.get("sync_states", {}):
+            sys.exit(1)
+        text = sys.stdin.read()
+        st["sync_states"][rest[0]] = json.loads(text)
+        st.setdefault("state_written", []).append([rest[0], text])
     elif verb == "ip":
         out = "192.168.1.50 fd00::50 \n"
     else:
@@ -110,8 +116,8 @@ class Host:
             "sync": {"state_dir": "/var/lib/code-vault-sync",
                      "sources": [{"name": "desktop", "host": "192.168.1.10", "rrsync_root": "/data"}]}})
         self.snap_json = tmp_path / "snap.json"
-        write_json(self.snap_json, {"ctid": 120, "parent_dataset": self.parent, "keep_all_days": 7,
-                                    "keep_daily_days_floor": 30, "host_state_dir": str(tmp_path / "host-state"),
+        write_json(self.snap_json, {"ctid": 120, "parent_dataset": self.parent,
+                                    "host_state_dir": str(tmp_path / "host-state"),
                                     "sources": {"desktop": {"dataset": f"{self.parent}/desktop",
                                                             "mountpoint": f"/{self.parent}/desktop",
                                                             "container_user": "vs-desktop", "host_uid": 101001,
@@ -170,9 +176,15 @@ def test_intake_source_has_no_way_to_delete_snapshots_or_change_retention() -> N
             if isinstance(first, ast.Attribute) and first.attr == "zfs" and isinstance(second, ast.Constant):
                 zfs_verbs.add(second.value)
     assert zfs_verbs == {"list", "create"}
+    # The computer's retired retention keys are named once, to take them out of the sync container's cached copy of
+    # its config; nowhere else (snap.json's retention is not this program's to touch).
+    retired = 'RETIRED_VAULT_KEYS = ("keep_all_days", "keep_daily_days")\n'
+    assert text.count(retired) == 1
+    assert retired in (SYSTEM_DIR.parent / "deploy" / "pc" / "join.py").read_text(), "the same keys the computer drops"
+    code = text.split('"""', 2)[2].replace(retired, "")
     for word in ('"destroy"', '"release"', '"hold"', '"rollback"', '"inherit"', "keep_all_days", "keep_daily_days",
                  "min_interval_minutes", "shutil"):
-        assert word not in text.split('"""', 2)[2], word
+        assert word not in code, word
 
 
 cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_intake_test")
@@ -606,7 +618,7 @@ def test_join_adds_a_computer_step_by_step_and_is_repeatable(host: Host) -> None
     snap = read_json(host.snap_json)
     assert snap["sources"]["laptop"] == {"dataset": ds, "mountpoint": mp, "container_user": "vs-laptop",
                                          "host_uid": 101002, "container_mp": "mp1"}
-    assert snap["keep_all_days"] == 7 and snap["keep_daily_days_floor"] == 30
+    assert snap["ctid"] == 120 and snap["parent_dataset"] == host.parent, "the rest of snap.json is untouched"
     assert read_json(host.web / "config" / "laptop.json")["dirs"] == [], "nothing is synced until folders are picked"
     assert [c for c in fake["calls"] if c[0] == "reboot"] == [["reboot"]]
 
@@ -736,9 +748,11 @@ def test_join_rejects_bad_input_before_touching_anything(host: Host, field: str,
 # ------------------------------------------------------------------ migrate (design §9, subtask 5, decision Q1)
 
 # A computer's own config the way f3d0b72's own page writes it: per-folder excludes are anchored paths (`patOf`: /a/b/).
+# Its keep_all_days / keep_daily_days are not here: install.sh removes those retired keys from the sync container's
+# cached copy on upgrade (retention is fixed in code now), and the container reads only the computer's other keys.
 PC_VAULT = {"source_name": "desktop", "dirs": ["/data/projects", "/data/notes"], "exclude": ["node_modules", "*.pyc"],
             "dir_excludes": {"/data/projects": ["/old/", "/a/b/"]}, "keep_env": True, "respect_gitignore": True,
-            "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}
+            "every_minutes": 20}
 PC_SELECTION = {"globals": {"exclude": ["*.pyc", "node_modules"], "keep_env": True, "respect_gitignore": True},
                 "units": [{"path": "/data/notes", "include": None, "exclude": []},
                           {"path": "/data/projects", "include": None, "exclude": ["a/b/", "old/"]}]}
@@ -926,6 +940,41 @@ def test_migrate_stops_when_things_changed_since_the_check_and_a_rerun_takes_the
     before = cfg.read_bytes()
     rc, out, _err = _migrate(host, capsys, "--programs", "v2")
     assert rc == 0 and cfg.read_bytes() == before and host.intake.BRANCH_TEXT["keep_v2"] in out
+
+
+OLD_CACHE = {**PC_VAULT, "keep_all_days": 7, "keep_daily_days": 30}   # what an f3d0b72 agent gave the sync
+
+
+@pytest.mark.parametrize("programs, doc", [("f3d0b72", None), ("f3d0b72", A_DOC), ("v2", V2_DOC), ("v2", EMPTY_DOC)])
+def test_migrate_takes_the_retired_retention_keys_out_of_the_cached_config_once_and_nothing_else(
+        host: Host, capsys: pytest.CaptureFixture[str], programs: str, doc: Any) -> None:
+    """Retention is fixed on PVE: the sync container's copy of a computer's config taken from an f3d0b72 agent still
+    has keep_all_days and keep_daily_days, which the new sync refuses, and it falls back to that copy while the
+    computer runs the old agent.  The check plans as if they were not there and says they go; migrate takes them out
+    of sync-state.json (only them, written as code-vault-sync writes it), on every branch; a second run writes nothing."""
+    if doc is not None:
+        write_json(host.web / "config" / "desktop.json", doc)
+    state = {"last_success": "2026-12-15T08:00:00Z", "last_valid_vault_config": OLD_CACHE,
+             "last_host_request_nonce": None, "dir_file_counts": {"/data/projects": 12}, "known_dirs": ["/data/projects"],
+             "unreachable": None}
+    _fake_set(host, sync_states={"desktop": state})
+    plan = host.tmp / "plan.json"
+
+    rc, out, _err = _migrate(host, capsys, "--programs", programs, "--check", "--plan-out", str(plan))
+    assert rc == 0, out
+    assert "同步容器缓存的电脑配置里有旧版的保留天数（keep_all_days、keep_daily_days）：迁移时去掉" in out
+    assert host.fake()["sync_states"]["desktop"] == state and "state_written" not in host.fake(), "--check writes nothing"
+
+    rc, out, err = _migrate(host, capsys, "--programs", programs, "--expect", str(plan), "--backup-dir", str(host.tmp / "b"))
+    assert rc == 0, err
+    assert "desktop：同步容器缓存的电脑配置去掉了 keep_all_days、keep_daily_days" in out
+    written = host.fake()["state_written"]
+    assert written == [["desktop", cvc.json_file_bytes({**state, "last_valid_vault_config": PC_VAULT}).decode()]]
+    assert host.fake()["browse"] == {"desktop": "ok"}
+
+    rc, out, _err = _migrate(host, capsys, "--programs", "v2")
+    assert rc == 0 and host.fake()["state_written"] == written, "nothing left to take out"
+    assert "旧版的保留天数" not in out
 
 
 def test_what_is_backed_up_is_migrated_first_and_a_browse_account_that_fails_stops_with_why(

@@ -5,8 +5,6 @@ The rig is the one in test_vault_page_rounds.py; split out so the two files run 
 from __future__ import annotations
 
 import json
-import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -174,23 +172,13 @@ def test_files_back_within_the_threshold_make_the_next_round_clean_and_move_the_
         assert (st["report"]["status"], _reasons(st), baseline()) == ("backed_up", [], 271), at
 
 
-def _f3d0b72_common() -> Any:
-    """f3d0b72's code_vault_common (the computers keep that agent): its report validator decides what they accept."""
-    top = subprocess.run(["git", "-C", str(SYSTEM_DIR), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                         check=True).stdout.strip()
-    src = subprocess.run(["git", "-C", top, "show", "f3d0b72:system/code_vault_common.py"], capture_output=True,
-                         check=True).stdout
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "code_vault_common.py"
-        path.write_bytes(src)
-        return load_script_module(path, "f3d0b72_common_for_reports")
-
-
 def test_a_round_whose_only_unit_hit_max_delete_is_failed_and_its_report_says_why(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Coordinator ruling (subtask 2): such a round stays failed and --max-delete keeps protecting the mirror, but the
     report now carries the unit's anomalies (with the selection-change note), not only "container sync failed (exit
     code 1)".  Before: run_container_sync dropped the whole result of a non-zero exit."""
+    from vault_web import rounds
+
     rig = PageRig(tmp_path, monkeypatch, "code_vault_intake_single_max_delete")
     data, mirror = rig.p["remote_data"], Path(rig.p["mountpoint"]) / "data"
     (data / "projects" / "big").mkdir(parents=True)
@@ -211,7 +199,7 @@ def test_a_round_whose_only_unit_hit_max_delete_is_failed_and_its_report_says_wh
     assert any("max_delete=50" in r for r in reasons) and {a["dir"] for a in rep["anomalies"]} == {"/data/projects"}
     assert rep["errors"] == ["container sync failed (exit code 1)"], rep["errors"]
     assert 0 < len(list((mirror / "projects" / "big").iterdir())) < 60, "--max-delete still stopped the deletions"
-    assert _f3d0b72_common().validate_vault_report(rep, expected_source="desktop")[1] is None, "the computers accept it"
+    assert rounds.read(rep, "desktop")[1] is None, "the page reads it"
     assert rig.rnd(5280).returncode == 0
     st = read_json(rig.web / "status" / "desktop.json")
     assert (st["report"]["status"], _reasons(st), st["applied_revision"]) == ("backed_up", [], 3)

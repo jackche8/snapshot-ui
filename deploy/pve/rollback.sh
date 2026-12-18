@@ -2,10 +2,11 @@
 # 回退 PVE 上的保险库页面。以 root 在仓库目录里运行：
 #
 #   bash deploy/pve/rollback.sh             只停用网页这一层：小接口、实时浏览、请求处理和网页容器停掉；目录改回由每台电脑自己的设置决定
-#   bash deploy/pve/rollback.sh --programs  再把宿主机和同步容器里的程序换回 f3d0b72（第一次安装前备份的那一份，先核对确实是它）
+#   bash deploy/pve/rollback.sh --programs  再把宿主机和同步容器里的程序换回 f3d0b72（第一次安装前备份的那一份，先核对确实是它），
+#                                           snap.json 里安装时去掉的保留下限也放回去：之后按旧版的保留规则清理
 #
 # 改动之前先打印每台电脑 PVE 上的勾选和电脑自己配置的差异：回退后按电脑自己的配置备份。
-# 两种都不删除任何数据集、快照和锁，不销毁容器，也不改保留期，也不跑备份；定时备份恢复成回退前的样子（原来停着就还停着）。
+# 两种都不删除任何数据集、快照和锁，不销毁容器，也不跑备份；定时备份恢复成回退前的样子（原来停着就还停着）。
 # 每台电脑上还要运行一条命令，脚本最后会打印。
 set -euo pipefail
 
@@ -17,7 +18,7 @@ WEB="$STATE/web"
 SBIN="$R/usr/local/sbin"
 UNITS="$R/etc/systemd/system"
 # shellcheck source=lib.sh
-. "$REPO/deploy/pve/lib.sh"   # say die jget sha sources not_f3d0b72 put ct_put snap_lock timer_pause timer_restore
+. "$REPO/deploy/pve/lib.sh"   # say die jget sha sources not_f3d0b72 put ct_put snap_lock timer_pause swap_begin swap_end timer_restore
 
 PROGRAMS=0
 case "$*" in
@@ -48,8 +49,8 @@ env CODE_VAULT_SNAP_CONFIG="$CONF/snap.json" CODE_VAULT_WEB_DIR="$WEB" python3 -
   || die "列不出 PVE 上的勾选和电脑配置的差异（原因见上面）。什么都没有改"
 
 # ---------- 1. 停下定时备份，等正在跑的一轮结束 ----------
-# 没做完就退出时，定时备份恢复成开始前的样子（主管裁决）：原来启用并且在运行才重新启用
-trap 'timer_restore "回退没有做完，定时器未启用，修好后重跑 $RERUN"' EXIT
+# 没做完就退出时，定时备份恢复成开始前的样子（主管裁决）：原来启用并且在运行才重新启用；程序换到一半停下时保持停用
+trap 'timer_restore "回退没有做完，定时器未启用，修好后重跑 $RERUN" "$RERUN"' EXIT
 timer_pause
 [[ $TIMER_WAS != on ]] || say 完成 "定时备份已暂停"
 
@@ -111,16 +112,40 @@ if [[ $PROGRAMS -eq 1 ]]; then
   for f in code-vault-sync code_vault_common.py; do
     pct pull "$SYNC_CTID" "/usr/local/bin/$f" "$KEEP/ct/$f" || die "从同步容器取不回 /usr/local/bin/$f（原因见上面）。程序没有换"
   done
-  # 和 install.sh 相反的顺序（主管裁决）：宿主机 snap → 容器 sync → 容器 common → 宿主机 common。停在哪一步，经过的都是
-  # tests/test_install_order_rounds.py 里逐轮验证过的 P3、P2、P1，照常备份。拿着 code-vault-snap 的锁：不会有一轮正在跑
+  # 和 install.sh 相反的顺序（主管裁决）：宿主机 snap → 容器 sync → 容器 common → 宿主机 common，拿着 code-vault-snap 的锁：
+  # 不会有一轮正在跑。新旧程序不能混着跑一轮：从 swap_begin 起停在哪一步，定时备份都保持停用，重跑把程序换完才恢复
   LOCK="$(snap_lock)"
   install -d -m 0700 "$(dirname "$LOCK")"
   exec 9>>"$LOCK"
   flock -w "${CODE_VAULT_DEPLOY_LOCK_WAIT:-1800}" 9 || die "有一轮备份 30 分钟还没有结束（拿不到 ${LOCK#"$R"}）。程序没有换，等它结束后重跑 $RERUN"
+  swap_begin
   put "$R$FIRST/host/code-vault-snap" "$SBIN/code-vault-snap" 0755
   ct_put "$SYNC_CTID" "$R$FIRST/ct/code-vault-sync" /usr/local/bin/code-vault-sync 0755
   ct_put "$SYNC_CTID" "$R$FIRST/ct/code_vault_common.py" /usr/local/bin/code_vault_common.py 0644
   put "$R$FIRST/host/code_vault_common.py" "$SBIN/code_vault_common.py" 0644
+  # install.sh 从 snap.json 去掉的旧版保留下限和报告超时放回去（第一次安装前备份的那一份）：f3d0b72 的程序按它们清理
+  python3 -B - "$CONF/snap.json" "$R$FIRST/host/snap.json" <<'PY'
+import json, os, sys
+path, saved = sys.argv[1:3]
+try:
+    with open(saved, encoding="utf-8") as fh:
+        old = json.load(fh)
+except FileNotFoundError:
+    sys.exit(0)            # installed by an install.sh that left them in snap.json, and so kept no copy
+with open(path, encoding="utf-8") as fh:
+    cfg = json.load(fh)
+back = {k: old[k] for k in ("keep_all_days", "keep_daily_days_floor", "report_timeout_seconds") if k in old and k not in cfg}
+if back:
+    st = os.stat(path)
+    with open(path + ".new", "w", encoding="utf-8") as fh:
+        json.dump({**cfg, **back}, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.chmod(path + ".new", st.st_mode & 0o7777)
+    os.chown(path + ".new", st.st_uid, st.st_gid)
+    os.rename(path + ".new", path)
+    print("[完成] /etc/code-vault/snap.json 放回了安装前的 " + "、".join(f"{k} {v}" for k, v in back.items()))
+PY
+  swap_end
   exec 9>&-
   say 完成 "宿主机和同步容器里的程序已换回 f3d0b72（刚才的新版本存在 ${KEEP#"$R"}）"
   # 实时浏览用的拉取密钥副本（设计 §7.5、§9）：程序换回后没有谁用它。重新运行 install.sh 会再建
@@ -134,12 +159,13 @@ fi
 # ---------- 5. 定时备份恢复成回退前的样子 ----------
 # 回退前启用并且在运行才重新启用；原来就停着的（比如管理员自己停的）保持停着，只说一声。回退本身不跑备份，也不动任何快照
 systemctl daemon-reload
-if [[ $TIMER_WAS == on ]]; then
+trap - EXIT
+if [[ -f "$SWAP_MARK" ]]; then   # 之前的安装或回退把程序换到一半：只回退网页这一层不碰程序，定时备份还是停着
+  timer_restore "" "deploy/pve/install.sh 或 rollback.sh --programs"
+elif [[ $TIMER_WAS == on ]]; then
   systemctl enable --now code-vault-snap.timer >/dev/null
-  trap - EXIT
   say 完成 "定时备份已重新启用"
 else
-  trap - EXIT
   say 注意 "定时备份在回退前就没有启用，现在保持不启用。要启用就运行 systemctl enable --now code-vault-snap.timer"
 fi
 
@@ -153,3 +179,12 @@ cat <<'TXT'
 要把这台电脑彻底退出保险库，在电脑上运行：sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py
 已有的时间点仍然按保留规则保留在 PVE 上。
 TXT
+if [[ $PROGRAMS -eq 1 ]]; then
+  cat <<'TXT'
+
+程序换回了 f3d0b72，保留规则也回到旧版：每台电脑按它自己设置里的 keep_all_days、keep_daily_days 清理（不少于 /etc/code-vault/snap.json
+里的 keep_all_days、keep_daily_days_floor）。新版本里永久保留的每天一份，超过这个天数的会在之后的几轮里被删掉。
+已经运行过 deploy/pc/upgrade.py 的电脑也要换回旧版本：它的设置里已经没有 keep_all_days、keep_daily_days，f3d0b72 的程序
+读不懂，这台电脑的每一轮都会失败（不删任何时间点），直到电脑上换回旧版本、设置里加回这两项。现在没有把电脑换回旧版本的工具。
+TXT
+fi

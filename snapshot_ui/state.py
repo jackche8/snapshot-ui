@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from . import restore, vault, zfs
+from .values import clock_ahead, no_constant, ts
 from .admin import LIMITS
 from .contract import DEFAULT_CONFIG, VAULT_DEFAULT
 from .settings import Settings
@@ -37,15 +38,12 @@ def _vault_config(raw: Any) -> dict[str, Any]:
                                if isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v)}
     if isinstance(raw.get("root"), str) and raw["root"].startswith("/"):
         out["root"] = raw["root"]
-    # 本机在保险库里的电脑名：用来核对报告的 source（格式由 agent 校验）
-    out["source_name"] = raw["source_name"] if isinstance(raw.get("source_name"), str) and raw["source_name"] else None
     for key in ("keep_env", "respect_gitignore"):
         if isinstance(raw.get(key), bool):
             out[key] = raw[key]
-    for key in ("every_minutes", "keep_all_days", "keep_daily_days"):
-        v = raw.get(key)
-        if isinstance(v, int) and not isinstance(v, bool):
-            out[key] = v
+    v = raw.get("every_minutes")
+    if isinstance(v, int) and not isinstance(v, bool):
+        out["every_minutes"] = v
     return out
 
 
@@ -57,7 +55,7 @@ def load_config(s: Settings) -> dict[str, Any]:
         return base
     try:
         with open(s.config_path, encoding="utf-8") as fh:
-            raw = json.load(fh, parse_constant=vault.no_constant)
+            raw = json.load(fh, parse_constant=no_constant)
     except (OSError, ValueError) as exc:
         return {**base, "error": f"配置文件无法读取：{exc}"}
     dirs = raw.get("dirs") if isinstance(raw, dict) else None
@@ -72,7 +70,7 @@ def load_config(s: Settings) -> dict[str, Any]:
         keep[k] = v
     # 已停止备份的数据集：只由 zfs-autosnap-admin 写入（配置文件属 root），值为停止时间
     retired_raw = raw.get("retired")
-    retired = {k: vault.ts(v) for k, v in retired_raw.items() if isinstance(k, str) and k} if isinstance(retired_raw, dict) else {}
+    retired = {k: ts(v) for k, v in retired_raw.items() if isinstance(k, str) and k} if isinstance(retired_raw, dict) else {}
     return {"path": s.config_path, "using_default": False, "error": None, "dirs": list(dirs), "keep": keep,
             "retired": retired, "vault": _vault_config(raw.get("vault"))}
 
@@ -83,7 +81,7 @@ def load_runs(s: Settings) -> dict[str, Any]:
         return {"source": "zfs", "runs": None, "error": None}
     try:
         with open(s.status_path, encoding="utf-8") as fh:
-            data = json.load(fh, parse_constant=vault.no_constant)
+            data = json.load(fh, parse_constant=no_constant)
         if not isinstance(data, dict):
             raise ValueError("根节点不是对象")
     except (OSError, ValueError) as exc:
@@ -93,7 +91,7 @@ def load_runs(s: Settings) -> dict[str, Any]:
         r = data.get(label)
         if isinstance(r, dict):
             errs = [str(e) for e in r.get("errors", []) if e] if isinstance(r.get("errors"), list) else []
-            runs[label] = {"last_run": vault.ts(r.get("last_run")), "ok": bool(r.get("ok")), "errors": errs[:5]}
+            runs[label] = {"last_run": ts(r.get("last_run")), "ok": bool(r.get("ok")), "errors": errs[:5]}
     return {"source": "status.json", "runs": runs, "error": None}
 
 
@@ -101,7 +99,7 @@ def _hook_check(path: str) -> tuple[str, str]:
     """Claude / AGY 的钩子配置：JSON 有效、某个 command 调用 backup_guard，且调用的脚本文件存在，才算已验证。"""
     try:
         with open(path, encoding="utf-8") as fh:
-            data = json.load(fh, parse_constant=vault.no_constant)
+            data = json.load(fh, parse_constant=no_constant)
     except FileNotFoundError:
         return "missing", "未安装"
     except (OSError, ValueError) as exc:
@@ -308,7 +306,7 @@ def build_status(s: Settings) -> dict[str, Any]:
     for ds in active:
         freq = [x for x in snaps.get(ds, []) if x.label == "frequent"]
         entries.append({"dataset": ds, "latest": freq[-1].as_dict() if freq else None, "age": now - freq[-1].creation if freq else None})
-    clock = [vault.clock_ahead(f"{e['dataset']} 的最新快照时间", -e["age"], "可能是本机时钟被调回过") for e in entries if e["age"] is not None]
+    clock = [clock_ahead(f"{e['dataset']} 的最新快照时间", -e["age"], "可能是本机时钟被调回过") for e in entries if e["age"] is not None]
     future = [x for x in clock if x]
     problems += future
     missing = [e for e in entries if e["age"] is None]
@@ -337,7 +335,7 @@ def build_status(s: Settings) -> dict[str, Any]:
         pool_info, errors = [], errors + [str(exc)]
     timers = zfs.timers(s)
 
-    protection = [hold_layer(s, active, snaps), guard_layer(s), vault.layer(s, now, cfg["vault"])]
+    protection = [hold_layer(s, active, snaps), guard_layer(s), vault.layer(s)]
     return {
         "now": int(now),
         "status": {"ok": ok, "reason": reason, "problems": problems[:8], "clock_skew": bool(future),
@@ -349,8 +347,6 @@ def build_status(s: Settings) -> dict[str, Any]:
         "dirs": dirs,
         "roots": roots,
         "protection": protection,
-        "vault_managed": vault.managed(s),
-        "pve_url": vault.pve_url(s),
         "restore_root": s.restore_root,
         "limits": {**LIMITS, "restore_max_items": restore.MAX_ITEMS},
         "errors": errors,

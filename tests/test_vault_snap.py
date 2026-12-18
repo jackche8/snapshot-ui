@@ -9,6 +9,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ from conftest import (
 from test_vault_sync import setup_multi_sync_env
 
 
-def make_v2_sync_result(
+def make_sync_result(
     run_id: str,
     *,
     source: str = "desktop",
@@ -50,8 +51,6 @@ def make_v2_sync_result(
     anomalies: list[dict[str, Any]] | None = None,
     warnings: list[str] | None = None,
     errors: list[str] | None = None,
-    keep_all_days: int | None = 7,
-    keep_daily_days: int | None = 30,
     dirs_override: dict[str, Any] | None = None,
     eff_source_name: str | None = None,
     eff_override: dict[str, Any] | None = None,
@@ -59,7 +58,7 @@ def make_v2_sync_result(
     truncated: bool = False,
     truncated_fields: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build a schema_version=1 sync-result JSON object matching Round 9 code-vault-sync stdout."""
+    """A sync result (schema SYNC_RESULT_SCHEMA_VERSION) as code-vault-sync prints it."""
     ts_iso = datetime.datetime.fromtimestamp(int(now_ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     vdir = vault_dir or f"{vault_root}/projects"
     if synced is None:
@@ -74,7 +73,7 @@ def make_v2_sync_result(
         eff = None
     elif eff_override is not None:
         eff = eff_override
-    elif keep_all_days is not None and keep_daily_days is not None:
+    else:
         eff = {
             "root": vault_root,
             "source_name": eff_source_name if eff_source_name is not None else source,
@@ -84,12 +83,8 @@ def make_v2_sync_result(
             "keep_env": True,
             "respect_gitignore": True,
             "every_minutes": 20,
-            "keep_all_days": keep_all_days,
-            "keep_daily_days": keep_daily_days,
             "using_fallback_config": False,
         }
-    else:
-        eff = None
 
     if dirs_override is not None:
         dirs_map = dirs_override
@@ -109,7 +104,7 @@ def make_v2_sync_result(
         dirs_map = {}
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "source": source,
         "run_id": run_id,
         "outcome": outcome,
@@ -121,9 +116,6 @@ def make_v2_sync_result(
         "dirs": dirs_map,
         "anomalies": anoms,
         "stale_subtrees": [],
-        "triggered_by_nonce": None,
-        "keep_all_days": keep_all_days,
-        "keep_daily_days": keep_daily_days,
         "effective_config": eff,
         "warnings": warns,
         "errors": errs,
@@ -133,7 +125,7 @@ def make_v2_sync_result(
 
 
 def create_pct_wrapper(wrapper_path: Path) -> Path:
-    """Mock `pct exec <ctid> -- env -i PATH=... LANG=C.UTF-8 runuser -u vs-<name> -- <sync_bin> <sync|report> ...`.
+    """Mock `pct exec <ctid> -- env -i PATH=... LANG=C.UTF-8 runuser -u vs-<name> -- <sync_bin> sync ...`.
 
     Validates exact fixed-env invocation structure, logs calls, supports fault injection (including nested `setsid`
     grandchild processes registered in scoped procfs with cgroup v2!), and otherwise execs `tests/sync_test_shim.py`.
@@ -246,12 +238,6 @@ if subcmd == "sync":
         sys.stdout.flush()
         sys.exit(int(fault.get("sync_rc", 0)))
 
-if subcmd == "report":
-    if fault.get("report_rc"):
-        _ = sys.stdin.buffer.read()
-        print(fault.get("report_stderr", "injected report error"), file=sys.stderr)
-        sys.exit(int(fault["report_rc"]))
-
 env = dict(os.environ)
 shim_bin = os.environ.get("TEST_SYNC_SHIM_BIN")
 if subcmd == "sync" and shim_bin:
@@ -278,8 +264,6 @@ def setup_host_driven_env(
     parent_quota: int = 180 * 1024 * 1024 * 1024,
     thinpool_data_pct: float = 25.0,
     thinpool_meta_pct: float = 10.0,
-    keep_all_days: int = 7,
-    keep_daily_days_floor: int = 30,
     min_interval_minutes: int = 10,
     pool_stop_percent: int = 95,
     quota_stop_percent: int = 95,
@@ -294,6 +278,8 @@ def setup_host_driven_env(
     mnt_base = sync_ctx["mirror_base"]
     host_state_dir = tmp_path / "host_sources_state"
     scoped_proc = tmp_path / "scoped_proc"
+    web_dir = tmp_path / "web"  # where each round's record goes (the PVE page reads status/<name>.json)
+    web_dir.mkdir(parents=True, exist_ok=True)
     host_state_dir.mkdir(parents=True, exist_ok=True)
     scoped_proc.mkdir(parents=True, exist_ok=True)
 
@@ -390,14 +376,11 @@ def setup_host_driven_env(
             "pct_config_path": str(pct_conf_path),
             "container_sync_bin": CODE_VAULT_SYNC_BIN,
             "sync_timeout_seconds": sync_timeout_seconds,
-            "report_timeout_seconds": 30,
             "parent_dataset": "vault/sources",
             "thinpool": "pve/data",
             "thinpool_stop_percent": thinpool_stop_percent,
             "pool_stop_percent": pool_stop_percent,
             "quota_stop_percent": quota_stop_percent,
-            "keep_all_days": keep_all_days,
-            "keep_daily_days_floor": keep_daily_days_floor,
             "min_interval_minutes": min_interval_minutes,
             "host_state_dir": str(host_state_dir),
             "sources": sources_cfg,
@@ -418,6 +401,7 @@ def setup_host_driven_env(
         "boot_id_file": boot_id_file,
         "zfs_state": zfs_state_path,
         "snap_cfg": snap_cfg_path,
+        "web_dir": web_dir,
         "snap_lock": host_state_dir / ".code-vault-snap.lock",
         "pct_conf": pct_conf_path,
         "pct_wrapper": pct_wrapper,
@@ -442,6 +426,12 @@ def setup_single_snap_env(tmp_path: Path, **kwargs: Any) -> dict[str, Any]:
             spec[k] = kwargs.pop(k)
     env = setup_host_driven_env(tmp_path, [spec], **kwargs)
     return {**env, **env["sources"]["desktop"]}
+
+
+def round_record(env_ctx: dict[str, Any], name: str = "desktop") -> dict[str, Any] | None:
+    """The last round's record for `name`, as the PVE page reads it (<web dir>/status/<name>.json "report")."""
+    path = Path(env_ctx["web_dir"]) / "status" / f"{name}.json"
+    return read_json(path).get("report") if path.exists() else None
 
 
 def _build_snap_env(
@@ -475,6 +465,7 @@ def _build_snap_env(
             "CODE_VAULT_PROC_ROOT": str(env_ctx["scoped_proc"]),
             "LOGGER_BIN": FAKELOGGER_BIN,
             "FAKELOGGER_LOG": str(env_ctx["snap_log"]),
+            "CODE_VAULT_WEB_DIR": str(env_ctx["web_dir"]),
         }
     )
     if host_overrides:
@@ -500,6 +491,45 @@ def run_snap(
     )
     return subprocess.run(
         [CODE_VAULT_SNAP_BIN, *(argv or [])],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+# Routed rounds: the real code-vault-sync runs in the fake container (not the shim).
+def _sys_dir() -> Path:
+    override = os.environ.get("TEST_SYSTEM_DIR_OVERRIDE")
+    return Path(override) if override else SYSTEM_DIR
+
+
+def _setup_routed_env(tmp_path: Path, **kwargs: Any) -> dict[str, Any]:
+    p = setup_single_snap_env(tmp_path, **kwargs)
+    sdir = _sys_dir()
+    cfg = read_json(p["snap_cfg"])
+    cfg["container_sync_bin"] = str(sdir / "code-vault-sync")
+    write_json(p["snap_cfg"], cfg)
+    return p
+
+
+def _run_routed_snap(
+    p: dict[str, Any],
+    *,
+    now_ts: int,
+    args: list[str] | None = None,
+    pct_faults: dict[str, dict[str, Any]] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    sdir = _sys_dir()
+    merged = {"TEST_AGENT_BIN": str(sdir / "zfs-vault-agent")}
+    if extra_env:
+        merged.update(extra_env)
+    env = _build_snap_env(p, now_ts=now_ts, pct_faults=pct_faults, extra_env=merged)
+    snap_bin = str(sdir / "code-vault-snap") if os.environ.get("TEST_SYSTEM_DIR_OVERRIDE") else CODE_VAULT_SNAP_BIN
+    return subprocess.run(
+        [sys.executable, snap_bin, *(args or [])],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -566,16 +596,16 @@ def test_r9_item1_pct_nonzero_rc42_all_fail_partial_and_missing_stats(tmp_path: 
     r42 = run_snap(
         p,
         now_ts=t0,
-        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0), "sync_rc": 42}},
+        pct_faults={"desktop": {"sync_json": make_sync_result("__RUN_ID__", now_ts=t0), "sync_rc": 42}},
     )
     assert r42.returncode != 0 and "rc=42" in r42.stderr
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    rep42 = read_json(p["report_path"])
+    rep42 = round_record(p)
     assert cvc.validate_vault_report(rep42, expected_source="desktop")[1] is None
     assert rep42["status"] == "failed" and rep42["ok"] is False
 
     # Counterexample 2: sole directory has rsync_rc=255 while claiming outcome="partial" -> MUST be rejected & failed!
-    sole255 = make_v2_sync_result(
+    sole255 = make_sync_result(
         "__RUN_ID__",
         outcome="partial",
         rsync_rc=255,
@@ -586,10 +616,10 @@ def test_r9_item1_pct_nonzero_rc42_all_fail_partial_and_missing_stats(tmp_path: 
     r255 = run_snap(p, now_ts=t0 + 1200, pct_faults={"desktop": {"sync_json": sole255, "sync_rc": 0}})
     assert r255.returncode != 0 and "at least one dir" in r255.stderr.lower()
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    assert read_json(p["report_path"])["status"] == "failed"
+    assert round_record(p)["status"] == "failed"
 
     # Counterexample 3: missing required stat fields (only {"rsync_rc": 0}) -> MUST be rejected & failed!
-    missing_stats = make_v2_sync_result(
+    missing_stats = make_sync_result(
         "__RUN_ID__",
         outcome="synced",
         dirs_override={"/data/projects": {"rsync_rc": 0}},
@@ -598,7 +628,7 @@ def test_r9_item1_pct_nonzero_rc42_all_fail_partial_and_missing_stats(tmp_path: 
     rms = run_snap(p, now_ts=t0 + 2400, pct_faults={"desktop": {"sync_json": missing_stats, "sync_rc": 0}})
     assert rms.returncode != 0 and "missing required stat field" in rms.stderr.lower()
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    assert read_json(p["report_path"])["status"] == "failed"
+    assert round_record(p)["status"] == "failed"
 
     # Positive check: real 2-dir partial (dir 1 rc=0, dir 2 rc=23) -> snapshot codevault:complete=0, status="partial", ok=False, last_success=None!
     p2 = setup_single_snap_env(tmp_path / "real_partial", vault_dirs=["/data/projects", "/data/backup"])
@@ -615,7 +645,7 @@ def test_r9_item1_pct_nonzero_rc42_all_fail_partial_and_missing_stats(tmp_path: 
     snaps_p2 = fakezfs.load_state(str(p2["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
     assert len(snaps_p2) == 1
     assert snaps_p2[0]["properties"]["codevault:complete"] == "0"
-    rep_p2 = read_json(p2["report_path"])
+    rep_p2 = round_record(p2)
     assert cvc.validate_vault_report(rep_p2, expected_source="desktop")[1] is None
     assert rep_p2["status"] == "partial" and rep_p2["ok"] is False
     assert rep_p2["last_success"] is None and rep_p2["last_snapshot"] is not None
@@ -648,7 +678,7 @@ def test_r9_item2_nested_setsid_writer_killed_via_proc_and_uid_range_checks(
     with pytest.raises(ProcessLookupError):
         os.kill(grandchild_pid, 0)
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    rep = read_json(p["report_path"])
+    rep = round_record(p)
     assert rep["status"] == "failed" and rep["ok"] is False
 
     # 2) If a residual writer STILL survives SIGKILL -> report failed with 「同步进程未能结束」, NO snapshot, NO cleanup!
@@ -665,7 +695,7 @@ def test_r9_item2_nested_setsid_writer_killed_via_proc_and_uid_range_checks(
     _ = capsys.readouterr()
     assert rc_st != 0
     assert fakezfs.load_state(str(p_stuck["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    rep_st = read_json(p_stuck["report_path"])
+    rep_st = round_record(p_stuck)
     assert rep_st["status"] == "failed" and rep_st["ok"] is False
     assert any("同步进程未能结束" in e for e in rep_st["errors"])
 
@@ -696,27 +726,26 @@ def test_r9_item2_nested_setsid_writer_killed_via_proc_and_uid_range_checks(
     assert r_priv.returncode != 0 and "unprivileged" in r_priv.stderr.lower()
 
 
-def test_r9_item3_pre_sync_throttling_no_awaiting_and_pending_report_retry(tmp_path: Path) -> None:
-    """Ruling #1: min_interval throttles BEFORE sync (no pct call, no awaiting_snapshot); failed snap -> failed; failed report retries same run_id."""
+def test_r9_item3_pre_sync_throttling_no_awaiting(tmp_path: Path) -> None:
+    """Ruling #1: min_interval throttles BEFORE sync (no pct call, no awaiting_snapshot); failed snap -> failed."""
     p = setup_single_snap_env(tmp_path / "throttle", min_interval_minutes=10)
     (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
     t0 = 1797150000
 
     assert run_snap(p, now_ts=t0).returncode == 0
-    rep0 = read_json(p["report_path"])
+    rep0 = round_record(p)
     assert rep0["status"] == "backed_up" and rep0["ok"] is True
     calls_after_0 = len(p["pct_log"].read_text(encoding="utf-8").splitlines())
-    assert calls_after_0 == 2  # sync + report
+    assert calls_after_0 == 1  # sync only: nothing is sent to the computer
 
-    # 2 minutes later (<10m), even with a fresh nonce -> throttled BEFORE sync: ZERO pct calls, NO report overwrite!
-    p["request_file"].write_text("nonce-fast-1", encoding="utf-8")
+    # 2 minutes later (<10m) -> throttled BEFORE sync: ZERO pct calls, the round record is left as it was!
     (p["remote_data"] / "projects" / "a.py").write_text("v2\n", encoding="utf-8")
     r_th = run_snap(p, now_ts=t0 + 120)
     assert r_th.returncode == 0 and "throttled" in r_th.stderr.lower()
     assert len(p["pct_log"].read_text(encoding="utf-8").splitlines()) == calls_after_0
     assert read_json(p["host_state"])["last_throttled_at"] is not None
     assert "awaiting_snapshot" not in read_json(p["host_state"])
-    assert read_json(p["report_path"]) == rep0
+    assert round_record(p) == rep0
 
     # Snapshot failure reports `failed` (NO awaiting_snapshot); next eligible round re-syncs cleanly -> backed_up!
     p_sf = setup_single_snap_env(tmp_path / "snap_fail")
@@ -726,39 +755,14 @@ def test_r9_item3_pre_sync_throttling_no_awaiting_and_pending_report_retry(tmp_p
     fakezfs.save_state(str(p_sf["zfs_state"]), zfs_sf)
     r_sf = run_snap(p_sf, now_ts=t0)
     assert r_sf.returncode != 0
-    rep_sf = read_json(p_sf["report_path"])
+    rep_sf = round_record(p_sf)
     assert rep_sf["status"] == "failed" and rep_sf["ok"] is False
 
     zfs_sf2 = fakezfs.load_state(str(p_sf["zfs_state"]))
     zfs_sf2["fail_rules"] = []
     fakezfs.save_state(str(p_sf["zfs_state"]), zfs_sf2)
     assert run_snap(p_sf, now_ts=t0 + 1800).returncode == 0
-    assert read_json(p_sf["report_path"])["status"] == "backed_up"
-
-    # Pending report delivery retry: same run_id resent on next throttled/skipped tick!
-    p_pr = setup_single_snap_env(tmp_path / "pending_rep", min_interval_minutes=10)
-    (p_pr["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
-    assert run_snap(p_pr, now_ts=t0, pct_faults={"desktop": {"report_rc": 1}}).returncode == 0
-    assert not p_pr["report_path"].exists()
-    saved_rep = read_json(p_pr["host_state"])["pending_report"]
-    assert saved_rep["status"] == "backed_up"
-    saved_rid = saved_rep["run_id"]
-
-    # 3 minutes later (throttled!): ONLY `report` for pending_report retry (same run_id), NEVER `sync`!
-    pct_before_retry = len(p_pr["pct_log"].read_text(encoding="utf-8").splitlines())
-    assert run_snap(p_pr, now_ts=t0 + 180).returncode == 0
-    pct_after_lines = [
-        json.loads(line)
-        for line in p_pr["pct_log"].read_text(encoding="utf-8").splitlines()[pct_before_retry:]
-        if line.strip()
-    ]
-    assert len(pct_after_lines) == 1
-    assert pct_after_lines[0]["subcmd"] == "report"
-    assert pct_after_lines[0]["run_id"] == saved_rid
-    assert not any(c["subcmd"] == "sync" for c in pct_after_lines)
-    delivered = read_json(p_pr["report_path"])
-    assert delivered["run_id"] == saved_rid and delivered["status"] == "backed_up"
-    assert read_json(p_pr["host_state"])["pending_report"] is None
+    assert round_record(p_sf)["status"] == "backed_up"
 
 
 def test_r9_item4_effective_config_source_name_mismatch_and_b5_no_cross_host_leak(
@@ -776,7 +780,7 @@ def test_r9_item4_effective_config_source_name_mismatch_and_b5_no_cross_host_lea
     t0 = 1797150000
 
     # desktop returns top-level source="desktop", BUT nested effective_config.source_name="laptop"!
-    nested_forged = make_v2_sync_result(
+    nested_forged = make_sync_result(
         "__RUN_ID__", source="desktop", eff_source_name="laptop", vault_root="/data", now_ts=t0
     )
     rc, _out, stderr = run_snap_multi(
@@ -790,17 +794,17 @@ def test_r9_item4_effective_config_source_name_mismatch_and_b5_no_cross_host_lea
     assert "effective_config.source_name mismatch" in stderr and "laptop" in stderr
     assert fakezfs.load_state(str(ctx["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
 
-    # Client vault.json delivered to desktop MUST contain ZERO mention of laptop, alice, or host paths!
-    desk_rep_raw = ctx["sources"]["desktop"]["report_path"].read_text(encoding="utf-8")
+    # desktop's status for the PVE page MUST contain ZERO mention of laptop, alice, or host paths!
+    desk_rep_raw = (ctx["web_dir"] / "status" / "desktop.json").read_text(encoding="utf-8")
     for forbidden in ("laptop", "alice", "vault/sources/laptop", "/var/lib/code-vault/", "/etc/pve/lxc/"):
-        assert forbidden not in desk_rep_raw, f"leaked {forbidden!r} into desktop report"
-    desk_rep = json.loads(desk_rep_raw)
+        assert forbidden not in desk_rep_raw, f"leaked {forbidden!r} into desktop status"
+    desk_rep = json.loads(desk_rep_raw)["report"]
     assert desk_rep["status"] == "failed" and desk_rep["ok"] is False
 
-    # Meanwhile laptop STILL finished cleanly with isolated backed_up report!
-    lap_rep_raw = ctx["sources"]["laptop"]["report_path"].read_text(encoding="utf-8")
+    # Meanwhile laptop STILL finished cleanly with an isolated backed_up record!
+    lap_rep_raw = (ctx["web_dir"] / "status" / "laptop.json").read_text(encoding="utf-8")
     assert "desktop" not in lap_rep_raw
-    lap_rep = json.loads(lap_rep_raw)
+    lap_rep = json.loads(lap_rep_raw)["report"]
     assert lap_rep["source"] == "laptop" and lap_rep["status"] == "backed_up" and lap_rep["ok"] is True
 
 
@@ -809,8 +813,6 @@ def test_r9_item5_same_day_complete_preferred_over_partial_on_day8_cleanup(tmp_p
     p = setup_single_snap_env(
         tmp_path,
         vault_dirs=["/data/projects", "/data/backup"],
-        keep_all_days=7,
-        keep_daily_days_floor=30,
     )
     (p["remote_data"] / "projects" / "app.py").write_text("v1\n", encoding="utf-8")
     (p["remote_data"] / "backup" / "doc.txt").write_text("doc1\n", encoding="utf-8")
@@ -821,7 +823,7 @@ def test_r9_item5_same_day_complete_preferred_over_partial_on_day8_cleanup(tmp_p
     # Day 0 09:00 -> COMPLETE snapshot!
     t_d0_am = ts_local(2026, 12, 1, 9)
     assert run_snap(p, now_ts=t_d0_am).returncode == 0
-    rep_am = read_json(p["report_path"])
+    rep_am = round_record(p)
     assert rep_am["status"] == "backed_up" and rep_am["ok"] is True
     snap_d0_complete = rep_am["snapshots"][0]["name"]
     assert rep_am["snapshots"][0]["complete"] is True
@@ -837,7 +839,7 @@ def test_r9_item5_same_day_complete_preferred_over_partial_on_day8_cleanup(tmp_p
     finally:
         locked.chmod(0o644)
     assert r_pm.returncode != 0
-    rep_pm = read_json(p["report_path"])
+    rep_pm = round_record(p)
     assert rep_pm["status"] == "partial" and rep_pm["ok"] is False
     snap_d0_partial = rep_pm["snapshots"][0]["name"]
     assert snap_d0_partial != snap_d0_complete
@@ -851,16 +853,16 @@ def test_r9_item5_same_day_complete_preferred_over_partial_on_day8_cleanup(tmp_p
     locked.chmod(0o000)
     try:
         assert run_snap(p, now_ts=ts_local(2026, 12, 2, 9)).returncode != 0
-        snap_d1_am = read_json(p["report_path"])["snapshots"][0]["name"]
+        snap_d1_am = round_record(p)["snapshots"][0]["name"]
         assert run_snap(p, now_ts=ts_local(2026, 12, 2, 21)).returncode != 0
-        snap_d1_pm = read_json(p["report_path"])["snapshots"][0]["name"]
+        snap_d1_pm = round_record(p)["snapshots"][0]["name"]
     finally:
         locked.chmod(0o644)
 
     # Day 9 12:00 (both Day 0 and Day 1 are > 7 days old!) -> new complete snap triggers cleanup!
     t_d9 = ts_local(2026, 12, 10, 12)
     assert run_snap(p, now_ts=t_d9).returncode == 0
-    snap_d9 = read_json(p["report_path"])["snapshots"][0]["name"]
+    snap_d9 = round_record(p)["snapshots"][0]["name"]
     rem = {
         s["name"]: s["properties"]["codevault:complete"]
         for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
@@ -890,7 +892,7 @@ def test_r9_item7_hold_failure_persists_held_false_and_recovers_next_round(tmp_p
     assert len(hst0["snapshots"]) == 1
     s0_name = next(iter(hst0["snapshots"]))
     assert hst0["snapshots"][s0_name]["held"] is False
-    rep0 = read_json(p["report_path"])
+    rep0 = round_record(p)
     assert rep0["status"] == "failed" and rep0["ok"] is False
 
     # Clear hold failure -> next round (25m later) completes pending hold on s0, takes s1, and reaches backed_up!
@@ -905,12 +907,13 @@ def test_r9_item7_hold_failure_persists_held_false_and_recovers_next_round(tmp_p
     zfs_after = fakezfs.load_state(str(p["zfs_state"]))
     for s in zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]:
         assert "vault" in s["holds"]
-    assert read_json(p["report_path"])["status"] == "backed_up"
+    assert round_record(p)["status"] == "backed_up"
 
 
-def test_b1_retention_hard_floors_zfs_creation_corrupt_state_and_strict_bounds(tmp_path: Path) -> None:
-    """B1: hardcoded >=7/>=30 floors, strict > bounds, corrupt state/future creation block cleanup."""
+def test_b1_retention_is_not_configurable_strict_bounds_and_corrupt_state(tmp_path: Path) -> None:
+    """B1: snap.json has no retention keys (the rule is fixed in code), strict > bound, corrupt state blocks cleanup."""
     snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_b1_r9")
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_b1_r9")
     cfg_p = tmp_path / "snap_b1.json"
 
     base_cfg = {
@@ -926,9 +929,12 @@ def test_b1_retention_hard_floors_zfs_creation_corrupt_state_and_strict_bounds(t
             }
         },
     }
-    for bad_floor in ({"keep_all_days": 6}, {"keep_daily_days_floor": 29}):
-        write_json(cfg_p, {**base_cfg, **bad_floor})
-        assert snap_mod.load_snap_config(str(cfg_p))[0] is None
+    write_json(cfg_p, base_cfg)
+    assert snap_mod.load_snap_config(str(cfg_p))[0] is not None
+    for retired in ({"keep_all_days": 7}, {"keep_daily_days_floor": 30}, {"report_timeout_seconds": 60}):
+        write_json(cfg_p, {**base_cfg, **retired})
+        parsed, err = snap_mod.load_snap_config(str(cfg_p))
+        assert parsed is None and "unknown keys" in (err or ""), (retired, err)
 
     # Strict > boundary using post-creation monotonic age_clock (ordered strictly by createtxg, NOT creation):
     # age == 7*86400 KEPT; age == 7*86400+1 eligible for daily thinning!
@@ -942,7 +948,8 @@ def test_b1_retention_hard_floors_zfs_creation_corrupt_state_and_strict_bounds(t
         {"name": "code-20261201-180000", "creation": t_now - 88888, "createtxg": 102, "age_lo": age_exact + 6 * 3600, "age_clock": age_exact + 6 * 3600, "complete": True},
         {"name": "code-20261208-120000", "creation": t_now - 77777, "createtxg": 103, "age_lo": now_age, "age_clock": now_age, "complete": True},
     ]
-    keep = snap_mod.select_snapshots_to_keep(snaps, now_age, effective_keep_all_days=7, effective_daily_days=30)
+    keep, warnings = cvc.select_snapshots_to_keep(snaps, now_age)
+    assert warnings == []
     assert "code-20261201-120000" in keep and "code-20261201-115959" not in keep
     assert "code-20261208-120000" in keep
 
@@ -1026,10 +1033,10 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
         monkeypatch, capsys, ctx, now_ts=1797153000, pct_faults={"desktop": {"raw_stdout": surr, "sync_rc": 0}}
     )
     assert rc_s != 0 and "surrogate" in err_s.lower()
-    assert read_json(ctx["sources"]["desktop"]["report_path"])["status"] == "failed"
-    assert read_json(ctx["sources"]["laptop"]["report_path"])["status"] == "backed_up"
+    assert round_record(ctx, "desktop")["status"] == "failed"
+    assert round_record(ctx, "laptop")["status"] == "backed_up"
 
-    # B8: >200 snapshots truncated newest-first (snapshots[0] is NEWEST!), and >256KB fallback is valid v2 failed report!
+    # B8: >200 snapshots truncated newest-first (snapshots[0] is NEWEST!), and >256KB fallback is a valid failed record!
     p_b8 = setup_single_snap_env(tmp_path / "many_snaps")
     (p_b8["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
     t_now = 1797150000
@@ -1081,14 +1088,14 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
         },
     )
     assert run_snap(p_b8, now_ts=t_now).returncode == 0
-    rep_b8 = read_json(p_b8["report_path"])
+    rep_b8 = round_record(p_b8)
     assert cvc.validate_vault_report(rep_b8, expected_source="desktop")[1] is None
     assert len(rep_b8["snapshots"]) == 200
     assert rep_b8["truncated"] is True and "snapshots" in rep_b8["truncated_fields"]
     # Newest snapshot is index 0!
     assert rep_b8["snapshots"][0]["creation"] == rep_b8["last_snapshot"]
 
-    # Irreducible >256KB report -> valid v3 failed fallback <= 256KB!
+    # Irreducible >256KB record -> valid failed fallback <= 256KB!
     huge_rep = {
         **rep_b8,
         "effective_config": {
@@ -1096,21 +1103,17 @@ def test_r9_item10_flock_skips_exit_0_lru_source_order_service_timeout_and_b7_b8
             "dirs": [f"/data/d_{i:04d}_" + "x" * 6000 for i in range(60)],
         },
     }
-    fb_rep, fb_bytes, used_fb = snap_mod._build_bounded_client_report(
+    fb_rep, fb_bytes, used_fb = snap_mod._build_bounded_round_record(
         huge_rep,
         source_name="desktop",
         run_id="run_b8_fb01",
         host_time="2026-12-13T10:00:00Z",
-        host_seq=1200,
         last_success="2026-12-13T09:00:00Z",
         last_snapshot="2026-12-13T09:00:00Z",
-        unreachable_counter={"count": 0, "first": None, "last": None},
-        host_floor_all=7,
-        host_floor_daily=30,
     )
     assert used_fb is True and len(fb_bytes) <= 256 * 1024
     assert cvc.validate_vault_report(fb_rep, expected_source="desktop")[1] is None
-    assert fb_rep["schema_version"] == 3 and fb_rep["host_seq"] == 1200
+    assert fb_rep["schema_version"] == cvc.REPORT_SCHEMA_VERSION
     assert fb_rep["status"] == "failed" and fb_rep["ok"] is False and fb_rep["truncated"] is True
 
 
@@ -1141,9 +1144,11 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
     (p_d["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
     zfs_d = fakezfs.load_state(str(p_d["zfs_state"]))
     snaps_rec: dict[str, Any] = {}
+    # Three points of one day 40 days ago: the first two are past the 7 days and not the day's latest -> pruned.
     for sname, txg, guid, pve_t, age_v in (
         ("code-20261101-100000", 101, "G101", t0 - 40 * 86400, 0),
-        ("code-20261102-100000", 102, "G102", t0 - 39 * 86400, 86400),
+        ("code-20261101-103000", 102, "G102", t0 - 40 * 86400 + 1800, 1800),
+        ("code-20261101-110000", 103, "G103", t0 - 40 * 86400 + 3600, 3600),
     ):
         fakezfs.add_snapshot(
             zfs_d,
@@ -1178,8 +1183,8 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
         p_d["host_state"],
         {
             "snapshots": snaps_rec,
-            "last_snapshot_creation": t0 - 39 * 86400,
-            "last_snapshot_age_clock": 86400,
+            "last_snapshot_creation": t0 - 40 * 86400 + 3600,
+            "last_snapshot_age_clock": 3600,
             "age_clock": {
                 "seconds": 40 * 86400,
                 "boot_id": "11111111-2222-3333-4444-555555555555",
@@ -1191,9 +1196,13 @@ def test_snap_p0_2_prechecks_zfs_admin_snapshot_and_p1_5_destroy_stop(tmp_path: 
     zfs_after = fakezfs.load_state(str(p_d["zfs_state"]))
     assert any(c[0] == "destroy" for c in zfs_after["history"])
     rem_d = {s["name"]: s for s in zfs_after["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert "code-20261101-100000" in rem_d and "code-20261102-100000" in rem_d
+    assert {"code-20261101-100000", "code-20261101-103000", "code-20261101-110000"} <= set(rem_d)
     assert "vault" in rem_d["code-20261101-100000"]["holds"], "B4: failed destroy must restore vault hold"
-    assert "vault" in rem_d["code-20261102-100000"]["holds"]
+    assert "vault" in rem_d["code-20261101-103000"]["holds"]
+    assert "vault" in rem_d["code-20261101-110000"]["holds"]
+    assert [c for c in zfs_after["history"] if c[0] == "destroy"] == [
+        c for c in zfs_after["history"] if c[0] == "destroy" and "code-20261101-100000" in " ".join(map(str, c))
+    ], "nothing after the failed destroy is destroyed"
 
 
 def test_r10_group1_proc_scan_fail_closed_cgroup_scoping_and_presync_residual(tmp_path: Path) -> None:
@@ -1237,9 +1246,9 @@ def test_r10_group1_proc_scan_fail_closed_cgroup_scoping_and_presync_residual(tm
         p_ls["scoped_proc"].chmod(0o755)
     assert r_ls.returncode != 0
     assert fakezfs.load_state(str(p_ls["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    pct_ls = [json.loads(l) for l in p_ls["pct_log"].read_text(encoding="utf-8").splitlines() if l.strip()]
+    pct_ls = [json.loads(l) for l in p_ls["pct_log"].read_text(encoding="utf-8").splitlines() if l.strip()] if p_ls["pct_log"].exists() else []
     assert not any(c["subcmd"] == "sync" for c in pct_ls)
-    rep_ls = read_json(p_ls["report_path"])
+    rep_ls = round_record(p_ls)
     assert rep_ls["status"] == "failed" and rep_ls["ok"] is False
     assert any("无法确认同步进程状态" in e for e in rep_ls["errors"])
 
@@ -1258,7 +1267,7 @@ def test_r10_group1_proc_scan_fail_closed_cgroup_scoping_and_presync_residual(tm
         st_file.chmod(0o644)
     assert r_st.returncode != 0
     assert fakezfs.load_state(str(p_st["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    rep_st = read_json(p_st["report_path"])
+    rep_st = round_record(p_st)
     assert rep_st["status"] == "failed" and any("无法确认同步进程状态" in e for e in rep_st["errors"])
 
     # 1c: /proc/<pid>/cgroup PermissionError AND missing cgroup file AND missing `0::` line!
@@ -1284,7 +1293,7 @@ def test_r10_group1_proc_scan_fail_closed_cgroup_scoping_and_presync_residual(tm
                 cg_f.chmod(0o644)
         assert r_cg.returncode != 0, f"cgroup {mode} must fail closed"
         assert fakezfs.load_state(str(p_cg["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-        rep_cg = read_json(p_cg["report_path"])
+        rep_cg = round_record(p_cg)
         assert rep_cg["status"] == "failed" and any("无法确认同步进程状态" in e for e in rep_cg["errors"])
 
     # 2) Real 2-process (+ prefix-trap 3rd process) cgroup isolation + pre-sync residual failure!
@@ -1336,9 +1345,9 @@ def test_r10_group1_proc_scan_fail_closed_cgroup_scoping_and_presync_residual(tm
         os.kill(proc_trap.pid, 0)
 
         assert fakezfs.load_state(str(p_iso["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-        pct_pre = [json.loads(l) for l in p_iso["pct_log"].read_text(encoding="utf-8").splitlines() if l.strip()]
+        pct_pre = [json.loads(l) for l in p_iso["pct_log"].read_text(encoding="utf-8").splitlines() if l.strip()] if p_iso["pct_log"].exists() else []
         assert not any(c["subcmd"] == "sync" for c in pct_pre)
-        rep_pre = read_json(p_iso["report_path"])
+        rep_pre = round_record(p_iso)
         assert rep_pre["status"] == "failed" and rep_pre["ok"] is False
         assert any("上一轮同步进程仍在运行" in e for e in rep_pre["errors"])
 
@@ -1347,7 +1356,7 @@ def test_r10_group1_proc_scan_fail_closed_cgroup_scoping_and_presync_residual(tm
         r_ok = run_snap(p_iso, now_ts=t0 + 1800)
         assert r_ok.returncode == 0, r_ok.stderr
         assert proc_other.poll() is None and proc_trap.poll() is None
-        assert read_json(p_iso["report_path"])["status"] == "backed_up"
+        assert round_record(p_iso)["status"] == "backed_up"
     finally:
         for ch in (proc_in, proc_other, proc_trap):
             if ch.poll() is None:
@@ -1369,7 +1378,7 @@ def test_r10_group2_wrong_mirror_or_missing_run_marker_fails_zero_snaps(tmp_path
     assert (wrong_base / "desktop" / ".code-vault-run").exists()
     assert not (p["mountpoint"] / ".code-vault-run").exists()
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    rep_w = read_json(p["report_path"])
+    rep_w = round_record(p)
     assert rep_w["status"] == "failed" and rep_w["ok"] is False
     assert any("同步结果未写入备份数据集" in e for e in rep_w["errors"])
 
@@ -1378,11 +1387,11 @@ def test_r10_group2_wrong_mirror_or_missing_run_marker_fails_zero_snaps(tmp_path
     r_stale = run_snap(
         p,
         now_ts=t0 + 1800,
-        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0 + 1800), "sync_rc": 0}},
+        pct_faults={"desktop": {"sync_json": make_sync_result("__RUN_ID__", now_ts=t0 + 1800), "sync_rc": 0}},
     )
     assert r_stale.returncode != 0
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    assert any("同步结果未写入备份数据集" in e for e in read_json(p["report_path"])["errors"])
+    assert any("同步结果未写入备份数据集" in e for e in round_record(p)["errors"])
 
     # 3) Symlink `.code-vault-run` -> rejected via O_NOFOLLOW!
     (p["mountpoint"] / ".code-vault-run").unlink()
@@ -1392,11 +1401,11 @@ def test_r10_group2_wrong_mirror_or_missing_run_marker_fails_zero_snaps(tmp_path
     r_sym = run_snap(
         p,
         now_ts=t0 + 3600,
-        pct_faults={"desktop": {"sync_json": make_v2_sync_result("__RUN_ID__", now_ts=t0 + 3600), "sync_rc": 0}},
+        pct_faults={"desktop": {"sync_json": make_sync_result("__RUN_ID__", now_ts=t0 + 3600), "sync_rc": 0}},
     )
     assert r_sym.returncode != 0
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    assert any("同步结果未写入备份数据集" in e for e in read_json(p["report_path"])["errors"])
+    assert any("同步结果未写入备份数据集" in e for e in round_record(p)["errors"])
 
 
 def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(tmp_path: Path) -> None:
@@ -1414,8 +1423,6 @@ def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(t
         "keep_env": True,
         "respect_gitignore": True,
         "every_minutes": 20,
-        "keep_all_days": 7,
-        "keep_daily_days": 30,
         "using_fallback_config": False,
     }
     two_dirs = {
@@ -1439,7 +1446,7 @@ def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(t
     }
 
     # Case 1: Malicious partial sync-result puts "vault/sources/laptop" into truncated_fields -> REJECTED outright, 0 snaps, ZERO leak!
-    bad_tf_sync = make_v2_sync_result(
+    bad_tf_sync = make_sync_result(
         "__RUN_ID__",
         source="desktop",
         outcome="partial",
@@ -1465,16 +1472,16 @@ def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(t
     )
     assert r1.returncode != 0
     assert fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"] == []
-    rep1_raw = p["report_path"].read_text(encoding="utf-8")
+    rep1_raw = (p["web_dir"] / "status" / "desktop.json").read_text(encoding="utf-8")
     assert "vault/sources/laptop" not in rep1_raw and "laptop" not in rep1_raw
-    rep1 = json.loads(rep1_raw)
+    rep1 = json.loads(rep1_raw)["report"]
     assert cvc.validate_vault_report(rep1, expected_source="desktop")[1] is None
     assert rep1["status"] == "failed"
 
     # Case 2: Valid structured partial carrying poisoned free-text `reason`, poisoned `errors`, poisoned dir `error`,
     #         and sync-only `"warnings"` in `truncated_fields` -> host renders fixed Chinese template, strips free text,
-    #         filters `truncated_fields` to report enum, and ZERO `"vault/sources/laptop"` appears anywhere in vault.json!
-    poisoned_partial = make_v2_sync_result(
+    #         filters `truncated_fields` to report enum, and ZERO `"vault/sources/laptop"` appears anywhere in the status file!
+    poisoned_partial = make_sync_result(
         "__RUN_ID__",
         source="desktop",
         outcome="partial",
@@ -1499,13 +1506,13 @@ def test_r10_group3_no_free_text_passthrough_in_anomalies_and_truncated_fields(t
         pct_faults={"desktop": {"sync_json": poisoned_partial, "sync_rc": 0, "write_run_marker": True}},
     )
     assert r2.returncode != 0  # partial returns non-zero
-    rep2_raw = p["report_path"].read_text(encoding="utf-8")
+    rep2_raw = (p["web_dir"] / "status" / "desktop.json").read_text(encoding="utf-8")
     assert "vault/sources/laptop" not in rep2_raw
     assert "laptop" not in rep2_raw
     assert "SECRET LEAK" not in rep2_raw
-    rep2 = json.loads(rep2_raw)
+    rep2 = json.loads(rep2_raw)["report"]
     assert cvc.validate_vault_report(rep2, expected_source="desktop")[1] is None
-    assert rep2["status"] == "partial" and rep2["ok"] is False
+    assert rep2["status"] == "partial" and rep2["ok"] is False, (rep2, r2.stderr)
     assert rep2["anomalies"][0]["dir"] == "/data/projects"
     assert rep2["anomalies"][0]["reason"] == "本轮删除 30 个文件，超过阈值 20"
     assert rep2["truncated_fields"] == ["anomalies"]
@@ -1567,7 +1574,7 @@ def test_r11_item1_host_rejects_nested_and_overlapping_pct_mounts_all_volume_for
     )
     r_ok = run_snap(p_ok, now_ts=t0)
     assert r_ok.returncode == 0, r_ok.stderr
-    assert read_json(p_ok["report_path"])["status"] == "backed_up"
+    assert round_record(p_ok)["status"] == "backed_up"
 
 
 def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(tmp_path: Path) -> None:
@@ -1597,7 +1604,7 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         "container_cgroup_prefix",
         "lxc-info",
         ".code-vault-run",
-        "不做报告签名",
+        "不做结果签名",
         "TimeoutStartSec=2400",
         '"sync_timeout_seconds": 900',
         "codevault:complete",
@@ -1812,8 +1819,6 @@ sys.exit(mod.main())
                 "keep_env": True,
                 "respect_gitignore": True,
                 "every_minutes": 20,
-                "keep_all_days": 7,
-                "keep_daily_days": 30,
             },
         },
     )
@@ -2038,17 +2043,15 @@ def test_r12_oversized_pct_conf_snap_json_and_admin_param_fail_closed(
     assert corrupt is True and err is not None and "exceeds" in err.lower()
 
 
-def test_r13_host_state_pending_report_limits_and_readme_desktop_user_precheck(
+def test_r13_host_state_size_limit_and_readme_has_no_pc_report_or_retention_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Round 13:
     1) Host state write enforces MAX_HOST_STATE_BYTES: exact limit succeeds & reloads cleanly; +1B fails & preserves file.
-    2) send_report_via_container & _flush_pending_report reject payloads > MAX_REPORT_BYTES BEFORE calling pct.
-    3) README.md Step 1C checks DESKTOP_USER and resolves actual primary group via `id -gn "$DESKTOP_USER"`
-       STRICTLY BEFORE useradd / safe_mkdir_tracked, and uses "$DESKTOP_GROUP" for vault-request.
+    2) README.md matches the design: Step 1C makes no report or request folder on the computer, and neither the
+       computer's config nor snap.json carries retention or report settings (retention is fixed in the code).
     """
     snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r13_mod")
-    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_r13_snap_mod")
 
     # 1) Host state exact boundary vs +1B
     st_path = tmp_path / "desktop.json"
@@ -2059,8 +2062,6 @@ def test_r13_host_state_pending_report_limits_and_readme_desktop_user_precheck(
         "last_run_id": "run_r13_host",
         "last_snapshot_creation": 1797150000,
         "last_attempt_ts": 1797150000,
-        "unreachable_since_last_report": {"count": 0, "first": None, "last": None},
-        "pending_report": None,
     }
     exact_len = len((json.dumps(cand_st, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
@@ -2076,118 +2077,14 @@ def test_r13_host_state_pending_report_limits_and_readme_desktop_user_precheck(
         loaded, corrupt, err = snap_mod.load_host_state(str(st_path))
     assert not corrupt and err is None and loaded["last_run_id"] == "run_r13_host"
 
-    # 2) send_report_via_container & _flush_pending_report reject > MAX_REPORT_BYTES without calling pct
-    pct_spy_log = tmp_path / "pct_spy.log"
-    pct_spy = tmp_path / "pct_spy.sh"
-    pct_spy.write_text(f"#!/bin/sh\necho CALLED >> '{pct_spy_log}'\nexit 0\n", encoding="utf-8")
-    pct_spy.chmod(0o755)
-    fake_cfg = {
-        "ctid": 120,
-        "container_sync_bin": "/usr/local/bin/code-vault-sync",
-        "report_timeout_seconds": 30,
-    }
-    fake_src = {"name": "desktop", "container_user": "vs-desktop"}
-
-    err_send = snap_mod.send_report_via_container(
-        pct_bin=str(pct_spy),
-        cfg=fake_cfg,
-        src_cfg=fake_src,
-        run_id="run_r13_bigrep",
-        payload_bytes=b"x" * (cvc.MAX_REPORT_BYTES + 1),
-    )
-    assert err_send is not None and "exceeds" in err_send.lower()
-    assert not pct_spy_log.exists(), "pct MUST NOT be invoked for oversized report payload"
-
-    err_exact_send = snap_mod.send_report_via_container(
-        pct_bin=str(pct_spy),
-        cfg=fake_cfg,
-        src_cfg=fake_src,
-        run_id="run_r13_okrep",
-        payload_bytes=b"x" * cvc.MAX_REPORT_BYTES,
-    )
-    assert err_exact_send is None
-    assert pct_spy_log.read_text(encoding="utf-8").splitlines() == ["CALLED"]
-    pct_spy_log.unlink()
-
-    st_pending = dict(cand_st)
-    st_pending["pending_report"] = {
-        "run_id": "run_r13_bigpend",
-        "blob": "a" * (cvc.MAX_REPORT_BYTES + 100),
-    }
-    st_pending_path = tmp_path / "pending_state.json"
-    snap_mod.save_host_state(str(st_pending_path), st_pending)
-    warns: list[str] = []
-    snap_mod._flush_pending_report(
-        pct_bin=str(pct_spy),
-        cfg=fake_cfg,
-        src_cfg=fake_src,
-        state=st_pending,
-        state_path=str(st_pending_path),
-        state_corrupt=False,
-        host_warnings=warns,
-    )
-    assert not pct_spy_log.exists()
-    assert st_pending["pending_report"] is None
-    assert any("exceeds" in w.lower() for w in warns)
-
-    # 3) README.md Step 1C: DESKTOP_USER + primary group check MUST precede useradd & safe_mkdir_tracked!
+    # 2) README.md: no report or request folder on the computer; no retention or report settings anywhere.
     readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
     step_1c = readme.split("### 步骤 1C：", 1)[1].split("### 步骤 2：", 1)[0]
-    idx_desk_req = step_1c.find("DESKTOP_USER=")
-    idx_desk_id = step_1c.find('id "$DESKTOP_USER"')
-    idx_desk_grp = step_1c.find('id -gn "$DESKTOP_USER"')
-    idx_useradd = step_1c.find("useradd ")
-    idx_mkdir = step_1c.find("safe_mkdir_tracked ")
-    assert idx_desk_req > 0 and idx_desk_id > idx_desk_req and idx_desk_grp > idx_desk_id
-    assert idx_desk_grp < idx_useradd and idx_desk_grp < idx_mkdir
-    assert 'safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 "$DESKTOP_USER" "$DESKTOP_GROUP"' in step_1c
-    assert 'safe_mkdir_tracked /var/lib/zfs-autosnap/vault-request 0755 "$DESKTOP_USER" "$DESKTOP_USER"' not in step_1c
-
-    # Real bash check of the Step 1C DESKTOP_USER precheck snippet: unset fails, nonexistent fails, real user resolves group!
-    bash_block = step_1c.split("```bash\n", 1)[1].split("\n```", 1)[0]
-    precheck_lines = []
-    for ln in bash_block.splitlines():
-        if ln.startswith("if [[ -e /var/lib/zfs-autosnap/install-manifest.json"):
-            break
-        precheck_lines.append(ln)
-    precheck_snippet = "\n".join(precheck_lines) + '\nprintf "%s:%s\\n" "$DESKTOP_USER" "$DESKTOP_GROUP"\n'
-
-    r_unset = subprocess.run(
-        ["/usr/bin/bash", "-c", precheck_snippet],
-        env={"PATH": "/usr/bin:/bin"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_unset.returncode != 0 and "DESKTOP_USER" in r_unset.stderr
-
-    r_baduser = subprocess.run(
-        ["/usr/bin/bash", "-c", precheck_snippet],
-        env={"PATH": "/usr/bin:/bin", "DESKTOP_USER": "nonexistent_snapui_user_99999"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_baduser.returncode != 0
-
-    # Real user with primary group differing from username (e.g. `nobody` -> `nogroup` on Debian/Ubuntu) or current user
-    import grp
-    import pwd
-
-    pw_cur = pwd.getpwuid(os.getuid())
-    expected_grp = grp.getgrgid(pw_cur.pw_gid).gr_name
-    r_ok = subprocess.run(
-        ["/usr/bin/bash", "-c", precheck_snippet],
-        env={"PATH": "/usr/bin:/bin", "DESKTOP_USER": pw_cur.pw_name},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    assert r_ok.returncode == 0, r_ok.stderr
-    assert r_ok.stdout.strip() == f"{pw_cur.pw_name}:{expected_grp}"
+    assert "safe_mkdir_tracked /var/lib/zfsbackup " in step_1c
+    for gone in ("/var/lib/zfs-autosnap/vault ", "vault-request", "DESKTOP_USER"):
+        assert gone not in step_1c, gone
+    for gone in ("keep_all_days", "keep_daily_days", "report_timeout_seconds", "vault.json", "zfs-vault-agent report"):
+        assert gone not in readme, gone
 
 
 def test_r17_wall_clock_jumps_keep_history_log_drift_and_stay_backed_up(
@@ -2228,7 +2125,7 @@ def test_r17_wall_clock_jumps_keep_history_log_drift_and_stay_backed_up(
     st_a2 = read_json(p_a["host_state"])
     assert "prune_hold" not in st_a2 and "clock_baseline" not in st_a2
     assert st_a2["age_clock"]["seconds"] == 600
-    rep_a2 = read_json(p_a["report_path"])
+    rep_a2 = round_record(p_a)
     assert rep_a2["status"] == "backed_up" and rep_a2["ok"] is True
     log_lines = read_logger_lines(p_a["snap_log"])
     assert any("wall clock drift" in " ".join(entry).lower() for entry in log_lines), log_lines
@@ -2259,7 +2156,7 @@ def test_r17_wall_clock_jumps_keep_history_log_drift_and_stay_backed_up(
         assert "vault" in snaps_b3[old_name]["holds"]
     assert len(snaps_b3) == 3
     assert not any(c[0] in ("destroy", "release") for c in zfs_b3["history"])
-    rep_b3 = read_json(p_b["report_path"])
+    rep_b3 = round_record(p_b)
     assert rep_b3["status"] == "backed_up" and rep_b3["ok"] is True
 
 
@@ -2267,7 +2164,8 @@ def test_r17_max_prune_per_run_6_legacy_state_ignored_and_approve_clock_removed(
     tmp_path: Path,
 ) -> None:
     """R17:
-    1) Hard delete cap MAX_PRUNE_PER_RUN == 6 still holds with monotonic age_clock: 10 expired -> 6 then 4.
+    1) Hard delete cap MAX_PRUNE_PER_RUN == 6 still holds with monotonic age_clock: 10 points of one old day,
+       9 of them prunable (the day's latest stays for ever) -> 6 then 3.
     2) Legacy state files carrying `prune_hold` and `clock_baseline` are loaded cleanly and ignored.
     3) Deleted `approve-clock` subcommand exits with code 2.
     """
@@ -2285,9 +2183,9 @@ def test_r17_max_prune_per_run_6_legacy_state_ignored_and_approve_clock_removed(
     zfs_cap = fakezfs.load_state(str(p_cap["zfs_state"]))
     cap_recs: dict[str, Any] = {}
     for i in range(10):
-        ts_old = t0 - (45 - i) * 86400
-        age_old = i * 86400
-        sname = f"code-202610{i + 1:02d}-100000"
+        ts_old = t0 - 45 * 86400 + i * 600
+        age_old = i * 600
+        sname = f"code-20261029-1{i}0000"
         fakezfs.add_snapshot(
             zfs_cap,
             "vault/sources/desktop",
@@ -2321,8 +2219,8 @@ def test_r17_max_prune_per_run_6_legacy_state_ignored_and_approve_clock_removed(
         p_cap["host_state"],
         {
             "snapshots": cap_recs,
-            "last_snapshot_creation": t0 - 36 * 86400,
-            "last_snapshot_age_clock": 9 * 86400,
+            "last_snapshot_creation": t0 - 45 * 86400 + 9 * 600,
+            "last_snapshot_age_clock": 9 * 600,
             "age_clock": {
                 "seconds": 45 * 86400,
                 "boot_id": "11111111-2222-3333-4444-555555555555",
@@ -2346,8 +2244,9 @@ def test_r17_max_prune_per_run_6_legacy_state_ignored_and_approve_clock_removed(
     assert r_c2.returncode == 0, r_c2.stderr
     zfs_c2 = fakezfs.load_state(str(p_cap["zfs_state"]))
     destroys_c2 = [c for c in zfs_c2["history"] if c[0] == "destroy"]
-    assert len(destroys_c2) == 10  # 6 + remaining 4
-    assert len(zfs_c2["datasets"]["vault/sources/desktop"]["snapshots"]) == 2
+    assert len(destroys_c2) == 9  # 6 + remaining 3
+    remaining = {s["name"] for s in zfs_c2["datasets"]["vault/sources/desktop"]["snapshots"]}
+    assert len(remaining) == 3 and "code-20261029-190000" in remaining  # the old day's latest + 2 new
 
 
 def test_r15_run_source_no_prune_only_processes_target_and_readme_section8_simplified(
@@ -2356,7 +2255,7 @@ def test_r15_run_source_no_prune_only_processes_target_and_readme_section8_simpl
     """Verify:
     1) README Section 8 is simplified to monotonic retention + clock note (no reset script / approve-clock / NTP gate).
     2) `code-vault-snap run --source desktop --no-prune` ONLY processes `desktop`, skips cleanup on `desktop`,
-       and NEVER syncs or prunes `laptop` (even if `laptop` has 40-day expired snapshots)!
+       and NEVER syncs or prunes `laptop` (even if `laptop` has a prunable 40-day-old point)!
     """
     readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
     assert "## 八、保留期与时钟说明" in readme
@@ -2377,45 +2276,47 @@ def test_r15_run_source_no_prune_only_processes_target_and_readme_section8_simpl
     (ctx["sources"]["desktop"]["remote_data"] / "projects" / "d.py").write_text("d1\n", encoding="utf-8")
     (ctx["sources"]["laptop"]["remote_data"] / "code" / "l.py").write_text("l1\n", encoding="utf-8")
 
-    # Pre-seed 40-day monotonically expired snapshots on BOTH desktop and laptop!
+    # Pre-seed two points of one day 40 days ago on BOTH desktop and laptop: the earlier one is past the 7 days and
+    # not its day's latest, so a round WITH pruning would delete it.
     z2 = fakezfs.load_state(str(ctx["zfs_state"]))
     for sname_src, ds_name, txg_i in (("desktop", "vault/sources/desktop", 101), ("laptop", "vault/sources/laptop", 201)):
-        ts_old = t_now - 40 * 86400
-        old_s = f"code-20261101-0{txg_i % 10}0000"
-        fakezfs.add_snapshot(
-            z2,
-            ds_name,
-            old_s,
-            creation=ts_old,
-            guid=f"G_{sname_src}",
-            createtxg=txg_i,
-            holds={"vault": ts_old},
-            properties={
-                "codevault:complete": "1",
-                "codevault:run_id": f"r_{sname_src}",
-                "codevault:age_lo": "0",
-                "codevault:age_clock": "0",
-            },
-        )
+        recs: dict[str, Any] = {}
+        for k, age_v in enumerate((0, 600)):
+            ts_old = t_now - 40 * 86400 + age_v
+            old_s = f"code-20261101-0{txg_i % 10}{k}000"
+            fakezfs.add_snapshot(
+                z2,
+                ds_name,
+                old_s,
+                creation=ts_old,
+                guid=f"G_{sname_src}_{k}",
+                createtxg=txg_i + k,
+                holds={"vault": ts_old},
+                properties={
+                    "codevault:complete": "1",
+                    "codevault:run_id": f"r_{sname_src}_{k}",
+                    "codevault:age_lo": str(age_v),
+                    "codevault:age_clock": str(age_v),
+                },
+            )
+            recs[old_s] = {
+                "name": old_s,
+                "creation": ts_old,
+                "createtxg": txg_i + k,
+                "guid": f"G_{sname_src}_{k}",
+                "run_id": f"r_{sname_src}_{k}",
+                "complete": True,
+                "age_lo": age_v,
+                "age_clock": age_v,
+                "stamp_pending": False,
+                "held": True,
+            }
         write_json(
             ctx["sources"][sname_src]["host_state"],
             {
-                "snapshots": {
-                    old_s: {
-                        "name": old_s,
-                        "creation": ts_old,
-                        "createtxg": txg_i,
-                        "guid": f"G_{sname_src}",
-                        "run_id": f"r_{sname_src}",
-                        "complete": True,
-                        "age_lo": 0,
-                        "age_clock": 0,
-                        "stamp_pending": False,
-                        "held": True,
-                    }
-                },
-                "last_snapshot_creation": ts_old,
-                "last_snapshot_age_clock": 0,
+                "snapshots": recs,
+                "last_snapshot_creation": t_now - 40 * 86400 + 600,
+                "last_snapshot_age_clock": 600,
                 "age_clock": {
                     "seconds": 40 * 86400,
                     "boot_id": "11111111-2222-3333-4444-555555555555",
@@ -2430,14 +2331,14 @@ def test_r15_run_source_no_prune_only_processes_target_and_readme_section8_simpl
     )
     assert rc_np == 0, e_np
     z2_after = fakezfs.load_state(str(ctx["zfs_state"]))
-    # Desktop got a fresh snapshot (1 -> 2), ZERO snapshots destroyed!
-    assert len(z2_after["datasets"]["vault/sources/desktop"]["snapshots"]) == 2
-    # Laptop was NOT touched at all (still 1 expired snapshot, 0 pct calls for laptop)!
-    assert len(z2_after["datasets"]["vault/sources/laptop"]["snapshots"]) == 1
+    # Desktop got a fresh snapshot (2 -> 3), ZERO snapshots destroyed!
+    assert len(z2_after["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
+    # Laptop was NOT touched at all (still its 2 old points, 0 pct calls for laptop)!
+    assert len(z2_after["datasets"]["vault/sources/laptop"]["snapshots"]) == 2
     assert not any(c[0] in ("destroy", "release") for c in z2_after["history"])
     pct_calls = [json.loads(ln) for ln in ctx["pct_log"].read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert all(c["source"] == "desktop" for c in pct_calls)
-    assert read_json(ctx["sources"]["desktop"]["report_path"])["status"] == "backed_up"
+    assert round_record(ctx, "desktop")["status"] == "backed_up"
 
 
 def test_r16_bug3_state_zfs_inconsistency_fails_even_with_no_prune(tmp_path: Path) -> None:
@@ -2464,7 +2365,7 @@ def test_r16_bug3_state_zfs_inconsistency_fails_even_with_no_prune(tmp_path: Pat
         argv = ["run", "--source", "desktop", "--no-prune"] if mode == "no_prune" else None
         res = run_snap(p, now_ts=t0 + 1200, argv=argv)
         assert res.returncode != 0, f"{mode}: inconsistent state MUST exit non-zero!"
-        rep = read_json(p["report_path"])
+        rep = round_record(p)
         assert rep["status"] == "failed" and rep["ok"] is False, f"{mode}: got {rep['status']}"
         assert not any(c[0] == "destroy" for c in fakezfs.load_state(str(p["zfs_state"]))["history"])
 
@@ -2484,5 +2385,5 @@ def test_r16_bug3_state_zfs_inconsistency_fails_even_with_no_prune(tmp_path: Pat
         argv = ["run", "--source", "desktop", "--no-prune"] if mode == "no_prune" else None
         res = run_snap(p, now_ts=t0 + 1200, argv=argv)
         assert res.returncode != 0, f"{mode}: missing live vault hold MUST fail!"
-        rep = read_json(p["report_path"])
+        rep = round_record(p)
         assert rep["status"] == "failed" and rep["ok"] is False

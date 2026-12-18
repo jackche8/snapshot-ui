@@ -30,11 +30,7 @@ class Settings:
     admin: str = field(default_factory=lambda: os.environ.get("ZFS_AUTOSNAP_ADMIN", "/usr/local/sbin/zfs-autosnap-admin"))
     config_path: str = field(default_factory=lambda: os.environ.get("ZFS_AUTOSNAP_CONFIG", "/etc/zfs-autosnap/config.json"))
     status_path: str = field(default_factory=lambda: os.environ.get("ZFS_AUTOSNAP_STATUS", "/var/lib/zfs-autosnap/status.json"))
-    vault_path: str = field(default_factory=lambda: os.environ.get("ZFS_VAULT_REPORT", "/var/lib/zfs-autosnap/vault/vault.json"))
-    vault_request_dir: str = field(
-        default_factory=lambda: os.environ.get("ZFS_VAULT_REQUEST_DIR", "/var/lib/zfs-autosnap/vault-request")
-    )
-    # 加入命令写下的标记：有它表示保险库目录改由 PVE 页面管理（内容是页面地址）
+    # 加入命令写下的标记，内容是 PVE 保险库页面的地址
     vault_managed_path: str = field(
         default_factory=lambda: os.environ.get("ZFS_VAULT_MANAGED", "/etc/zfs-autosnap/vault-managed.json")
     )
@@ -55,7 +51,6 @@ class Settings:
     )
     # 规则常量
     stale_seconds: int = 20 * 60
-    vault_max_age: int = 3 * 3600
     # 递归扫描上限
     scan_max_dirs: int = field(default_factory=lambda: int(os.environ.get("SNAPSHOT_UI_SCAN_MAX_DIRS", "20000")))
     scan_max_seconds: float = field(default_factory=lambda: float(os.environ.get("SNAPSHOT_UI_SCAN_MAX_SECONDS", "8")))

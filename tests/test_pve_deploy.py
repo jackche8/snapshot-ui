@@ -99,12 +99,26 @@ elif verb == "exec":
     ct_root = os.path.join(os.environ["FAKE_CT_ROOT"], ctid)
     if cmd[:2] == ["/bin/bash", "-c"] and cmd[3:5] == ["code-vault-enroll", ""]:   # code-vault-intake's CT_HELPER
         hverb, hargs = cmd[5], cmd[6:]
+        if os.environ.get("FAKE_PCT_FAIL_HELPER") == hverb:              # as when the container's disk is full
+            print("failed: " + hverb, file=sys.stderr)
+            sys.exit(1)
         files = {"read-sync": "etc/code-vault/sync.json",
                  "read-state": "var/lib/code-vault-sync/%s/sync-state.json" % (hargs[0] if hargs else "")}
         if hverb in files:
             path = os.path.join(ct_root, files[hverb])
             if os.path.isfile(path):
                 print(open(path).read(), end="")
+            else:
+                rc = 1
+        elif hverb == "write-state":                                      # the whole file, its mode kept
+            path = os.path.join(ct_root, "var/lib/code-vault-sync/%s/sync-state.json" % hargs[0])
+            if os.path.isfile(path):
+                data = sys.stdin.read()
+                with open(path + ".new", "w") as fh:
+                    fh.write(data)
+                os.chmod(path + ".new", os.stat(path).st_mode & 0o7777)
+                os.replace(path + ".new", path)
+                state.setdefault("state_written", []).append([hargs[0], data])
             else:
                 rc = 1
         elif hverb == "browse-audit":
@@ -285,6 +299,10 @@ class Pve:
         fn(state)
         write_json(self.state_path, state)
 
+    def edit_snap_json(self, **changes: Any) -> None:
+        path = self.conf / "snap.json"
+        write_json(path, {**read_json(path), **changes})
+
     def existing_vault(self) -> None:
         """A host as the hand-written README leaves it: one computer, sync container 120, timer enabled and running."""
         write_json(self.conf / "snap.json", {
@@ -358,21 +376,36 @@ def _password(out: str) -> str | None:
     return None
 
 
+RETIRED_SNAP_KEYS = ("keep_all_days", "keep_daily_days_floor", "report_timeout_seconds")
+
+
 def test_install_on_an_existing_vault_changes_no_dataset_and_keeps_the_old_programs(pve: Pve) -> None:
     pve.existing_vault()
+    pve.edit_snap_json(report_timeout_seconds=60)
+    (pve.conf / "snap.json").chmod(0o640)
     before = (pve.conf / "snap.json").read_bytes()
     res = pve.install()
     assert res.returncode == 0, res.stdout + res.stderr
     state = pve.state
 
-    # No ZFS write of any kind, no container destroyed, snap.json untouched.
-    assert pve.verbs("zfs") <= {"list"}
+    # No ZFS write of any kind (the only zfs verb is list), no container destroyed.
+    assert pve.verbs("zfs") == {"list"}
     assert not {"destroy", "rollback", "restore", "unlock"} & pve.verbs("pct")
-    assert (pve.conf / "snap.json").read_bytes() == before
-
-    # The old programs are kept, the new ones are in place on the host and in the sync container.
+    # snap.json loses only the retired retention floors and report timeout (the new code-vault-snap refuses them); the
+    # original is kept with the programs, and the file keeps its mode.
     record = read_json(pve.conf / "web.json")
     backup = pve.root / record["first_backup"].lstrip("/")
+    assert (backup / "host" / "snap.json").read_bytes() == before
+    assert read_json(pve.conf / "snap.json") == {k: v for k, v in json.loads(before).items() if k not in RETIRED_SNAP_KEYS}
+    assert stat.S_IMODE((pve.conf / "snap.json").stat().st_mode) == 0o640
+    assert "[完成] /etc/code-vault/snap.json 去掉了旧版的 keep_all_days、keep_daily_days_floor、report_timeout_seconds" in res.stdout
+    snap = load_script_module(SYSTEM_DIR / "code-vault-snap", "code_vault_snap_upgrade_test")
+    assert snap.load_snap_config(str(pve.conf / "snap.json"))[1] is None, "the new code-vault-snap accepts it"
+    # The sync container's copy of the computer's config loses keep_* (the migration; the new sync refuses them).
+    assert read_json(pve.root / "ct/120/var/lib/code-vault-sync/desktop/sync-state.json") == {
+        "last_valid_vault_config": {k: v for k, v in PC_VAULT.items() if k not in ("keep_all_days", "keep_daily_days")}}
+
+    # The old programs are kept, the new ones are in place on the host and in the sync container.
     assert (backup / "host" / "code-vault-snap").read_bytes() == f3d("code-vault-snap")
     assert (backup / "ct" / "code-vault-sync").read_bytes() == f3d("code-vault-sync")
     assert (backup / "snapshots-desktop.txt").read_text().splitlines() == state["snapshots"]["vault/sources/desktop"]
@@ -396,8 +429,9 @@ def test_install_on_an_existing_vault_changes_no_dataset_and_keeps_the_old_progr
     with tarfile.open(pve.root / "ct/121/opt/snapshot-ui.tar") as tar:
         names = tar.getnames()
     assert "vault_web/server.py" in names and "web/pve/index.html" in names and "deploy/pc/join.py" in names
+    assert "deploy/pc/upgrade.py" in names
     assert not [n for n in names if "code-vault-sync" in n or "code-vault-snap" in n or "code-vault-intake" in n
-                or "pull_key" in n or "__pycache__" in n]
+                or "pull_key" in n or "__pycache__" in n or n.split("/")[0] == "snapshot_ui"]
     assert (pve.root / "ct/121/etc/vault-web.env").read_text() == (
         "VAULT_WEB_LISTEN=0.0.0.0:8080\nVAULT_WEB_PUBLIC_URL=http://192.168.1.61:8080\n")
 
@@ -418,9 +452,13 @@ def test_install_can_be_repeated_and_remembers_its_answers(pve: Pve) -> None:
     record = read_json(pve.conf / "web.json")
     password = pve.state["cts"]["121"]["password"]
 
+    snap_json = (pve.conf / "snap.json").read_bytes()
     again = pve.run("install.sh")  # no parameters this time: they come from web.json
     assert again.returncode == 0, again.stdout + again.stderr
     state = pve.state
+    assert (pve.conf / "snap.json").read_bytes() == snap_json and "去掉了旧版的" not in again.stdout
+    assert [name for name, _data in state["state_written"]] == ["desktop"], "the cached config is cleaned once"
+    assert "programs-swap-unfinished" not in str(pve.files())
     assert sum(1 for entry in state["pct_log"] if entry[0] == "create") == 1
     assert sum(1 for entry in state["pct_log"] if entry[0] == "set") == 1
     assert state["users"].count("cvgate") == 1
@@ -452,8 +490,10 @@ def test_install_on_a_fresh_host_creates_only_the_parent_dataset_and_a_config_th
     snap = load_script_module(SYSTEM_DIR / "code-vault-snap", "code_vault_snap_deploy_test")
     cfg, err = snap.load_snap_config(str(pve.conf / "snap.json"))
     assert err is None, err
-    assert cfg["sources"] == {} and cfg["keep_all_days"] == 7 and cfg["keep_daily_days_floor"] == 30
+    assert cfg["sources"] == {} and not set(RETIRED_SNAP_KEYS) & set(read_json(pve.conf / "snap.json"))
+    assert f"[写入] /etc/code-vault/snap.json（还没有电脑）。保留规则：{CVC.RETENTION_TEXT}" in res.stdout
     assert read_json(pve.conf / "web.json")["installed_as"] == "fresh"
+    assert [f.read_bytes() for f in pve.var.glob("backup/*/host/snap.json")] == [(pve.conf / "snap.json").read_bytes()]
 
 
 @pytest.mark.parametrize("env, needle", [
@@ -721,8 +761,13 @@ def test_install_on_f3d0b72_migrates_before_the_new_programs_and_sets_up_live_br
     assert ct["browse"] == {"desktop": "ok"} and "/var/lib/code-vault-browse" in ct["dirs"]
     assert ct["browsed"] == ["vb-desktop"] and "[试列] desktop：以 vb-desktop 的身份列出了根目录" in out
     # Nothing to run on the computers: the next step is to look at the selections the migration wrote.
-    step = next(line for line in out.splitlines() if line.startswith("下一步："))
-    assert "核对每台电脑的勾选" in step and "已有的电脑上不用运行任何命令" in step and "运行生成的命令" not in step
+    lines = out.splitlines()
+    i = next(n for n, line in enumerate(lines) if line.startswith("下一步："))
+    assert "核对每台电脑的勾选" in lines[i] and "在每台已经加入的电脑上运行" in lines[i] and "运行生成的命令" not in lines[i]
+    assert lines[i + 1].strip() == ("cd <代码目录> && git pull && sudo python3 deploy/pc/upgrade.py && "
+                                    "systemctl --user restart snapshot-ui.service")
+    assert "运行之前那台电脑照常备份：用同步容器里存着的它上次的设置" in lines[i + 2]
+    assert f"保留规则：{CVC.RETENTION_TEXT}" in lines[i + 3]
     for unit in ("code-vault-live.socket", "code-vault-live.service"):
         assert (pve.units / unit).read_bytes() == (DEPLOY / unit).read_bytes()
     assert (pve.sbin / "code-vault-live").read_bytes() == (SYSTEM_DIR / "code-vault-live").read_bytes()
@@ -813,82 +858,49 @@ def _programs(pve: Pve) -> dict[str, str]:
     return out
 
 
-def _next_round(pve: Pve, f3_dir: Path, tmp: Path) -> dict[str, Any]:
-    """The timer's next round with exactly the programs the install left on the host and in the sync container, and the
-    page document and enrolment record it left: real code-vault-snap and code-vault-sync (each with the common beside
-    it), the computer, ssh and zfs as in test_rejoin_then_round (its computer, with the document the migration writes
-    for that computer at the revision this install reached; none when the host has none, as after a rollback)."""
+def _next_round(pve: Pve, f3_dir: Path, tmp: Path, *, pc_upgraded: bool = False) -> dict[str, Any]:
+    """The timer's next due round with exactly the programs the install (or rollback) left on the host and in the sync
+    container, and the page document it left: real code-vault-snap and code-vault-sync (each with the common beside it),
+    the computer, ssh and zfs as in test_rejoin_then_round.  Production before it: a round with f3d0b72 on both sides
+    (the computer's settings cached, one snapshot); then, when this install's migration cleaned the sync container's
+    cached config, the same migration on that host (World.install_new); then the page's document at the revision this
+    host has (none when it has none, as after a rollback).  The computer keeps f3d0b72's agent and settings unless
+    pc_upgraded: then it has the new agent and its settings without keep_* (what deploy/pc/upgrade.py leaves)."""
     host, ct = tmp / "host", tmp / "ct"
     for d, where, names in ((host, pve.sbin, HOST_PROGRAMS), (ct, pve.root / "ct/120/usr/local/bin", CT_PROGRAMS)):
         d.mkdir(parents=True)
         for name in names:
             shutil.copy2(where / name, d / name)
     w = World(tmp / "world", f3_dir)
+    seed = w.round(T_SEED, old=True)
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    cached = read_json(pve.root / "ct/120/var/lib/code-vault-sync/desktop/sync-state.json")["last_valid_vault_config"]
+    if "keep_all_days" not in cached:
+        w.install_new()
     doc = pve.var / "web" / "config" / "desktop.json"
+    page = w.web / "config" / "desktop.json"
     if doc.exists():
         selection, err = CVC.selection_from_vault_config(ROUND_PC, root="/data")
         assert err is None, err
-        write_json(w.web / "config" / "desktop.json", CVC.selection_document(selection, read_json(doc)["revision"],
-                                                                              "2026-12-14T00:00:00Z"))
+        write_json(page, CVC.selection_document(selection, read_json(doc)["revision"], "2026-12-14T00:00:00Z"))
+    elif page.exists():
+        page.unlink()
     write_json(w.web / "sources" / "desktop.json", {"root": "/data", "host": "192.0.2.10", "port": 22})
-    proc = w.round(T_SEED, host=host, ct=ct)
+    if pc_upgraded:
+        for name in ("zfs-vault-agent", "code_vault_common.py"):
+            shutil.copy2(SYSTEM_DIR / name, w.agent.parent / name)
+        cfg = read_json(w.pc_config)
+        write_json(w.pc_config, {**cfg, "vault": {k: v for k, v in cfg["vault"].items()
+                                                  if k not in ("keep_all_days", "keep_daily_days")}})
+    w.put("projects/app/next.txt", "next\n")
+    proc = w.round(T_SEED + 25 * 60, host=host, ct=ct)
     status = w.web / "status" / "desktop.json"
-    return {"rc": proc.returncode, "out": proc.stdout + proc.stderr, "report": read_json(w.report) if w.report.exists() else {},
-            "snapshots": w.snapshots(), "applied": read_json(status).get("applied_revision") if status.exists() else None}
-
-
-# (what fails, how; where it stops; what the rounds run then (the states of tests/test_install_order_rounds.py))
-MID_FAILURES = {
-    "host_common": ("blocked", "/usr/local/sbin/code_vault_common.py", "写不进 /usr/local/sbin/code_vault_common.py",
-                    {"host code-vault-snap": "f3d0b72", "host code_vault_common.py": "f3d0b72",
-                     "ct code-vault-sync": "f3d0b72", "ct code_vault_common.py": "f3d0b72"}),
-    "ct_push": ("push", "/usr/local/bin/.code_vault_common.py.install-new", "推不进容器 120 的 /usr/local/bin/code_vault_common.py",
-                {"host code-vault-snap": "f3d0b72", "host code_vault_common.py": "v2",
-                 "ct code-vault-sync": "f3d0b72", "ct code_vault_common.py": "f3d0b72"}),
-    "host_snap": ("blocked", "/usr/local/sbin/code-vault-snap", "写不进 /usr/local/sbin/code-vault-snap",
-                  {"host code-vault-snap": "f3d0b72", "host code_vault_common.py": "v2",
-                   "ct code-vault-sync": "v2", "ct code_vault_common.py": "v2"}),
-}
-
-
-@pytest.mark.parametrize("case", MID_FAILURES)
-def test_an_install_that_stops_after_migrating_backs_up_as_before_and_a_rerun_takes_the_right_branch(
-        pve: Pve, f3: Path, tmp_path: Path, case: str) -> None:  # noqa: F811  (f3: the fixture's value)
-    """Coordinator's ruling: whatever stops the install after the migration, the timer comes back on, the next round
-    backs up (by the computer's own config: the host still runs the f3d0b72 code-vault-snap, which does not read the
-    page's documents; the A page's one is out of the way anyway), and a rerun is a first upgrade again.  Once it
-    completes, the next round runs the page's selection and a rerun keeps it."""
-    pve.existing_vault()
-    cfg = pve.put_doc(A_DOC)
-    how, path, stop, state = MID_FAILURES[case]
-    blocker = pve.root / str(Path(path).parent).lstrip("/") / f".{Path(path).name}.install-new"
-    if how == "blocked":                          # the temporary file cannot be written: as on a full or read-only disk
-        (blocker / "x").mkdir(parents=True)
-        res = pve.install()
-        shutil.rmtree(blocker)
-    else:
-        res = pve.install(FAKE_PCT_FAIL_PUSH=path)
-    assert res.returncode != 0 and stop in res.stderr and "[完成] 迁移" in res.stdout, res.stdout + res.stderr
-    assert pve.state["active"]["code-vault-snap.timer"], "the timer is back on"
-    assert _programs(pve) == state
-    assert not list(pve.root.rglob("*.install-new")), "no half-written file is left"
-    doc = read_json(cfg)
-    assert (doc["revision"], doc["units"]) == (1, PC_SELECTION["units"]), "the computer's own folders, not the A page's"
-    assert [read_json(f) for f in pve.var.glob("backup/*/web-config/desktop.json")] == [A_DOC], "kept aside"
-    nxt = _next_round(pve, f3, tmp_path / "round1")
-    assert (nxt["rc"], nxt["report"]["status"], len(nxt["snapshots"]), nxt["applied"]) == (0, "backed_up", 1, None), nxt["out"]
-    assert nxt["snapshots"][0]["holds"] and nxt["report"]["effective_config"]["dirs"] == ROUND_PC["dirs"]
-
-    res = pve.install()
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert "首次升级：先备份这份文档，再按电脑现在的配置替换" in res.stdout
-    again = read_json(cfg)
-    assert (again["revision"], again["units"], again["globals"]) == (2, doc["units"], doc["globals"])
-    assert set(_programs(pve).values()) == {"v2"}
-    nxt = _next_round(pve, f3, tmp_path / "round2")
-    assert (nxt["rc"], nxt["report"]["status"], nxt["applied"]) == (0, "backed_up", 2), nxt["out"]
-    res = pve.install("--check")
-    assert res.returncode == 0 and "重复运行：已有 v2 勾选，不改动" in res.stdout
+    record = read_json(status).get("report") if status.exists() else None
+    report = record or (read_json(w.report) if w.report.exists() else {})
+    return {"rc": proc.returncode, "out": proc.stdout + proc.stderr, "report": report, "snapshots": w.snapshots(),
+            "applied": read_json(status).get("applied_revision") if status.exists() else None,
+            "fallback": bool(report.get("effective_config", {}).get("using_fallback_config")),
+            "pulled": w.mirror("projects/app/next.txt").is_file()}
 
 
 def test_every_program_is_put_by_renaming_a_whole_file_while_no_round_can_run(pve: Pve) -> None:

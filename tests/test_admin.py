@@ -96,9 +96,8 @@ def test_show_defaults_and_existing(
     assert payload["config"]["vault"]["dirs"] == ["/data/projects", "/data/desktop", "/data/backup"]
     assert payload["config"]["vault"]["dir_excludes"] == {}
     assert payload["config"]["vault"]["every_minutes"] == 20
-    assert payload["config"]["vault"]["keep_all_days"] == 7
-    assert payload["config"]["vault"]["keep_daily_days"] == 30
-    assert "keep_last" not in payload["config"]["vault"]
+    for retired in ("keep_last", "keep_all_days", "keep_daily_days"):
+        assert retired not in payload["config"]["vault"]
     assert payload["config"]["vault"]["keep_env"] is True
     assert payload["config"]["vault"]["respect_gitignore"] is True
 
@@ -462,8 +461,6 @@ def test_vault_dir_subcommands_dir_excludes_and_limits(
             "keep_env": True,
             "respect_gitignore": True,
             "every_minutes": 20,
-            "keep_all_days": 7,
-            "keep_daily_days": 30,
         },
     }
     write_json(config_path, base_cfg)
@@ -683,11 +680,6 @@ def test_vault_set_subcommand_bounds_and_types(
     valid_cases = [
         ("every_minutes", "10", 10),
         ("every_minutes", "1440", 1440),
-        ("keep_daily_days", "3650", 3650),
-        ("keep_all_days", "30", 30),
-        ("keep_all_days", "7", 7),
-        ("keep_daily_days", "7", 7),
-        ("keep_daily_days", "30", 30),
         ("keep_env", "false", False),
         ("keep_env", "true", True),
         ("respect_gitignore", "false", False),
@@ -700,23 +692,13 @@ def test_vault_set_subcommand_bounds_and_types(
         assert rc == 0 and p["ok"] is True, f"vault-set {key} {raw} failed: {p}"
         assert p["config"]["vault"][key] is expected if isinstance(expected, bool) else p["config"]["vault"][key] == expected
 
-    # Set keep_all_days=14 first so we can verify keep_daily_days < keep_all_days is rejected!
-    rc_ka, _ = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-set", "keep_all_days", "14"], state_path, config_path, log_path
-    )
-    assert rc_ka == 0
-
     invalid_cases = [
         ("every_minutes", "9"),
         ("every_minutes", "1441"),
         ("every_minutes", "abc"),
-        ("keep_all_days", "6"),
-        ("keep_all_days", "3651"),
-        ("keep_all_days", "60"),  # > current keep_daily_days (30)!
-        ("keep_daily_days", "6"),
-        ("keep_daily_days", "10"),  # < current keep_all_days (14)!
-        ("keep_daily_days", "3651"),
-        ("keep_last", "2"),  # REMOVED key!
+        ("keep_all_days", "7"),  # retention is fixed on the PVE, not a PC setting
+        ("keep_daily_days", "30"),
+        ("keep_last", "2"),
         ("keep_env", "yes"),
         ("respect_gitignore", "1"),
         ("floor_days", "1"),
@@ -1052,8 +1034,6 @@ def test_vault_replace_dir_atomic_success_dir_excludes_migration_and_rejection(
             "keep_env": True,
             "respect_gitignore": True,
             "every_minutes": 20,
-            "keep_all_days": 7,
-            "keep_daily_days": 30,
         },
     }
     write_json(config_path, initial)
@@ -1135,7 +1115,7 @@ def test_shared_vault_validator_parity_across_admin_agent_and_common() -> None:
     # The scripts carry no copy of their own: every validator they expose is code_vault_common's.
     for mod, names in (
         (admin_mod, ("validate_vault_config", "validate_vault_root", "validate_exclude_pattern")),
-        (agent_mod, ("validate_vault_config", "validate_vault_report", "validate_source_name", "validate_request_nonce")),
+        (agent_mod, ("validate_vault_config",)),
     ):
         for name in names:
             assert getattr(mod, name).__module__ == "code_vault_common", (mod.__name__, name)
@@ -1147,8 +1127,6 @@ def test_shared_vault_validator_parity_across_admin_agent_and_common() -> None:
         "keep_env": True,
         "respect_gitignore": True,
         "every_minutes": 20,
-        "keep_all_days": 7,
-        "keep_daily_days": 30,
     }
     cases = [
         (base, True, None),
@@ -1158,9 +1136,8 @@ def test_shared_vault_validator_parity_across_admin_agent_and_common() -> None:
         ({**base, "root": "/", "dirs": ["/data/projects"]}, False, None),
         ({**base, "root": "/home/alice/", "dirs": ["/home/alice/code"], "dir_excludes": {}}, False, None),
         ({**base, "root": "/home/alice", "dirs": ["/home/alice"], "dir_excludes": {}}, False, "/home/alice"),
-        ({**base, "keep_all_days": 14, "keep_daily_days": 14}, True, None),
-        ({**base, "keep_all_days": 6}, False, None),
-        ({**base, "keep_all_days": 30, "keep_daily_days": 14}, False, None),
+        ({**base, "keep_all_days": 7}, False, None),
+        ({**base, "keep_daily_days": 30}, False, None),
         ({**base, "keep_last": 2}, False, None),
         ({**base, "dirs": ["/data/projects/"]}, False, None),
         ({**base, "dirs": ["/data/a/../b"]}, False, None),
@@ -1203,8 +1180,6 @@ def test_vault_check_dir_unprivileged_and_overlaps(
                     "keep_env": True,
                     "respect_gitignore": True,
                     "every_minutes": 20,
-                    "keep_all_days": 7,
-                    "keep_daily_days": 30,
                 },
             },
         )
@@ -1246,8 +1221,6 @@ def test_vault_check_dir_unprivileged_and_overlaps(
                 "keep_env": True,
                 "respect_gitignore": True,
                 "every_minutes": 20,
-                "keep_all_days": 7,
-                "keep_daily_days": 30,
             },
         },
     )
@@ -1333,8 +1306,6 @@ def test_vault_preview_unprivileged_real_rsync_rules_parent_and_timeout(
                 "keep_env": True,
                 "respect_gitignore": True,
                 "every_minutes": 20,
-                "keep_all_days": 7,
-                "keep_daily_days": 30,
             },
         },
     )
@@ -1443,8 +1414,6 @@ def test_vault_custom_root_non_data_for_other_hosts(
                 "keep_env": True,
                 "respect_gitignore": True,
                 "every_minutes": 20,
-                "keep_all_days": 7,
-                "keep_daily_days": 30,
             },
         },
     )
@@ -1623,8 +1592,6 @@ def test_b9_repro_vault_preview_marks_incomplete_on_rsync_23_and_24(
                 "keep_env": True,
                 "respect_gitignore": True,
                 "every_minutes": 20,
-                "keep_all_days": 7,
-                "keep_daily_days": 30,
             },
         },
     )
@@ -1691,11 +1658,11 @@ def test_r13_config_write_size_boundary_and_constant_parity(
 ) -> None:
     """Round 13 blocker (review-snap10 #2):
     - Constant parity: zfs-autosnap, zfs-autosnap-admin, zfs-vault-agent share MAX_CONFIG_BYTES (256KiB),
-      and admin/agent/common share 64KiB vault export limit and 256KiB report limit.
+      and admin/agent/common share the 64KiB vault export limit.
     - Exact boundary (262,144 bytes): set-keep succeeds and all readers (admin/autosnap/agent) read it.
     - +1 byte overflow (262,145 bytes, exact reviewer repro 96 -> 100): MUST fail, leaving config.json AND .bak untouched!
     - Multi-byte UTF-8 boundary (char count < 262,144, UTF-8 bytes == 262,145): MUST fail!
-    - Vault export 64KiB boundary: exact 65,536 bytes (with worst-case 64B nonce) succeeds & agent serves it;
+    - Vault export 64KiB boundary: exact 65,536 bytes succeeds & agent serves it;
       65,537 bytes fails without modifying config.json or .bak!
     """
     autosnap_mod = load_script_module(SYSTEM_DIR / "zfs-autosnap", "autosnap_r13_const_mod")
@@ -1708,7 +1675,6 @@ def test_r13_config_write_size_boundary_and_constant_parity(
     assert agent_mod.MAX_CONFIG_BYTES == autosnap_mod.MAX_CONFIG_BYTES
     assert admin_mod.MAX_VAULT_CONFIG_OUT_BYTES == agent_mod.MAX_CONFIG_OUT_BYTES
     assert admin_mod.MAX_VAULT_CONFIG_OUT_BYTES == cvc_mod.MAX_REMOTE_CONFIG_BYTES
-    assert agent_mod.MAX_REPORT_BYTES == cvc_mod.MAX_REPORT_BYTES
 
     fake_data = tmp_path / "data"
     proj1 = fake_data / "p1"
@@ -1739,8 +1705,6 @@ def test_r13_config_write_size_boundary_and_constant_parity(
             "keep_env": True,
             "respect_gitignore": True,
             "every_minutes": 20,
-            "keep_all_days": 7,
-            "keep_daily_days": 30,
         },
     }
     idx = 0
@@ -1819,7 +1783,7 @@ def test_r13_config_write_size_boundary_and_constant_parity(
     assert utf8_cfg_path.read_text(encoding="utf-8") == utf8_text
     assert utf8_bak_path.read_bytes() == sentinel_bak
 
-    # 3) Vault 64KiB export boundary: vault-add-exclude hitting exact 65,536B (with 64B nonce) succeeds & agent serves it;
+    # 3) Vault 64KiB export boundary: vault-add-exclude hitting exact 65,536B succeeds & agent serves it;
     #    65,537B MUST fail without modifying config.json or .bak!
     v_cfg: dict = {
         "dirs": [str(fake_data)],
@@ -1838,15 +1802,11 @@ def test_r13_config_write_size_boundary_and_constant_parity(
             "keep_env": True,
             "respect_gitignore": True,
             "every_minutes": 20,
-            "keep_all_days": 7,
-            "keep_daily_days": 30,
         },
     }
 
     def vault_out_len(v_obj: dict) -> int:
-        probe = dict(v_obj)
-        probe["request_nonce"] = "a" * 64
-        return len(dump_utf8(probe))
+        return len(dump_utf8(v_obj))
 
     i_ex = 0
     while 65536 - vault_out_len(v_cfg["vault"]) > 240:
@@ -1876,21 +1836,17 @@ def test_r13_config_write_size_boundary_and_constant_parity(
     assert v_cfg_path.read_bytes() == v_cfg_bytes
     assert v_bak_path.read_bytes() == sentinel_bak
 
-    # 3b) Exact 65,536 bytes -> MUST succeed AND zfs-vault-agent config with 64-byte nonce MUST succeed!
+    # 3b) Exact 65,536 bytes -> MUST succeed AND zfs-vault-agent config MUST serve exactly those bytes!
     rc_ve, pay_ve = _call_admin_as_root(
         monkeypatch, capsys, ["vault-add-exclude", exact_pat], state_path, v_cfg_path, log_path
     )
     assert rc_ve == 0 and pay_ve["ok"] is True
-    req_file = tmp_path / "request"
-    req_file.write_text("n" * 64, encoding="utf-8")
     ag_proc = subprocess.run(
         [AGENT_BIN],
         env={
             "PATH": "/usr/bin:/bin",
             "SSH_ORIGINAL_COMMAND": "config",
             "ZFS_AUTOSNAP_CONFIG": str(v_cfg_path),
-            "ZFS_VAULT_REQUEST_FILE": str(req_file),
-            "ZFS_VAULT_REPORT": str(tmp_path / "vault.json"),
             "LOGGER_BIN": FAKELOGGER_BIN,
             "FAKELOGGER_LOG": str(log_path),
         },

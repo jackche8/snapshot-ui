@@ -4,9 +4,8 @@ Covers:
   - Scenarios 1–3 (B1, B2, B3) via real CLI entry point (`code-vault-snap` + fakezfs + env),
     verifiable directly on baseline commit 58ed57a (must fail there, pass here);
   - Scenario 4: wall-clock rollback never skips sync or snapshots;
-  - Section 3 cross-layer test: host rollback -> real `zfs-vault-agent` (loaded via compile+exec,
-    no system/__pycache__) -> read-only `snapshot_ui.vault` parse;
-  - Scenario 5: normal aging (Day 8 thinning, Day 35 expiry) driven by CODE_VAULT_BOOTTIME,
+  - Section 3: host rollback -> the round record for the PVE page stays valid and createtxg-ordered;
+  - Scenario 5: normal aging (all points for 7 days, then one per day for ever) driven by CODE_VAULT_BOOTTIME,
     reboot downtime excluded;
   - Scenario 6: state file loss rebuilds `age_clock` from max live snapshot `codevault:age_clock`;
   - Scenario 7: missing / invalid / future `codevault:age_clock` snapshots are kept (age=0) & logged;
@@ -32,10 +31,8 @@ import pytest
 
 import fakezfs
 from conftest import (
-    AGENT_BIN,
     CODE_VAULT_SNAP_BIN,
     FAKEZFS_BIN,
-    PROJECT_ROOT,
     SYSTEM_DIR,
     load_script_module,
     read_json,
@@ -44,19 +41,11 @@ from conftest import (
 )
 from test_vault_snap import (
     _build_snap_env,
-    make_v2_sync_result,
+    make_sync_result,
+    round_record,
     run_snap,
     setup_single_snap_env,
 )
-
-
-def _load_agent_compile_exec() -> dict[str, Any]:
-    """Load system/zfs-vault-agent via compile+exec so system/__pycache__ is NEVER created."""
-    src_path = SYSTEM_DIR / "zfs-vault-agent"
-    source = src_path.read_text(encoding="utf-8")
-    ns: dict[str, Any] = {"__name__": "zfs_vault_agent_r17", "__file__": str(src_path)}
-    exec(compile(source, str(src_path), "exec"), ns)
-    return ns
 
 
 # ---------------------------------------------------------------------------
@@ -291,39 +280,29 @@ def test_r17_s4_wall_clock_rollback_continues_sync_and_snapshot(tmp_path: Path) 
     assert all("vault" in s["holds"] for s in snaps3)
 
 
-def test_r17_cross_layer_rollback_report_agent_and_ui_parse(tmp_path: Path) -> None:
-    """Section 3 + R17 Part 3 cross-layer test:
-    Real host flow produces schema_version=3 reports ordered by createtxg & host_seq across wall-clock
-    rollbacks -> real `zfs-vault-agent` ACCEPTS rolled-back reports (because host_seq increased!) ->
-    validated via compile+exec (no system/__pycache__) -> parsed cleanly by read-only `snapshot_ui.vault`!
-    """
-    if str(PROJECT_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJECT_ROOT))
-    from snapshot_ui import vault as ui_vault
-
-    agent_ns = _load_agent_compile_exec()
-    assert not (SYSTEM_DIR / "__pycache__").exists(), "loading agent via compile+exec must not create system/__pycache__"
-
+def test_r17_wall_clock_rollback_round_record_ordered_by_createtxg(tmp_path: Path) -> None:
+    """Section 3 + R17 Part 3: across wall-clock rollbacks the round record for the PVE page stays valid
+    (cvc.validate_vault_report) and lists snapshots newest-first by createtxg, not by their creation time."""
+    cvc = load_script_module(SYSTEM_DIR / "code_vault_common.py", "cvc_r17_rollback_record")
     p = setup_single_snap_env(tmp_path / "cross_layer_rollback", min_interval_minutes=10)
     t_high = int(datetime.datetime(2026, 12, 20, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
     t_low = int(datetime.datetime(2026, 12, 13, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
     boot0 = 10_000
 
-    # Round 0 at t_high: snapshot S0 (creation=t_high, complete=True) taken, report delivered (host_seq=0).
+    # Round 0 at t_high: snapshot S0 (creation=t_high, complete=True).
     (p["remote_data"] / "projects" / "app.py").write_text("v1_high\n", encoding="utf-8")
     r0 = run_snap(p, now_ts=t_high, extra_env={"CODE_VAULT_BOOTTIME": str(boot0)})
     assert r0.returncode == 0, r0.stderr
-    rep0 = read_json(p["report_path"])
-    assert rep0["schema_version"] == 3 and rep0["host_seq"] == 0
+    rep0 = round_record(p)
+    assert rep0["schema_version"] == cvc.REPORT_SCHEMA_VERSION and rep0["status"] == "backed_up"
 
-    # Round 1 at t_low (< t_high!): wall clock rolled back 7 days, S1 has higher createtxg & host_seq=1200 ->
-    # real zfs-vault-agent MUST accept directly WITHOUT deleting vault.json!
+    # Round 1 at t_low (< t_high!): wall clock rolled back 7 days; S1 has the higher createtxg.
     (p["remote_data"] / "projects" / "app.py").write_text("v2_low\n", encoding="utf-8")
     r1 = run_snap(p, now_ts=t_low, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 1200)})
     assert r1.returncode == 0, r1.stderr
 
-    rep = read_json(p["report_path"])
-    assert rep["schema_version"] == 3 and rep["host_seq"] == 1200
+    rep = round_record(p)
+    assert cvc.validate_vault_report(rep, expected_source="desktop")[1] is None
     assert rep["status"] == "backed_up" and rep["ok"] is True
     assert rep["run_id"] != rep0["run_id"]
     assert len(rep["snapshots"]) == 2
@@ -332,31 +311,15 @@ def test_r17_cross_layer_rollback_report_agent_and_ui_parse(tmp_path: Path) -> N
     assert rep["snapshots"][1]["creation"] == "2026-12-20T12:00:00Z"
     assert rep["last_success"] == "2026-12-13T10:00:00Z"
     assert rep["last_snapshot"] == "2026-12-13T10:00:00Z"
-    assert read_json(p["host_state"])["pending_report"] is None
 
-    # Direct compile+exec agent validation passes
-    validated, val_err = agent_ns["validate_vault_report"](rep, expected_source="desktop")
-    assert val_err is None and validated is not None
-
-    # Read-only snapshot_ui.vault validation & parse pass
-    assert ui_vault.invalid(rep, "desktop") is None
-    parsed = ui_vault.parse(rep)
-    assert parsed["status"] == "backed_up" and parsed["ok"] is True
-    assert parsed["snapshot_count"] == 2 and parsed["complete_count"] == 2
-    assert parsed["last_success"] == t_low
-    assert parsed["last_snapshot"] == t_low
-
-    # Round 2: another rollback to t_low - 600 with host_seq=2400 -> STILL accepted directly by real agent!
+    # Round 2: another rollback to t_low - 600 -> still a valid record, newest by createtxg first.
     (p["remote_data"] / "projects" / "app.py").write_text("v3_lower\n", encoding="utf-8")
     r2 = run_snap(p, now_ts=t_low - 600, extra_env={"CODE_VAULT_BOOTTIME": str(boot0 + 2400)})
     assert r2.returncode == 0, r2.stderr
-    rep2 = read_json(p["report_path"])
-    assert rep2["host_seq"] == 2400 and rep2["status"] == "backed_up"
-    assert len(rep2["snapshots"]) == 3
-    assert agent_ns["validate_vault_report"](rep2, expected_source="desktop")[1] is None
-    assert ui_vault.invalid(rep2, "desktop") is None
-    assert ui_vault.parse(rep2)["last_success"] == t_low - 600
-    assert not (SYSTEM_DIR / "__pycache__").exists()
+    rep2 = round_record(p)
+    assert rep2["status"] == "backed_up" and len(rep2["snapshots"]) == 3
+    assert cvc.validate_vault_report(rep2, expected_source="desktop")[1] is None
+    assert rep2["last_success"] == "2026-12-13T09:50:00Z"
 
 
 # ---------------------------------------------------------------------------
@@ -364,10 +327,10 @@ def test_r17_cross_layer_rollback_report_agent_and_ui_parse(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_r17_s5_normal_aging_8d_35d_and_reboot_downtime_excluded(tmp_path: Path) -> None:
+def test_r17_s5_normal_aging_8d_35d_one_per_day_for_ever_and_reboot_downtime_excluded(tmp_path: Path) -> None:
     """Scenario 5:
     Advance CODE_VAULT_BOOTTIME through Day 0, reboot (with 20d wall downtime NOT counted!),
-    Day 8 (thins Day 0 preferring complete over partial), and Day 35 (prunes >30d snapshots).
+    Day 8 (thins Day 0 preferring complete over partial), and Day 35 (each older day keeps its point for ever).
     """
     p = setup_single_snap_env(
         tmp_path / "normal_aging",
@@ -438,7 +401,9 @@ def test_r17_s5_normal_aging_8d_35d_and_reboot_downtime_excluded(tmp_path: Path)
     assert s_post_rb in snaps_d8 and s1_day1 not in snaps_d8
     assert len(snaps_d8) == 3
 
-    # Advance boottime on B2 by +27d more -> total monotonic age = 35d + 3h + 20m (> 30d for Day 0 and Day 1!)
+    # Advance boottime on B2 by +27d more -> total monotonic age = 35d + 3h + 20m: nothing more goes.
+    # Older days keep their one point for ever (Day 0: s0_complete, Day 1: s_post_rb), Day 8's point stays,
+    # and the brand-new Day 35 snapshot is added.
     boot_d35 = boot_d8 + 27 * day
     (p["remote_data"] / "projects" / "app.py").write_text("d35\n", encoding="utf-8")
     assert run_snap(p, now_ts=t_after_down + 7200, extra_env={"CODE_VAULT_BOOTTIME": str(boot_d35)}).returncode == 0
@@ -446,10 +411,8 @@ def test_r17_s5_normal_aging_8d_35d_and_reboot_downtime_excluded(tmp_path: Path)
         s["name"]
         for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
     }
-    assert s0_complete not in snaps_d35
-    assert s_post_rb not in snaps_d35
-    # Day 8 snapshot is only 27d old monotonically (<= 30d!) so it stays, plus the brand-new Day 35 snapshot!
-    assert len(snaps_d35) == 2
+    assert snaps_d8 <= snaps_d35 and len(snaps_d35) == 4
+    assert s0_complete in snaps_d35 and s_post_rb in snaps_d35
 
 
 # ---------------------------------------------------------------------------
@@ -482,9 +445,9 @@ def test_r17_s6_state_lost_rebuilds_age_clock_from_live_snapshots_max(tmp_path: 
     assert [s["properties"]["codevault:age_clock"] for s in live_before] == ["0", "50000", "200000"]
 
     # Case A: Delete entire host state file, then run on a fresh boot with high boottime (999999).
-    # age_clock rebuilds from dataset `codevault:age_hw` (200000) BEFORE early consistency check,
-    # and report host_seq uses max(age_clock, dataset codevault:report_hw + 1) = 200001 so real agent
-    # ACCEPTS the failed report immediately on the very first round after state loss!
+    # age_clock rebuilds from dataset `codevault:age_hw` (200000) BEFORE early consistency check, and the
+    # round (failed: state and ZFS disagree) writes its record for the PVE page.  No report high-water mark
+    # is kept on the dataset any more.
     p["host_state"].unlink()
     p["boot_id_file"].write_text("44444444-5555-6666-7777-888888888888\n", encoding="utf-8")
     r_lost = run_snap(p, now_ts=t0 + 300_000, extra_env={"CODE_VAULT_BOOTTIME": "999999"})
@@ -493,13 +456,13 @@ def test_r17_s6_state_lost_rebuilds_age_clock_from_live_snapshots_max(tmp_path: 
     assert st_rebuilt["age_clock"]["seconds"] == 200_000
     assert st_rebuilt["age_clock"]["boot_id"] == "44444444-5555-6666-7777-888888888888"
     assert st_rebuilt["age_clock"]["boottime"] == 999999.0
-    assert st_rebuilt["last_report_seq"] == 200_001
-    assert st_rebuilt["pending_report"] is None
-    rep_lost = read_json(p["report_path"])
-    assert rep_lost["status"] == "failed" and rep_lost["host_seq"] == 200_001
+    for retired in ("last_report_seq", "pending_report", "unreachable_since_last_report"):
+        assert retired not in st_rebuilt
+    rep_lost = round_record(p)
+    assert rep_lost["status"] == "failed" and "host_seq" not in rep_lost
     ds_after_loss = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]
     assert ds_after_loss["codevault:age_hw"] == "200000"
-    assert ds_after_loss["codevault:report_hw"] == "200001"
+    assert "codevault:report_hw" not in ds_after_loss
     # Zero snapshots deleted!
     assert len(ds_after_loss["snapshots"]) == 3
 
@@ -536,7 +499,7 @@ def test_r17_s6_state_lost_rebuilds_age_clock_from_live_snapshots_max(tmp_path: 
 def test_r17_s7_missing_invalid_or_future_age_clock_never_deleted(tmp_path: Path) -> None:
     """Scenario 7:
     Snapshots with missing, invalid, negative, or > current_seconds `codevault:age_clock`
-    are treated as age 0 (NEVER deleted) and logged, while valid expired snapshots are pruned normally.
+    are NEVER deleted and are logged, while valid expired snapshots are pruned normally.
     Also verifies fakezfs `get` / `set` / `inherit` for `codevault:age_clock`.
     """
     p = setup_single_snap_env(tmp_path / "bad_age_prop", min_interval_minutes=10)
@@ -548,6 +511,8 @@ def test_r17_s7_missing_invalid_or_future_age_clock_never_deleted(tmp_path: Path
     recs: dict[str, Any] = {}
     specs = (
         ("code-20261001-100000", 101, "G101", t0 - 45 * day, {"codevault:complete": "1", "codevault:run_id": "r101", "codevault:age_lo": "0", "codevault:age_clock": "0"}),
+        # The same old day's latest valid point: day 0 keeps it (for ever) and code-20261001-100000 is expired.
+        ("code-20261001-110000", 105, "G105", t0 - 45 * day + 3600, {"codevault:complete": "1", "codevault:run_id": "r105", "codevault:age_lo": "3600", "codevault:age_clock": "3600"}),
         ("code-20261002-100000", 102, "G102", t0 - 44 * day, {"codevault:complete": "1", "codevault:run_id": "r102"}),  # missing
         ("code-20261003-100000", 103, "G103", t0 - 43 * day, {"codevault:complete": "1", "codevault:run_id": "r103", "codevault:age_clock": "not-an-int"}),
         ("code-20261004-100000", 104, "G104", t0 - 42 * day, {"codevault:complete": "1", "codevault:run_id": "r104", "codevault:age_clock": "-50"}),
@@ -604,35 +569,33 @@ def test_r17_s7_missing_invalid_or_future_age_clock_never_deleted(tmp_path: Path
     assert r.returncode == 0, r.stderr
 
     rem = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    # Valid 40d-old snapshot pruned; ALL missing/invalid/negative snapshots KEPT!
+    # The expired valid point is pruned (its day keeps its latest); ALL missing/invalid/negative ones KEPT!
     assert "code-20261001-100000" not in rem
+    assert "code-20261001-110000" in rem
     assert "code-20261002-100000" in rem
     assert "code-20261003-100000" in rem
     assert "code-20261004-100000" in rem
 
     logs = read_logger_lines(p["snap_log"])
-    joined = "\n".join(" ".join(entry) for entry in logs)
+    warned = [" ".join(entry) for entry in logs if "keeping it" in " ".join(entry)]
     for kept_bad in ("code-20261002-100000", "code-20261003-100000", "code-20261004-100000"):
-        assert kept_bad in joined and "age as 0" in joined
+        assert any(kept_bad in line and "codevault:age_clock" in line for line in warned), (kept_bad, warned)
 
-    # Unit check: future age_clock (> current_age_seconds) is ALSO treated as age 0 (kept & logged)
-    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r17_s7_unit")
-    unit_log = tmp_path / "unit_logger.jsonl"
-    os.environ["FAKELOGGER_LOG"] = str(unit_log)
-    from conftest import FAKELOGGER_BIN
-
+    # Unit check: a future age_clock (> current age) or a missing age_lo is ALSO kept, with a warning each.
+    cvc = load_script_module(SYSTEM_DIR / "code_vault_common.py", "cvc_r17_s7_unit")
     ordered = [
         {"name": "s_old_valid", "createtxg": 1, "creation": 1000, "complete": True, "age_lo": 0, "age_clock": 0},
-        {"name": "s_missing_lo", "createtxg": 2, "creation": 1000, "complete": True, "age_lo": None, "age_clock": 0},
-        {"name": "s_future", "createtxg": 3, "creation": 1001, "complete": True, "age_lo": 0, "age_clock": 99999999},
-        {"name": "s_missing", "createtxg": 4, "creation": 1002, "complete": True, "age_lo": 0, "age_clock": None},
-        {"name": "s_newest", "createtxg": 5, "creation": 1003, "complete": True, "age_lo": 40 * day, "age_clock": 40 * day},
+        {"name": "s_old_valid_later", "createtxg": 2, "creation": 1000, "complete": True, "age_lo": 600, "age_clock": 600},
+        {"name": "s_missing_lo", "createtxg": 3, "creation": 1000, "complete": True, "age_lo": None, "age_clock": 0},
+        {"name": "s_future", "createtxg": 4, "creation": 1001, "complete": True, "age_lo": 0, "age_clock": 99999999},
+        {"name": "s_missing", "createtxg": 5, "creation": 1002, "complete": True, "age_lo": 0, "age_clock": None},
+        {"name": "s_newest", "createtxg": 6, "creation": 1003, "complete": True, "age_lo": 40 * day, "age_clock": 40 * day},
     ]
-    keep = snap_mod.select_snapshots_to_keep(ordered, 40 * day, 7, 30, logger_bin=FAKELOGGER_BIN)
-    assert "s_old_valid" not in keep
-    assert {"s_missing_lo", "s_future", "s_missing", "s_newest"}.issubset(keep)
-    unit_joined = "\n".join(" ".join(entry) for entry in read_logger_lines(unit_log))
-    assert "s_future" in unit_joined and "s_missing" in unit_joined and "s_missing_lo" in unit_joined
+    keep, warnings = cvc.select_snapshots_to_keep(ordered, 40 * day)
+    assert keep == {"s_old_valid_later", "s_missing_lo", "s_future", "s_missing", "s_newest"}
+    assert len(warnings) == 3
+    for name in ("s_future", "s_missing", "s_missing_lo"):
+        assert any(w.startswith(f"snapshot {name} has") for w in warnings), (name, warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -660,20 +623,19 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
     s0 = fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
 
     # Wait 2 days in reality, boottime is unreadable -> sync & snap S1 succeed (stamp_pending=True),
-    # report=failed with reason, 0 destroys! With last_report_seq, host_seq=1 accepted directly!
+    # round record failed with reason, 0 destroys!
     (p1["remote_data"] / "projects" / "app.py").write_text("v1_unreadable\n", encoding="utf-8")
     r_unr = run_snap(p1, now_ts=t0 + 2 * day, extra_env={"CODE_VAULT_BOOTTIME": "not_a_float"})
     assert r_unr.returncode != 0
     snaps_u = fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
     assert len(snaps_u) == 2
     s1_unr = snaps_u[1]["name"]
-    rep_u = read_json(p1["report_path"])
-    assert rep_u["status"] == "failed" and rep_u["ok"] is False and rep_u["host_seq"] == 1
+    rep_u = round_record(p1)
+    assert rep_u["status"] == "failed" and rep_u["ok"] is False
     assert any("单调时钟" in e and "不清理" in e for e in rep_u["errors"]), rep_u["errors"]
-    assert read_json(p1["host_state"])["pending_report"] is None
     assert read_json(p1["host_state"])["snapshots"][s1_unr]["stamp_pending"] is True
 
-    # Also test missing boot_id file -> sync & snap still run (backup never stops!), NO cleanup, host_seq=2 accepted!
+    # Also test missing boot_id file -> sync & snap still run (backup never stops!), NO cleanup!
     (p1["remote_data"] / "projects" / "app.py").write_text("v2_nobid\n", encoding="utf-8")
     r_nobid = run_snap(
         p1,
@@ -685,15 +647,14 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
     )
     assert r_nobid.returncode != 0
     assert len(fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
-    rep_nb = read_json(p1["report_path"])
-    assert rep_nb["status"] == "failed" and rep_nb["host_seq"] == 2 and any("不清理" in e for e in rep_nb["errors"])
-    assert read_json(p1["host_state"])["pending_report"] is None
+    rep_nb = round_record(p1)
+    assert rep_nb["status"] == "failed" and any("不清理" in e for e in rep_nb["errors"])
 
-    # Fresh source with unreadable boottime on its very first run delivers failed directly to vault.json!
+    # Fresh source with unreadable boottime on its very first run writes a failed round record!
     p1_fresh = setup_single_snap_env(tmp_path / "unreadable_boot_first", min_interval_minutes=10)
     (p1_fresh["remote_data"] / "projects" / "app.py").write_text("v0_unr\n", encoding="utf-8")
     assert run_snap(p1_fresh, now_ts=t0, extra_env={"CODE_VAULT_BOOTTIME": "not_a_float"}).returncode != 0
-    rep_f = read_json(p1_fresh["report_path"])
+    rep_f = round_record(p1_fresh)
     assert rep_f["status"] == "failed" and rep_f["ok"] is False and any("不清理" in e for e in rep_f["errors"])
 
     # Now Day 7 + 1h on the SAME boot_id, boottime readable again!
@@ -706,7 +667,7 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
     assert r_rec.returncode == 0, r_rec.stderr
     rem_rec = {s["name"] for s in fakezfs.load_state(str(p1["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
     assert {s0, s1_unr}.issubset(rem_rec), "snapshot taken during unreadable boottime must never be overestimated & pruned!"
-    assert read_json(p1["report_path"])["status"] == "backed_up"
+    assert round_record(p1)["status"] == "backed_up"
 
     # 2) Same boot_id, boottime goes backwards -> seconds unchanged, logger warning emitted!
     p2 = setup_single_snap_env(tmp_path / "boottime_backwards", min_interval_minutes=10)
@@ -735,6 +696,17 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
         holds={"vault": t0 - 40 * day},
         properties={"codevault:complete": "1", "codevault:run_id": "rsf1", "codevault:age_lo": "0", "codevault:age_clock": "0"},
     )
+    # The same old day's later point: with it, code-20261001-100000 is expired and only the failed save keeps it.
+    fakezfs.add_snapshot(
+        z3,
+        "vault/sources/desktop",
+        "code-20261001-110000",
+        creation=t0 - 40 * day + 3600,
+        guid="GSF2",
+        createtxg=102,
+        holds={"vault": t0 - 40 * day + 3600},
+        properties={"codevault:complete": "1", "codevault:run_id": "rsf2", "codevault:age_lo": "3600", "codevault:age_clock": "3600"},
+    )
     fakezfs.save_state(str(p3["zfs_state"]), z3)
     write_json(
         p3["host_state"],
@@ -751,9 +723,21 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
                     "age_clock": 0,
                     "stamp_pending": False,
                     "held": True,
-                }
+                },
+                "code-20261001-110000": {
+                    "name": "code-20261001-110000",
+                    "creation": t0 - 40 * day + 3600,
+                    "createtxg": 102,
+                    "guid": "GSF2",
+                    "run_id": "rsf2",
+                    "complete": True,
+                    "age_lo": 3600,
+                    "age_clock": 3600,
+                    "stamp_pending": False,
+                    "held": True,
+                },
             },
-            "last_snapshot_age_clock": 0,
+            "last_snapshot_age_clock": 3600,
             "age_clock": {
                 "seconds": 40 * day,
                 "boot_id": "11111111-2222-3333-4444-555555555555",
@@ -782,8 +766,8 @@ def test_r17_edge_cases_unreadable_clock_boottime_backwards_and_save_failure(
     assert rc3 != 0
     z3_after = fakezfs.load_state(str(p3["zfs_state"]))
     assert not any(c[0] == "destroy" for c in z3_after["history"])
-    assert len(z3_after["datasets"]["vault/sources/desktop"]["snapshots"]) == 2
-    rep3 = read_json(p3["report_path"])
+    assert len(z3_after["datasets"]["vault/sources/desktop"]["snapshots"]) == 3
+    rep3 = round_record(p3)
     assert rep3["status"] == "partial" and any("写盘失败" in e for e in rep3["errors"])
 
 
@@ -797,7 +781,7 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
 ) -> None:
     """Scenario 8: Fixed-seed randomized property test (350 rounds, completes in ~1-2s).
 
-    Drives REAL `code-vault-snap._process_one_source` with in-process fakezfs & agent validation under random
+    Drives REAL `code-vault-snap._process_one_source` with in-process fakezfs & round-record validation under random
     combinations of:
       - wall-clock jumps (±100y, ±40d, ±3d, small jitter, rollback before latest snap),
       - reboots with arbitrary downtime,
@@ -809,8 +793,8 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
       - power loss right after `stamp_pending=True` reached the disk, followed by a reboot.
     Invariants checked on EVERY round:
       1) Every deleted snapshot had true cumulative uptime > 7 * 86400;
-      2) For every monotonic day D with any snapshot whose true uptime age <= 30 * 86400,
-         at least one snapshot from day D survives;
+      2) For every monotonic day D that ever had a snapshot, at least one snapshot from day D survives
+         (one point per past day is kept for ever);
       3) At least 1 snapshot always survives after creation; at most 6 deleted per round;
       4) `age_clock.seconds` is non-decreasing and never exceeds true cumulative uptime.
       5) A stamped snapshot whose real day (counter that never loses time within a boot) differs from
@@ -827,7 +811,6 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
     override_dir = os.environ.get("TEST_SYSTEM_DIR_OVERRIDE")
     snap_path = Path(override_dir) / "code-vault-snap" if override_dir else Path(CODE_VAULT_SNAP_BIN)
     snap_mod = load_script_module(snap_path, "snap_r17_prop")
-    agent_ns = _load_agent_compile_exec()
 
     # In-memory fakezfs state (real fakezfs handlers, zero subprocess fork overhead!)
     mp_dir = tmp_path / "mirror" / "desktop"
@@ -880,7 +863,7 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
         "true_uptime": 0.0,
         "partial": False,
         "ntp_state": "yes",
-        "reports_validated": 0,
+        "records_validated": 0,
         "snap_truth_counter": {},
         "snap_truth_uptime": {},
         "snap_truth_ideal": {},
@@ -972,7 +955,9 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
             _advance_intra(dt_fsync)
             sim["total_io_latency"] += dt_fsync
 
-    def _inproc_sync(*, pct_bin: str, cfg: dict[str, Any], src_cfg: dict[str, Any], run_id: str) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    def _inproc_sync(
+        *, pct_bin: str, cfg: dict[str, Any], src_cfg: dict[str, Any], run_id: str, host_input: bytes | None = None
+    ) -> tuple[dict[str, Any] | None, str | None, str | None]:
         # R17-1: Advance real intra-round sync duration (0s .. 720s) while rsync runs!
         dt_sync = 0 if sim["probe_fast_round"] else rng.choice([0, 5, 30, 120, 230, 480, 720])
         _advance_intra(dt_sync)
@@ -991,24 +976,23 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
                 "keep_env": True,
                 "respect_gitignore": True,
                 "every_minutes": 20,
-                "keep_all_days": 7,
-                "keep_daily_days": 30,
                 "using_fallback_config": False,
             }
             dirs = {
                 "/data/projects": {"files": 10, "deleted_files": 0, "files_transferred": 1, "bytes_transferred": 10, "bytes_received": 10, "rsync_rc": 0},
                 "/data/backup": {"files": 5, "deleted_files": 0, "files_transferred": 0, "bytes_transferred": 0, "bytes_received": 0, "rsync_rc": 23, "error": "rc=23"},
             }
-            res = make_v2_sync_result(run_id, outcome="partial", dirs_override=dirs, eff_override=eff, errors=["rc=23"], now_ts=int(sim["wall"]))
+            res = make_sync_result(run_id, outcome="partial", dirs_override=dirs, eff_override=eff, errors=["rc=23"], now_ts=int(sim["wall"]))
         else:
-            res = make_v2_sync_result(run_id, outcome="synced", now_ts=int(sim["wall"]))
+            res = make_sync_result(run_id, outcome="synced", now_ts=int(sim["wall"]))
         return res, None, None
 
-    def _inproc_send_report(*, pct_bin: str, cfg: dict[str, Any], src_cfg: dict[str, Any], run_id: str, payload_bytes: bytes) -> str | None:
-        rep_obj = json.loads(payload_bytes.decode("utf-8"))
-        _v, err = agent_ns["validate_vault_report"](rep_obj, expected_source="desktop")
-        assert err is None, f"invalid report emitted during property test: {err}\n{rep_obj}"
-        sim["reports_validated"] += 1
+    def _inproc_publish(source_name: str, **fields: Any) -> str | None:
+        rep_obj = fields.get("report")
+        if rep_obj is not None:
+            _v, err = snap_mod.cvc.validate_vault_report(rep_obj, expected_source="desktop")
+            assert err is None, f"invalid round record written during property test: {err}\n{rep_obj}"
+            sim["records_validated"] += 1
         return None
 
     host_uid = os.getuid() if os.getuid() > 0 else 101001
@@ -1017,14 +1001,11 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
         "container_cgroup_prefix": "/lxc/120",
         "container_sync_bin": "/usr/local/bin/code-vault-sync",
         "sync_timeout_seconds": 60,
-        "report_timeout_seconds": 30,
         "parent_dataset": "vault/sources",
         "thinpool": "pve/data",
         "thinpool_stop_percent": 90.0,
         "pool_stop_percent": 95.0,
         "quota_stop_percent": 95.0,
-        "keep_all_days": 7,
-        "keep_daily_days_floor": 30,
         "min_interval_minutes": 10,
         "host_state_dir": str(host_state_dir),
         "sources": {
@@ -1106,10 +1087,10 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
         mp.setattr(snap_mod, "save_host_state", _inproc_save_state)
         mp.setattr(snap_mod, "advance_age_clock", _tracked_advance)
         mp.setattr(snap_mod, "run_container_sync", _inproc_sync)
-        mp.setattr(snap_mod, "send_report_via_container", _inproc_send_report)
+        mp.setattr(snap_mod, "publish_web_status", _inproc_publish)
 
         for step in range(350):
-            # 1) Advance real uptime (5 min .. 14 hours), with 25% boundary-probing near 7d / 30d
+            # 1) Advance real uptime (5 min .. 14 hours), with 25% boundary-probing near the 7d edge
             #    or day boundaries so A / A2 / B timing hazards are actively hammered!
             dt_up = rng.choice([300, 600, 900, 1800, 3600, 14400, 28800, 50400])
             live_cur = zfs_state["datasets"]["vault/sources/desktop"]["snapshots"]
@@ -1121,7 +1102,7 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
                     t_item = truth.get(s_item["name"])
                     if t_item is None:
                         continue
-                    for span in (7 * day, 30 * day):
+                    for span in (7 * day,):
                         target_u = t_item["true_counter"] + span - rng.randint(1, 200)
                         delta_need = int(target_u - _current_sim_counter())
                         if 600 <= delta_need <= 50400:
@@ -1282,16 +1263,12 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
                 assert (sim["true_uptime"] - truth[dname]["true_uptime"]) > 7 * day
 
             # INVARIANT 2: For every TRUE monotonic day D (computed from true creation counter, NOT property!)
-            # with any snapshot whose true age <= 30 days, at least 1 snapshot from TRUE day D MUST survive!
-            days_within_30d_before = {
-                truth[n]["true_day"]
-                for n in before_snaps
-                if (cur_sim_c - truth[n]["true_counter"]) <= 30 * day
-            }
+            # that had any snapshot, at least 1 snapshot from TRUE day D MUST survive, however old it is!
+            days_before = {truth[n]["true_day"] for n in before_snaps}
             surviving_true_days = {truth[n]["true_day"] for n in after_snaps}
-            for req_day in days_within_30d_before:
+            for req_day in days_before:
                 assert req_day in surviving_true_days, (
-                    f"step {step}: VIOLATION — true monotonic day {req_day} (true age <= 30d) lost ALL snapshots! "
+                    f"step {step}: VIOLATION — true monotonic day {req_day} lost ALL snapshots! "
                     f"deleted={deleted_names}"
                 )
 
@@ -1339,7 +1316,7 @@ def test_r17_s8_randomized_property_350_rounds_invariants(
     assert total_deleted >= 30, f"property test did not exercise deletions: deleted only {total_deleted}"
     assert sim["total_sync_time"] > 10_000, "property test must exercise intra-round sync durations"
     assert sim["total_io_latency"] > 1_000, "property test must exercise intra-round state/ZFS latencies"
-    assert sim["reports_validated"] >= 150
+    assert sim["records_validated"] >= 150
 
 
 # ---------------------------------------------------------------------------
@@ -1417,15 +1394,14 @@ def _run_inproc_snap_with_clock_file(
     return rc
 
 
-def test_r17_1_sync_duration_480s_not_counted_into_snapshot_age_at_7d_and_30d_boundaries(
+def test_r17_1_sync_duration_480s_not_counted_into_snapshot_age_at_the_7d_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """R17-1 exact reproduction:
     Container sync (simulated via real rsync wrapper) takes 480 seconds.
     - At true uptime 7d - 180s after S0 creation: S0 MUST be kept (not thinned 180s early!).
     - At true uptime 7d + 120s after S0 creation: S0 IS thinned while S1 (same monotonic day) survives.
-    - At true uptime 30d - 180s after S1 creation: S1 MUST be kept (not deleted 180s early!).
-    - At true uptime 30d + 120s after S1 creation: S1 IS deleted cleanly.
+    - 400 days later S1, Day 0's only remaining point, is still kept (one per past day, for ever).
     """
     p = setup_single_snap_env(tmp_path / "r17_1_sync480", min_interval_minutes=1)
     fake_rsync = _make_clock_advancing_rsync(tmp_path / "fake_rsync_480")
@@ -1447,7 +1423,6 @@ def test_r17_1_sync_duration_480s_not_counted_into_snapshot_age_at_7d_and_30d_bo
     assert len(snaps0) == 1
     s0_name = snaps0[0]["name"]
     s0_age_prop = snaps0[0]["properties"]["codevault:age_clock"]
-    s0_rep_seq = read_json(p["report_path"])["host_seq"]
     s0_created_boot = boot0 + 480  # 10480
 
     # Round 1 (+1h after S0 created, same monotonic day 0): rsync also takes 480s -> S1 created at 14560
@@ -1491,32 +1466,19 @@ def test_r17_1_sync_duration_480s_not_counted_into_snapshot_age_at_7d_and_30d_bo
         f"Expected S0 thinned after 7d+120s while S1 stays as Day 0 daily snapshot: {rem3}"
     )
 
-    # Round 4: true uptime since S1 creation = 30d - 180s -> S1 MUST BE KEPT!
-    boottime_file.write_text(f"{s1_created_boot + 30 * day - 180}\n", encoding="utf-8")
+    # Round 4: 400 days of true uptime later, S1 is still Day 0's one kept point (one per past day, for ever).
+    boottime_file.write_text(f"{s1_created_boot + 400 * day}\n", encoding="utf-8")
     action_file.write_text("0\n", encoding="utf-8")
-    (p["remote_data"] / "projects" / "app.py").write_text("v4_30d_minus\n", encoding="utf-8")
+    (p["remote_data"] / "projects" / "app.py").write_text("v4_400d\n", encoding="utf-8")
     assert _run_inproc_snap_with_clock_file(
-        p, now_ts=t0 + 30 * day, boottime_file=boottime_file, rsync_bin=fake_rsync,
+        p, now_ts=t0 + 400 * day, boottime_file=boottime_file, rsync_bin=fake_rsync,
         rsync_action_file=action_file, monkeypatch=monkeypatch, capsys=capsys, module_tag="snap_r17_1_r4",
     ) == 0
     rem4 = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert s1_name in rem4, (
-        f"R17-1 regression: S1 deleted 180s BEFORE 30-day true uptime boundary! remaining={rem4}"
-    )
+    assert s1_name in rem4, f"Day 0's last point must be kept for ever: {rem4}"
 
-    # Round 5: true uptime since S1 creation = 30d + 120s (> 30d + 60s slack) -> S1 IS deleted!
-    boottime_file.write_text(f"{s1_created_boot + 30 * day + 120}\n", encoding="utf-8")
-    action_file.write_text("0\n", encoding="utf-8")
-    (p["remote_data"] / "projects" / "app.py").write_text("v5_30d_plus\n", encoding="utf-8")
-    assert _run_inproc_snap_with_clock_file(
-        p, now_ts=t0 + 30 * day + 1800, boottime_file=boottime_file, rsync_bin=fake_rsync,
-        rsync_action_file=action_file, monkeypatch=monkeypatch, capsys=capsys, module_tag="snap_r17_1_r5",
-    ) == 0
-    rem5 = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert s1_name not in rem5, f"Expected S1 pruned after 30d+120s: {rem5}"
-
-    # Verify S0/S1 snapshot attributes & report host_seq reflected post-sync updated age_clock
-    assert s0_age_prop == "480" and s0_rep_seq == 480
+    # Verify S0/S1 snapshot attributes reflect the post-sync age_clock
+    assert s0_age_prop == "480"
     assert s1_age_prop == str(s1_created_boot - boot0)
 
 
@@ -1549,6 +1511,15 @@ def test_r17_1_pre_snapshot_clock_unreadable_skips_cleanup_and_never_overestimat
     ) == 0
     s0_name = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
 
+    # Round 0b (+1h, same monotonic day): S0b becomes Day 0's kept point, so S0 is expired once it is 7 days old.
+    boottime_file.write_text(f"{boot0 + 3600}\n", encoding="utf-8")
+    (p["remote_data"] / "projects" / "app.py").write_text("u0b\n", encoding="utf-8")
+    assert _run_inproc_snap_with_clock_file(
+        p, now_ts=t0 + 3600, boottime_file=boottime_file, rsync_bin=fake_rsync,
+        rsync_action_file=action_file, monkeypatch=monkeypatch, capsys=capsys, module_tag="snap_r17_1u_r0b",
+    ) == 0
+    s0b_name = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][1]["name"]
+
     # Round 1 (+35d): readable at round start (age_clock=35d so S0 WOULD be deleted if cleanup ran!),
     # then rsync flips clock to unreadable right before snapshot!
     boottime_file.write_text(f"{boot0 + 35 * day}\n", encoding="utf-8")
@@ -1562,14 +1533,14 @@ def test_r17_1_pre_snapshot_clock_unreadable_skips_cleanup_and_never_overestimat
     z1 = fakezfs.load_state(str(p["zfs_state"]))
     assert not any(c[0] == "destroy" for c in z1["history"]), "MUST NOT prune when pre-snapshot clock read fails!"
     snaps1 = z1["datasets"]["vault/sources/desktop"]["snapshots"]
-    assert len(snaps1) == 2
-    s1_name = snaps1[1]["name"]
-    assert snaps1[1]["properties"]["codevault:age_lo"] == str(35 * day)
-    assert "codevault:age_clock" not in snaps1[1]["properties"]
+    assert len(snaps1) == 3
+    s1_name = snaps1[2]["name"]
+    assert snaps1[2]["properties"]["codevault:age_lo"] == str(35 * day)
+    assert "codevault:age_clock" not in snaps1[2]["properties"]
     st1 = read_json(p["host_state"])
     assert st1["age_clock"]["boot_id"] is None and st1["age_clock"]["boottime"] is None
     assert st1["snapshots"][s1_name]["stamp_pending"] is True and st1["snapshots"][s1_name]["age_clock"] is None
-    rep1 = read_json(p["report_path"])
+    rep1 = round_record(p)
     assert rep1["status"] == "failed" and any("单调时钟" in e and "不清理" in e for e in rep1["errors"])
 
     # Round 2 (+1d later, clock readable again): re-anchors at 35d WITHOUT adding the 1-day unreadable gap,
@@ -1598,7 +1569,7 @@ def test_r17_1_pre_snapshot_clock_unreadable_skips_cleanup_and_never_overestimat
     st3 = read_json(p["host_state"])
     assert st3["age_clock"]["seconds"] == 41 * day + 3600  # strictly <= true uptime (42d + 1h)
     rem3 = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert s1_name in rem3 and s0_name not in rem3
+    assert s1_name in rem3 and s0b_name in rem3 and s0_name not in rem3
 
 
 def test_readme_bash_blocks_and_rollback_syntax_valid() -> None:
@@ -1723,8 +1694,8 @@ def test_r17_1_counterexample_a_slow_fsync_90s_no_early_prune(
     """Counterexample A:
     Sync takes 230s, then state-file fsync after pre-snapshot clock read takes 90s.
     Snapshot is actually created at cumulative second 320.
-    - At true age 7d - 20s and 30d - 20s: MUST be kept (not deleted 20s early!).
-    - At true age 7d + 10s and 30d + 10s: cleanly thinned / pruned.
+    - At true age 7d - 20s: MUST be kept (not thinned 20s early!).
+    - At true age 7d + 120s: cleanly thinned, while the day's later point stays for ever.
     """
     p = setup_single_snap_env(tmp_path / "r17_1_cex_a", min_interval_minutes=1)
     fake_rsync = _make_clock_advancing_rsync(tmp_path / "fake_rsync_a")
@@ -1807,27 +1778,15 @@ def test_r17_1_counterexample_a_slow_fsync_90s_no_early_prune(
     rem_7p = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
     assert s0_name not in rem_7p and s1_name in rem_7p
 
-    # 30d - 20s after S1 true creation -> S1 MUST BE KEPT!
-    bt_file.write_text(f"{s1_true_boot + 30 * day - 20}\n", encoding="utf-8")
-    (p["remote_data"] / "projects" / "app.py").write_text("a4_30d_m20\n", encoding="utf-8")
+    # 400 days later S1, Day 0's only remaining point, is still kept (one per past day, for ever).
+    bt_file.write_text(f"{s1_true_boot + 400 * day}\n", encoding="utf-8")
+    (p["remote_data"] / "projects" / "app.py").write_text("a4_400d\n", encoding="utf-8")
     assert _run_inproc_snap_with_hooks(
-        p, now_ts=t0 + 30 * day, boottime_file=bt_file, rsync_bin=fake_rsync, rsync_action_file=act_file,
+        p, now_ts=t0 + 400 * day, boottime_file=bt_file, rsync_bin=fake_rsync, rsync_action_file=act_file,
         monkeypatch=monkeypatch, capsys=capsys, module_tag="snap_cex_a_r4",
     ) == 0
-    rem_30m = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert s1_name in rem_30m, (
-        f"Counterexample A regression: S1 deleted 20s early at 30d boundary! remaining={rem_30m}"
-    )
-
-    # 30d + 120s -> S1 pruned
-    bt_file.write_text(f"{s1_true_boot + 30 * day + 120}\n", encoding="utf-8")
-    (p["remote_data"] / "projects" / "app.py").write_text("a5_30d_p120\n", encoding="utf-8")
-    assert _run_inproc_snap_with_hooks(
-        p, now_ts=t0 + 30 * day + 1800, boottime_file=bt_file, rsync_bin=fake_rsync, rsync_action_file=act_file,
-        monkeypatch=monkeypatch, capsys=capsys, module_tag="snap_cex_a_r5",
-    ) == 0
-    rem_30p = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert s1_name not in rem_30p
+    rem_400 = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
+    assert s1_name in rem_400, f"Day 0's last point must be kept for ever: {rem_400}"
 
     # Verify two-bound properties recorded on S0: age_lo=230, age_clock=320
     assert s0_obj["properties"]["codevault:age_lo"] == "230"
@@ -1840,7 +1799,7 @@ def test_r17_1_counterexample_a2_three_slow_zfs_ops_no_early_prune(
     """Counterexample A2:
     After pre-snapshot counter read, three ZFS commands take 27s (set age_hw), 26s (get age_hw read-back),
     and 27s (duplicate-name zfs list check) = 80s total without any command timing out.
-    At true age 7d - 10s and 30d - 10s: snapshot MUST be kept (not deleted 10s early!).
+    At true age 7d - 10s: snapshot MUST be kept (not thinned 10s early!).
     """
     p = setup_single_snap_env(tmp_path / "r17_1_cex_a2", min_interval_minutes=1)
     fake_rsync = _make_clock_advancing_rsync(tmp_path / "fake_rsync_a2")
@@ -1900,7 +1859,6 @@ def test_r17_1_counterexample_a2_three_slow_zfs_ops_no_early_prune(
     ) == 0
     assert ph1["stage"] == 3
     s1_name = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][1]["name"]
-    s1_true_boot = r1_start + 80
 
     # 7d - 10s after S0 true creation -> S0 MUST BE KEPT!
     bt_file.write_text(f"{s0_true_boot + 7 * day - 10}\n", encoding="utf-8")
@@ -1914,17 +1872,6 @@ def test_r17_1_counterexample_a2_three_slow_zfs_ops_no_early_prune(
         f"Counterexample A2 regression: S0 deleted 10s early at 7d boundary! remaining={rem_7m}"
     )
 
-    # 30d - 10s after S1 true creation -> S1 MUST BE KEPT!
-    bt_file.write_text(f"{s1_true_boot + 30 * day - 10}\n", encoding="utf-8")
-    (p["remote_data"] / "projects" / "app.py").write_text("z3_30d_m10\n", encoding="utf-8")
-    assert _run_inproc_snap_with_hooks(
-        p, now_ts=t0 + 30 * day, boottime_file=bt_file, rsync_bin=fake_rsync, rsync_action_file=act_file,
-        monkeypatch=monkeypatch, capsys=capsys, module_tag="snap_cex_a2_r3",
-    ) == 0
-    rem_30m = {s["name"] for s in fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert s1_name in rem_30m, (
-        f"Counterexample A2 regression: S1 deleted 10s early at 30d boundary! remaining={rem_30m}"
-    )
     assert s0_obj["properties"]["codevault:age_lo"] == "0"
     assert s0_obj["properties"]["codevault:age_clock"] == "80"
 
@@ -1983,7 +1930,7 @@ def test_r17_1_counterexample_b_day_boundary_crossing_keeps_actual_day0_snapshot
     assert s0_name in rem_d8, (
         f"Counterexample B regression: actual Day 0 snapshot {s0_name} was deleted by day-crossing S1! remaining={rem_d8}"
     )
-    assert s1_name in rem_d8, "Straddling snapshot S1 must also be kept within 30d daily window!"
+    assert s1_name in rem_d8, "Straddling snapshot S1 must also be kept (day_uncertain points are never thinned)!"
     assert s1_obj["properties"]["codevault:age_lo"] == "86399"
     assert s1_obj["properties"]["codevault:age_clock"] == "86401"
 
@@ -2015,6 +1962,10 @@ def test_r17_1_post_creation_stamp_failure_keeps_snapshot_and_next_round_recover
     (p["remote_data"] / "projects" / "app.py").write_text("st0\n", encoding="utf-8")
     assert _run_ov(t0, boot0).returncode == 0
     s0_name = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][0]["name"]
+    # Round 0b (+1h, same day): S0b is Day 0's kept point, so S0 is expired at Day 35.
+    (p["remote_data"] / "projects" / "app.py").write_text("st0b\n", encoding="utf-8")
+    assert _run_ov(t0 + 3600, boot0 + 3600).returncode == 0
+    s0b_name = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"][1]["name"]
 
     # Round 1 (+35d): inject zfs set failure targeting codevault:age_clock!
     z1 = fakezfs.load_state(str(p["zfs_state"]))
@@ -2029,8 +1980,8 @@ def test_r17_1_post_creation_stamp_failure_keeps_snapshot_and_next_round_recover
     z1_after = fakezfs.load_state(str(p["zfs_state"]))
     assert not any(c[0] == "destroy" for c in z1_after["history"]), "MUST NOT prune when post-creation stamp fails!"
     snaps1 = z1_after["datasets"]["vault/sources/desktop"]["snapshots"]
-    assert len(snaps1) == 2
-    s1_obj = snaps1[1]
+    assert len(snaps1) == 3
+    s1_obj = snaps1[2]
     s1_name = s1_obj["name"]
     assert "vault" in s1_obj["holds"], "Snapshot MUST still be locked with vault hold even when stamp fails!"
     assert s1_obj["properties"]["codevault:age_lo"] == str(35 * day)
@@ -2039,19 +1990,18 @@ def test_r17_1_post_creation_stamp_failure_keeps_snapshot_and_next_round_recover
     assert st1["snapshots"][s1_name]["stamp_pending"] is True
     assert st1["snapshots"][s1_name]["age_clock"] is None
     assert st1["snapshots"][s1_name]["held"] is True
-    rep1 = read_json(p["report_path"])
+    rep1 = round_record(p)
     assert rep1["status"] == "failed" and rep1["ok"] is False
 
     # Unit check: pending snapshot counts as age 0 (kept even at Day 100!)
-    snap_mod = load_script_module(Path(CODE_VAULT_SNAP_BIN), "snap_r17_1_pend_unit")
-    keep_u = snap_mod.select_snapshots_to_keep(
+    cvc_u = load_script_module(SYSTEM_DIR / "code_vault_common.py", "cvc_r17_1_pend_unit")
+    keep_u, _warn_u = cvc_u.select_snapshots_to_keep(
         [
             {"name": "s_pend", "createtxg": 1, "creation": 1000, "complete": True, "age_lo": 0, "age_clock": None, "stamp_pending": True},
-            {"name": "s_new", "createtxg": 2, "creation": 2000, "complete": True, "age_lo": 100 * day, "age_clock": 100 * day, "stamp_pending": False},
+            {"name": "s_old", "createtxg": 2, "creation": 1500, "complete": True, "age_lo": 600, "age_clock": 600, "stamp_pending": False},
+            {"name": "s_new", "createtxg": 3, "creation": 2000, "complete": True, "age_lo": 100 * day, "age_clock": 100 * day, "stamp_pending": False},
         ],
         100 * day,
-        7,
-        30,
     )
     assert "s_pend" in keep_u
 
@@ -2061,9 +2011,9 @@ def test_r17_1_post_creation_stamp_failure_keeps_snapshot_and_next_round_recover
     assert r2.returncode == 0, r2.stderr
     z2_after = fakezfs.load_state(str(p["zfs_state"]))
     snaps2_map = {s["name"]: s for s in z2_after["datasets"]["vault/sources/desktop"]["snapshots"]}
-    assert s1_name in snaps2_map and s0_name not in snaps2_map
+    assert s1_name in snaps2_map and s0b_name in snaps2_map and s0_name not in snaps2_map
     assert snaps2_map[s1_name]["properties"]["codevault:age_clock"] == str(35 * day + 1800)
     st2 = read_json(p["host_state"])
     assert st2["snapshots"][s1_name]["stamp_pending"] is False
     assert st2["snapshots"][s1_name]["age_clock"] == 35 * day + 1800
-    assert read_json(p["report_path"])["status"] == "backed_up"
+    assert round_record(p)["status"] == "backed_up"

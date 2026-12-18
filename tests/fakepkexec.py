@@ -16,7 +16,7 @@ import sys
 DEFAULT_VAULT = {
     "dirs": ["/data/projects", "/data/desktop", "/data/backup"],
     "exclude": [".pp/tmp/", "node_modules/"],
-    "dir_excludes": {}, "keep_env": True, "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30,
+    "dir_excludes": {}, "keep_env": True, "respect_gitignore": True, "every_minutes": 20,
 }
 
 

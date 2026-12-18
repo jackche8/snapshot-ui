@@ -402,3 +402,32 @@ def test_r4_other_lines_keep_their_line_endings(pc: World, monkeypatch: pytest.M
     after = pc.root_auth.read_bytes()
     assert after.startswith(before) and after.count(b"\n") == before.count(b"\n") + 1
     assert _uninstall(pc) == 0 and pc.root_auth.read_bytes() == before
+
+
+# ------------------------------------------------------------------ 保留规则固定在 PVE 上
+
+
+def test_r5_rejoin_drops_the_retired_retention_days_and_keeps_the_rest(pc: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧版电脑配置里的 keep_all_days / keep_daily_days 去掉（保留规则固定在 PVE 上），vault 段其余各项和文件权限不变，
+    原文件留在 .before-vault-join；不再建立「立即备份」请求和报告目录。"""
+    old = read_json(pc.pc_config)
+    assert {"keep_all_days", "keep_daily_days"} <= set(old["vault"])
+    pc.pc_config.chmod(0o640)
+    before = pc.pc_config.read_bytes()
+    for leftover in ("var/lib/zfs-autosnap/vault-request", "var/lib/zfs-autosnap/vault"):
+        (pc.pc / leftover).rmdir()
+    rc, why = _run_join_on_pc(pc, _bundle(broken_agent=False), monkeypatch)
+    assert rc == 0, why
+    new = read_json(pc.pc_config)
+    expected = {k: v for k, v in old["vault"].items() if k not in ("keep_all_days", "keep_daily_days")}
+    assert new["vault"] == expected
+    assert {k: v for k, v in new.items() if k != "vault"} == {k: v for k, v in old.items() if k != "vault"}
+    assert _mode(pc.pc_config) == 0o640
+    assert Path(f"{pc.pc_config}.before-vault-join").read_bytes() == before
+    for leftover in ("var/lib/zfs-autosnap/vault-request", "var/lib/zfs-autosnap/vault"):
+        assert not (pc.pc / leftover).exists(), leftover
+    # 再加入一次：没有旧键可去，配置一个字节也不变
+    again = pc.pc_config.read_bytes()
+    rc, why = _run_join_on_pc(pc, _bundle(broken_agent=False), monkeypatch)
+    assert rc == 0, why
+    assert pc.pc_config.read_bytes() == again

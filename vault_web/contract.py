@@ -31,7 +31,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from snapshot_ui.contract import common
+from .common import cvc
 
 FIXTURE_DIR = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "pve_api"
 
@@ -78,7 +78,7 @@ _WEB_ERRORS: dict[str, tuple[int, str]] = {
 
 
 def _error_table() -> dict[str, tuple[int, str]]:
-    live = common().LIVE_ERRORS
+    live = cvc.LIVE_ERRORS
     if set(live) != set(_LIVE_STATUS):
         raise RuntimeError(f"LIVE_ERRORS and _LIVE_STATUS disagree: {sorted(set(live) ^ set(_LIVE_STATUS))}")
     table = {code: (_LIVE_STATUS[code], text) for code, text in live.items()}
@@ -109,8 +109,8 @@ EXCLUDED_BY = ("builtin", "gitignore", "dir_rule")
 CHECK_STATES = ("all", "partial", "none", "blocked")
 BLOCK_REASONS = ("builtin", "gitignore", "root_level_file")
 SYNC_STATES = ("active", "stopped", "none")
-PREVIEW_KINDS = common().LIVE_PREVIEW_KINDS                              # 审查 N3：取自 common
-IMAGE_MIMES = tuple(dict.fromkeys(common().LIVE_IMAGE_TYPES.values()))   # 容器按扩展名给出的类型（审查 N3：取自 common）
+PREVIEW_KINDS = cvc.LIVE_PREVIEW_KINDS                              # 审查 N3：取自 common
+IMAGE_MIMES = tuple(dict.fromkeys(cvc.LIVE_IMAGE_TYPES.values()))   # 容器按扩展名给出的类型（审查 N3：取自 common）
 NOTICES = ("merge_gitignore", "restore_deletes", "adds_whole", "absorbs_excludes")
 NOTICES_WITH_AFFECTED = ("merge_gitignore", "absorbs_excludes")  # 这两种提示还要列出受影响的原单元
 HISTORY_TYPES = ("file", "dir", "link", "other")                  # A 版 code-vault-gate entry_kind
@@ -120,12 +120,12 @@ HISTORY_ROUND_STATUS = ("ok", "unknown")
 JOIN_STATES = ("new", "hello", "queued", "ready", "done", "failed", "expired")
 
 # 实时浏览的上限只在 common 里定义一次（容器端 browse 用同一份；审查 N3）
-PAGE_SIZE = common().LIVE_PAGE_SIZE                    # 每页最多 200 项（设计 §1）
-LIST_CAP = common().LIVE_LIST_CAP                      # 单层最多给 20,000 项，超过时 too_many=true
-PREVIEW_TEXT_BYTES = common().LIVE_PREVIEW_TEXT_BYTES
-PREVIEW_IMAGE_BYTES = common().LIVE_PREVIEW_IMAGE_BYTES
-MAX_UNITS = common().VAULT_MAX_DIRS
-MAX_UNIT_RULES = common().MAX_UNIT_RULES
+PAGE_SIZE = cvc.LIVE_PAGE_SIZE                    # 每页最多 200 项（设计 §1）
+LIST_CAP = cvc.LIVE_LIST_CAP                      # 单层最多给 20,000 项，超过时 too_many=true
+PREVIEW_TEXT_BYTES = cvc.LIVE_PREVIEW_TEXT_BYTES
+PREVIEW_IMAGE_BYTES = cvc.LIVE_PREVIEW_IMAGE_BYTES
+MAX_UNITS = cvc.VAULT_MAX_DIRS
+MAX_UNIT_RULES = cvc.MAX_UNIT_RULES
 HISTORY_LIST_CAP = 5000    # A 版 code-vault-gate MAX_LIST_ENTRIES，超过时 truncated=true
 HISTORY_ROUND_CAP = 50     # 每轮改动列表最多返回 50 条，超出标 truncated=true 并给 total
 HISTORY_PAGE_LIMIT = 50    # 每页最多返回 50 轮（默认 20）
@@ -189,7 +189,7 @@ def _is_int(v: Any) -> bool:
 
 
 def _is_snap(v: Any) -> bool:
-    return isinstance(v, str) and bool(common().SNAP_NAME_UTC_RE.fullmatch(v) or common().SNAP_NAME_LEGACY_RE.fullmatch(v))
+    return isinstance(v, str) and bool(cvc.SNAP_NAME_UTC_RE.fullmatch(v) or cvc.SNAP_NAME_LEGACY_RE.fullmatch(v))
 
 
 _SCALARS: dict[str, Callable[[Any], bool]] = {
@@ -205,7 +205,7 @@ _SCALARS: dict[str, Callable[[Any], bool]] = {
     "iso": lambda v: isinstance(v, str) and bool(ISO_RE.fullmatch(v)),
     "abs_path": lambda v: isinstance(v, str) and v.startswith("/") and "\x00" not in v and ".." not in v.split("/"),
     "source": lambda v: isinstance(v, str) and bool(SOURCE_RE.fullmatch(v)),
-    "request_id": lambda v: isinstance(v, str) and bool(common().REQUEST_ID_RE.fullmatch(v)),
+    "request_id": lambda v: isinstance(v, str) and bool(cvc.REQUEST_ID_RE.fullmatch(v)),
     "history_limit": lambda v: isinstance(v, str) and bool(HISTORY_LIMIT_RE.fullmatch(v)),
 }
 
@@ -257,7 +257,7 @@ def _check(spec: Any, value: Any, where: str) -> list[str]:
 # ---------------------------------------------------------------- 各接口的结构
 
 SELECTION = {
-    "globals": {"exclude": list_of("str", common().VAULT_MAX_EXCLUDES), "keep_env": "bool", "respect_gitignore": "bool"},
+    "globals": {"exclude": list_of("str", cvc.VAULT_MAX_EXCLUDES), "keep_env": "bool", "respect_gitignore": "bool"},
     "units": list_of(
         {"path": "abs_path", "include": nullable(list_of("str", MAX_UNIT_RULES)), "exclude": list_of("str", MAX_UNIT_RULES)},
         MAX_UNITS,
@@ -288,10 +288,11 @@ COMPUTER = {
     },
     "vault_usage": {"used": nullable("int"), "quota": nullable("int"), "percent": nullable("num"), "warn": "bool", "stopped": "bool"},
     "last_seen": nullable("iso"),          # 最后一次连上这台电脑的时间（离线时页面显示「最后在线」）
-    "keep": nullable({"every_minutes": "int", "keep_all_days": "int", "keep_daily_days": "int"}),  # 还没有报告时为 null
+    "every_minutes": nullable("int"),      # 备份间隔（分钟），取自最近一轮；还没有轮次、或那一轮没取到电脑的设置时为 null
     "backup_requested": "bool",            # 页面请求的「立即备份」还没被宿主机处理（A 版规则，最多显示一小时）
 }
-OVERVIEW = {"now": "iso", "computers": list_of(COMPUTER)}
+# retention：保留规则只有一条、写死在宿主机的程序里（common.RETENTION_TEXT），页面原样显示，不能修改（_check_overview）
+OVERVIEW = {"now": "iso", "retention": "str", "computers": list_of(COMPUTER)}
 
 ENTRY = {
     "name": "str",
@@ -445,6 +446,8 @@ RESPONSES: dict[tuple[str, str], Any] = {k: resp for k, (_req, resp) in ENDPOINT
 
 def _check_overview(body: dict[str, Any]) -> list[str]:
     errs: list[str] = []
+    if body["retention"] != cvc.RETENTION_TEXT:
+        errs.append("retention must be the host's one rule (common.RETENTION_TEXT)")
     names = [c["name"] for c in body["computers"]]
     if len(set(names)) != len(names):
         errs.append("duplicate computer names")

@@ -210,7 +210,7 @@ export function TopBar(props, callbacks) {
 // ---------- 状态行（严格只展示现有 overview 真实字段，不编造下一轮时间） ----------
 
 export function StatusBar(props, callbacks) {
-  const { loading = false, current = null, backupItems = [], snapsCount = 0, backupSending = false, nowSec = null } = props
+  const { loading = false, current = null, retention = '', backupItems = [], snapsCount = 0, backupSending = false, nowSec = null } = props
   const { onRetryBackup } = callbacks
 
   if (loading && !current) {
@@ -235,7 +235,7 @@ export function StatusBar(props, callbacks) {
   const use = usageInfo(current.vault_usage)
   const lastWhen = current.last_backup ? fmtShortWhen(current.last_backup, nowSec) : ''
   const lastAgo = current.last_backup ? fmtAgoParen(current.last_backup, nowSec) : ''
-  const freqText = current.keep ? `${fmtEvery(current.keep.every_minutes)}一轮` : ''
+  const freqText = current.every_minutes ? `${fmtEvery(current.every_minutes)}一轮` : ''
   const itemNames = backupItems.map((x) => x.name)
 
   const notes = []
@@ -302,6 +302,7 @@ export function StatusBar(props, callbacks) {
     h('span', { class: `chip ${info.tone}`, title: current.reason ? `${info.label}：${current.reason}` : info.label }, icon(info.icon), info.label),
     h('span', { class: 'kv' }, '上次备份 ', h('b', null, lastWhen || '还没有'), lastAgo ? h('span', null, lastAgo) : null),
     freqText ? h('span', { class: 'kv' }, '频率 ', h('b', null, freqText)) : null,
+    retention ? h('span', { class: 'kv hide-m', title: retention }, icon('i-shield', 's'), '保留规则') : null,
     itemNames.length ? h('span', { class: 'kv hide-m' }, '备份项 ', h('b', null, itemNames.join('、'))) : null,
     use
       ? h(

@@ -214,7 +214,7 @@ async function main() {
   eq(P.entryNote(byName(rootLs, 'latest'), 'none'), '链接 → projects/app')
   eq(P.entryNote(byName(ux, 'old'), 'none'), '')
 
-  // Overview summaries, quota, keep, expiry
+  // Overview summaries, quota, retention, expiry
   const OV = FX('overview__mixed')
   const [desk, laptopPc, studioPc, newpc, spare] = OV.computers
   eq(P.footSummary(desk.selection), '已选 3 项 · 约 7.8 GB · 212,440 个文件（上一轮统计） + 1 项待统计')
@@ -233,10 +233,12 @@ async function main() {
   eq(P.usageInfo({ used: null, quota: null, percent: null, warn: false, stopped: false }), null)
   eq(P.stateInfo(spare.state).label, '未勾选')
 
-  assert(P.keepText(desk.keep).includes('7 天') && P.keepText(desk.keep).includes('30 天') && P.keepText(desk.keep).includes('不能删除'))
-  for (const text of [P.keepText(newpc.keep), P.keepText(newpc.keep, true)]) {
-    assert(!/\d/.test(text), `no number without report: ${text}`)
+  // 保留规则只有总览给的那一条原文：页面照抄，不自己写天数，也没有可改的地方
+  assert(OV.retention && P.retentionText(OV.retention).endsWith(OV.retention), 'the rule is shown as the overview gives it')
+  for (const text of [P.retentionText(''), P.retentionText(OV.retention, true), P.retentionText('', true)]) {
+    assert(!/\d/.test(text), `no number of days of the page's own: ${text}`)
   }
+  for (const c of OV.computers) assert(!('keep' in c), `${c.name}: no retention days per computer`)
 
   const RC = FXALL('restore_command__file').response.body
   eq(P.expiryText(RC.expires, OV.now), '15 分钟内有效（今天 12:00 失效）')

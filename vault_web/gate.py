@@ -9,7 +9,7 @@ import socket
 import urllib.parse
 from typing import Any
 
-from snapshot_ui.contract import common
+from .common import cvc
 
 DEFAULT_SOCKET = "/run/code-vault-gate/gate.sock"
 # 网页能向宿主机提出的全部请求种类。宿主机一侧还有同样的白名单（code-vault-gate、code-vault-intake）。
@@ -38,7 +38,7 @@ class Gate:
     def __init__(self, socket_path: str | None = None, timeout: float | None = None) -> None:
         self.socket_path = socket_path or os.environ.get("CODE_VAULT_GATE_SOCKET", DEFAULT_SOCKET)
         # 超时只有一个来源（common 的 LIVE_* 链，审查 st3 N3）：比 gate 等实时浏览的整个期限长，实时回答不会被这里截断
-        self.timeout = common().LIVE_WEB_SECONDS if timeout is None else timeout
+        self.timeout = cvc.LIVE_WEB_SECONDS if timeout is None else timeout
 
     def _request(self, method: str, path: str, params: dict[str, Any] | None, body: bytes | None,
                  timeout: float | None = None) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:

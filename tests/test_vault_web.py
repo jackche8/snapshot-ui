@@ -32,7 +32,7 @@ from conftest import PROJECT_ROOT, SYSTEM_DIR, load_script_module, read_json, wr
 from test_vault_day_uncertain import _zfs_snaps
 from test_vault_intake import HOST_KEY, OTHER_KEY, Host
 from test_vault_known_issues import T0
-from test_vault_report_order import _run_routed_snap, _setup_routed_env
+from test_vault_snap import _run_routed_snap, _setup_routed_env
 
 GATE_PATH = SYSTEM_DIR / "code-vault-gate"
 
@@ -169,17 +169,88 @@ def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
         imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         imported |= {(n.module or "").split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         assert not imported & {"subprocess", "pty", "ctypes", "shutil", "paramiko"}, (path.name, imported)
+        assert "snapshot_ui" not in imported, (path.name, "the page service has its own code, the rules come from common")
         calls = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
         assert not {c for c in calls if c.startswith(("os.system", "os.exec", "os.spawn", "os.popen", "os.remove", "os.rmdir"))}, path.name
         text = "\n".join(ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
                          and not (n.value.strip().startswith(("保险库", "网页", "和宿主机")) and "\n" in n.value))
-        for word in ("destroy", "zfs release", "rollback", "keep_all_days_floor", "keep_daily_days_floor", "pull_key"):
+        for word in ("destroy", "zfs release", "rollback", "keep_all_days", "keep_daily_days", "pull_key"):
             assert word not in text, (path.name, word)
     # The files shipped to a computer: only the read-only agent, the local snapshot tool and the restore helper.
     assert [name for _src, name in server.PC_BUNDLE] == [
         "zfs-vault-agent", "code_vault_common.py", "code-vault-restore", "zfs-autosnap", "zfs-autosnap-admin",
         "org.ppbox.zfs-autosnap.policy", "vault-uninstall.py"]
     assert server.build_bundle() == server.build_bundle(), "the bundle is reproducible so its hash can be pinned"
+
+
+# ---------------------------------------------------------------------------
+# The round record the host writes for the page (vault_web/rounds.py)
+# ---------------------------------------------------------------------------
+
+def test_a_round_record_is_read_as_the_host_wrote_it_and_judged() -> None:
+    """A record of this version is read field by field: the snapshot order is the host's (not re-sorted by the wall
+    clock), times become seconds, reasons Chinese.  The overview's state comes from it: ok, partial, failed, too long
+    since the last success (3 intervals and 15 minutes), a record from the future (the PVE clock went back), and a
+    round on the cached settings says so."""
+    from test_vault_sync import make_round_record
+    from vault_web import rounds
+
+    h = 3600
+    t0 = rounds.ts("2026-12-13T10:00:00Z")
+    snaps = [{"name": "code-20261213-100000", "creation": "2026-12-13T10:00:00Z", "complete": True},
+             {"name": "code-20261213-104000", "creation": "2026-12-13T10:40:00Z", "complete": False}]  # clock set back
+    rec = make_round_record(status="partial", snapshots=snaps, errors=["container sync failed (exit code 1)"])
+    got, why = rounds.read(rec, "desktop")
+    assert why is None and got == {
+        "status": "partial", "run_id": rec["run_id"], "host_time": t0, "last_success": t0, "last_snapshot": t0,
+        "snapshots": [{"name": "code-20261213-100000", "time": t0, "complete": True},
+                      {"name": "code-20261213-104000", "time": t0 + 2400, "complete": False}],
+        "errors": [rounds.zh("container sync failed (exit code 1)")], "every_minutes": 20, "dirs": ["/data/projects"],
+        "using_fallback_config": False}
+    assert got["errors"] != rec["errors"], "said in Chinese"
+
+    def judge(now: int, **kw: Any) -> tuple[str, str]:
+        rep_, err = rounds.read(make_round_record(**kw), "desktop")
+        return rounds.judge(rep_, err, now)
+
+    assert judge(t0 + 600) == ("ok", "")
+    assert judge(t0 + 600, status="partial", ok=False) == ("partial", "最近一次备份部分完成：有目录没有同步成功")
+    assert judge(t0 + 600, status="failed", last_success=None, last_snapshot=None, snapshots=[],
+                 errors=["boom"]) == ("failed", "还没有完整的备份；最近一次备份失败：boom")
+    limit = (20 * 3 + 15) * 60
+    assert judge(t0 + limit)[0] == "ok" and judge(t0 + limit + 1) == ("stale", "上次成功在 1 小时前，超过 75 分钟")
+    assert judge(t0 - 301) == ("failed", "最近一轮的记录时间比现在晚 5 分钟，PVE 的时钟可能被往回调过，备份可能已停止")
+    fallback = {"every_minutes": 20, "dirs": ["/data/projects"], "using_fallback_config": True}
+    assert judge(t0 + 600, effective_config=fallback) == ("ok", rounds.FALLBACK_TEXT)
+    # A failed round that got no settings from the computer has no interval: the one the round before ran with is
+    # used, and with none known it is never called late.
+    no_settings = {"every_minutes": None, "dirs": [], "using_fallback_config": False}
+    rep_, _ = rounds.read(make_round_record(status="failed", effective_config=no_settings), "desktop")
+    assert rounds.judge(rep_, None, t0 + 30 * h) == ("failed", "最近一次备份失败：原因未知")
+    assert rounds.judge(rep_, None, t0 + 30 * h, every_default=20) == (
+        "failed", "上次成功在 30 小时前，超过 75 分钟；最近一次备份失败：原因未知")
+    assert rounds.judge(None, None, t0) == ("waiting", rounds.NO_RECORD_TEXT)
+
+
+def test_a_record_of_another_version_or_computer_is_said_and_never_read() -> None:
+    """The page reads one version of the record (REPORT_SCHEMA_VERSION).  One left from before the upgrade (version 3:
+    host_seq, keep_*, the computer's nonce) is failed with the version as the reason; none of its fields is used.
+    The same for a record of another computer."""
+    from test_vault_sync import make_round_record
+    from vault_web import rounds
+    from vault_web.common import cvc
+
+    assert cvc.REPORT_SCHEMA_VERSION == 4
+    v4 = make_round_record()
+    v3 = {**v4, "schema_version": 3, "host_seq": 7, "triggered_by_nonce": None,
+          "unreachable_since_last_report": {"count": 0, "first": None, "last": None},
+          "effective_config": {**v4["effective_config"], "keep_all_days": 7, "keep_daily_days": 30}}
+    why = "备份记录无法读取：报告版本是 3，页面只认版本 4（PVE 上的程序版本不一致，请重新运行安装）"
+    assert rounds.read(v3, "desktop") == (None, why)
+    assert rounds.judge(*rounds.read(v3, "desktop"), rounds.ts(v4["host_time"])) == ("failed", why)
+    assert rounds.read({**v4, "schema_version": 5}, "desktop")[1].startswith("备份记录无法读取：报告版本是 5")
+    assert rounds.read(v4, "laptop") == (None, "备份记录无法读取：报告属于另一台电脑（本机是 'laptop'，报告写的是 'desktop'）")
+    assert rounds.read(None, "desktop") == (None, None)
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +366,8 @@ def test_a_request_too_large_is_answered_after_all_of_it_is_read(chain: Chain) -
 
 
 def test_browse_preview_download_versions_and_restore(chain: Chain, tmp_path: Path) -> None:
+    from vault_web.common import cvc
+
     app = chain.projects / "app.py"
     app.write_text("print('v0')\n")
     (chain.projects / "logo.png").write_bytes(PNG)
@@ -314,7 +387,8 @@ def test_browse_preview_download_versions_and_restore(chain: Chain, tmp_path: Pa
     assert status == 200 and [c["name"] for c in ov["computers"]] == ["desktop"]
     c = ov["computers"][0]
     assert (c["state"], c["online"], c["roots"], c["backup_requested"]) == ("ok", True, ["/data"], False)
-    assert c["keep"] == {"keep_all_days": 7, "keep_daily_days": 30, "every_minutes": 20}
+    assert c["every_minutes"] == 20, "the interval the last round ran with"
+    assert ov["retention"] == cvc.RETENTION_TEXT and "keep" not in c, "one retention rule, the same for every computer"
     assert c["last_seen"] == _iso(T0 + 1320) and c["last_backup"] is not None
     assert "next_round" not in c, "no time is promised (ruling: the page does not predict when a round runs)"
     # nothing saved on the page yet: the computer's own folder is what is selected, with last round's size
@@ -461,7 +535,7 @@ def test_until_the_root_is_known_nothing_is_browsed_saved_or_backed_up(chain: Ch
     monkeypatch.setitem(chain.web.gate.ROUTES, ("POST", "/v1/requests"), root_arrives_once_queued)
 
     b = chain.web.browser().login()
-    no_root = contract.common().NO_ROOT_TEXT
+    no_root = contract.cvc.NO_ROOT_TEXT
     c = b.get("/api/overview")[1]["computers"][0]
     assert (c["name"], c["online"], c["roots"], c["state"], c["reason"]) == ("desktop", True, [], "failed", no_root)
     refused = (422, {"ok": False, "error": {"code": "host_refused", "message": no_root}})
@@ -518,7 +592,7 @@ def test_an_enrolment_record_whose_root_is_not_valid_is_no_root_for_any_request(
     chain.round(0)
     snap = b.get("/api/snapshots?source=desktop")[1]["snapshots"][0]["name"]
     q = f"source=desktop&snap={snap}"
-    no_root = contract.common().NO_ROOT_TEXT
+    no_root = contract.cvc.NO_ROOT_TEXT
     refused = (422, {"ok": False, "error": {"code": "host_refused", "message": no_root}})
     record = chain.web_dir / "sources" / "desktop.json"
     for bad in ("", "data", "/", "/data/", "/data/../etc", 5, None):
@@ -631,9 +705,16 @@ def test_selection_backup_now_and_states(chain: Chain) -> None:
     c = b.get("/api/overview")[1]["computers"][0]
     assert (c["state"], c["reason"]) == ("failed", "PVE 上保存的目录设置无法读取")
     good = read_json(status_path)
-    write_json(status_path, {**good, "settings_error": None, "report": {"schema_version": 3, "status": "backed_up"}})
+    v3 = {**good["report"], "schema_version": 3, "host_seq": 9, "triggered_by_nonce": None,
+          "unreachable_since_last_report": {"count": 0, "first": None, "last": None},
+          "effective_config": {**good["report"]["effective_config"], "keep_all_days": 7, "keep_daily_days": 30}}
+    write_json(status_path, {**good, "settings_error": None, "report": v3})
     c = b.get("/api/overview")[1]["computers"][0]
-    assert c["state"] == "failed" and c["reason"].startswith("报告无法读取"), "a broken report never shows as fine"
+    assert (c["state"], c["reason"]) == ("failed", "备份记录无法读取：报告版本是 3，页面只认版本 4"
+                                         "（PVE 上的程序版本不一致，请重新运行安装）"), "a record of another version is never read"
+    assert c["last_backup"] is None and c["every_minutes"] == 20, "nothing is taken from it (the interval is the status's)"
+    listed = b.get("/api/snapshots?source=desktop")[1]["snapshots"]
+    assert listed and {(s["time"], s["complete"]) for s in listed} == {(None, None)}, "the times on disk, none of its"
     # Offline: the last round could not reach it; last_seen stays the last round that did.
     write_json(status_path, {**good, "settings_error": None, "last_round": {"at": _iso(T0 + 5280), "outcome": "unreachable"}})
     c = b.get("/api/overview")[1]["computers"][0]
@@ -855,7 +936,7 @@ def test_back_online_with_a_selection_that_no_longer_fits_is_online_and_failed_a
     assert c["reason"].startswith(service.UNUSABLE_TEXT.split("（")[0])
     assert (c["selection"]["revision"], c["selection"]["applied_revision"], c["selection"]["pending_revision"]) == \
         (2, 1, None), "a revision no round can use is not waiting to apply"
-    assert c["keep"] == {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30}, "the settings it ran with"
+    assert c["every_minutes"] == 20, "the interval it ran with"
     assert b.get("/api/selection?source=desktop")[1]["revision"] == 2
     status_code, saved = _select(b, [("/data/notes", []), ("/data/projects", [])], 2)
     assert (status_code, saved["revision"], saved["widens"]) == (200, 3, True), "checked again on the page while online"
@@ -882,9 +963,9 @@ def test_each_round_that_ran_says_how_it_ended_and_last_seen_follows_only_the_co
     write_json(cfg_path, {"schema": 1, "dirs": [], "exclude": [], "dir_excludes": {}, "updated_at": _iso(T0)})  # as joined
     (chain.projects / "app.py").write_text("v0\n")
     b = chain.web.browser().login()
-    bad_config = {"raw_config_json": json.dumps({      # its own config, but not valid (keep_all_days): the cache is used
+    bad_config = {"raw_config_json": json.dumps({      # its own config, but not valid (every_minutes): the cache is used
         "source_name": "desktop", "dirs": ["/data/projects"], "exclude": [], "dir_excludes": {}, "keep_env": True,
-        "respect_gitignore": True, "every_minutes": 20, "keep_all_days": 3, "keep_daily_days": 30})}
+        "respect_gitignore": True, "every_minutes": 5})}
 
     def round_(at: int, expect_rc: int = 0, host: dict[str, Any] | None = None,
                pct: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -928,10 +1009,10 @@ def test_each_round_that_ran_says_how_it_ended_and_last_seen_follows_only_the_co
     assert (last["outcome"], c["state"], c["last_seen"]) == ("failed", "failed", _iso(T0 + 9240))
 
 
-def test_a_failed_report_without_the_computers_settings_shows_no_keep_and_keeps_the_contract(chain: Chain) -> None:
-    """Review st3 B2: report v3 has every_minutes null when the round got no config (the container failed before it
-    said anything), and that report is valid.  The overview built from it keeps the contract (Browser.call checks
-    every answer): no half keep, null; a later round with settings shows them again."""
+def test_a_failed_record_without_the_computers_settings_shows_no_interval_and_keeps_the_contract(chain: Chain) -> None:
+    """Review st3 B2: a round record has every_minutes null when the round got no config (the container failed before
+    it said anything), and that record is valid.  The overview built from it keeps the contract (Browser.call checks
+    every answer): the interval is null, not a guess; a later round with settings shows it again."""
     write_json(chain.web_dir / "sources" / "desktop.json", {"root": "/data", "host": "192.0.2.10", "port": 22})
     (chain.projects / "app.py").write_text("v0\n")
     b = chain.web.browser().login()
@@ -941,10 +1022,10 @@ def test_a_failed_report_without_the_computers_settings_shows_no_keep_and_keeps_
     report = read_json(chain.web_dir / "status" / "desktop.json")["report"]
     assert (report["status"], report["effective_config"]["every_minutes"]) == ("failed", None)
     c = b.get("/api/overview")[1]["computers"][0]
-    assert (c["state"], c["keep"], c["last_backup"]) == ("failed", None, None)
+    assert (c["state"], c["every_minutes"], c["last_backup"]) == ("failed", None, None)
     chain.round(1320)
     c = b.get("/api/overview")[1]["computers"][0]
-    assert (c["state"], c["keep"]) == ("ok", {"every_minutes": 20, "keep_all_days": 7, "keep_daily_days": 30})
+    assert (c["state"], c["every_minutes"]) == ("ok", 20)
 
 
 def test_a_saved_document_that_is_not_a_selection_is_failed_on_the_overview_and_never_overwritten(chain: Chain) -> None:

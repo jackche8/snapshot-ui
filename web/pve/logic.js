@@ -532,15 +532,13 @@ export const LOCAL_ERRORS = {
   invalid: '根目录本身不能勾选，请勾选里面的文件夹',
 }
 
-export function keepText(keep, short = false) {
-  if (keep) {
-    return short
-      ? `取消勾选只是以后不再同步，已有备份照常保留（${keep.keep_all_days} 天全部，之后每天一份到 ${keep.keep_daily_days} 天）。`
-      : `取消勾选只表示以后不再同步。已有的备份照常保留：最近 ${keep.keep_all_days} 天的时间点全部保留，之后每天一份，保留到 ${keep.keep_daily_days} 天。页面上不能删除备份。`
-  }
-  return short
-    ? '取消勾选只是以后不再同步，已有备份按保留规则照常保留。'
-    : '取消勾选只表示以后不再同步。已有的备份按这台电脑的保留规则照常保留，页面上不能删除备份。'
+// retention：总览给的保留规则原文（宿主机程序里写死的那一条，页面不写天数）
+export function retentionText(retention, short = false) {
+  if (short) return '取消勾选只是以后不再同步，已有备份照常保留。'
+  // retention 里已经说了备份怎么删（只能在 PVE 上用命令），这里不再另说一遍
+  return retention
+    ? `取消勾选只表示以后不再同步。已有的备份照常保留：${retention}`
+    : '取消勾选只表示以后不再同步。已有的备份照常保留，页面上不能删除备份。'
 }
 
 export function appliedText(sel) {

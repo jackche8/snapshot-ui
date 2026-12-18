@@ -24,16 +24,13 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 # Vault config contract: one copy in code_vault_common.py, installed next to this script.
-# VAULT_MAX_PATTERN_LEN is not used here; it is re-exported for snapshot_ui (input limits).
-from code_vault_common import (  # noqa: E402,F401
+from code_vault_common import (  # noqa: E402
     DEFAULT_VAULT_ROOT,
     GLOB_CHARS,
-    MAX_REQUEST_NONCE_BYTES,
     VAULT_BOOL_KEYS,
     VAULT_INT_BOUNDS,
     VAULT_MAX_DIRS,
     VAULT_MAX_EXCLUDES,
-    VAULT_MAX_PATTERN_LEN,
     find_bin,
     has_surrogate_or_unencodable,
     paths_overlap,
@@ -75,8 +72,6 @@ DEFAULT_VAULT_CONFIG: dict[str, Any] = {
     "keep_env": True,
     "respect_gitignore": True,
     "every_minutes": 20,
-    "keep_all_days": 7,
-    "keep_daily_days": 30,
 }
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -776,11 +771,9 @@ def _validate_and_save_vault_candidate(
     validated, v_err = validate_vault_config(cand.get("vault"))
     if v_err or validated is None:
         return None, v_err or "invalid vault configuration"
-    vault_probe = dict(validated)
-    vault_probe["request_nonce"] = "a" * MAX_REQUEST_NONCE_BYTES
-    try:
+    try:  # the agent's `config` output is exactly this serialization of the validated section
         vault_out_bytes = (
-            json.dumps(vault_probe, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            json.dumps(validated, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
         ).encode("utf-8", errors="strict")
     except (TypeError, ValueError, UnicodeEncodeError) as exc:
         return None, f"failed to serialize vault config: {exc}"

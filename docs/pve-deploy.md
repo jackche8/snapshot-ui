@@ -41,7 +41,7 @@
 
 | 红线 | 靠什么保证 | 测试 |
 |---|---|---|
-| 网页和它的接口没有删除快照、释放锁、缩短保留期、修改宿主机保留下限的能力 | 网页的接口是一张写死的表（`vault_web/server.py` 的 `ROUTES`），小接口的也是（`system/code-vault-gate` 的 `ROUTES`）：只有读，加上往队列里放三种请求（改目录和排除规则、立即备份、添加电脑）。处理请求的 `code-vault-intake` 只调用 `zfs list` 和 `zfs create`，不改 `snap.json` 里的保留设置；保留期只来自电脑自己的配置，而且不能低于宿主机写死的下限 | `tests/test_vault_gate.py`（接口表、源码里没有删除类调用）、`tests/test_vault_intake.py`（只用两个 zfs 动词、`snap.json` 的保留设置不变）、`tests/test_vault_web.py::test_the_page_interface_is_a_closed_list_with_nothing_destructive`、`tests/test_pve_deploy.py::test_no_deploy_script_contains_a_destructive_command` |
+| 网页和它的接口没有删除快照、释放锁、改保留规则的能力 | 网页的接口是一张写死的表（`vault_web/server.py` 的 `ROUTES`），小接口的也是（`system/code-vault-gate` 的 `ROUTES`）：只有读，加上往队列里放三种请求（改目录和排除规则、立即备份、添加电脑）。处理请求的 `code-vault-intake` 只调用 `zfs list` 和 `zfs create`，不改 `snap.json`；保留规则写死在程序里（最近 7 天的时间点全部保留，更早的每天留一份，永久保留），没有任何设置能改它 | `tests/test_vault_gate.py`（接口表、源码里没有删除类调用）、`tests/test_vault_intake.py`（只用两个 zfs 动词、`snap.json` 不变）、`tests/test_vault_retention.py`（保留规则）、`tests/test_vault_web.py::test_the_page_interface_is_a_closed_list_with_nothing_destructive`、`tests/test_pve_deploy.py::test_no_deploy_script_contains_a_destructive_command` |
 | 从网页移除一个目录，只停止以后的同步；已有历史照常保留 | 移除目录只改「下一轮同步哪些目录」。清理快照只由宿主机按保留规则做，和目录列表无关 | `tests/test_vault_web.py`（移除目录后旧时间点仍可浏览和找回）、`tests/test_vault_intake.py` |
 | 网页容器被攻破，也不能影响宿主机上的快照 | 容器是非特权的，没有 ZFS 工具，没有挂保险库。它能做的只有调用小接口：读，和排队上面三种请求。「立即备份」受宿主机最小间隔限制，不能用来刷请求。排队的请求数有上限（200） | `tests/test_vault_gate.py`、`tests/test_vault_intake.py`、`verify.sh` 的越权请求探测 |
 | 网页容器读不到任何电脑的拉取密钥 | 密钥在同步容器里。小接口只能打开 `snap.json` 登记的挂载点下的快照目录，路径逐级打开、不跟随符号链接；它的账号进不了 `/etc/pve`、`/root`、`/etc/ssh`、同步容器的根文件系统（见「小接口的加固」） | `tests/test_vault_gate.py`（路径越界、符号链接、时间点名越界）、`tests/test_pve_deploy.py`（推进网页容器的文件里没有同步程序和密钥） |
@@ -74,7 +74,7 @@
 
 **网页容器**（新建）：`/opt/snapshot-ui/`（页面程序）、`/etc/vault-web.env`、`/etc/systemd/system/vault-web.service`（账号 `vaultweb`）、`/var/lib/vault-web/`（密码的散列、加入码）。
 
-**每台电脑**（由「添加电脑」那条命令安装；升级已有的保险库时电脑上什么都不用装）：`/usr/local/sbin/{zfs-vault-agent,code_vault_common.py,code-vault-restore}`，有 ZFS 时还有 `zfs-autosnap`、`zfs-autosnap-admin` 和 polkit 策略；账号 `zfsbackup`；两行授权；`/etc/zfs-autosnap/vault-managed.json`；卸载脚本 `/usr/local/lib/snapshot-ui/vault-uninstall.py`。
+**每台电脑**（由「添加电脑」那条命令安装；升级已有的保险库后，每台已经加入的电脑运行一次 `deploy/pc/upgrade.py`，见「迁移现有部署」）：`/usr/local/sbin/{zfs-vault-agent,code_vault_common.py,code-vault-restore}`，有 ZFS 时还有 `zfs-autosnap`、`zfs-autosnap-admin` 和 polkit 策略；账号 `zfsbackup`；两行授权；`/etc/zfs-autosnap/vault-managed.json`；卸载脚本 `/usr/local/lib/snapshot-ui/vault-uninstall.py`。
 
 ## 部署（在 PVE 宿主机上，root）
 
@@ -111,15 +111,15 @@ bash deploy/pve/verify.sh
 
 1. 检查（上面这些，只读；停在这里什么都没改）。
 2. 暂停定时备份，等正在跑的一轮结束。
-3. 备份现在的程序和每台电脑的时间点清单到 `/var/lib/code-vault/backup/<时间>/`。
-4. 迁移：写每台电脑的勾选和加入记录（`web/sources/<电脑>.json`），在同步容器里建浏览账号 `vb-<电脑>`。这时宿主机上还是原来的程序；迁移没做完就停下时，原来的程序照常备份。
-5. 拿着 `code-vault-snap` 的锁换程序：宿主机的 `code_vault_common.py` → 同步容器的 `code_vault_common.py` → 同步容器的 `code-vault-sync` → 宿主机的 `code-vault-snap`、小接口、请求处理、实时浏览。每个文件都是先写到同一目录下的临时名、再改名，不会留下写了一半的程序。
+3. 备份现在的程序、`snap.json` 和每台电脑的时间点清单到 `/var/lib/code-vault/backup/<时间>/`。
+4. 迁移：写每台电脑的勾选和加入记录（`web/sources/<电脑>.json`），去掉同步容器缓存的电脑配置里旧版的保留天数（`keep_all_days`、`keep_daily_days`），在同步容器里建浏览账号 `vb-<电脑>`。这时宿主机上还是原来的程序；迁移没做完就停下时，原来的程序照常备份。
+5. 拿着 `code-vault-snap` 的锁，先从 `snap.json` 去掉旧版的 `keep_all_days`、`keep_daily_days_floor`、`report_timeout_seconds`（保留规则固定在程序里），再换程序：宿主机的 `code_vault_common.py` → 同步容器的 `code_vault_common.py` → 同步容器的 `code-vault-sync` → 宿主机的 `code-vault-snap`、小接口、请求处理、实时浏览。每个文件都是先写到同一目录下的临时名、再改名，不会留下写了一半的程序。
 6. 装单元，启动小接口，新建网页容器，以每台电脑的浏览账号试着列一次根目录。
 7. 记录这次部署，启用定时备份，打印页面地址和登录密码（只显示这一次）。
 
-第 5 步停在任何一个文件上，之后的每一轮都和升级前一样备份（`tests/test_install_order_rounds.py` 逐轮核对过这几种中间状态）；重新运行 `install.sh` 接着装完。
+第 5 步停在任何一个文件上，宿主机和同步容器里新旧程序混着，一轮也不能跑：定时备份保持停用（重启后也不会自己启动），脚本说明要重新运行 `install.sh`。重新运行把程序换完，再启用定时备份（`tests/test_install_order_rounds.py` 核对过每一个停下的位置）。
 
-**定时备份的规则**：脚本先记下定时器是不是「已启用并且在运行」。没装完就退出时恢复成那个样子：原来开着就重新启用，原来关着就保持关着并说明。装完了一律启用。
+**定时备份的规则**：脚本先记下定时器是不是「已启用并且在运行」。还没开始换程序就退出时恢复成那个样子：原来开着就重新启用，原来关着就保持关着并说明。换程序换到一半退出时保持停用，直到重新运行换完。装完了一律启用。
 
 整个过程不运行任何会改数据集的 zfs 命令（只有 `zfs list`）。接下来看「迁移现有部署」一节。
 
@@ -159,9 +159,9 @@ zpool create -o ashift=12 -O compression=lz4 -O atime=off -O mountpoint=none vau
 2. 小接口不是 root，只有读文件这一项特权，没有网络；有没有用独立的挂载环境。
 3. 请求目录的属主：小接口只能往 `queue` 里写。
 4. 网页容器是非特权的，只读挂了小接口的目录，里面没有密钥，看不到保险库。
-5. 小接口拒绝删除、解锁、改保留期的请求和越界路径；能浏览现有的时间点。
+5. 小接口拒绝删除、解锁、改保留规则的请求和越界路径；能浏览现有的时间点。
 6. 网页没有登录时不给任何数据，没有删除类的地址。
-7. 安装前记下的时间点还在不在。不在的会逐个列出：应该只有超过保留期的，不是的话请停下来查。
+7. 安装前记下的时间点还在不在。不在的会逐个列出：只可能是旧程序在安装前按旧规则清理掉的，安装之后不应该再少，不是的话请停下来查。
 8. 宿主机和同步容器里的程序是不是仓库里这一份（安装中途停下时这里会列出来）；`rollback.sh --programs` 要用的程序是不是 f3d0b72。
 9. 实时浏览：入口在监听；同步容器里 rsync 的版本；每台电脑的浏览账号、目录和密钥副本的权限，别的账号读不到这份密钥；迁移时表示不了的电脑。
 
@@ -192,7 +192,7 @@ printf '%s\n' '新密码至少十个字符' | pct exec 121 -- runuser -u vaultwe
 
 - 检测 ZFS（根目录是不是在 ZFS 上）。**没有 ZFS 的电脑只加入保险库**，不装本机快照。
 - 安装 `zfs-vault-agent` 和找回命令；有 ZFS 时安装本机快照 `zfs-autosnap`、`zfs-autosnap-admin`，电脑上还没有快照定时器时一并建好。
-- 写入两行授权，都限定来源为同步容器的地址：root 的只读拉取（`rrsync -ro <根目录>`），和 `zfsbackup` 的报告通道（只能运行 `zfs-vault-agent`）。
+- 写入两行授权，都限定来源为同步容器的地址：root 的只读拉取（`rrsync -ro <根目录>`），和 `zfsbackup` 取设置的通道（只能运行 `zfs-vault-agent`，它只会打印这台电脑的保险库设置）。
 - 核对主机指纹（上面第 3 步）。
 - 它**不安装系统软件包**。缺 `rsync`（要有 `/usr/bin/rrsync`）或 SSH 服务时，它停下来告诉你装什么。
 
@@ -256,13 +256,17 @@ code-vault-restore 'http://192.168.1.61:8080/r/<一次性凭证>'
 
 1. **在 PVE 上**按上面「已经有保险库」先运行 `install.sh --check`，看清每台电脑走哪个分支，再正式安装并运行 `verify.sh`。
 2. **打开页面**，登录。每台电脑和它已有的全部时间点都在；勾选就是它原来备份的内容（修订 1）。核对一遍。
-3. **电脑上的备份程序不用动，也不用运行任何命令。** 同步容器照旧用原来的拉取授权备份；实时浏览用的是同一把拉取密钥在同步容器里的副本，电脑上不新增授权。
-4. **更新电脑上的本机页面**：在电脑的仓库目录里 `git pull`，然后 `systemctl --user restart snapshot-ui.service`。本机页面的保险库目录变成只读，并给出打开 PVE 页面的链接；本机快照的浏览和找回照旧。
+3. **电脑上的授权和密钥不用动。** 同步容器照旧用原来的拉取授权备份；实时浏览用的是同一把拉取密钥在同步容器里的副本，电脑上不新增授权。电脑要做的只有下面第 4 步，先做后做都行，不影响备份。
+4. **更新电脑上的程序和本机页面**：在电脑的仓库目录里 `git pull && sudo python3 deploy/pc/upgrade.py`，然后 `systemctl --user restart snapshot-ui.service`。运行之前这台电脑照常备份，用的是同步容器里存着的它上次的设置（日志里会提示取不到能用的设置）。本机页面的保险库目录变成只读，并给出打开 PVE 页面的链接；本机快照的浏览和找回照旧。
 5. 在页面上点一次「立即备份」，确认出现新的时间点、状态是「正常」、勾选显示已经生效。再运行一次 `bash deploy/pve/verify.sh`：它会核对安装前记下的时间点是否都还在。
 
-从这以后，每台电脑备份哪些内容以 PVE 页面上保存的勾选为准；保留期仍然只来自电脑自己的配置，而且不能低于宿主机的下限。
+从这以后，每台电脑备份哪些内容以 PVE 页面上保存的勾选为准；保留规则对所有电脑都一样：最近 7 天的时间点全部保留，更早的每天留一份，永久保留。网页和电脑都删不了备份。
 
-数据和快照为什么不会丢：整个过程不运行 `zfs destroy`、`zfs release`、`zfs rollback`、`zfs set`，不动 `snap.json`，不动同步容器原有的密钥和挂载；清理快照仍然只由 `code-vault-snap` 按保留规则做。安装脚本的测试核对了这一点（只出现 `zfs list`）。
+**空间快满时**：保险库用量到了 `snap.json` 里的上限（`pool_stop_percent`、`quota_stop_percent`、`thinpool_stop_percent`），那一轮停下并报失败，页面上能看到原因；程序不会为了腾空间自动删时间点。
+
+**删除时间点还没有命令。** 不要在 PVE 上手动 `zfs release` / `zfs destroy`：宿主机记下的时间点会和 ZFS 对不上，这台电脑之后的每一轮都会报失败（不删任何东西，`tests/test_vault_snap.py::test_r16_bug3_state_zfs_inconsistency_fails_even_with_no_prune`）。要腾空间，先扩容量上限；删除命令另做。
+
+数据和快照为什么不会丢：整个过程不运行 `zfs destroy`、`zfs release`、`zfs rollback`、`zfs set`；`snap.json` 只去掉旧版的三个保留和报告设置（改之前先备份）；不动同步容器原有的密钥和挂载；清理快照仍然只由 `code-vault-snap` 按保留规则做。安装脚本的测试核对了这一点（只出现 `zfs list`）。
 
 ## 回退
 
@@ -286,14 +290,14 @@ bash deploy/pve/rollback.sh --programs
 
 - 动手之前，按 `deploy/pve/baseline-f3d0b72.sha256` 核对第一次安装前备份的四个程序确实是 f3d0b72，对不上就停下，什么都不改。全新部署的宿主机没有更早的程序，同样停下。
 - 卸掉页面看历史时 ZFS 自动挂上的快照：只卸这一种，用 `umount -- <精确路径>`。f3d0b72 的同步程序见到镜像下有挂载会拒绝那一轮。卸不掉（有程序正在用）就停下、不换程序，这时网页这一层已经停用；ZFS 约 5 分钟后自己卸载，之后重跑。
-- 把现在的新程序存到 `rollback/<时间>/`，然后拿着 `code-vault-snap` 的锁，按和安装相反的顺序换回：宿主机 `code-vault-snap` → 同步容器 `code-vault-sync` → 同步容器 `code_vault_common.py` → 宿主机 `code_vault_common.py`。
+- 把现在的新程序存到 `rollback/<时间>/`，然后拿着 `code-vault-snap` 的锁，按和安装相反的顺序换回：宿主机 `code-vault-snap` → 同步容器 `code-vault-sync` → 同步容器 `code_vault_common.py` → 宿主机 `code_vault_common.py`；再把安装时从 `snap.json` 去掉的三个键按第一次安装前的备份放回去。
 - 删除同步容器里实时浏览用的拉取密钥副本。
 
 状态文件不恢复：新程序只在状态里加了键，f3d0b72 不拒绝它不认识的键。旧程序万一读不了新程序写下的状态，会停下来并报失败，不会删除时间点；那种情况重新运行 `install.sh` 回到新版本。
 
-**定时备份**：回退前「已启用并且在运行」的，回退做完或者中途失败退出时都重新启用；回退前就停着的保持停着，脚本会说明怎么启用。
+**定时备份**：回退前「已启用并且在运行」的，回退做完或者还没开始换程序就退出时都重新启用；回退前就停着的保持停着，脚本会说明怎么启用。程序换到一半退出时保持停用，重新运行 `rollback.sh --programs`（或 `install.sh`）换完才恢复。
 
-**回退不做的事**：不跑备份；不删除数据集、快照和锁，不销毁容器，不改保留期，不运行任何会改数据的 zfs 命令（测试守着）。脚本也不核对时间点「只增不减」：每一轮备份本来就按保留规则清理到期的时间点，跨一轮的核对会误报。
+**回退不做的事**：不跑备份；不删除数据集、快照和锁，不销毁容器，不运行任何会改数据的 zfs 命令（测试守着）。脚本也不核对时间点「只增不减」：每一轮备份本来就按保留规则清理到期的时间点，跨一轮的核对会误报。
 
 **电脑上**（每台加入过的，以 root），让本机页面重新可以管理保险库目录：
 
@@ -301,7 +305,7 @@ bash deploy/pve/rollback.sh --programs
 rm -f /etc/zfs-autosnap/vault-managed.json
 ```
 
-电脑上的只读拉取授权、`zfs-vault-agent` 和本机快照都不用动。本机页面是从电脑上的仓库直接运行的：把仓库换回升级前的版本并 `systemctl --user restart snapshot-ui.service`，保险库目录就恢复成可以编辑。
+回退后旧的保留规则重新生效：每台电脑按它自己设置里的 `keep_all_days`、`keep_daily_days` 清理（不少于 `snap.json` 里的下限），新版本永久保留的每天一份超过这个天数的会被删掉。已经运行过 `deploy/pc/upgrade.py` 的电脑，设置里没有 `keep_all_days`、`keep_daily_days`，换回旧程序后它的每一轮都会失败（不删任何时间点），要把电脑上的程序和设置换回升级前的版本；仓库里没有做这件事的工具。没有运行过的电脑，只读拉取授权、`zfs-vault-agent` 和本机快照都不用动。本机页面是从电脑上的仓库直接运行的：把仓库换回升级前的版本并 `systemctl --user restart snapshot-ui.service`，保险库目录就恢复成可以编辑。
 
 想重新启用，再运行一次 `install.sh`。
 

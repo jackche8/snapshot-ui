@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from snapui_env import NOW, PROJECT_ROOT, Env, H, iso
+from snapui_env import NOW, PROJECT_ROOT, Env
 
 sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -171,137 +171,64 @@ def test_guard_layer_detected_vs_verified(env: Env) -> None:
     assert claude["state"] == "configured" and "未验证生效" in g["reason"] and g["state"] == "partial"
 
 
-def test_vault_layer_states(env: Env) -> None:
-    """第九轮契约：status 只有 backed_up / partial / failed；正常 = backed_up 且 last_success 不超过 every_minutes×3+15 分钟。"""
+def write_marker(env: Env, url: object) -> Path:
+    """加入命令写下的标记文件（这里属于运行测试的用户）。"""
+    marker = env.base / "etc" / "vault-managed.json"
+    marker.write_text(json.dumps({"url": url}), encoding="utf-8")
+    return marker
+
+
+def test_vault_layer_is_informational(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """异地备份一行只给出 PVE 页面地址和固定的保留规则：本机不读报告，也没有立即备份。"""
+    monkeypatch.delenv("SNAPSHOT_UI_PVE_URL", raising=False)
     v = layer(status(env), "vault")
-    assert v["state"] == "off" and v["report"] is None
-    env.write_vault("backed_up")
+    assert v == {"key": "vault", "name": "异地备份", "how": vault.HOW, "retention": contract.RETENTION_TEXT,
+                 "url": None, "state": "off", "reason": vault.NO_URL}
+    write_marker(env, "http://192.0.2.10:8080/vault")
     v = layer(status(env), "vault")
-    assert (v["state"], v["verdict"], v["reason"]) == ("on", "ok", "")
-    assert v["max_age"] == (20 * 3 + 15) * 60
-    r = v["report"]
-    assert r["status"] == "backed_up" and r["ok"] is True and r["source"] == "desktop" and r["run_id"] == "run-backed_up"
-    assert r["host_time"] == NOW - 600 and r["last_success"] == NOW - 600 and r["last_snapshot"] == NOW - 600
-    assert r["snapshot_count"] == 30 and r["complete_count"] == 29
-    assert r["snapshots"][0] == {"name": r["snapshots"][0]["name"], "time": NOW - 600, "complete": True}
-    assert r["snapshots"][7]["complete"] is False
-    assert r["unreachable_since_last_report"] == {"count": 0, "first": None, "last": None}
-    assert r["errors"] == [] and r["anomalies"] == [] and r["truncated"] is False and r["truncated_fields"] == []
-    st = r["settings"]
-    assert (st["every_minutes"], st["keep_all_days"], st["keep_daily_days"], st["keep_all_days_floor"], st["keep_daily_days_floor"]) == (20, 7, 30, 7, 30)
-    assert st["dirs"] == [str(env.data / d) for d in ("projects", "desktop", "backup")] and st["using_fallback_config"] is False
-    # 旧格式的字段一律不再读取
-    for old in ("finished", "started", "dirs", "used", "quota", "pool_percent", "thinpool_data_percent", "warnings", "host",
-                "stale_subtrees", "unreachable"):
-        assert old not in r
-    assert "last_run" not in v
+    assert (v["state"], v["url"], v["reason"]) == ("on", "http://192.0.2.10:8080/vault", "")
+    assert v["retention"] == contract.RETENTION_TEXT == contract.common().RETENTION_TEXT
+    assert "7 天" in v["retention"] and "永久保留" in v["retention"]
+    for gone in ("report", "verdict", "now", "max_age", "settings"):
+        assert gone not in v
+    st = status(env)
+    assert "vault_managed" not in st and "pve_url" not in st
+    json.dumps(st, allow_nan=False)
 
 
-def test_vault_partial_and_failed(env: Env) -> None:
-    env.write_vault("partial")
+def test_vault_link_prefers_marker_then_env(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """地址以 root 写下的标记为准，其次用 SNAPSHOT_UI_PVE_URL；标记是链接、太大或地址不能用时不采用。"""
+    monkeypatch.setenv("SNAPSHOT_UI_PVE_URL", "http://192.0.2.20:8080/")
+    assert vault.pve_link(Settings()) == "http://192.0.2.20:8080/"
+    marker = write_marker(env, "http://192.0.2.10:8080/vault")
+    assert vault.pve_link(Settings()) == "http://192.0.2.10:8080/vault"
+    write_marker(env, "javascript:alert(1)")
+    assert vault.pve_link(Settings()) == "http://192.0.2.20:8080/"
+    marker.write_text(json.dumps({"url": "http://192.0.2.10/" + "a" * 5000}), encoding="utf-8")
+    assert vault.pve_link(Settings()) == "http://192.0.2.20:8080/"
+    real = env.base / "real-marker.json"
+    real.write_text(json.dumps({"url": "http://192.0.2.10:8080/vault"}), encoding="utf-8")
+    marker.unlink()
+    marker.symlink_to(real)
+    assert vault.pve_link(Settings()) == "http://192.0.2.20:8080/"
+    monkeypatch.setenv("SNAPSHOT_UI_PVE_URL", "http://user:pw@192.0.2.20/")
+    assert vault.pve_link(Settings()) is None
     v = layer(status(env), "vault")
-    assert (v["state"], v["verdict"]) == ("partial", "partial")
-    assert v["reason"].startswith("最近一次备份部分完成：rsync") and "rc=23" in v["reason"]
-    r = v["report"]
-    # 上次成功取 last_success（最新的完整快照），不是最新快照
-    assert r["snapshots"][0]["complete"] is False and r["last_snapshot"] == NOW - 600 and r["last_success"] == NOW - 600 - 1200
-    env.write_vault("failed")
-    v = layer(status(env), "vault")
-    assert (v["state"], v["verdict"]) == ("error", "failed") and "最近一次备份失败：rsync 连接中断" in v["reason"]
-    assert v["report"]["ok"] is False and v["report"]["last_success"] == NOW - 1800
+    assert (v["state"], v["url"], v["reason"]) == ("off", None, vault.NO_URL)
 
 
-def test_vault_stale_last_success(env: Env) -> None:
-    env.write_vault("stale")  # backed_up，但 last_success 在 5 小时前
-    v = layer(status(env), "vault")
-    assert (v["state"], v["verdict"]) == ("error", "stale")
-    assert v["reason"] == "上次成功在 5 小时前，超过 75 分钟"  # 20×3+15
-    rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep["effective_config"]["every_minutes"] = 120  # 120×3+15 = 375 分钟
-    env.vault.write_text(json.dumps(rep), encoding="utf-8")
-    assert layer(status(env), "vault")["verdict"] == "ok"
-    # 边界：正好 75 分钟仍正常，再多 1 秒就超时
-    env.write_vault("backed_up")
-    rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    for t, verdict in ((NOW - 75 * 60, "ok"), (NOW - 75 * 60 - 1, "stale")):
-        # 一致性规则：backed_up 的 last_success 必须等于最新完整快照的时间，所以快照一起改
-        rep.update(last_success=iso(t), last_snapshot=iso(t), snapshots=[{"name": "code-edge", "creation": iso(t), "complete": True}])
-        env.vault.write_text(json.dumps(rep), encoding="utf-8")
-        assert layer(status(env), "vault")["verdict"] == verdict
-
-
-# ---------------- 时钟异常：报告时间晚于本机当前时间 ----------------
-CENTURY = 36525 * 86400  # 约 100 年：PVE 时钟被错设到 2126 年
-
-
-def write_vault_ahead(env: Env, ahead: int, kind: str = "backed_up", nonce: str | None = None) -> None:
-    """生成 PVE 时钟比本机快 ahead 秒时写出的报告（write_vault 的 host_time 是“当时 - 10 分钟”）。"""
-    env.now += ahead
-    try:
-        env.write_vault(kind, nonce=nonce)
-    finally:
-        env.now -= ahead
-
-
-def test_vault_report_from_future_is_clock_anomaly(env: Env) -> None:
-    """PVE 时钟被错设到 2126 年时完成过一次备份，改回后宿主机发现时钟回拨、不再发报告。
-    本机留着的报告永远不会“超时”：校时后、24 小时后、7 天后都必须判为时钟异常，不能显示正常。"""
-    write_vault_ahead(env, CENTURY)
-    rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    assert rep["last_success"].startswith("2126-") and rep["host_time"].startswith("2126-")
-    v = layer(status(env), "vault")  # 校时后（真实入口 build_status）
-    assert (v["state"], v["verdict"]) == ("error", "clock")
-    assert v["reason"] == "宿主机时间比本机晚 一年以上，可能是 PVE 时钟错误，备份可能已停止"
-    s = Settings()
-    cfg = state.load_config(s)["vault"]
-    for later in (24 * H, 7 * 24 * H):
-        v = vault.layer(s, NOW + later, cfg)
-        assert (v["state"], v["verdict"]) == ("error", "clock"), later
-        assert v["reason"].startswith("宿主机时间比本机晚 ") and "备份可能已停止" in v["reason"]
-
-
-def test_vault_clock_skew_boundary(env: Env) -> None:
-    """允许 300 秒的时钟偏差：比本机晚 299 秒仍按原规则判断，晚 301 秒判为时钟异常。
-    只有 host_time 超前（失败的一轮，last_success 是更早的）同样算，并且排在失败前面。"""
-    s = Settings()
-    cfg = state.load_config(s)["vault"]
-    for kind, ahead, verdict in (("backed_up", 299, "ok"), ("backed_up", 301, "clock"), ("failed", 299, "failed"), ("failed", 301, "clock")):
-        write_vault_ahead(env, ahead + 600, kind)
-        rep = json.loads(env.vault.read_text(encoding="utf-8"))
-        assert rep["host_time"] == iso(NOW + ahead)
-        assert (rep["last_success"] == rep["host_time"]) == (kind == "backed_up")
-        v = vault.layer(s, NOW, cfg)
-        assert v["verdict"] == verdict, (kind, ahead, v["reason"])
-        if verdict == "clock":
-            assert v["state"] == "error" and v["reason"].startswith("宿主机时间比本机晚 5 分钟，可能是 PVE 时钟错误，备份可能已停止")
-            assert kind != "failed" or "最近一次备份失败" in v["reason"]  # 其余原因照常列在后面
-
-
-def test_vault_clock_anomaly_hides_request_done(env: Env) -> None:
-    """按请求同步的那份报告来自未来：不能一直显示「已完成」。"""
-    nonce = f"{NOW}-0123456789abcdef"
-    env.write_request(nonce, at=NOW - 60)
-    write_vault_ahead(env, CENTURY, nonce=nonce)
-    assert now_state(env) == {"state": "idle"}
-
-
-def test_vault_clock_anomaly_any_time_hides_request_done(env: Env) -> None:
-    """只有 last_success 或只有 last_snapshot 超前（host_time 正常）：与结论用同一个判断，
-    显示「时钟异常」时不能同时显示「已完成」。"""
-    nonce = f"{NOW}-0123456789abcdef"
-    env.write_request(nonce, at=NOW - 60)
-    env.write_vault("backed_up", nonce=nonce)
-    base = json.loads(env.vault.read_text(encoding="utf-8"))
-    assert now_state(env)["state"] == "done"  # 对照：时间都正常时显示完成
-    ahead = iso(NOW + 301)
-    # backed_up 的 last_success 必须等于最新完整快照的时间（agent 的一致性规则），快照一起改
-    only_success = {**base, "last_success": ahead, "snapshots": [{"name": "code-ahead", "creation": ahead, "complete": True}]}
-    only_snapshot = {**base, "last_snapshot": ahead}
-    for name, rep in (("last_success", only_success), ("last_snapshot", only_snapshot)):
-        assert rep["host_time"] == base["host_time"] == iso(NOW - 600)
-        env.vault.write_text(json.dumps(rep), encoding="utf-8")
-        v = layer(status(env), "vault")
-        assert (v["verdict"], v["now"]) == ("clock", {"state": "idle"}), (name, v["verdict"], v["now"])
+def test_vault_layer_ignores_leftover_report_and_request(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧版留在电脑上的 vault.json 和立即备份请求不影响这一行。"""
+    monkeypatch.setenv("SNAPSHOT_UI_PVE_URL", "http://192.0.2.20:8080/")
+    before = layer(status(env), "vault")
+    old = env.base / "var" / "vault"
+    old.mkdir(parents=True)
+    (old / "vault.json").write_text("{not json", encoding="utf-8")
+    (env.base / "var" / "vault-request").mkdir()
+    (env.base / "var" / "vault-request" / "request").write_text("x\n", encoding="ascii")
+    monkeypatch.setenv("ZFS_VAULT_REPORT", str(old / "vault.json"))
+    monkeypatch.setenv("ZFS_VAULT_REQUEST_DIR", str(env.base / "var" / "vault-request"))
+    assert layer(status(env), "vault") == before
 
 
 def test_local_snapshot_clock_skew_shares_threshold(env: Env) -> None:
@@ -315,211 +242,35 @@ def test_local_snapshot_clock_skew_shares_threshold(env: Env) -> None:
     assert st["reason"].endswith("的最新快照时间比本机晚 5 分钟，可能是本机时钟被调回过")
 
 
-@pytest.fixture()
-def no_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """system/zfs-vault-agent 缺失：加载器指向一个没有 system/ 的目录。"""
-    from snapshot_ui import contract
-
-    monkeypatch.setattr(contract, "PROJECT_ROOT", tmp_path / "no-project")
-    contract.vault_agent.cache_clear()
-    yield
-    contract.vault_agent.cache_clear()
-
-
-def test_vault_rules_missing_with_request_degrades(env: Env, no_agent, server) -> None:
-    """校验脚本缺失、请求文件存在：不抛异常，显示「无法加载校验规则」，接口仍返回严格 JSON。"""
-    app = server
-    tok = {"X-Snapshot-Token": app.token}
-    env.write_request(f"{NOW}-0123456789abcdef", at=NOW - 60)
-    for kind in ("backed_up", None):
-        env.write_vault(kind)
-        v = layer(status(env), "vault")
-        assert v["now"]["state"] == "unknown" and v["now"]["error"].startswith("无法加载校验规则（")
-        if kind:
-            assert v["state"] == "error" and v["reason"].startswith("保险库报告无法使用：无法加载校验规则（")
-        else:
-            assert v["state"] == "off"
-        code, raw = req(app, "GET", "/api/status", tok)
-        assert code == 200 and isinstance(raw, dict)
-        json.dumps(raw, allow_nan=False)
-        assert layer(raw, "vault")["now"]["state"] == "unknown"
-    # 仍可以请求立即备份：写请求不需要校验规则
-    code, r = req(app, "POST", "/api/vault/now", tok, {})
-    assert code == 200 and r["ok"] is True and r["now"]["state"] == "unknown"
-    json.dumps(r, allow_nan=False)
-
-
-def test_vault_only_partial_snapshots_never_count_as_success(env: Env) -> None:
-    env.write_vault("only_partial")
-    v = layer(status(env), "vault")
-    r = v["report"]
-    assert r["last_success"] is None and r["last_snapshot"] == NOW - 600 and r["complete_count"] == 0 and r["snapshot_count"] == 30
-    # 契约补充（第十轮）：第一次只有部分快照、last_success 为 null 时显示「部分」并说明还没有完整备份，不显示「超时」
-    assert v["verdict"] == "partial" and v["state"] == "partial"
-    assert v["reason"].startswith("还没有完整的备份；最近一次备份部分完成：rsync")
-    # last_success 不为空且过旧时才算超时
-    rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep["last_success"] = iso(NOW - 5 * 3600)
-    env.vault.write_text(json.dumps(rep), encoding="utf-8")
-    assert layer(status(env), "vault")["verdict"] == "stale"
-    # 报告说 backed_up 却没有可用的 last_success：与契约矛盾（backed_up 必有完整快照），整份报告不可用，绝不显示正常
-    for bad in (None, "x", 12):
-        rep.update(status="backed_up", ok=True, errors=[], last_success=bad)
-        env.vault.write_text(json.dumps(rep), encoding="utf-8")
-        v = layer(status(env), "vault")
-        assert v["state"] == "error" and v["verdict"] is None and v["report"] is None and ("上次成功时间" in v["reason"] or "last_success" in v["reason"]), bad
-
-
-def test_vault_report_rejected_when_not_contract(env: Env) -> None:
-    """是否可用只由 zfs-vault-agent 的 validate_vault_report 决定，原因译成中文附上（reason_zh）。"""
-    for kind, why in (("v1", "约定之外的字段"), ("mismatch", "与状态")):
-        env.write_vault(kind)
-        v = layer(status(env), "vault")
-        assert v["state"] == "error" and v["report"] is None and v["reason"].startswith("保险库报告无法使用：") and why in v["reason"], (kind, v["reason"])
-    env.write_vault("backed_up")
-    rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    for bad in ("awaiting", "skipped_not_due", "unreachable", None, 3):
-        env.vault.write_text(json.dumps({**rep, "status": bad, "ok": False}), encoding="utf-8")
-        v = layer(status(env), "vault")
-        assert v["state"] == "error" and "状态值不认识" in v["reason"], v["reason"]
-    env.vault.write_text("[1, 2]", encoding="utf-8")
-    assert layer(status(env), "vault")["state"] == "error"
-    # 重复键、NaN 记号：读取也用 agent 的严格解析
-    raw = json.dumps(rep)
-    for text in (raw[:-1] + ', "status": "backed_up"}', raw.replace('"every_minutes": 20', '"every_minutes": NaN')):
-        env.vault.write_text(text, encoding="utf-8")
-        v = layer(status(env), "vault")
-        assert v["state"] == "error" and v["report"] is None, v["reason"]
-
-
-def test_vault_needs_local_source_name(env: Env) -> None:
-    env.write_vault("backed_up")
-    cfg = json.loads(env.config.read_text(encoding="utf-8"))
-    del cfg["vault"]["source_name"]
-    env.config.write_text(json.dumps(cfg), encoding="utf-8")
-    try:
-        v = layer(status(env), "vault")
-        assert v["state"] == "error" and v["report"] is None and v["reason"] == "保险库报告无法使用：本机未设置保险库电脑名"
-        # 电脑名与报告的 source 不一致：agent 拒收，界面同样不可用
-        cfg["vault"]["source_name"] = "laptop"
-        env.config.write_text(json.dumps(cfg), encoding="utf-8")
-        v = layer(status(env), "vault")
-        assert v["state"] == "error" and "另一台电脑" in v["reason"]
-    finally:
-        env.write_config()
-
-
-def test_agent_loader_writes_no_bytecode(tmp_path: Path) -> None:
-    """界面加载 system/zfs-vault-agent 时只编译执行源码，不在 system/ 下生成 __pycache__。"""
+def test_contract_loader_writes_no_bytecode(tmp_path: Path) -> None:
+    """界面加载 system/ 下的脚本时只编译执行源码，不在 system/ 下生成 __pycache__。"""
     import shutil
     import subprocess
 
-    from snapshot_ui import contract
-
-    copy = tmp_path / "system" / "zfs-vault-agent"
+    copy = tmp_path / "system" / "zfs-autosnap-admin"
     copy.parent.mkdir()
-    shutil.copy2(PROJECT_ROOT / "system" / "zfs-vault-agent", copy)
-    shutil.copy2(PROJECT_ROOT / "system" / "code_vault_common.py", copy.parent)  # agent 的校验规则都从它导入
-    mod = contract.load_script(copy, "agent_copy")
-    assert callable(mod.validate_vault_report) and mod.__name__ == "agent_copy"
+    shutil.copy2(PROJECT_ROOT / "system" / "zfs-autosnap-admin", copy)
+    shutil.copy2(PROJECT_ROOT / "system" / "code_vault_common.py", copy.parent)  # admin 的校验规则从它导入
+    mod = contract.load_script(copy, "admin_copy")
+    assert callable(mod.validate_vault_config) and mod.__name__ == "admin_copy"
     assert not (copy.parent / "__pycache__").exists() and not list(tmp_path.rglob("*.pyc"))
     # 真实路径、与线上相同的 python3 -I：system/__pycache__ 不会因此出现或多出文件
     cache = PROJECT_ROOT / "system" / "__pycache__"
     before = sorted(os.listdir(cache)) if cache.exists() else None
-    code = f"import sys; sys.path.insert(0, {str(PROJECT_ROOT)!r}); from snapshot_ui import contract; assert contract.vault_agent().validate_vault_report"
+    code = (f"import sys; sys.path.insert(0, {str(PROJECT_ROOT)!r}); from snapshot_ui import contract; "
+            "assert contract.common().RETENTION_TEXT == contract.RETENTION_TEXT")
     subprocess.run(["/usr/bin/python3", "-I", "-c", code], check=True, timeout=60)
     assert (sorted(os.listdir(cache)) if cache.exists() else None) == before
 
 
-# 契约补充（第十轮）的一致性规则：直接复用 tests/test_vault_report_consistency.py 的样例，
-# 界面的 invalid() 与 code_vault_common / zfs-vault-agent 两个系统校验器结论必须一致
-import test_vault_report_consistency as consistency  # noqa: E402  只导入模块，不会重复收集其中的测试
-from test_vault_sync import make_v2_report  # noqa: E402
-
-T_NEW, T_OLD = consistency.T_NEW, consistency.T_OLD
-
-
-def _system_cases() -> list:
-    out = []
-    for fn, accepted in ((consistency.test_inconsistent_backed_up_rejected, False), (consistency.test_consistent_reports_accepted, True)):
-        mark = next(m for m in fn.pytestmark if m.name == "parametrize")
-        out += [pytest.param(kw, accepted, id=f"system-{i}") for kw, i in zip(mark.args[1], mark.kwargs["ids"])]
-    return out
-
-
-EXTRA_CASES = [
-    # 复审 snap9 第二节第 2 项的两个反例：系统校验器拒绝，界面也必须判为不可用
-    pytest.param(dict(status="backed_up", last_success=T_NEW, snapshots=[{"creation": T_NEW, "complete": True}]), False, id="complete_without_name"),
-    pytest.param(dict(status="backed_up", last_success="2026-12-13", last_snapshot="2026-12-13T00:00:00Z",
-                      snapshots=[{"name": "code-20261213-000000", "creation": "2026-12-13T00:00:00Z", "complete": True}]), False, id="date_only_last_success"),
-    pytest.param(dict(status="backed_up", last_success="2026-12-13T10:00:00", snapshots=[consistency.COMPLETE_NEW]), False, id="naive_last_success"),
-    pytest.param(dict(status="backed_up", last_success=T_NEW,
-                      snapshots=[{"name": "code-20261213-100000", "creation": "2026-12-13T10:00:00", "complete": True}]), False, id="naive_creation"),
-    pytest.param(dict(status="partial", last_success="2026-12-13", last_snapshot=T_NEW, snapshots=[consistency.PARTIAL_NEW]), False, id="partial_date_only_last_success"),
-    # 复审 snap10 第二节第 1 项：超过 200 条（唯一的完整快照排在第 201 条）、完整快照条目带额外字段
-    pytest.param(dict(status="backed_up", last_success="2026-12-13T06:40:00Z",
-                      snapshots=[{"name": f"code-{i:03d}", "creation": f"2026-12-13T{10 - i // 60:02d}:{59 - i % 60:02d}:00Z", "complete": False} for i in range(200)]
-                      + [{"name": "code-200", "creation": "2026-12-13T06:40:00Z", "complete": True}]), False, id="complete_is_201st"),
-    pytest.param(dict(status="backed_up", last_success=T_NEW, snapshots=[{**consistency.COMPLETE_NEW, "size": 1}]), False, id="complete_with_extra_field"),
-    # 按时间比较，不按字符串比较：同一时刻的不同写法
-    pytest.param(dict(status="backed_up", last_success="2026-12-13T10:00:00+00:00", snapshots=[consistency.COMPLETE_NEW, consistency.COMPLETE_OLD]), True, id="same_instant_utc"),
-    pytest.param(dict(status="backed_up", last_success="2026-12-13T02:00:00-08:00", snapshots=[consistency.COMPLETE_NEW, consistency.COMPLETE_OLD]), True, id="same_instant_offset"),
-]
-
-
-@pytest.fixture(scope="module")
-def system_validators():
-    from conftest import CODE_VAULT_COMMON_PATH, SYSTEM_DIR, load_script_module
-
-    mods = {"common": load_script_module(CODE_VAULT_COMMON_PATH, "cvc_ui_compare"),
-            "agent": load_script_module(SYSTEM_DIR / "zfs-vault-agent", "agent_ui_compare")}
-    return {k: (lambda rep, m=m: m.validate_vault_report(rep, expected_source="desktop")[1]) for k, m in mods.items()}
-
-
-@pytest.mark.parametrize("kw, accepted", _system_cases() + EXTRA_CASES)
-def test_vault_ui_agrees_with_system_validators(kw: dict, accepted: bool, system_validators) -> None:
-    rep = make_v2_report(**kw)
-    for name, validate in system_validators.items():
-        assert (validate(rep) is None) is accepted, f"系统校验器 {name} 的结论与样例不符：{validate(rep)}"
-    why = vault.invalid(rep, "desktop")
-    assert (why is None) is accepted, why
-
-
-def test_vault_inconsistent_report_never_shows_ok(env: Env) -> None:
-    """本机留着旧的或损坏的报告时，界面读取后不能显示「正常」：未超时的 09:00 / 10:00 反例也要拒绝。"""
-    newest, older = NOW - 600, NOW - 600 - 3600  # 70 分钟前仍在 75 分钟内，单看时间会判为正常
-    cases = {
-        "只有部分快照": dict(last_success=iso(newest), snapshots=[{"name": "code-b", "creation": iso(newest), "complete": False}]),
-        "不是最新完整快照": dict(last_success=iso(older), snapshots=[{"name": "code-b", "creation": iso(newest), "complete": True},
-                                                                  {"name": "code-a", "creation": iso(older), "complete": True}]),
-        "last_success 为空": dict(last_success=None, snapshots=[{"name": "code-b", "creation": iso(newest), "complete": True}]),
-        # 复审 snap9：唯一的完整快照缺少名称（展示时会被丢掉，判定也不能用它）
-        "完整快照缺少名称": dict(last_success=iso(newest), snapshots=[{"creation": iso(newest), "complete": True}]),
-        # 复审 snap9：last_success 只有日期，最新完整快照恰好是当天零点（UTC）；间隔放宽到 200 分钟，单看时间不会超时
-        "last_success 只有日期": dict(last_success="2026-12-13", snapshots=[{"name": "code-b", "creation": "2026-12-13T00:00:00Z", "complete": True}]),
-        "last_success 没有时区": dict(last_success="2026-12-13T00:00:00", snapshots=[{"name": "code-b", "creation": "2026-12-13T00:00:00Z", "complete": True}]),
-        # 复审 snap10：201 条快照，唯一的完整快照排在第 201 条（展示只到 200 条），时间尚未超时
-        "完整快照排在第 201 条": dict(last_success=iso(newest - 200 * 60), snapshots=[
-            {"name": f"code-{i:03d}", "creation": iso(newest - i * 60), "complete": i == 200} for i in range(201)]),
-        # 复审 snap10：完整快照条目带额外字段
-        "完整快照带额外字段": dict(last_success=iso(newest), snapshots=[{"name": "code-b", "creation": iso(newest), "complete": True, "size": 1}]),
-    }
-    for name, kw in cases.items():
-        env.write_vault("backed_up")
-        rep = json.loads(env.vault.read_text(encoding="utf-8"))
-        rep.update(last_snapshot=iso(newest), **kw)
-        rep["effective_config"]["every_minutes"] = 200
-        env.vault.write_text(json.dumps(rep), encoding="utf-8")
-        v = layer(status(env), "vault")
-        assert v["state"] == "error" and v["verdict"] is None and v["report"] is None, (name, v["reason"])
-        assert v["reason"].startswith("保险库报告无法使用："), (name, v["reason"])
-
-
-def test_vault_report_garbage_does_not_crash(env: Env) -> None:
-    env.write_vault("garbage")
-    v = layer(status(env), "vault")
-    assert v["state"] == "error" and v["report"] is None and v["reason"].startswith("保险库报告无法使用：报告")
-    json.dumps(status(env), allow_nan=False)
+def test_contract_uses_installed_common_module() -> None:
+    """界面和 admin 用同一个 code_vault_common：不另带一份保留规则或取值范围。"""
+    common = contract.common()
+    assert common.__name__ == "code_vault_common"
+    assert contract.VAULT_INT_BOUNDS is common.VAULT_INT_BOUNDS
+    assert contract.RETENTION_TEXT is common.RETENTION_TEXT
+    assert not hasattr(contract, "vault_agent")
+    assert not any(k.startswith("keep_") and k not in common.VAULT_BOOL_KEYS for k in common.ALLOWED_VAULT_KEYS)
 
 
 # ---------------- 浏览与对比 ----------------
@@ -680,7 +431,7 @@ def test_admin_call_modes(env: Env) -> None:
     r = admin.call(s, "vault-add-dir", ["/x"])
     assert r["ok"] is False and "path does not exist" in r["error"]
     env.set_pkexec("garbage")
-    assert "没有返回结果" in admin.call(s, "vault-set", ["keep_all_days", 10])["error"]
+    assert "没有返回结果" in admin.call(s, "vault-set", ["every_minutes", 30])["error"]
 
 
 def test_admin_args_validation(env: Env) -> None:
@@ -690,6 +441,7 @@ def test_admin_args_validation(env: Env) -> None:
         ("add-dir", ["relative"]), ("add-dir", ["/a\nb"]), ("set-keep", ["yearly", 1]), ("set-keep", ["daily", 0]),
         ("vault-set", ["rm_rf", 1]), ("vault-set", ["keep_env", "yes"]), ("vault-add-exclude", ["--delete"]),
         ("destroy", ["x"]), ("vault-set", ["every_minutes", True]), ("vault-set", ["keep_last", 3]),
+        ("vault-set", ["keep_all_days", 7]), ("vault-set", ["keep_daily_days", 30]),
         ("vault-add-dir", []), ("vault-add-dir", ["rel/x"]), ("vault-add-dir", ["/data/x", "-delete"]),
         ("vault-add-dir", ["/data/x", "/a\nb/"]), ("vault-set-dir-excludes", ["/data/x", "--exclude"]),
         ("vault-set-dir-excludes", ["/data/x", *[f"/d{i}/" for i in range(201)]]), ("vault-add-exclude", ["x" * 201]),
@@ -708,10 +460,9 @@ def test_admin_dir_pattern_args(env: Env) -> None:
     assert admin.validate("vault-add-dir", ["/data/w"]) == (["/data/w"], "")
     assert admin.validate("vault-set-dir-excludes", ["/data/w", "/a b/", "*.log"]) == (["/data/w", "/a b/", "*.log"], "")
     assert admin.validate("vault-set-dir-excludes", ["/data/w"]) == (["/data/w"], "")  # 清空
-    # 取值范围与 admin 同源：没有 keep_last，新增 keep_all_days
-    assert admin.LIMITS["vault"]["keep_all_days"] == {"min": 7, "max": 3650}
-    assert admin.LIMITS["vault"]["keep_daily_days"] == {"min": 7, "max": 3650}
-    assert "keep_last" not in admin.LIMITS["vault"] and admin.LIMITS["keep"]["max"] == 1000
+    # 取值范围与 admin 同源：保险库只剩同步频率一个数字设置，保留天数固定在 PVE 上
+    assert admin.LIMITS["vault"] == {"every_minutes": {"min": 10, "max": 1440}}
+    assert admin.LIMITS["keep"]["max"] == 1000
     env.write_config()
     s = Settings()
     assert admin.call(s, "vault-add-dir", [str(env.data / "work"), "/tmp/"])["ok"] is True
@@ -832,8 +583,6 @@ def test_entrypoint_runs_isolated(env: Env, tmp_path: Path) -> None:
         ("vault-set", ["keep_env", False]),
         ("vault-set", ["respect_gitignore", True]),
         ("vault-set", ["every_minutes", 30]),
-        ("vault-set", ["keep_all_days", 10]),
-        ("vault-set", ["keep_daily_days", 40]),
         ("vault-add-exclude", ["dist/"]),
         ("vault-remove-exclude", ["node_modules/"]),
         ("vault-remove-dir", ["/data/backup"]),
@@ -859,122 +608,6 @@ def test_ui_args_accepted_by_real_admin(env: Env, monkeypatch: pytest.MonkeyPatc
         assert cfg["vault"][args[0]] == args[1]
     if action == "set-keep":
         assert cfg["keep"][args[0]] == args[1]
-
-
-# ---------------- 保险库：大规模删除、电脑离线、截断（第九轮契约） ----------------
-def test_vault_anomaly(env: Env) -> None:
-    env.write_vault("anomaly")
-    v = layer(status(env), "vault")
-    r = v["report"]
-    assert r["anomalies"] == [{"dir": str(env.data / "projects"), "reason": "rsync hit --max-delete=500 (rc=25)",
-                               "last_snapshot_before": r["snapshots"][1]["time"]}]  # 不带按墙钟估的 recoverable_until（A4）
-    assert v["verdict"] == "partial" and v["state"] == "partial"
-
-
-def test_vault_offline_count_since_last_report(env: Env) -> None:
-    env.write_vault("backed_up", offline=4)
-    v = layer(status(env), "vault")
-    assert v["verdict"] == "ok" and v["reason"] == ""  # 离线轮次本身不算故障
-    assert v["report"]["unreachable_since_last_report"] == {"count": 4, "first": NOW - 3 * 3600, "last": NOW - 600 - 1200}
-    for bad in (None, 5, "x", [], {"count": -1, "first": None, "last": None}, {"count": True, "first": None, "last": None}):
-        rep = json.loads(env.vault.read_text(encoding="utf-8"))
-        rep["unreachable_since_last_report"] = bad
-        env.vault.write_text(json.dumps(rep), encoding="utf-8")
-        assert layer(status(env), "vault")["report"] is None, bad  # 校验器拒收，整份不可用
-
-
-def test_vault_truncated_report(env: Env) -> None:
-    """截断展示只针对已通过校验的报告；校验器本身要求最多 200 条快照、字段取值在枚举内、每条错误不超过 500 字。"""
-    env.write_vault("partial")
-    rep = json.loads(env.vault.read_text(encoding="utf-8"))
-    rep.update(truncated=True, truncated_fields=["snapshots", "errors"])
-    env.vault.write_text(json.dumps(rep), encoding="utf-8")
-    r = layer(status(env), "vault")["report"]
-    assert r["truncated"] is True and r["truncated_fields"] == ["snapshots", "errors"] and r["snapshot_count"] == 30
-    for patch in ({"truncated_fields": ["snapshots", "dirs"]}, {"errors": ["x" * 501]}, {"snapshots": rep["snapshots"] * 7},
-                  {"triggered_by_nonce": "a" * 65}, {"source": "../etc"}):
-        env.vault.write_text(json.dumps({**rep, **patch}), encoding="utf-8")
-        assert layer(status(env), "vault")["report"] is None, list(patch)
-
-
-# ---------------- 立即备份：写请求文件，状态按报告的 triggered_by_nonce 和时间判断 ----------------
-def now_state(env: Env) -> dict:
-    return layer(status(env), "vault")["now"]
-
-
-def test_vault_request_states(env: Env) -> None:
-    s = Settings()
-    env.write_vault("backed_up")
-    assert now_state(env) == {"state": "idle"}
-    r = vault.request_now(s, NOW)
-    nonce = env.request_nonce()
-    assert r["ok"] is True and r["now"] == {"state": "requested", "requested_at": NOW}
-    assert contract.vault_agent().validate_request_nonce(nonce) == nonce and len(nonce) <= 64
-    st = (env.request_dir / "request").stat()
-    assert oct(st.st_mode & 0o777) == "0o644" and int(st.st_mtime) == NOW
-    assert sorted(os.listdir(env.request_dir)) == ["request"]  # 原子替换，不留临时文件
-    # 已请求、未超时：不重复写
-    r = vault.request_now(s, NOW + 30)
-    assert r["repeated"] is True and env.request_nonce() == nonce
-    # 限流时宿主机最多晚 10 分钟执行：9 分钟仍算等待中，超过 10 分钟才算迟迟未开始
-    env.write_request(nonce, at=NOW - 9 * 60)
-    assert now_state(env)["state"] == "requested"
-    env.write_request(nonce, at=NOW - 11 * 60)
-    assert now_state(env)["state"] == "late"
-    # 报告回填了这个 nonce：按 status 判断，完成时间取 host_time
-    env.write_request(nonce, at=NOW - 12 * 60)
-    env.write_vault("backed_up", nonce=nonce)
-    assert now_state(env) == {"state": "done", "requested_at": NOW - 720, "finished_at": NOW - 600, "status": "backed_up"}
-    for kind in ("partial", "failed", "anomaly"):
-        env.write_vault(kind, nonce=nonce)
-        n = now_state(env)
-        assert n["state"] == "failed" and n["status"] == ("failed" if kind == "failed" else "partial"), kind
-    # 完成超过 30 分钟后不再提示
-    env.write_request(nonce, at=NOW - 6 * 3600)
-    env.write_vault("stale", nonce=nonce)
-    assert now_state(env) == {"state": "idle"}
-    # 请求 10 分钟以后才生成的报告没有带这个 nonce：请求早已处理过，被之后的定时报告覆盖
-    env.write_request(nonce, at=NOW - 3600)
-    env.write_vault("backed_up")
-    assert now_state(env) == {"state": "idle"}
-    # 报告在等待窗口内生成、没带 nonce：仍在等待（定时轮次与请求互不覆盖）
-    env.write_request(nonce, at=NOW - 11 * 60)
-    assert now_state(env)["state"] == "late"
-    # late 时可以再次请求：换一个新的 nonce
-    env.write_vault(None)
-    assert vault.request_now(s, NOW)["now"]["state"] == "requested" and env.request_nonce() != nonce
-
-
-def test_vault_request_nonce_matches_agent(env: Env) -> None:
-    """请求文件的读取与 zfs-vault-agent 一致：超过 64 字节无效，只去掉结尾的换行。"""
-    env.write_vault("backed_up")
-    for raw, ok in (("a" * 63 + "\n", True), ("a" * 64, True), ("a" * 64 + "\n", False), (" abc\n", False), ("abc \n", False)):
-        (env.request_dir / "request").write_bytes(raw.encode())
-        assert (now_state(env)["state"] != "idle") is ok, repr(raw)
-    (env.request_dir / "request").write_bytes(b"\xff\xfe")
-    assert now_state(env) == {"state": "idle"}
-    env.write_request(None)
-
-
-def test_vault_request_not_installed_and_symlink(env: Env, tmp_path: Path) -> None:
-    s = Settings()
-    (env.request_dir).rmdir()
-    assert now_state(env) == {"state": "not_installed"}
-    assert vault.request_now(s, NOW) == {"ok": False, "error": "保险库尚未安装", "now": {"state": "not_installed"}}
-    # 请求目录是符号链接：按未安装处理，不写入
-    target = tmp_path / "elsewhere"
-    target.mkdir()
-    env.request_dir.symlink_to(target)
-    assert vault.request_now(s, NOW)["ok"] is False and list(target.iterdir()) == []
-    env.request_dir.unlink()
-    env.request_dir.mkdir()
-    # request 是指向别处的符号链接：读取时忽略，写入时替换链接本身，不写穿
-    outside = tmp_path / "outside.txt"
-    outside.write_text("keep", encoding="utf-8")
-    (env.request_dir / "request").symlink_to(outside)
-    assert now_state(env) == {"state": "idle"}
-    assert vault.request_now(s, NOW)["ok"] is True
-    assert outside.read_text(encoding="utf-8") == "keep" and not (env.request_dir / "request").is_symlink()
 
 
 # ---------------- 修改目录：与真实 zfs-autosnap-admin 的约定（a0fa369） ----------------
@@ -1192,7 +825,7 @@ def test_http_vault_check_and_preview(server, env: Env) -> None:
     env.set_admin()
 
 
-def test_http_vault_candidates_and_now(server, env: Env) -> None:
+def test_http_vault_candidates(server, env: Env) -> None:
     app = server
     tok = {"X-Snapshot-Token": app.token}
     work = env.add_vault_fixture()
@@ -1212,12 +845,8 @@ def test_http_vault_candidates_and_now(server, env: Env) -> None:
     for bad in ("../x", "a/b", "", ".."):
         assert req(app, "POST", "/api/vault/candidates", tok, {"name": bad, "children": []})[1]["ok"] is False
     assert req(app, "POST", "/api/vault/candidates", tok, {"name": "没有这个", "children": []})[1]["candidates"] == []
-    # 立即备份：要 token，只接受 JSON
-    assert req(app, "POST", "/api/vault/now", {}, {})[0] == 403
-    code, r = req(app, "POST", "/api/vault/now", tok, {})
-    assert r["ok"] is True and r["now"]["state"] == "requested"
-    code, st = req(app, "GET", "/api/status", tok)
-    assert layer(st, "vault")["now"]["state"] == "requested"
+    # 本机没有立即备份接口
+    assert req(app, "POST", "/api/vault/now", tok, {})[0] == 404
 
 
 def test_candidates_scan_is_bounded(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

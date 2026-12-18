@@ -27,8 +27,10 @@ BACKUP="$STATE/backup/$STAMP"
 HOST_SOCK="/var/lib/code-vault/gate-sock"
 
 # shellcheck source=lib.sh
-. "$REPO/deploy/pve/lib.sh"   # say die jget same sha sources put ct_put snap_lock timer_pause timer_restore
+. "$REPO/deploy/pve/lib.sh"   # say die jget same sha sources put ct_put snap_lock timer_pause swap_begin swap_end timer_restore
 own() { [[ -n "$R" ]] || chown "$@"; }
+# 保留规则只有一条，写在 code_vault_common.py 里（新的 code-vault-snap 按它清理，snap.json 里不再有保留天数）
+RETENTION="$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import code_vault_common as c; print(c.RETENTION_TEXT)' "$REPO/system")"
 
 CHECK=0; ALLOW_UNMIGRATED=0
 for arg in "$@"; do
@@ -76,6 +78,7 @@ if [[ -f "$CONF/snap.json" ]]; then
   SYNC_CTID="$(jget "$CONF/snap.json" ctid)"
   [[ "$SYNC_CTID" =~ ^[1-9][0-9]{2,8}$ ]] || die "$CONF/snap.json 里没有同步容器的编号（ctid）"
   say 检测 "已有保险库（同步容器 $SYNC_CTID）：按迁移处理，数据集和快照不动"
+  [[ ! -f "$SWAP_MARK" ]] || say 注意 "上次运行换程序换到一半停下了：新旧程序混着，定时备份停着。这次运行把程序换完，再启用定时备份"
 else
   MODE=fresh
   SYNC_CTID="${SYNC_CTID:-}"; SYNC_IP="${SYNC_IP:-}"
@@ -172,9 +175,10 @@ fi
 
 # ---------- 1. 停下定时备份，等正在跑的一轮结束 ----------
 # 没装完就退出时，定时备份恢复成开始前的样子（主管裁决）：原来启用并且在运行才重新启用；全新部署原来没有，就不启用
-trap 'rm -rf -- "$TMP"; timer_restore "新程序没有装完，定时器未启用，修好后重跑 install.sh"' EXIT
+# 只有程序换到一半停下时例外：定时备份保持停用，重跑把程序换完才启用（lib.sh 的 SWAP_MARK）
+trap 'rm -rf -- "$TMP"; timer_restore "新程序没有装完，定时器未启用，修好后重跑 install.sh" install.sh' EXIT
 timer_pause
-[[ $TIMER_WAS != on ]] || say 完成 "定时备份已暂停（装完会重新启用；没装完就退出时也恢复）"
+[[ $TIMER_WAS != on ]] || say 完成 "定时备份已暂停（装完会重新启用；换程序之前就停下时也恢复）"
 
 # ---------- 2. 全新部署：父数据集、宿主机配置、同步容器 ----------
 if [[ "$MODE" == fresh ]]; then
@@ -201,17 +205,17 @@ if [[ "$MODE" == fresh ]]; then
 import json, os, sys
 path, ctid, parent, thinpool = sys.argv[1:5]
 cfg = {"ctid": int(ctid), "pct_config_path": f"/etc/pve/lxc/{ctid}.conf", "container_cgroup_prefix": f"/lxc/{ctid}",
-       "container_sync_bin": "/usr/local/bin/code-vault-sync", "sync_timeout_seconds": 900, "report_timeout_seconds": 60,
+       "container_sync_bin": "/usr/local/bin/code-vault-sync", "sync_timeout_seconds": 900,
        "parent_dataset": parent, "thinpool": thinpool, "thinpool_stop_percent": 90, "pool_stop_percent": 95,
-       "quota_stop_percent": 95, "keep_all_days": 7, "keep_daily_days_floor": 30, "min_interval_minutes": 10,
-       "host_state_dir": "/var/lib/code-vault/sources", "sources": {}}
+       "quota_stop_percent": 95, "min_interval_minutes": 10, "host_state_dir": "/var/lib/code-vault/sources",
+       "sources": {}}
 with open(path + ".new", "w", encoding="utf-8") as fh:
     json.dump(cfg, fh, indent=2)
     fh.write("\n")
 os.chmod(path + ".new", 0o644)
 os.rename(path + ".new", path)
 PY
-  say 写入 "/etc/code-vault/snap.json（还没有电脑；保留下限：全部保留 7 天、每天一份 30 天）"
+  say 写入 "/etc/code-vault/snap.json（还没有电脑）。保留规则：$RETENTION"
   if ct_exists "$SYNC_CTID"; then
     say 跳过 "同步容器 $SYNC_CTID 已存在"
   else
@@ -236,9 +240,10 @@ JSON
   put "$REPO/system/code-vault-snap.timer" "$UNITS/code-vault-snap.timer" 0644
 fi
 
-# ---------- 3. 备份现在的程序和快照清单，再装新程序 ----------
+# ---------- 3. 备份现在的程序、snap.json 和快照清单，再装新程序 ----------
 n=1; while [[ -e "$BACKUP" ]]; do n=$((n + 1)); BACKUP="$STATE/backup/$STAMP-$n"; done
 install -d -m 0700 "$BACKUP/host" "$BACKUP/ct"
+cp -p "$CONF/snap.json" "$BACKUP/host/snap.json"
 for f in code-vault-snap code_vault_common.py code-vault-gate code-vault-intake code-vault-live; do
   [[ ! -f "$SBIN/$f" ]] || cp -p "$SBIN/$f" "$BACKUP/host/$f"
 done
@@ -250,7 +255,7 @@ sources | while read -r name dataset _mountpoint; do
   zfs list -H -t snapshot -o name -d 1 "$dataset" > "$BACKUP/snapshots-$name.txt" 2>/dev/null || true
 done
 [[ -n "$(jget "$RECORD" first_backup)" ]] || FIRST_BACKUP="${BACKUP#"$R"}"
-say 备份 "现在的程序和快照清单：${BACKUP#"$R"}"
+say 备份 "现在的程序、snap.json 和快照清单：${BACKUP#"$R"}"
 
 # 迁移（设计 §9，主管裁决）：在装新程序之前，用仓库里马上要装的 intake 和 common，结果必须和第 0 步的检查相同。
 # 宿主机这时还是原来的程序：迁移没做完就停下，f3d0b72 不读 web 目录，恢复定时备份是安全的，重跑还是首次升级。
@@ -262,19 +267,39 @@ if [[ "$PROGRAMS" == f3d0b72 || "$PROGRAMS" == v2 ]]; then
   say 完成 "迁移：每台电脑的勾选、加入记录和浏览账号已就绪${allow[*]:+（表示不了的电脑保持修订 0）}"
 fi
 
-# 装程序（主管裁决）：先宿主机和容器的 common，再容器的 code-vault-sync，最后宿主机的 code-vault-snap 和其余程序。
-# v2 的 common 也能给 f3d0b72 的程序用：在任何一步停下、定时器恢复以后，每一轮都和 f3d0b72 一样备份，按电脑自己的
-# 配置（tests/test_install_order_rounds.py）；只换一边的程序，每一轮都会失败。装的时候拿着 code-vault-snap 的锁：
-# 不会有一轮正在跑（第 1 步停了定时器，页面的「立即备份」也会等这把锁）。
+# 装程序（主管裁决）：先宿主机和容器的 common，再容器的 code-vault-sync，最后宿主机的 code-vault-snap 和其余程序，
+# 拿着 code-vault-snap 的锁：不会有一轮正在跑（第 1 步停了定时器，页面的「立即备份」也会等这把锁）。
+# 新旧程序不能混着跑一轮（v2 的 common 没有 f3d0b72 程序要的保留下限，两边的同步结果也对不上），所以从 swap_begin 起到
+# 换完，在哪里停下定时备份都保持停用，重新运行 install.sh 把程序换完才启用（tests/test_install_order_rounds.py）。
 LOCK="$(snap_lock)"
 install -d -m 0700 "$(dirname "$LOCK")"
 exec 9>>"$LOCK"
 flock -w "${CODE_VAULT_DEPLOY_LOCK_WAIT:-1800}" 9 || die "有一轮备份 30 分钟还没有结束（拿不到 ${LOCK#"$R"}）。新程序没有装，等它结束后再运行"
+# snap.json 里旧版的保留下限和报告超时：新的 code-vault-snap 不认这几个键（保留规则固定在程序里，也不再给电脑发报告），
+# f3d0b72 的没有它们时用同样的默认值（7 天、30 天、60 秒）。原文件在上面的备份里，rollback.sh --programs 换回旧程序时放回去。
+python3 -B - "$CONF/snap.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    cfg = json.load(fh)
+gone = [k for k in ("keep_all_days", "keep_daily_days_floor", "report_timeout_seconds") if k in cfg]
+if gone:
+    st = os.stat(path)
+    with open(path + ".new", "w", encoding="utf-8") as fh:
+        json.dump({k: v for k, v in cfg.items() if k not in gone}, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.chmod(path + ".new", st.st_mode & 0o7777)
+    os.chown(path + ".new", st.st_uid, st.st_gid)
+    os.rename(path + ".new", path)
+    print("[完成] /etc/code-vault/snap.json 去掉了旧版的 " + "、".join(gone) + "（原文件在备份里）")
+PY
+swap_begin
 put "$REPO/system/code_vault_common.py" "$SBIN/code_vault_common.py" 0644
 ct_put "$SYNC_CTID" "$REPO/system/code_vault_common.py" /usr/local/bin/code_vault_common.py 0644
 ct_put "$SYNC_CTID" "$REPO/system/code-vault-sync" /usr/local/bin/code-vault-sync 0755
 say 完成 "同步容器里的程序已更新"
 for f in code-vault-snap code-vault-gate code-vault-intake code-vault-live; do put "$REPO/system/$f" "$SBIN/$f" 0755; done
+swap_end
 exec 9>&-
 pct exec "$SYNC_CTID" -- install -d -o root -g root -m 0755 /var/lib/code-vault-browse
 
@@ -354,7 +379,7 @@ pct exec "$WEB_CTID" -- bash -euo pipefail -c '
   id vaultweb >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /var/lib/vault-web --shell /usr/sbin/nologin vaultweb
   install -d -o vaultweb -g vaultweb -m 0700 /var/lib/vault-web
   install -d -o root -g root -m 0755 /opt'
-tar -C "$REPO" --exclude='__pycache__' --owner=0 --group=0 -cf "$TMP/app.tar" vault_web snapshot_ui web/pve deploy/pc \
+tar -C "$REPO" --exclude='__pycache__' --owner=0 --group=0 -cf "$TMP/app.tar" vault_web web/pve deploy/pc \
   system/zfs-vault-agent system/code_vault_common.py system/code-vault-restore system/zfs-autosnap \
   system/zfs-autosnap-admin system/org.ppbox.zfs-autosnap.policy
 printf 'VAULT_WEB_LISTEN=0.0.0.0:%s\nVAULT_WEB_PUBLIC_URL=%s\n' "$WEB_PORT" "$WEB_URL" > "$TMP/vault-web.env"
@@ -432,7 +457,10 @@ else
   echo "登录密码没有变。"
 fi
 if [[ "$MODE" == upgrade ]]; then
-  echo "下一步：打开页面，核对每台电脑的勾选（首次升级时，迁移把每台电脑原来备份的目录写成了修订 1）。已有的电脑上不用运行任何命令；要加新的电脑再点「添加电脑」。"
+  echo "下一步：打开页面，核对每台电脑的勾选（首次升级时，迁移把每台电脑原来备份的目录写成了修订 1）。再在每台已经加入的电脑上运行："
+  echo "    cd <代码目录> && git pull && sudo python3 deploy/pc/upgrade.py && systemctl --user restart snapshot-ui.service"
+  echo "  运行之前那台电脑照常备份：用同步容器里存着的它上次的设置（日志里会提示取不到能用的设置）。要加新的电脑再点「添加电脑」。"
+  echo "保留规则：$RETENTION"
 else
   echo "下一步：打开页面，点「添加电脑」，在电脑上运行生成的命令。"
 fi

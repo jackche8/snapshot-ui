@@ -36,20 +36,20 @@ not_f3d0b72() { # not_f3d0b72 目录 ：目录里 4 个回退用的程序哪些�
   done
 }
 
-# 写程序（主管裁决）：先写同一目录下的临时文件再改名，不会有只写了一半的文件。在任何一个文件上停下，已经写好的都不退回：
-# install.sh 和 rollback.sh 的顺序保证每个中间状态都照常备份（tests/test_install_order_rounds.py）。
+# 写程序（主管裁决）：先写同一目录下的临时文件再改名，不会有只写了一半的文件。在任何一个文件上停下，已经写好的都不退回；
+# 这时新旧程序混着，一轮也不能跑：swap_begin 之后定时备份保持停用，重新运行把程序换完才恢复（tests/test_install_order_rounds.py）。
 put() { # put 源 目标 权限 ：内容相同就跳过
   if same "$1" "$2"; then return 0; fi
   local tmp; tmp="$(dirname "$2")/.$(basename "$2").install-new"
   install -d -m 0755 "$(dirname "$2")"
   install -T -m "$3" "$1" "$tmp" && mv -fT "$tmp" "$2" \
-    || { rm -f -- "${tmp:?}" 2>/dev/null || true; die "写不进 ${2#"$R"}（原因见上面）。已经换好的不退回：停在这里也照常备份，处理后重新运行"; }
+    || { rm -f -- "${tmp:?}" 2>/dev/null || true; die "写不进 ${2#"$R"}（原因见上面）。已经换好的不退回"; }
   say 安装 "${2#"$R"}"
 }
 ct_put() { # ct_put 容器 源 目标 权限 ：同上，推到容器里同一目录下的临时文件，再在容器里改名
   local tmp; tmp="$(dirname "$3")/.$(basename "$3").install-new"
   pct push "$1" "$2" "$tmp" --perms "$4" && pct exec "$1" -- mv -fT "$tmp" "$3" \
-    || die "推不进容器 $1 的 $3（原因见上面）。已经换好的不退回：停在这里也照常备份，处理后重新运行"
+    || die "推不进容器 $1 的 $3（原因见上面）。已经换好的不退回"
 }
 snap_lock() { # code-vault-snap 自己的锁（f3d0b72 和 v2 是同一个文件；intake 加电脑、迁移时也拿它）。换程序时一直拿着
   if [[ -n "$R" ]]; then printf '%s\n' "$STATE/test-snap.lock"; return; fi
@@ -58,10 +58,16 @@ snap_lock() { # code-vault-snap 自己的锁（f3d0b72 和 v2 是同一个文件
 }
 
 # 定时备份（主管裁决）：脚本改东西之前停下它；没做完就退出时恢复成开始前的样子，不一律启用。
+# 只有一种例外：程序换到一半（SWAP_MARK 在）。那时新旧程序混着，每一轮都会出错，定时备份保持停用，连重启后也不自己启动；
+# SWAP_MARK 里记着开始换之前定时备份的样子，换完的那次运行按它恢复。
 TIMER_WAS=off
-timer_pause() { # 先记下原来的样子（启用并且在运行才算 on），再停下，等正在跑的一轮结束
+SWAP_MARK="$STATE/programs-swap-unfinished"
+timer_pause() { # 先记下原来的样子（启用并且在运行才算 on；上次换到一半停下的，按那时记下的），再停下，等正在跑的一轮结束
   if systemctl is-enabled --quiet code-vault-snap.timer 2>/dev/null && systemctl is-active --quiet code-vault-snap.timer; then
     TIMER_WAS=on
+  fi
+  if [[ -f "$SWAP_MARK" ]]; then
+    TIMER_WAS="$(cat "$SWAP_MARK")"; [[ $TIMER_WAS == on ]] || TIMER_WAS=off
   fi
   [[ -f "$UNITS/code-vault-snap.timer" ]] || return 0
   systemctl stop code-vault-snap.timer
@@ -71,8 +77,13 @@ timer_pause() { # 先记下原来的样子（启用并且在运行才算 on）�
   done
   ! systemctl is-active --quiet code-vault-snap.service || die "有一轮备份 45 分钟还没有结束。等它结束后再运行"
 }
-timer_restore() { # timer_restore 没做完时的说明 ：EXIT trap 用；做完了的脚本先把 trap 换掉
-  if [[ $TIMER_WAS != on ]]; then
+swap_begin() { printf '%s\n' "$TIMER_WAS" > "$SWAP_MARK"; }   # 拿着 snap 的锁、写第一个程序之前
+swap_end() { rm -f -- "$SWAP_MARK"; }                            # 最后一个程序写好之后
+timer_restore() { # timer_restore 没做完时的说明 重跑的命令 ：EXIT trap 用；做完了的脚本先把 trap 换掉
+  if [[ -f "$SWAP_MARK" ]]; then
+    systemctl disable --now code-vault-snap.timer >/dev/null 2>&1 || true
+    printf '[注意] 程序没有换完：宿主机和同步容器里新旧程序混着，备份不能跑，定时备份保持停用（重启后也不会自己启动）。修好后重新运行 %s，换完会恢复定时备份\n' "$2" >&2
+  elif [[ $TIMER_WAS != on ]]; then
     printf '[注意] %s\n' "$1" >&2
   elif systemctl enable --now code-vault-snap.timer >/dev/null; then
     say 恢复 "定时备份照原来的样子重新启用"
