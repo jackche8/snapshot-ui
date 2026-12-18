@@ -1,0 +1,191 @@
+{
+ "name": "overview__stale_alert",
+ "states": [
+  "stale_alert",
+  "offline",
+  "failed"
+ ],
+ "note": "超过 24 小时没有成功的一轮：laptop 离线超 24 小时、studio 因同步容器拉起失败超 24 小时、newpc 加入超 24 小时从未成功、workstation 定时器停了超 24 小时（无失败记录）；desktop 正常不提醒",
+ "request": {
+  "method": "GET",
+  "path": "/api/overview",
+  "query": {}
+ },
+ "response": {
+  "status": 200,
+  "delay_ms": 0,
+  "body": {
+   "now": "2026-12-13T11:45:00Z",
+   "retention": "最近 7 天的时间点全部保留，更早的每天留一份，永久保留。备份只能在 PVE 上用命令删除。",
+   "computers": [
+    {
+     "name": "desktop",
+     "online": true,
+     "state": "ok",
+     "reason": null,
+     "last_backup": "2026-12-13T11:20:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 7,
+      "applied_revision": 7,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-13T11:20:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-13T11:40:00Z",
+     "every_minutes": 20,
+     "backup_requested": false,
+     "stale_alert": null
+    },
+    {
+     "name": "laptop",
+     "online": false,
+     "state": "offline",
+     "reason": "电脑现在连不上（关机、断网或休眠）",
+     "last_backup": "2026-12-11T23:00:00Z",
+     "roots": [
+      "/home/alice"
+     ],
+     "selection": {
+      "revision": 7,
+      "applied_revision": 7,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-11T23:00:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-11T23:15:00Z",
+     "every_minutes": 20,
+     "backup_requested": false,
+     "stale_alert": {
+      "last_success": "2026-12-11T23:00:00Z",
+      "last_error": "电脑现在连不上（关机、断网或休眠）"
+     }
+    },
+    {
+     "name": "studio",
+     "online": true,
+     "state": "failed",
+     "reason": "最近一次备份失败：同步容器没在运行，自动拉起也失败了（容器 120），请在 PVE 上排查后运行：pct start 120",
+     "last_backup": "2026-12-12T05:00:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 7,
+      "applied_revision": 7,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-12T05:00:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-12T05:00:00Z",
+     "every_minutes": 20,
+     "backup_requested": false,
+     "stale_alert": {
+      "last_success": "2026-12-12T05:00:00Z",
+      "last_error": "同步容器没在运行，自动拉起也失败了（容器 120），请在 PVE 上排查后运行：pct start 120"
+     }
+    },
+    {
+     "name": "newpc",
+     "online": true,
+     "state": "waiting",
+     "reason": "还没有备份记录：PVE 还没有和这台电脑完成过一轮",
+     "last_backup": null,
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 1,
+      "applied_revision": null,
+      "pending_revision": 1,
+      "items": 1,
+      "bytes": null,
+      "files": null,
+      "stats_at": null,
+      "pending_items": 1
+     },
+     "vault_usage": {
+      "used": 0,
+      "quota": 53687091200,
+      "percent": 0.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": null,
+     "every_minutes": null,
+     "backup_requested": false,
+     "stale_alert": {
+      "last_success": null,
+      "last_error": null
+     }
+    },
+    {
+     "name": "workstation",
+     "online": true,
+     "state": "stale",
+     "reason": "上次成功在 30 小时前，超过 75 分钟",
+     "last_backup": "2026-12-12T05:45:00Z",
+     "roots": [
+      "/data"
+     ],
+     "selection": {
+      "revision": 7,
+      "applied_revision": 7,
+      "pending_revision": null,
+      "items": 3,
+      "bytes": 8412331008,
+      "files": 212440,
+      "stats_at": "2026-12-12T05:45:00Z",
+      "pending_items": 0
+     },
+     "vault_usage": {
+      "used": 41875931136,
+      "quota": 53687091200,
+      "percent": 78.0,
+      "warn": false,
+      "stopped": false
+     },
+     "last_seen": "2026-12-12T05:45:00Z",
+     "every_minutes": 20,
+     "backup_requested": false,
+     "stale_alert": {
+      "last_success": "2026-12-12T05:45:00Z",
+      "last_error": null
+     }
+    }
+   ]
+  }
+ }
+}

@@ -33,6 +33,8 @@ REQUIRED_STATES = {
     "save_result", "save_result_pending", "save_result_saved", "save_result_refused", "save_result_unknown",
     # 第一期：每个文件夹的更改记录
     "folder_history", "history_truncated", "history_unknown", "history_empty",
+    # 超过 24 小时无成功轮次提醒
+    "stale_alert",
 }
 # 页面上看得到、但样例里故意不给内容的文件夹（点开时假服务回「没有样例数据」）；其余文件夹和文件都能点开
 NOT_OPENED = {
@@ -394,6 +396,16 @@ BROKEN = {
     "history has_more without next_before": ("history__normal", lambda fx: fx["response"]["body"].update(next_before=None)),
     "history rounds exceeds scanned": ("history__normal", lambda fx: fx["response"]["body"].update(scanned=1)),
     "history bad limit query": ("history__normal", lambda fx: fx["request"]["query"].update(limit="0")),
+    "stale alert on recent backup": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][0].update(
+        stale_alert={"last_success": "2026-12-13T11:20:00Z", "last_error": None})),
+    "missing stale alert after 24h": ("overview__stale_alert", lambda fx: fx["response"]["body"]["computers"][1].update(
+        stale_alert=None)),
+    "stale alert last_success disagrees with last_backup": ("overview__stale_alert", lambda fx: fx["response"]["body"]["computers"][1]["stale_alert"].update(
+        last_success="2026-12-11T00:00:00Z")),
+    "stale alert on empty computer": ("overview__mixed", lambda fx: fx["response"]["body"]["computers"][4].update(
+        stale_alert={"last_success": None, "last_error": None})),
+    "stale alert with empty string error": ("overview__stale_alert", lambda fx: fx["response"]["body"]["computers"][1]["stale_alert"].update(
+        last_error="")),
 }
 
 

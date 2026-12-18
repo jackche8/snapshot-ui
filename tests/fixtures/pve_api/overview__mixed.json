@@ -52,7 +52,8 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": 20,
-     "backup_requested": false
+     "backup_requested": false,
+     "stale_alert": null
     },
     {
      "name": "laptop",
@@ -82,7 +83,8 @@
      },
      "last_seen": "2026-12-13T09:12:00Z",
      "every_minutes": 20,
-     "backup_requested": false
+     "backup_requested": false,
+     "stale_alert": null
     },
     {
      "name": "studio",
@@ -112,7 +114,8 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": 20,
-     "backup_requested": false
+     "backup_requested": false,
+     "stale_alert": null
     },
     {
      "name": "newpc",
@@ -142,7 +145,8 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": null,
-     "backup_requested": true
+     "backup_requested": true,
+     "stale_alert": null
     },
     {
      "name": "spare",
@@ -172,7 +176,8 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": null,
-     "backup_requested": false
+     "backup_requested": false,
+     "stale_alert": null
     }
    ]
   }

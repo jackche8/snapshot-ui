@@ -92,6 +92,67 @@ def _size_ok(v: Any) -> bool:
 
 
 USAGE_WARN_PERCENT = 80.0  # 设计 §4.4：用量达到 80% 时提醒
+STALE_ALERT_SECONDS = contract.STALE_ALERT_SECONDS
+
+
+def stale_alert_view(
+    *,
+    now: float,
+    state: str,
+    online: bool,
+    last_success: int | None,
+    info: Any,
+    rep: dict[str, Any] | None,
+    rep_err: str | None,
+    unreadable: list[str],
+    root: str | None,
+    refused: str | None,
+    unusable: str | None,
+    settings_error: str | None,
+) -> dict[str, Any] | None:
+    """超过 24 小时没有成功的一轮时返回 {last_success, last_error}，否则返回 None。
+    未勾选（empty）不提醒；从未成功过的新电脑按 enrolled_at/migrated_at/adopted_at 满 24 小时才提醒。"""
+    if state == "empty":
+        return None
+    now_sec = int(now)
+    if last_success is not None:
+        if now_sec - last_success <= STALE_ALERT_SECONDS:
+            return None
+    else:
+        since = None
+        if isinstance(info, dict):
+            for key in ("enrolled_at", "migrated_at", "adopted_at"):
+                since = rounds.ts(info.get(key))
+                if since is not None:
+                    break
+        if since is None or now_sec - since <= STALE_ALERT_SECONDS:
+            return None
+
+    last_error: str | None
+    if unreadable:
+        last_error = UNREADABLE_TEXT[unreadable[0]]
+    elif settings_error:
+        last_error = settings_error
+    elif not online:
+        last_error = OFFLINE_TEXT
+    elif root is None:
+        last_error = cvc.NO_ROOT_TEXT
+    elif refused:
+        last_error = refused
+    elif unusable:
+        last_error = unusable
+    elif rep_err:
+        last_error = rep_err
+    elif rep is not None and rep["status"] in ("failed", "partial"):
+        if rep["errors"]:
+            last_error = rep["errors"][0]
+        elif rep["status"] == "partial":
+            last_error = "最近一次备份部分完成：有目录没有同步成功"
+        else:
+            last_error = "最近一次备份失败：原因未知"
+    else:
+        last_error = None
+    return {"last_success": _iso(last_success) if last_success is not None else None, "last_error": last_error or None}
 
 
 def usage_view(raw: Any) -> dict[str, Any] | None:
@@ -235,9 +296,11 @@ class Service:
         else:
             state, reason = rounds.judge(rep, rep_err, now, every_default=_int_or_none(self._effective(src).get("every_minutes")))
         seen = status.get("last_seen")
+        settings_err = status.get("settings_error") if isinstance(status.get("settings_error"), str) and status["settings_error"] else None
+        last_success_ts = rep["last_success"] if rep and rep["last_success"] is not None else None
         return {
             "name": name, "online": online, "state": state, "reason": reason,
-            "last_backup": _iso(rep["last_success"]) if rep and rep["last_success"] is not None else None,
+            "last_backup": _iso(last_success_ts) if last_success_ts is not None else None,
             "roots": [root] if root else [],    # 不知道根目录时为空（只和 failed 一起），不拿 "/" 顶替
             "selection": view,
             "vault_usage": usage_view(status.get("vault_usage"))
@@ -245,6 +308,11 @@ class Service:
             "last_seen": seen if isinstance(seen, str) and contract.ISO_RE.fullmatch(seen) else None,
             "every_minutes": self._every(src, rep),
             "backup_requested": self._backup_requested(src, now),
+            "stale_alert": stale_alert_view(
+                now=now, state=state, online=online, last_success=last_success_ts, info=src.get("info"),
+                rep=rep, rep_err=rep_err, unreadable=unreadable, root=root, refused=refused, unusable=unusable,
+                settings_error=settings_err,
+            ),
         }
 
     def overview(self) -> dict[str, Any]:

@@ -264,6 +264,12 @@ SELECTION = {
     ),
 }
 
+STALE_ALERT_SECONDS = 24 * 3600
+STALE_ALERT = {
+    "last_success": nullable("iso"),
+    "last_error": nullable("str"),
+}
+
 COMPUTER = {
     "name": "source",
     "online": "bool",
@@ -290,6 +296,7 @@ COMPUTER = {
     "last_seen": nullable("iso"),          # 最后一次连上这台电脑的时间（离线时页面显示「最后在线」）
     "every_minutes": nullable("int"),      # 备份间隔（分钟），取自最近一轮；还没有轮次、或那一轮没取到电脑的设置时为 null
     "backup_requested": "bool",            # 页面请求的「立即备份」还没被宿主机处理（A 版规则，最多显示一小时）
+    "stale_alert": nullable(STALE_ALERT),  # 超过 24 小时没有成功的一轮时给出提醒（最后成功时间、最近一次失败原因），否则为 null
 }
 # retention：保留规则只有一条、写死在宿主机的程序里（common.RETENTION_TEXT），页面原样显示，不能修改（_check_overview）
 OVERVIEW = {"now": "iso", "retention": "str", "computers": list_of(COMPUTER)}
@@ -444,6 +451,34 @@ RESPONSES: dict[tuple[str, str], Any] = {k: resp for k, (_req, resp) in ENDPOINT
 # ---------------------------------------------------------------- 跨字段规则
 
 
+def _iso_epoch(raw: str | None) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    dt = cvc.parse_iso_utc(raw)
+    return None if dt is None else int(dt.timestamp())
+
+
+def _check_stale_alerts(body: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    now_ts = _iso_epoch(body["now"])
+    for i, c in enumerate(body["computers"]):
+        at = f"computers[{i}]"
+        alert = c["stale_alert"]
+        last_ts = _iso_epoch(c["last_backup"])
+        if alert is not None:
+            if c["state"] == "empty":
+                errs.append(f"{at}: state empty has no stale_alert")
+            if alert["last_success"] != c["last_backup"]:
+                errs.append(f"{at}: stale_alert.last_success must match last_backup")
+            if last_ts is not None and now_ts is not None and now_ts - last_ts <= STALE_ALERT_SECONDS:
+                errs.append(f"{at}: stale_alert with last_success requires more than 24 hours since last_backup")
+            if alert["last_error"] == "":
+                errs.append(f"{at}: stale_alert.last_error must be non-empty or null")
+        elif c["state"] != "empty" and last_ts is not None and now_ts is not None and now_ts - last_ts > STALE_ALERT_SECONDS:
+            errs.append(f"{at}: missing stale_alert when more than 24 hours since last_backup")
+    return errs
+
+
 def _check_overview(body: dict[str, Any]) -> list[str]:
     errs: list[str] = []
     if body["retention"] != cvc.RETENTION_TEXT:
@@ -461,7 +496,7 @@ def _check_overview(body: dict[str, Any]) -> list[str]:
             errs.append(f"{at}: state empty means nothing is selected")
         if c["vault_usage"]["stopped"] and not c["vault_usage"]["warn"]:
             errs.append(f"{at}: a stopped vault is also a warning")
-    return errs
+    return errs + _check_stale_alerts(body)
 
 
 def _check_ls(body: dict[str, Any]) -> list[str]:

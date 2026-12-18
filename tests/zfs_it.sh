@@ -22,7 +22,8 @@
 #     followed by a synced round; unchecking; include-mode merge; zfs diff;
 #     [18b/19] an install stopped before the host's code-vault-snap (BASELINE_REV code-vault-snap, v2 common,
 #     v2 container) cannot back up; [19/19] rollback.sh --programs with a computer already upgraded fails its rounds
-#     and deletes nothing, and installing again backs up.
+#     and deletes nothing, and installing again backs up; [19a/19] sync container auto-heal (stopped -> pct start,
+#     boot lock race -> recheck running, start failure -> failed report with zero snapshots deleted).
 # The computer's own programs (zfs-autosnap, -admin, zfs-vault-agent) run from a separate copy (pc-sys), so the
 # host and container program swaps of [18b]/[19] never touch the computer's side.
 # Run as root by supervisor: `sudo bash tests/zfs_it.sh`
@@ -584,6 +585,31 @@ FAKE_PCT="${WORK_DIR}/bin/fake-pct"
 cat > "$FAKE_PCT" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "\$#" -eq 2 && ( "\$1" == "status" || "\$1" == "start" ) ]]; then
+  ct_state_file="\${IT_PCT_STATE_FILE:-}"
+  ct_log_file="\${IT_PCT_CT_LOG:-}"
+  [[ -z "\$ct_log_file" ]] || printf '%s %s\n' "\$1" "\$2" >> "\$ct_log_file"
+  if [[ -z "\$ct_state_file" || ! -f "\$ct_state_file" ]]; then
+    [[ "\$1" != "status" ]] || echo "status: running"
+    exit 0
+  fi
+  st="\$(cat "\$ct_state_file")"
+  if [[ "\$1" == "status" ]]; then
+    echo "status: \$st"
+    exit 0
+  fi
+  if [[ "\${IT_PCT_START_RACE:-0}" == "1" ]]; then
+    echo "running" > "\$ct_state_file"
+    echo "can't lock file '/run/lock/lxc/pve-config-\$2.lock' - got timeout" >&2
+    exit 255
+  fi
+  if [[ "\${IT_PCT_START_FAIL:-0}" == "1" ]]; then
+    echo "startup for container '\$2' failed" >&2
+    exit 1
+  fi
+  echo "running" > "\$ct_state_file"
+  exit 0
+fi
 if [[ "\$#" -lt 15 || "\$1" != "exec" || "\$3" != "--" || "\$4" != "env" || "\$5" != "-i" \
   || "\$6" != "PATH=/usr/sbin:/usr/bin:/sbin:/bin" || "\$7" != "LANG=C.UTF-8" \
   || "\$8" != "runuser" || "\$9" != "-u" || "\${11}" != "--" ]]; then
@@ -1596,3 +1622,77 @@ v2_all_kept_and_held "$RB_BEFORE"
   || { echo "FAIL: the rollback and reinstall lost what v2 had backed up" >&2; exit 1; }
 status_check "$STATUS_DESK" desktop backed_up "$V2_T"
 echo "PASS: installing again after the rollback backed up at once (the page's selection, revision 4), with every earlier point kept and held"
+
+echo "[19a/19] sync container auto-heal on real ZFS: stopped -> pct start; boot lock race -> succeeds; start failure -> failed report, zero snapshots deleted"
+HEAL_STATE="${WORK_DIR}/ct_120_state"
+HEAL_LOG="${WORK_DIR}/ct_120_calls.log"
+# 1) Stopped container is auto-started and completes a real synced snapshot.
+echo "stopped" > "$HEAL_STATE"
+: > "$HEAL_LOG"
+HEAL_BEFORE_1="${WORK_DIR}/heal_snaps_before_1"
+v2_snapshots > "$HEAL_BEFORE_1"
+printf 'after_heal\n' > "${PROJ_ROOT}/demo/app.py"
+IT_PCT_STATE_FILE="$HEAL_STATE" IT_PCT_CT_LOG="$HEAL_LOG" CODE_VAULT_PCT_START_WAIT=0 v2_round
+v2_check 4
+v2_all_kept_and_held "$HEAL_BEFORE_1"
+[[ "$(cat "$HEAL_STATE")" == "running" ]] || { echo "FAIL: sync container not running after auto-heal" >&2; exit 1; }
+[[ "$(cat "$HEAL_LOG")" == $'status 120\nstart 120\nstatus 120' ]] \
+  || { echo "FAIL: unexpected pct status/start log: $(cat "$HEAL_LOG")" >&2; exit 1; }
+[[ "$(v2_snapshots | wc -l)" -eq $(( $(wc -l < "$HEAL_BEFORE_1") + 1 )) ]] \
+  || { echo "FAIL: auto-heal round did not create exactly one snapshot" >&2; exit 1; }
+grep -qx 'after_heal' "${DST_DESK_PROJ}/demo/app.py"
+
+# 2) Boot-time lock race: pct start exits non-zero while PVE starts the CT; recheck sees running -> succeeds.
+echo "stopped" > "$HEAL_STATE"
+: > "$HEAL_LOG"
+HEAL_BEFORE_2="${WORK_DIR}/heal_snaps_before_2"
+v2_snapshots > "$HEAL_BEFORE_2"
+printf 'after_race\n' > "${PROJ_ROOT}/demo/app.py"
+IT_PCT_STATE_FILE="$HEAL_STATE" IT_PCT_CT_LOG="$HEAL_LOG" IT_PCT_START_RACE=1 CODE_VAULT_PCT_START_WAIT=0 v2_round
+v2_check 4
+v2_all_kept_and_held "$HEAL_BEFORE_2"
+[[ "$(v2_snapshots | wc -l)" -eq $(( $(wc -l < "$HEAL_BEFORE_2") + 1 )) ]] \
+  || { echo "FAIL: boot-race recovery round did not create exactly one snapshot" >&2; exit 1; }
+
+# 3) Start failure: round exits 1, writes valid failed report with fixed code, keeps real snapshots/last_success,
+#    clears prior `unreachable` last_round (no false offline), pulls nothing, deletes zero snapshots.
+echo "stopped" > "$HEAL_STATE"
+: > "$HEAL_LOG"
+HEAL_BEFORE_3="${WORK_DIR}/heal_snaps_before_3"
+v2_snapshots > "$HEAL_BEFORE_3"
+HEAL_LAST_OK="$(python3 - "$V2_STATUS" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+last_ok = st["report"]["last_success"]
+assert last_ok, st["report"]
+st["last_round"] = {"at": last_ok, "outcome": "unreachable"}
+json.dump(st, open(sys.argv[1], "w"), indent=2)
+print(last_ok)
+PY
+)"
+HEAL_SNAP_CNT="$(wc -l < "$HEAL_BEFORE_3")"
+printf 'must_not_pull\n' > "${PROJ_ROOT}/demo/app.py"
+set +e
+IT_PCT_STATE_FILE="$HEAL_STATE" IT_PCT_CT_LOG="$HEAL_LOG" IT_PCT_START_FAIL=1 CODE_VAULT_PCT_START_WAIT=0 \
+  v2_round > "${WORK_DIR}/heal_fail.log" 2>&1
+rc_hf=$?
+set -e
+[[ "$rc_hf" -eq 1 ]] || { echo "FAIL: pct start failure expected rc=1, got ${rc_hf}: $(cat "${WORK_DIR}/heal_fail.log")" >&2; exit 1; }
+v2_all_kept_and_held "$HEAL_BEFORE_3"
+diff -q "$HEAL_BEFORE_3" <(v2_snapshots) >/dev/null || { echo "FAIL: start failure changed snapshots" >&2; exit 1; }
+grep -qx 'after_race' "${DST_DESK_PROJ}/demo/app.py" || { echo "FAIL: start failure pulled files" >&2; exit 1; }
+python3 - "$SYS_DIR" "$V2_STATUS" "$HEAL_LAST_OK" "$HEAL_SNAP_CNT" <<'PY'
+import json, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import code_vault_common as cvc
+st = json.load(open(sys.argv[2]))
+assert st["last_round"]["outcome"] == "failed", st
+rep, err = cvc.validate_vault_report(st.get("report"), expected_source="desktop")
+assert err is None and rep is not None, (err, st.get("report"))
+assert rep["status"] == "failed" and rep["ok"] is False, rep
+assert rep["errors"] == ["sync container could not be started (pct start 120): sync_container_down"], rep
+assert rep["last_success"] == sys.argv[3], (rep["last_success"], sys.argv[3])
+assert len(rep["snapshots"]) == int(sys.argv[4]), (len(rep["snapshots"]), sys.argv[4])
+PY
+echo "PASS: sync container auto-heal verified on real ZFS (stopped -> started, boot lock race -> recovered, start failure -> failed report with real snapshots, clears unreachable, all snapshots/holds intact)"

@@ -134,6 +134,42 @@ def create_pct_wrapper(wrapper_path: Path) -> Path:
 import json, os, subprocess, sys, time
 
 args = sys.argv[1:]
+if len(args) == 2 and args[0] in ("status", "start"):
+    verb, ctid = args[0], args[1]
+    ct_log = os.environ.get("TEST_PCT_CT_LOG")
+    if ct_log:
+        with open(ct_log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"verb": verb, "ctid": ctid}) + "\\n")
+    st_path = os.environ.get("TEST_PCT_CT_STATE")
+    if not st_path or not os.path.exists(st_path):
+        if verb == "status":
+            print("status: running")
+        sys.exit(0)
+    with open(st_path, encoding="utf-8") as fh:
+        st = json.load(fh)
+    entry = st.setdefault(ctid, {"running": True})
+    if verb == "status":
+        if entry.get("status_fail"):
+            print(entry.get("status_stderr", f"Configuration file 'nodes/pve/lxc/{ctid}.conf' does not exist"), file=sys.stderr)
+            sys.exit(int(entry.get("status_rc", 2)))
+        print("status: " + ("running" if entry.get("running", True) else "stopped"))
+        sys.exit(0)
+    # verb == "start"
+    if entry.get("start_lock_race"):
+        entry["start_lock_race"] = False
+        entry["running"] = True
+        with open(st_path, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+        print(entry.get("start_stderr", f"can't lock file '/run/lock/lxc/pve-config-{ctid}.lock' - got timeout"), file=sys.stderr)
+        sys.exit(int(entry.get("start_rc", 255)))
+    if entry.get("start_fail"):
+        print(entry.get("start_stderr", f"startup for container '{ctid}' failed"), file=sys.stderr)
+        sys.exit(int(entry.get("start_rc", 1)))
+    entry["running"] = True
+    with open(st_path, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+    sys.exit(0)
+
 expected_fixed = [
     "env",
     "-i",
@@ -2387,3 +2423,218 @@ def test_r16_bug3_state_zfs_inconsistency_fails_even_with_no_prune(tmp_path: Pat
         assert res.returncode != 0, f"{mode}: missing live vault hold MUST fail!"
         rep = round_record(p)
         assert rep["status"] == "failed" and rep["ok"] is False
+
+
+def test_sync_container_stopped_is_auto_started_and_round_succeeds(tmp_path: Path) -> None:
+    """When the sync container was stopped, the next code-vault-snap round starts it via `pct start`,
+    logs to journal, and completes sync + held snapshot cleanly; a subsequent round sees it already running."""
+    t0 = 1797150000
+    p = setup_single_snap_env(tmp_path / "ct_heal_ok", min_interval_minutes=10)
+    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    ct_state = tmp_path / "ct_state.json"
+    ct_log = tmp_path / "ct_log.jsonl"
+    write_json(ct_state, {"120": {"running": False}})
+    extra = {
+        "TEST_PCT_CT_STATE": str(ct_state),
+        "TEST_PCT_CT_LOG": str(ct_log),
+        "CODE_VAULT_PCT_START_WAIT": "0",
+    }
+
+    r1 = run_snap(p, now_ts=t0, extra_env=extra)
+    assert r1.returncode == 0, r1.stderr
+    assert read_json(ct_state)["120"]["running"] is True
+    calls1 = [json.loads(ln) for ln in ct_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert calls1 == [
+        {"verb": "status", "ctid": "120"},
+        {"verb": "start", "ctid": "120"},
+        {"verb": "status", "ctid": "120"},
+    ]
+    assert "started via pct start" in r1.stderr
+    assert any("started via pct start" in ln for ln in p["snap_log"].read_text(encoding="utf-8").splitlines())
+    rep1 = round_record(p)
+    assert rep1["status"] == "backed_up" and rep1["ok"] is True
+    snaps1 = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    assert len(snaps1) == 1 and "vault" in snaps1[0]["holds"]
+
+    # Next round: container is already running -> only `pct status`, no `pct start`.
+    ct_log.write_text("", encoding="utf-8")
+    (p["remote_data"] / "projects" / "a.py").write_text("v2\n", encoding="utf-8")
+    r2 = run_snap(p, now_ts=t0 + 1200, extra_env=extra)
+    assert r2.returncode == 0, r2.stderr
+    calls2 = [json.loads(ln) for ln in ct_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert calls2 == [{"verb": "status", "ctid": "120"}]
+    assert len(fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]) == 2
+
+
+def test_sync_container_boot_lock_race_succeeds_when_recheck_is_running(tmp_path: Path) -> None:
+    """Right after host boot, PVE may already be starting the container so `pct start` returns a lock error;
+    if the follow-up `pct status` confirms running, the round proceeds normally."""
+    t0 = 1797150000
+    p = setup_single_snap_env(tmp_path / "ct_boot_race", min_interval_minutes=10)
+    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    ct_state = tmp_path / "ct_state.json"
+    ct_log = tmp_path / "ct_log.jsonl"
+    write_json(ct_state, {"120": {"running": False, "start_lock_race": True}})
+    extra = {
+        "TEST_PCT_CT_STATE": str(ct_state),
+        "TEST_PCT_CT_LOG": str(ct_log),
+        "CODE_VAULT_PCT_START_WAIT": "0",
+    }
+
+    res = run_snap(p, now_ts=t0, extra_env=extra)
+    assert res.returncode == 0, res.stderr
+    assert "container is now running" in res.stderr
+    rep = round_record(p)
+    assert rep["status"] == "backed_up" and rep["ok"] is True
+    calls = [json.loads(ln) for ln in ct_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert calls == [
+        {"verb": "status", "ctid": "120"},
+        {"verb": "start", "ctid": "120"},
+        {"verb": "status", "ctid": "120"},
+    ]
+
+
+def test_sync_container_start_failure_fails_round_writes_report_and_deletes_no_snapshot(tmp_path: Path) -> None:
+    """When `pct start` (or `pct status`) fails, the round exits 1, writes a valid failed report with the fixed
+    `sync_container_down` code (matching `: <code>` and rendered in Chinese with `pct start <ctid>`), keeps real
+    ZFS snapshots and `last_success`, updates `last_round` to `failed`, runs zero syncs, and preserves every hold."""
+    cvc = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_ct_heal_fail_test")
+    assert cvc.SYNC_ERROR_CODES["sync_container_down"] == "同步容器没在运行，自动拉起也失败了"
+    t0 = 1797150000
+    p = setup_single_snap_env(tmp_path / "ct_heal_fail", min_interval_minutes=10)
+    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    assert run_snap(p, now_ts=t0).returncode == 0
+    snaps_before = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    assert len(snaps_before) == 1 and "vault" in snaps_before[0]["holds"]
+    prev_report = round_record(p)
+    prev_last_success = prev_report["last_success"]
+    assert prev_last_success is not None
+    p["pct_log"].write_text("", encoding="utf-8")
+
+    expected_err = "sync container could not be started (pct start 120): sync_container_down"
+    expected_zh = "同步容器没在运行，自动拉起也失败了（容器 120），请在 PVE 上排查后运行：pct start 120"
+    assert cvc.reason_zh(expected_err) == expected_zh
+
+    ct_state = tmp_path / "ct_state.json"
+    ct_log = tmp_path / "ct_log.jsonl"
+    for label, state_doc in (
+        ("start_fail", {"120": {"running": False, "start_fail": True, "start_stderr": "disk missing"}}),
+        ("status_fail", {"120": {"running": False, "status_fail": True}}),
+    ):
+        write_json(ct_state, state_doc)
+        ct_log.write_text("", encoding="utf-8")
+        # Clear history to assert zero destructive zfs verbs during the failed round.
+        zst = fakezfs.load_state(str(p["zfs_state"]))
+        zst["history"] = []
+        fakezfs.save_state(str(p["zfs_state"]), zst)
+
+        res = run_snap(
+            p,
+            now_ts=t0 + 1800,
+            extra_env={
+                "TEST_PCT_CT_STATE": str(ct_state),
+                "TEST_PCT_CT_LOG": str(ct_log),
+                "CODE_VAULT_PCT_START_WAIT": "0",
+            },
+        )
+        assert res.returncode == 1, f"{label}: expected exit 1, got {res.returncode}"
+        assert p["pct_log"].read_text(encoding="utf-8").strip() == "", f"{label}: must not invoke pct exec"
+        zst_after = fakezfs.load_state(str(p["zfs_state"]))
+        assert zst_after["datasets"]["vault/sources/desktop"]["snapshots"] == snaps_before, label
+        assert not any(h[0] in ("destroy", "release", "snapshot") for h in zst_after["history"]), (label, zst_after["history"])
+
+        status_doc = read_json(p["web_dir"] / "status" / "desktop.json")
+        assert status_doc["last_round"]["outcome"] == "failed", label
+        rep, val_err = cvc.validate_vault_report(status_doc.get("report"), expected_source="desktop")
+        assert val_err is None and rep is not None, (label, val_err, status_doc.get("report"))
+        assert rep["status"] == "failed" and rep["ok"] is False, label
+        assert rep["errors"] == [expected_err], (label, rep["errors"])
+        assert rep["last_success"] == prev_last_success, "existing complete snapshot time must not become null"
+        assert len(rep["snapshots"]) == 1 and rep["snapshots"][0]["name"] == snaps_before[0]["name"], rep["snapshots"]
+
+    # Even with zero configured sources, failing to start the sync container exits 1.
+    cfg_empty = read_json(p["snap_cfg"])
+    cfg_empty["sources"] = {}
+    write_json(p["snap_cfg"], cfg_empty)
+    write_json(ct_state, {"120": {"running": False, "start_fail": True}})
+    r_empty = run_snap(
+        p,
+        now_ts=t0 + 3600,
+        extra_env={"TEST_PCT_CT_STATE": str(ct_state), "CODE_VAULT_PCT_START_WAIT": "0"},
+    )
+    assert r_empty.returncode == 1 and "failed to start" in r_empty.stderr
+
+
+def test_sync_container_down_preserves_last_backup_and_clears_unreachable_in_overview(tmp_path: Path) -> None:
+    """Blocker regression: after a prior round left a computer `unreachable` (`offline`), if the sync container
+    cannot start on the next round, `code-vault-snap` writes a valid `failed` report with real ZFS snapshots and
+    `last_round.outcome='failed'`. In `vault_web` overview, `last_backup` stays unchanged (no false `stale_alert`),
+    the computer is shown as `failed` (NOT `offline`), and every snapshot + `vault` hold stays intact."""
+    from vault_web import contract as web_contract
+    from vault_web.service import Service
+
+    t0 = 1797150000
+    p = setup_single_snap_env(tmp_path / "ct_down_overview", min_interval_minutes=10)
+    (p["remote_data"] / "projects" / "a.py").write_text("v1\n", encoding="utf-8")
+    assert run_snap(p, now_ts=t0).returncode == 0
+    snaps_before = fakezfs.load_state(str(p["zfs_state"]))["datasets"]["vault/sources/desktop"]["snapshots"]
+    assert len(snaps_before) == 1 and "vault" in snaps_before[0]["holds"]
+
+    status_path = p["web_dir"] / "status" / "desktop.json"
+    st_before = read_json(status_path)
+    prev_last_success = st_before["report"]["last_success"]
+    assert prev_last_success is not None
+    # Simulate a previous round where the computer itself was unreachable (so overview would show `offline`).
+    st_before["last_round"] = {"at": "2026-12-13T10:20:00Z", "outcome": "unreachable"}
+    write_json(status_path, st_before)
+
+    ct_state = tmp_path / "ct_state.json"
+    write_json(ct_state, {"120": {"running": False, "start_fail": True, "start_stderr": "volume locked"}})
+    zst = fakezfs.load_state(str(p["zfs_state"]))
+    zst["history"] = []
+    fakezfs.save_state(str(p["zfs_state"]), zst)
+
+    res = run_snap(
+        p,
+        now_ts=t0 + 2400,
+        extra_env={"TEST_PCT_CT_STATE": str(ct_state), "CODE_VAULT_PCT_START_WAIT": "0"},
+    )
+    assert res.returncode == 1
+    zst_after = fakezfs.load_state(str(p["zfs_state"]))
+    assert zst_after["datasets"]["vault/sources/desktop"]["snapshots"] == snaps_before
+    assert not any(h[0] in ("destroy", "release", "snapshot") for h in zst_after["history"])
+
+    class _Gate:
+        def get(self, path: str) -> dict[str, Any]:
+            assert path == "/v1/sources"
+            return {
+                "sources": [
+                    {
+                        "name": "desktop",
+                        "info": {"root": "/data"},
+                        "config": None,
+                        "status": read_json(status_path),
+                        "request": None,
+                        "unreadable": [],
+                    }
+                ]
+            }
+
+    # Right after failure (<24h since last_backup): NOT offline, last_backup preserved, NO false stale_alert!
+    ov_now = Service(_Gate(), None, now=lambda: t0 + 2400).overview()  # type: ignore[arg-type]
+    assert web_contract.validate_response("GET", "/api/overview", 200, ov_now) == []
+    pc = ov_now["computers"][0]
+    assert pc["online"] is True, "must not mask sync-container failure as offline"
+    assert pc["state"] == "failed", pc
+    assert pc["last_backup"] == prev_last_success, "last_backup must remain unchanged"
+    assert pc["stale_alert"] is None, "must not falsely trigger 24h stale_alert"
+    assert "同步容器没在运行，自动拉起也失败了" in pc["reason"] and "pct start 120" in pc["reason"], pc["reason"]
+
+    # After >24h since last_backup: stale_alert carries the preserved last_success and Chinese reason with pct start 120.
+    ov_late = Service(_Gate(), None, now=lambda: t0 + 25 * 3600).overview()  # type: ignore[arg-type]
+    assert web_contract.validate_response("GET", "/api/overview", 200, ov_late) == []
+    pc_late = ov_late["computers"][0]
+    assert pc_late["stale_alert"] == {
+        "last_success": prev_last_success,
+        "last_error": "同步容器没在运行，自动拉起也失败了（容器 120），请在 PVE 上排查后运行：pct start 120",
+    }

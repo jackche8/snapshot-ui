@@ -45,7 +45,8 @@
      },
      "last_seen": "2026-12-13T11:40:00Z",
      "every_minutes": 20,
-     "backup_requested": false
+     "backup_requested": false,
+     "stale_alert": null
     },
     {
      "name": "oldpc",
@@ -73,7 +74,8 @@
      },
      "last_seen": null,
      "every_minutes": null,
-     "backup_requested": false
+     "backup_requested": false,
+     "stale_alert": null
     }
    ]
   }
