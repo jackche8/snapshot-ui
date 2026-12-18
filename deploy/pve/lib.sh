@@ -1,6 +1,11 @@
 # deploy/pve 的三个脚本共用的部分（install.sh、verify.sh、rollback.sh 用 source 读进来，不单独运行）。
 # 调用者先设好 R（仅测试用的路径前缀）、REPO、CONF、STATE、UNITS。
 
+# 这几个脚本不向用户要任何输入：标准输入一律接 /dev/null。否则 pct exec 见到终端就把它接进容器（lxc-attach 分配终端），
+# 用户粘贴在后面、还没执行的命令会被容器里的命令读走，已经做完的命令也可能报失败（2026-12-18 网页 Shell 里
+# install.sh 两次停在 ct_put，文件其实已换好）。要喂给容器的输入（如设密码）照旧用管道显式接上。
+exec </dev/null
+
 say() { printf '[%s] %s\n' "$1" "$2"; }
 die() { printf '[停止] %s\n' "$*" >&2; exit 1; }
 jget() { # jget 文件 键 ：读 JSON 顶层的一个值，没有就输出空

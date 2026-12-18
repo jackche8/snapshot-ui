@@ -33,7 +33,7 @@ CVC = load_script_module(CODE_VAULT_COMMON_PATH, "cvc_pve_deploy")
 DEPLOY = PROJECT_ROOT / "deploy" / "pve"
 
 FAKE_PCT = r'''#!/usr/bin/env python3
-import fcntl, json, os, shutil, sys
+import fcntl, json, os, select, shutil, sys
 state_path = os.environ["FAKE_STATE"]
 state = json.load(open(state_path))
 args = sys.argv[1:]
@@ -147,6 +147,10 @@ elif verb == "exec":
         else:
             rc = 2
     elif cmd[:2] == ["mv", "-fT"]:
+        if select.select([0], [], [], 0)[0]:                              # what the caller's stdin hands the container
+            got = os.read(0, 4096).decode(errors="replace")
+            if got:
+                state.setdefault("stdin_read", []).append(got)
         os.replace(os.path.join(ct_root, cmd[2].lstrip("/")), os.path.join(ct_root, cmd[3].lstrip("/")))
         state.setdefault("writes", []).append(["mv", ctid, cmd[2], cmd[3], snap_lock_held()])
         trace("mv", ctid, cmd[2], cmd[3])
@@ -373,12 +377,13 @@ class Pve:
             state["active"]["code-vault-snap.timer"] = state["enabled"]["code-vault-snap.timer"] = True
         self.edit(seed)
 
-    def run(self, script: str, *args: str, **env: str) -> subprocess.CompletedProcess:
+    def run(self, script: str, *args: str, stdin_text: str | None = None, **env: str) -> subprocess.CompletedProcess:
         full = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.root), "LANG": "C.UTF-8",
                 "CODE_VAULT_DEPLOY_ROOT": str(self.root), "CODE_VAULT_DEPLOY_SLEEP": "0",
                 "FAKE_STATE": str(self.state_path), "FAKE_CT_ROOT": str(self.root / "ct"),
                 "FAKE_SNAP_LOCK": str(self.snap_lock), **env}
-        return subprocess.run(["bash", str(DEPLOY / script), *args], env=full, capture_output=True, text=True, timeout=120)
+        return subprocess.run(["bash", str(DEPLOY / script), *args], env=full, capture_output=True, text=True, timeout=120,
+                              input=stdin_text)
 
     def install(self, *args: str, **env: str) -> subprocess.CompletedProcess:
         return self.run("install.sh", *args, **{"WEB_CTID": "121", "WEB_IP": "192.168.1.61/24", "GW": "192.168.1.1", **env})
@@ -399,6 +404,18 @@ class Pve:
 
     def close(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+
+def test_the_deploy_scripts_never_hand_the_callers_input_to_a_container(pve: Pve) -> None:
+    """pct exec 见到终端就把它接进容器：网页 Shell 里粘贴在后面的命令被容器里的命令读走（2026-12-18）。
+    install.sh 的标准输入接 /dev/null，容器里的命令读不到调用者的输入；设密码照旧从管道读到。"""
+    pve.existing_vault()
+    res = pve.install(stdin_text="bash deploy/pve/verify.sh\n")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert [w for w in pve.state["writes"] if w[0] == "mv"], "the programs were put into the sync container"
+    assert pve.state.get("stdin_read", []) == []
+    assert pve.state["cts"]["121"]["password"]
 
 
 @pytest.fixture(name="pve")
