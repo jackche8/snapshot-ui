@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=备份与找回
-Comment=浏览本机快照、找回误删的文件；把文件夹拖到图标上可加入异地保险库（snapshot-ui 服务，端口 4330）
-Exec=/data/projects/snapshot-ui/deploy/snapshot-ui-open --src ext %F
-Icon=deja-dup
-Categories=Utility;
-Terminal=false
-StartupNotify=true

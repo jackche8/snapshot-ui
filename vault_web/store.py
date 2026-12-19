@@ -188,7 +188,7 @@ class Store:
             join = {"code": code, "join_id": "join-" + secrets.token_hex(12), "name": name, "root": root,
                     "host": host, "port": port, "created": now, "expires": now + JOIN_CODE_SECONDS, "state": "new",
                     "host_keys": None, "old_fingerprints": [], "host_key_changed": False, "existing": None,
-                    "has_zfs": None, "hostname": None, "seen_host": None, "result": None,
+                    "hostname": None, "seen_host": None, "result": None,
                     "error": None, "steps": None}
             self._joins[code] = join
             self._save()

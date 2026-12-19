@@ -12,10 +12,10 @@ from typing import Any
 
 import pytest
 
-from conftest import ADMIN_BIN, CODE_VAULT_SNAP_BIN, CODE_VAULT_SYNC_BIN, SYSTEM_DIR, TESTS_DIR, load_script_module
+from conftest import AGENT_BIN, CODE_VAULT_SNAP_BIN, CODE_VAULT_SYNC_BIN, SYSTEM_DIR, TESTS_DIR, load_script_module
 
 DRILL = (TESTS_DIR / "zfs_it.sh").read_text(encoding="utf-8")
-admin = load_script_module(Path(ADMIN_BIN), "zfs_it_guard_admin")
+agent = load_script_module(Path(AGENT_BIN), "zfs_it_guard_agent")
 snap = load_script_module(Path(CODE_VAULT_SNAP_BIN), "zfs_it_guard_snap")
 sync = load_script_module(Path(CODE_VAULT_SYNC_BIN), "zfs_it_guard_sync")
 
@@ -33,8 +33,8 @@ def drill_file(target: str, work: Path) -> Path:
 
 @pytest.mark.parametrize("target", ["SRC_CONFIG_DESK", "SRC_CONFIG_LAP"])
 def test_the_computers_settings_in_the_drill_are_ones_the_computer_accepts(tmp_path: Path, target: str) -> None:
-    cfg, _default, err = admin.load_config(str(drill_file(target, tmp_path)))
-    assert err is None and cfg is not None, err
+    vault, err = agent._read_local_config_vault(str(drill_file(target, tmp_path)))
+    assert err is None and vault is not None, err
 
 
 def test_the_drills_snap_json_is_one_code_vault_snap_accepts(tmp_path: Path) -> None:

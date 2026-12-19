@@ -15,16 +15,27 @@ from typing import Any, Callable
 
 import pytest
 
-from conftest import PROJECT_ROOT, load_script_module, read_json, write_json
-from test_rejoin_then_round import (CT_IP, HAND_AGENT_LINE, HAND_ROOT_LINE, MARK, OWN_KEY_LINE, PULL_PUB, REPORT_PUB,
-                                    World, _bundle, _run_join_on_pc, f3)  # noqa: F401  (f3 is a fixture)
+from conftest import AGENT_BIN, PROJECT_ROOT, load_script_module, read_json, write_json
+from test_rejoin_then_round import (CT_IP, HAND_AGENT_LINE, HAND_ROOT_LINE, MARK, OWN_KEY_LINE, PC_SETTINGS, PULL_PUB,
+                                    REPORT_PUB, World, _bundle, _run_join_on_pc, current_world, f3)  # noqa: F401  (f3 is a fixture)
 
-MANIFEST = "var/lib/zfs-autosnap/join-manifest.json"
+MANIFEST = "var/lib/code-vault/join-manifest.json"
 
 
 @pytest.fixture()
 def pc(tmp_path: Path, f3: Path) -> World:  # noqa: F811
-    return World(tmp_path, f3)
+    return current_world(tmp_path, f3)
+
+
+def test_the_agent_and_the_uninstall_use_the_paths_the_join_writes() -> None:
+    """sshd 的 forced command 不带任何覆盖变量运行 agent：它默认读的设置必须就是加入命令写的那一份，否则 PVE 取不到
+    设置、拉取停掉。卸载读的清单和删的设置也必须是加入命令写的那一份。其他测试和试运行都用 ZFS_AUTOSNAP_CONFIG
+    覆盖路径，管不住这一点。"""
+    join = load_script_module(PROJECT_ROOT / "deploy/pc/join.py", "join_paths")
+    agent = load_script_module(Path(AGENT_BIN), "agent_paths")
+    uninstall = load_script_module(PROJECT_ROOT / "deploy/pc/uninstall.py", "uninstall_paths")
+    assert agent.DEFAULT_CONFIG_PATH == join.CONFIG
+    assert uninstall.MANIFEST == join.MANIFEST and join.CONFIG in uninstall.VAULT_FILES
 
 
 def _tree(w: World) -> dict[str, tuple[bytes | None, int]]:
@@ -48,19 +59,15 @@ def _first_join(w: World) -> None:
     """这台电脑还没有加入过：没有配置、没有回传程序、没有 zfsbackup 账号和它的授权文件。"""
     w.pc_config.unlink()
     w.agent.unlink()
+    (w.agent.parent / "code_vault_common.py").unlink()
     w.agent_auth.unlink()
     w.agent_auth.parent.rmdir()
     w.agent_auth.parent.parent.rmdir()
 
 
-@pytest.mark.parametrize("case", ["no_vault_section", "has_vault_section", "first_join"])
+@pytest.mark.parametrize("case", ["has_vault_section", "first_join"])
 def test_b1_preflight_failure_changes_nothing(pc: World, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    if case == "no_vault_section":
-        cfg = read_json(pc.pc_config)
-        cfg.pop("vault")
-        write_json(pc.pc_config, cfg)
-        pc.pc_config.chmod(0o640)
-    elif case == "first_join":
+    if case == "first_join":
         _first_join(pc)
     before = _tree(pc)
     rc, why = _run_join_on_pc(pc, _bundle(broken_agent=True), monkeypatch)
@@ -75,17 +82,20 @@ def test_b1_preflight_failure_changes_nothing(pc: World, case: str, monkeypatch:
         assert _commands(pc) == []
 
 
-def test_b1_the_same_candidate_config_is_checked_and_then_written(pc: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = read_json(pc.pc_config)
-    cfg.pop("vault")
-    write_json(pc.pc_config, cfg)
-    pc.pc_config.chmod(0o640)
+@pytest.mark.parametrize("settings, got", [
+    ({"dirs": ["/data"]}, "顶层键 ['dirs']"),
+    ({"vault": PC_SETTINGS, "dirs": ["/data"]}, "顶层键 ['dirs', 'vault']"),
+    ({"vault": []}, "顶层键 ['vault']，vault 的值是 list"),
+], ids=["no_vault_section", "another_top_level_key", "vault_not_an_object"])
+def test_b1_a_settings_file_that_is_not_vault_only_stops_the_join(
+        pc: World, monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any], got: str) -> None:
+    """设置文件只属于保险库：不是只有一个 vault 段（对象）时说明收到的是什么、要的是什么，然后停下；
+    不合并、不留副本，账号、程序、授权和清单都不动。"""
+    write_json(pc.pc_config, settings)
+    before = _tree(pc)
     rc, why = _run_join_on_pc(pc, _bundle(broken_agent=False), monkeypatch)
-    assert rc == 0, why
-    written = read_json(pc.pc_config)
-    assert written["vault"]["source_name"] == "desktop" and written["dirs"] == cfg["dirs"]
-    assert pc.pc_config.stat().st_mode & 0o7777 == 0o640, "the file keeps its permissions"
-    assert read_json(pc.pc.joinpath("etc/zfs-autosnap/config.json.before-vault-join")) == cfg
+    assert rc == 1 and "/etc/code-vault/config.json 只能有一个 vault 段（一个对象）" in why and got in why, why
+    assert _tree(pc) == before and not (pc.pc / MANIFEST).exists() and _commands(pc) == []
 
 
 def _hand_lines_with_other_keys(w: World) -> tuple[str, str]:
@@ -203,11 +213,9 @@ def _join_patched(w: World, monkeypatch: pytest.MonkeyPatch, patch: Callable[[An
 
 def test_r3_the_candidate_config_is_checked_with_the_permissions_it_is_written_with(
         pc: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    """复审 R3：试运行时候选配置的权限、属主和所在目录的权限，与最终写入的完全一样（之前：0644、0755 试，0640 写）。"""
-    cfg = read_json(pc.pc_config)
-    cfg.pop("vault")
-    write_json(pc.pc_config, cfg)
-    pc.pc_config.chmod(0o640)
+    """复审 R3：试运行时候选配置的权限、属主和所在目录的权限，与最终写入的完全一样：新文件 0644，已有的目录照它自己的
+    权限（这里 0750；sshd 以 zfsbackup 身份读它时，这一层也算）。"""
+    pc.pc_config.unlink()
     pc.pc_config.parent.chmod(0o750)
     seen = []
     real_run = subprocess.run
@@ -225,29 +233,26 @@ def test_r3_the_candidate_config_is_checked_with_the_permissions_it_is_written_w
     monkeypatch.setattr(subprocess, "run", real_run)
     assert rc == 0, why
     st = pc.pc_config.stat()
-    assert seen == [(0o640, 0o750, st.st_uid, st.st_gid)], seen
-    assert (_mode(pc.pc_config), _mode(pc.pc_config.parent)) == (0o640, 0o750)
+    assert seen == [(0o644, 0o750, st.st_uid, st.st_gid)], seen
+    assert (_mode(pc.pc_config), _mode(pc.pc_config.parent)) == (0o644, 0o750)
 
 
-def test_r3_a_config_changed_after_the_check_is_not_overwritten(pc: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = read_json(pc.pc_config)
-    cfg.pop("vault")
-    write_json(pc.pc_config, cfg)
-    pc.pc_config.chmod(0o644)
-    before = pc.pc_config.read_bytes()
+def test_r3_a_config_created_after_the_check_is_not_overwritten(pc: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    pc.pc_config.unlink()
+    theirs = b'{"vault": {"source_name": "someone-else"}}\n'
 
-    def chmod_after_check(mod: Any) -> None:
+    def create_after_check(mod: Any) -> None:
         check = mod.preflight
 
         def preflight(*args: Any) -> None:
             check(*args)
-            pc.pc_config.chmod(0o600)   # 试运行之后、写入之前被别人改了权限
+            pc.pc_config.write_bytes(theirs)   # 试运行之后、写入之前被别的程序建出来了
 
         mod.preflight = preflight
 
-    rc, why = _join_patched(pc, monkeypatch, chmod_after_check)
-    assert rc == 1 and "被别的程序改过" in why, why
-    assert pc.pc_config.read_bytes() == before and _mode(pc.pc_config) == 0o600
+    rc, why = _join_patched(pc, monkeypatch, create_after_check)
+    assert rc == 1 and "被别的程序建出来了" in why, why
+    assert pc.pc_config.read_bytes() == theirs
 
 
 def test_r3_an_installed_program_with_the_same_content_gets_its_mode_back(pc: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,30 +409,14 @@ def test_r4_other_lines_keep_their_line_endings(pc: World, monkeypatch: pytest.M
     assert _uninstall(pc) == 0 and pc.root_auth.read_bytes() == before
 
 
-# ------------------------------------------------------------------ 保留规则固定在 PVE 上
+# ------------------------------------------------------------------ 旧版设置
 
 
-def test_r5_rejoin_drops_the_retired_retention_days_and_keeps_the_rest(pc: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    """旧版电脑配置里的 keep_all_days / keep_daily_days 去掉（保留规则固定在 PVE 上），vault 段其余各项和文件权限不变，
-    原文件留在 .before-vault-join；不再建立「立即备份」请求和报告目录。"""
-    old = read_json(pc.pc_config)
-    assert {"keep_all_days", "keep_daily_days"} <= set(old["vault"])
-    pc.pc_config.chmod(0o640)
-    before = pc.pc_config.read_bytes()
-    for leftover in ("var/lib/zfs-autosnap/vault-request", "var/lib/zfs-autosnap/vault"):
-        (pc.pc / leftover).rmdir()
+def test_r5_settings_with_the_retired_retention_days_stop_the_join(pc: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧版的 keep_all_days / keep_daily_days 不再去掉：agent 的校验不认它们，加入命令按这个校验停下，
+    设置、程序、授权和清单一个字节也不改。"""
+    write_json(pc.pc_config, {"vault": {**PC_SETTINGS, "keep_all_days": 7, "keep_daily_days": 30}})
+    before = _tree(pc)
     rc, why = _run_join_on_pc(pc, _bundle(broken_agent=False), monkeypatch)
-    assert rc == 0, why
-    new = read_json(pc.pc_config)
-    expected = {k: v for k, v in old["vault"].items() if k not in ("keep_all_days", "keep_daily_days")}
-    assert new["vault"] == expected
-    assert {k: v for k, v in new.items() if k != "vault"} == {k: v for k, v in old.items() if k != "vault"}
-    assert _mode(pc.pc_config) == 0o640
-    assert Path(f"{pc.pc_config}.before-vault-join").read_bytes() == before
-    for leftover in ("var/lib/zfs-autosnap/vault-request", "var/lib/zfs-autosnap/vault"):
-        assert not (pc.pc / leftover).exists(), leftover
-    # 再加入一次：没有旧键可去，配置一个字节也不变
-    again = pc.pc_config.read_bytes()
-    rc, why = _run_join_on_pc(pc, _bundle(broken_agent=False), monkeypatch)
-    assert rc == 0, why
-    assert pc.pc_config.read_bytes() == again
+    assert rc == 1 and "unknown vault config keys" in why and "keep_all_days" in why, why
+    assert _tree(pc) == before and not (pc.pc / MANIFEST).exists()

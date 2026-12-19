@@ -28,7 +28,6 @@
    ],
    "old_fingerprints": [],
    "host_key_changed": false,
-   "has_zfs": true,
    "hostname": "spare2",
    "steps": null,
    "error": "这个名字已经登记给另一台电脑（主机指纹不一致）",

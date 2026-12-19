@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """把这台电脑从保险库里撤出来：sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py
 
-只撤掉保险库部分：删掉加入命令写入的两行只读授权（清单里记着原文，原来就有的行一行不动，
-被它换掉的行放回去）、zfs-vault-agent、code-vault-restore、vault-managed.json、它新建的
-zfsbackup 账号以及卸载脚本与清单本身；不再还原旧版 agent。可以重复运行。
+删掉加入命令写入的两行只读授权（清单里记着原文，原来就有的行一行不动，被它换掉的行放回去）、
+zfs-vault-agent、code_vault_common.py、code-vault-restore、保险库设置 /etc/code-vault/config.json、
+卸载脚本与清单本身；zfsbackup 账号是加入时新建的（清单 users 里有它），就删掉账号和它空了的授权文件、
+.ssh 与家目录。之后空了的 /etc/code-vault、/var/lib/code-vault、/usr/local/lib/snapshot-ui 也删掉。
+不还原旧版 agent。可以重复运行。
 
-会保留的东西：本机 ZFS 自动快照程序（zfs-autosnap、zfs-autosnap-admin、polkit 策略及
-code_vault_common.py）与所有 zfs-autosnap-*.timer/service、本机 ZFS 快照、
-/etc/zfs-autosnap/config.json、你自己的文件；PVE 上已封存或保留的历史也不受影响。
+不动：你自己的文件、这台电脑上的 ZFS 快照、手写的授权行；PVE 上已封存或保留的历史也不受影响。
 """
 
 from __future__ import annotations
@@ -19,16 +19,18 @@ import sys
 
 PREFIX = os.environ.get("CODE_VAULT_JOIN_PREFIX", "")
 MARK = "# snapshot-ui:code-vault"
-MANIFEST = "/var/lib/zfs-autosnap/join-manifest.json"
+MANIFEST = "/var/lib/code-vault/join-manifest.json"
 AUTH_FILES = ("/root/.ssh/authorized_keys", "/var/lib/zfsbackup/.ssh/authorized_keys")
 VAULT_FILES = (
     "/usr/local/sbin/zfs-vault-agent",
+    "/usr/local/sbin/code_vault_common.py",
     "/usr/local/sbin/code-vault-restore",
-    "/etc/zfs-autosnap/vault-managed.json",
+    "/etc/code-vault/config.json",
     "/usr/local/lib/snapshot-ui/vault-uninstall.py",
 )
-COMMON_FILE = "/usr/local/sbin/code_vault_common.py"
-ADMIN_FILE = "/usr/local/sbin/zfs-autosnap-admin"
+AGENT_HOME = "/var/lib/zfsbackup"
+# 加入命令建的目录：空了就删（PVE 宿主机上同名的目录不会走到这里：卸载只在电脑上运行）
+VAULT_DIRS = ("/etc/code-vault", "/var/lib/code-vault", "/usr/local/lib/snapshot-ui")
 
 
 def P(path: str) -> str:
@@ -50,8 +52,7 @@ def sysrun(cmd: list[str]) -> None:
 def undo_auth_lines(path: str, record: object) -> None:
     """只删加入命令写入的那一行（清单里记着原文），并放回它当时换掉的带标记的行。
 
-    清单里没有记录（旧版加入命令装的）就一行都不动：带同一个标记的行也可能是以前手写的，
-    分不清的时候宁可留着，由用户自己删。
+    清单里没有记录就一行都不动：带同一个标记的行也可能是以前手写的，分不清的时候宁可留着，由用户自己删。
     """
     real = P(path)
     if os.path.islink(real) or not os.path.isfile(real):
@@ -83,6 +84,30 @@ def undo_auth_lines(path: str, record: object) -> None:
     say("删除", f"{path} 里加入命令写入的那一行" + ("，并放回了它换掉的行" if restore else "") + "（其他行没有动）")
 
 
+def remove_empty_dir(path: str) -> None:
+    real = P(path)
+    if os.path.islink(real) or not os.path.isdir(real):
+        return
+    if os.listdir(real):
+        say("保留", f"{path}（里面还有别的文件）")
+        return
+    os.rmdir(real)
+    say("删除", f"{path}（空目录）")
+
+
+def remove_agent_home() -> None:
+    """zfsbackup 是加入时新建的：授权文件里已经没有别的行就删掉它，再删空了的 .ssh 和家目录。"""
+    auth = P(f"{AGENT_HOME}/.ssh/authorized_keys")
+    if os.path.isfile(auth) and not os.path.islink(auth):
+        with open(auth, encoding="utf-8", errors="surrogateescape") as fh:
+            if fh.read().strip():
+                say("保留", f"{AGENT_HOME}/.ssh/authorized_keys（里面还有别的授权行）")
+                return
+        os.unlink(auth)
+    remove_empty_dir(f"{AGENT_HOME}/.ssh")
+    remove_empty_dir(AGENT_HOME)
+
+
 def main() -> int:
     if not PREFIX and os.geteuid() != 0:
         print("请用 sudo 运行", file=sys.stderr)
@@ -100,18 +125,15 @@ def main() -> int:
         if os.path.isfile(real) and not os.path.islink(real):
             os.unlink(real)
             say("删除", path)
-    if os.path.lexists(P(COMMON_FILE)):
-        if os.path.lexists(P(ADMIN_FILE)):
-            say("保留", f"{COMMON_FILE}（本机快照管理命令 zfs-autosnap-admin 需要它）")
-        elif COMMON_FILE in (man.get("files") or []) and os.path.isfile(P(COMMON_FILE)) and not os.path.islink(P(COMMON_FILE)):
-            os.unlink(P(COMMON_FILE))
-            say("删除", COMMON_FILE)
     if "zfsbackup" in (man.get("users") or []):
         sysrun(["userdel", "zfsbackup"])
         say("删除", "账号 zfsbackup")
+        remove_agent_home()
     if os.path.isfile(P(MANIFEST)) and not os.path.islink(P(MANIFEST)):
         os.unlink(P(MANIFEST))
-    say("完成", "这台电脑的保险库接入已撤掉；本机 ZFS 自动快照、定时器、配置和 PVE 上已有历史都没有动")
+    for path in VAULT_DIRS:
+        remove_empty_dir(path)
+    say("完成", "这台电脑的保险库接入已撤掉；这台电脑上的文件、ZFS 快照和 PVE 上已有的历史都没有动")
     return 0
 
 

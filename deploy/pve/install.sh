@@ -380,8 +380,7 @@ pct exec "$WEB_CTID" -- bash -euo pipefail -c '
   install -d -o vaultweb -g vaultweb -m 0700 /var/lib/vault-web
   install -d -o root -g root -m 0755 /opt'
 tar -C "$REPO" --exclude='__pycache__' --owner=0 --group=0 -cf "$TMP/app.tar" vault_web web/pve deploy/pc \
-  system/zfs-vault-agent system/code_vault_common.py system/code-vault-restore system/zfs-autosnap \
-  system/zfs-autosnap-admin system/org.ppbox.zfs-autosnap.policy
+  system/zfs-vault-agent system/code_vault_common.py system/code-vault-restore
 printf 'VAULT_WEB_LISTEN=0.0.0.0:%s\nVAULT_WEB_PUBLIC_URL=%s\n' "$WEB_PORT" "$WEB_URL" > "$TMP/vault-web.env"
 pct push "$WEB_CTID" "$TMP/app.tar" /opt/snapshot-ui.tar --perms 0600
 ct_put "$WEB_CTID" "$TMP/vault-web.env" /etc/vault-web.env 0644
@@ -458,7 +457,7 @@ else
 fi
 if [[ "$MODE" == upgrade ]]; then
   echo "下一步：打开页面，核对每台电脑的勾选（首次升级时，迁移把每台电脑原来备份的目录写成了修订 1）。再在每台已经加入的电脑上运行："
-  echo "    cd <代码目录> && git pull && sudo python3 deploy/pc/upgrade.py && systemctl --user restart snapshot-ui.service"
+  echo "    cd <代码目录> && git pull && sudo python3 deploy/pc/upgrade.py"
   echo "  运行之前那台电脑照常备份：用同步容器里存着的它上次的设置（日志里会提示取不到能用的设置）。要加新的电脑再点「添加电脑」。"
   echo "保留规则：$RETENTION"
 else

@@ -35,7 +35,7 @@ def test_rollback_switches_the_page_off_and_touches_no_snapshot(pve: Pve) -> Non
     kept = next((pve.var / "rollback").iterdir())
     assert (kept / "config" / "desktop.json").read_text() == '{"dirs": ["/data/projects"]}'
     assert (pve.sbin / "code-vault-snap").read_bytes() == (SYSTEM_DIR / "code-vault-snap").read_bytes()
-    assert "vault-managed.json" in res.stdout
+    assert "/etc/code-vault/config.json" in res.stdout and "vault-managed.json" not in res.stdout
 
     res = pve.run("rollback.sh", "--programs")
     assert res.returncode == 0, res.stdout + res.stderr

@@ -92,50 +92,6 @@ def test_a2_contract_accepts_empty_dirs_and_rejects_success_without_dirs() -> No
         assert why_ok is not None and "non-empty" in why_ok, (claimed, why_ok)
 
 
-def test_a2_admin_removes_the_last_vault_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from test_admin import _call_admin_as_root
-
-    state_path = tmp_path / "zfs.json"
-    fakezfs.init_state(str(state_path))
-    config_path = tmp_path / "config.json"
-    log_path = tmp_path / "logger.jsonl"
-    data = tmp_path / "data"
-    only = data / "only"
-    only.mkdir(parents=True)
-    write_json(
-        config_path,
-        {
-            "dirs": ["/data"],
-            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
-            "retired": {},
-            "vault": {
-                "root": str(data),
-                "dirs": [str(only)],
-                "exclude": ["node_modules/"],
-                "dir_excludes": {str(only): ["/tmp/"]},
-                "keep_env": True,
-                "respect_gitignore": True,
-                "every_minutes": 20,
-            },
-        },
-    )
-
-    rc, p = _call_admin_as_root(
-        monkeypatch, capsys, ["vault-remove-dir", str(only)], state_path, config_path, log_path
-    )
-    assert rc == 0 and p["ok"] is True, p
-    assert p["config"]["vault"]["dirs"] == [] and p["config"]["vault"]["dir_excludes"] == {}
-    assert read_json(config_path)["vault"]["dirs"] == []
-
-    # The emptied config stays valid: it can be shown and a directory can be added again.
-    rc, shown2 = _call_admin_as_root(monkeypatch, capsys, ["show"], state_path, config_path, log_path)
-    assert rc == 0 and shown2["config"]["vault"]["dirs"] == []
-    rc, p2 = _call_admin_as_root(monkeypatch, capsys, ["vault-add-dir", str(only)], state_path, config_path, log_path)
-    assert rc == 0 and p2["config"]["vault"]["dirs"] == [str(only)], p2
-
-
 def test_a2_empty_vault_end_to_end_no_sync_no_snapshot_and_record_never_ok(tmp_path: Path) -> None:
     """host -> real container sync -> real agent, with the PC's vault.dirs emptied and refilled."""
     p = _setup_routed_env(tmp_path / "a2_empty", min_interval_minutes=10)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import fcntl
-import hashlib
 import json
 import os
 import stat
@@ -17,12 +16,10 @@ import pytest
 
 import fakezfs
 from conftest import (
-    ADMIN_BIN,
     AGENT_BIN,
     CODE_VAULT_COMMON_PATH,
     CODE_VAULT_SNAP_BIN,
     CODE_VAULT_SYNC_BIN,
-    FAKEFINDMNT_BIN,
     FAKELOGGER_BIN,
     FAKEZFS_BIN,
     SYNC_TEST_SHIM_BIN,
@@ -1617,8 +1614,6 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
     """Round 10 Group 5 + Round 11 Item 3 & Non-blocker counterexamples:
     - Target already exists -> STOP EVEN IF CONTENT IS IDENTICAL (no skip, no safe_backup_and_replace);
     - Host `/etc/modprobe.d/zfs.conf` modification occurs STRICTLY AFTER all `precheck_install_file` checks;
-    - Client `seed-map` runs in isolated staging dir (`prepare_seeded_config`), leaving `/etc/.../config.json.bak` untouched,
-      and manifest records the FINAL seeded config's exact SHA256;
     - `write_install_manifest` uses exclusive `mktemp` in same dir (no fixed `.tmp`) and refuses overwrite;
     - Leftover home/authorized_keys rejected even without user; rollback uses plain `userdel` (NO `-r`) + sha256 + empty `rmdir`.
     """
@@ -1646,10 +1641,8 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
         "codevault:complete",
         "codevault:age_clock",
         "/var/lib/code-vault/install-manifest.json",
-        "/var/lib/zfs-autosnap/install-manifest.json",
         "precheck_install_file",
         "safe_install_file",
-        "prepare_seeded_config",
         "safe_mkdir_tracked",
         "check_account_clean_for_install",
         "write_install_manifest",
@@ -1672,7 +1665,6 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
             "set -euo pipefail",
             extract_block("precheck_install_file"),
             extract_block("safe_install_file"),
-            extract_block("prepare_seeded_config"),
             extract_block("safe_mkdir_tracked"),
             extract_block("check_account_clean_for_install"),
             extract_block("safe_append_marked_auth_line"),
@@ -1805,111 +1797,6 @@ def test_r10_group5_readme_uniform_install_conflict_leftover_home_and_rollback(t
     assert not dst_cfg.exists()
     assert dst_svc.exists() and "sha256 mismatch" in r_h_rb.stderr.lower()
     assert not fake_userdel_log.exists()
-
-    # 2) Round 11 Item 3 counterexample: staging `prepare_seeded_config` with REAL `zfs-autosnap-admin seed-map`!
-    #    - Pre-existing `/etc/.../config.json.bak` MUST NOT be overwritten!
-    #    - Installed `/etc/.../config.json` contains seeded `dir_datasets`!
-    #    - Manifest recorded SHA256 MUST equal the FINAL installed `config.json` SHA256!
-    seed_zfs_state = tmp_path / "seed_zfs.json"
-    seed_data_dir = tmp_path / "fake_data_root"
-    seed_data_dir.mkdir()
-    seed_st = fakezfs.init_state(str(seed_zfs_state), pools={"rpool": {"capacity": 20}})
-    fakezfs.add_dataset(seed_st, "rpool/DATA", mountpoint=str(seed_data_dir), mounted="yes")
-    fakezfs.save_state(str(seed_zfs_state), seed_st)
-
-    # Non-root shim executing REAL `system/zfs-autosnap-admin` (patching only geteuid=0 for unprivileged pytest).
-    admin_shim = tmp_path / "admin_root_shim.py"
-    admin_shim.write_text(
-        f"""#!/usr/bin/python3
-import importlib.machinery, importlib.util, os, sys
-sys.dont_write_bytecode = True
-loader = importlib.machinery.SourceFileLoader("admin_under_test", {ADMIN_BIN!r})
-spec = importlib.util.spec_from_loader(loader.name, loader)
-mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
-mod.os.geteuid = lambda: 0
-sys.exit(mod.main())
-""",
-        encoding="utf-8",
-    )
-    admin_shim.chmod(0o755)
-
-    etc_dir = tmp_path / "etc_autosnap"
-    etc_dir.mkdir()
-    preexisting_bak = etc_dir / "config.json.bak"
-    preexisting_bak.write_text('{"old_admin_backup": true}\n', encoding="utf-8")
-
-    raw_cfg = tmp_path / "draft_config.json"
-    write_json(
-        raw_cfg,
-        {
-            "dirs": [str(seed_data_dir)],
-            "keep": {"frequent": 96, "hourly": 48, "daily": 90, "weekly": 52},
-            "retired": {},
-            "vault": {
-                "source_name": "desktop",
-                "root": "/data",
-                "dirs": ["/data/projects"],
-                "exclude": ["node_modules/"],
-                "dir_excludes": {},
-                "keep_env": True,
-                "respect_gitignore": True,
-                "every_minutes": 20,
-            },
-        },
-    )
-    final_cfg_stage = tmp_path / "final_config.json"
-    installed_cfg = etc_dir / "config.json"
-    s_users = tmp_path / "s_users.log"
-    s_files = tmp_path / "s_files.log"
-    s_dirs = tmp_path / "s_dirs.log"
-    s_auth = tmp_path / "s_auth.log"
-    for lf in (s_users, s_files, s_dirs, s_auth):
-        lf.write_text("", encoding="utf-8")
-    s_manifest = tmp_path / "seed-manifest.json"
-
-    seed_env = base_env(
-        {
-            "FAKEZFS_STATE": str(seed_zfs_state),
-            "ZFS_BIN": FAKEZFS_BIN,
-            "FINDMNT_BIN": FAKEFINDMNT_BIN,
-            "LOGGER_BIN": FAKELOGGER_BIN,
-            "FAKELOGGER_LOG": str(tmp_path / "seed_admin.log"),
-            "PKEXEC_UID": "1000",
-        }
-    )
-    r_seed = run_bash(
-        """
-        precheck_install_file "$1" "$4"
-        prepare_seeded_config "$1" "$2" "$3"
-        safe_install_file "$3" "$4" 0644 "$5"
-        write_install_manifest "$6" "$7" "$5" "$8" "$9"
-        """,
-        str(raw_cfg),
-        str(admin_shim),
-        str(final_cfg_stage),
-        str(installed_cfg),
-        str(s_files),
-        str(s_manifest),
-        str(s_users),
-        str(s_dirs),
-        str(s_auth),
-        env=seed_env,
-    )
-    assert r_seed.returncode == 0, r_seed.stderr
-    # Pre-existing /etc/.../config.json.bak MUST be untouched!
-    assert preexisting_bak.read_text(encoding="utf-8") == '{"old_admin_backup": true}\n'
-    # Installed config MUST have real `dir_datasets` populated by seed-map!
-    inst_data = read_json(installed_cfg)
-    assert inst_data["dir_datasets"] == {str(seed_data_dir): "rpool/DATA"}
-    # Manifest SHA256 MUST exactly match FINAL installed config.json!
-    actual_sha = hashlib.sha256(installed_cfg.read_bytes()).hexdigest()
-    sm = read_json(s_manifest)
-    assert sm["created_files"] == [{"path": str(installed_cfg), "sha256": actual_sha}]
-    # Rollback deletes final config.json cleanly (SHA256 matches!) while preserving preexisting_bak!
-    assert run_bash('rollback_from_manifest "$1" "$2"', str(s_manifest), str(fake_userdel)).returncode == 0
-    assert not installed_cfg.exists()
-    assert preexisting_bak.read_text(encoding="utf-8") == '{"old_admin_backup": true}\n'
 
     # 3) Client account / leftover home dir / leftover authorized_keys checks (EVEN when user does NOT exist!):
     fake_id_missing = tmp_path / "id_missing.sh"
@@ -2117,7 +2004,7 @@ def test_r13_host_state_size_limit_and_readme_has_no_pc_report_or_retention_sett
     readme = (SYSTEM_DIR / "README.md").read_text(encoding="utf-8")
     step_1c = readme.split("### 步骤 1C：", 1)[1].split("### 步骤 2：", 1)[0]
     assert "safe_mkdir_tracked /var/lib/zfsbackup " in step_1c
-    for gone in ("/var/lib/zfs-autosnap/vault ", "vault-request", "DESKTOP_USER"):
+    for gone in ("autosnap", "vault-request", "DESKTOP_USER", "seed-map"):
         assert gone not in step_1c, gone
     for gone in ("keep_all_days", "keep_daily_days", "report_timeout_seconds", "vault.json", "zfs-vault-agent report"):
         assert gone not in readme, gone

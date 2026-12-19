@@ -778,7 +778,7 @@ class Service:
             "fingerprints": fps,
             "old_fingerprints": list(join.get("old_fingerprints") or []) if changed else [],
             "host_key_changed": changed,
-            "has_zfs": join["has_zfs"], "hostname": join["hostname"], "steps": join["steps"], "error": join["error"],
+            "hostname": join["hostname"], "steps": join["steps"], "error": join["error"],
             "already_registered": exists and state in ("new", "hello"),
             "existing": join.get("existing") if state == "failed" and not fps else None,
         }
@@ -822,10 +822,9 @@ class Service:
                 msg = (f"这台电脑上登记的是电脑名 {cand_name!r}、根目录 {cand_root!r}，"
                        f"和页面上填的 {join['name']!r}、{join['root']!r} 不一样。请在页面上改用电脑上的名字重新添加")
                 self.store.update_join(code, state="failed", error=msg, existing=suggested,
-                                       has_zfs=bool(body.get("has_zfs")), seen_host=client_ip, hostname=clean_hostname)
+                                       seen_host=client_ip, hostname=clean_hostname)
                 raise ServiceError("conflict", msg)
-            self.store.update_join(code, state="hello", host_keys=keys, has_zfs=bool(body.get("has_zfs")),
-                                   seen_host=client_ip, hostname=clean_hostname)
+            self.store.update_join(code, state="hello", host_keys=keys, seen_host=client_ip, hostname=clean_hostname)
         return {"state": "confirm", "fingerprints": [self.fingerprint(k) for k in keys]}
 
     def join_confirm(self, body: dict[str, Any]) -> dict[str, Any]:

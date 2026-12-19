@@ -766,7 +766,7 @@ FP = ["SHA256:6m3xR5S0yW1pQ8kZ2nB7vC4dF9gH0jK1lM2nO3pQ4rS (ssh-ed25519)"]
 OLD_FP = ["SHA256:1a2b3c4d5e6f7g8h9i0j1k2l3m4n5o6p7q8r9s0t1uV (ssh-ed25519)"]
 JOIN = {"code": CODE, "state": "new", "name": "spare2", "root": "/data", "port": 22, "host": None, "expires": epoch(NOW) + 900,
         "fingerprints": [], "old_fingerprints": [], "host_key_changed": False,
-        "has_zfs": None, "hostname": None, "steps": None, "error": None, "already_registered": False, "existing": None}
+        "hostname": None, "steps": None, "error": None, "already_registered": False, "existing": None}
 
 
 def jv(**kw):
@@ -787,26 +787,26 @@ fx("join_start__error_too_many", ["join", "too_many_requests"], "同时进行的
    {"name": "spare3", "root": "/data", "host": None, "port": 22}, s, b)
 for state, extra, states, note in (
     ("new", {}, ["join"], "等电脑上运行命令"),
-    ("hello", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2"}, ["join", "fingerprint"],
+    ("hello", {"host": "192.0.2.21", "fingerprints": FP, "hostname": "spare2"}, ["join", "fingerprint"],
      "电脑已报到：核对指纹后确认"),
-    ("queued", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2"}, ["join"], "已提交给 PVE 登记"),
-    ("ready", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2"}, ["join"],
+    ("queued", {"host": "192.0.2.21", "fingerprints": FP, "hostname": "spare2"}, ["join"], "已提交给 PVE 登记"),
+    ("ready", {"host": "192.0.2.21", "fingerprints": FP, "hostname": "spare2"}, ["join"],
      "PVE 已登记，电脑上的命令正在写授权"),
-    ("done", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2",
+    ("done", {"host": "192.0.2.21", "fingerprints": FP, "hostname": "spare2",
               "steps": {"account": "ok", "agent": "ok", "authorized": "ok"}}, ["join", "done"], "完成"),
-    ("failed", {"host": "192.0.2.21", "fingerprints": FP, "has_zfs": True, "hostname": "spare2",
+    ("failed", {"host": "192.0.2.21", "fingerprints": FP, "hostname": "spare2",
                 "error": "这个名字已经登记给另一台电脑（主机指纹不一致）"}, ["join", "failed"], "PVE 拒绝登记"),
     ("expired", {}, ["join", "expired"], "加入码过期"),
 ):
     fx(f"join_status__{state}", states, f"添加进度：{note}", "GET", "/api/join", {"code": CODE}, 200, jv(state=state, **extra))
 fx("join_status__already_registered", ["join", "already_registered", "rejoin"], "名字已经登记过：会按同一台电脑重新接入", "GET", "/api/join",
    {"code": "J0inC0de-Example_desktop00"}, 200,
-   jv(code="J0inC0de-Example_desktop00", name="desktop", state="hello", host="192.0.2.10", fingerprints=FP, has_zfs=True,
+   jv(code="J0inC0de-Example_desktop00", name="desktop", state="hello", host="192.0.2.10", fingerprints=FP,
       hostname="desktop", already_registered=True))
 # 同名电脑重新加入，一直走到完成（还是同一台 desktop：PVE 按同一台电脑重新接入，已有的勾选和时间点不变）
 RJ = "J0inC0de-Example_desktop00"
 RJV = {"code": RJ, "name": "desktop"}
-RJ_SEEN = {"host": "192.0.2.10", "fingerprints": FP, "has_zfs": True, "hostname": "desktop"}
+RJ_SEEN = {"host": "192.0.2.10", "fingerprints": FP, "hostname": "desktop"}
 fx("join_start__rejoin", ["join", "already_registered", "rejoin"], "重新加入：名字 desktop 已经登记过，会按同一台电脑重新接入",
    "POST", "/api/join", {"name": "desktop", "root": "/data", "host": None, "port": 22}, 200,
    {**jv(**RJV, already_registered=True), **JOIN_CMD, "command": JOIN_CMD["command"].replace(CODE, RJ)})
@@ -835,11 +835,11 @@ MM = "J0inC0de-Example_mismatch0"
 fx("join_status__name_mismatch", ["join", "name_mismatch", "failed"],
    "电脑上已有配置的电脑名/根目录与页面不一致：当场拒绝，不进入指纹核对，给出「改用电脑上的名字」", "GET", "/api/join",
    {"code": MM}, 200,
-   jv(code=MM, name="ubrutn", root="/data", state="failed", host="192.0.2.10", has_zfs=True, hostname="desktop",
+   jv(code=MM, name="ubrutn", root="/data", state="failed", host="192.0.2.10", hostname="desktop",
       existing={"name": "desktop", "root": "/data"},
       error="这台电脑上已登记为 'desktop'（根目录 '/data'），和页面上填的 'ubrutn'（'/data'）不一样。请改用电脑上的名字重新添加"))
 fx("join_confirm__queued", ["join"], "确认指纹一致：交给 PVE 登记", "POST", "/api/join/confirm", {"code": CODE}, 200,
-   jv(state="queued", host="192.0.2.21", fingerprints=FP, has_zfs=True, hostname="spare2"))
+   jv(state="queued", host="192.0.2.21", fingerprints=FP, hostname="spare2"))
 s, b = err("expired", 410, "加入码不存在或已过期")
 fx("join_confirm__error_expired", ["join", "expired"], "确认时加入码已过期", "POST", "/api/join/confirm",
    {"code": "J0inC0de-Example_expired00"}, s, b)

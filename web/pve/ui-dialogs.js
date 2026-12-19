@@ -440,7 +440,6 @@ export function openAddPcWizard({ dialogs, api, getJoin, setJoin, getComputers, 
           'ul',
           { class: 'checks' },
           h('li', null, icon('i-ok', 's c-ok'), j.hostname ? `电脑已报到（${j.hostname}）` : '电脑已报到'),
-          h('li', null, icon(j.has_zfs ? 'i-ok' : 'i-info', j.has_zfs ? 's c-ok' : 's mute'), j.has_zfs ? '检测到 ZFS：安装本机快照，并加入保险库' : '没有 ZFS：只加入保险库'),
         ),
       )
     }
@@ -879,7 +878,7 @@ export function openRemoveDialog({ dialogs, api, pcName, snapsCount = 0, nowSec,
             h(
               'ul',
               { class: 'after', style: 'margin-top:8px' },
-              h('li', null, icon('i-check', 's'), h('span', null, '只撤掉加入时装的程序、账号和授权，不动这台电脑上的文件和本机快照')),
+              h('li', null, icon('i-check', 's'), h('span', null, '只撤掉加入时装的程序、账号和授权，不动这台电脑上的文件')),
               h('li', null, icon('i-check', 's'), h('span', null, '这台电脑已经不用了、开不了机，可以不运行')),
             ),
           ),

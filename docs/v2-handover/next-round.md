@@ -13,9 +13,8 @@
   - 可浏览根目录是 `/data`，单元是 `/data/projects`；
   - 用全局排除，保留 `.env`，遵守 `.gitignore`；
   - 每 20 分钟备份一轮。
-- **只用 PVE 页面管理**。本机页面（4330）和 Nautilus 脚本都已删除。电脑上只留两样：
-  - 后台快照 zfs-autosnap；
-  - 配合拉取的 zfs-vault-agent（f3d0b72 版）。
+- **只用 PVE 页面管理**。本机页面（4330）、Nautilus 脚本、本机快照和备份保护钩子都已删除（决策 #46）。
+  电脑上只留配合拉取的 zfs-vault-agent（设置在 /etc/code-vault/config.json）。
 - 分工：
   - **你**：负责方案、编码、审查，直接推到 `v2`，不开 PR。
   - **本地会话**：拉取后跑测试，通过后把 `main` 快进到 `v2`。要跑的测试：

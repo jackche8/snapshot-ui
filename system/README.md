@@ -1,4 +1,4 @@
-# 本机 ZFS 快照与 PVE LXC 宿主机驱动多机代码保险库 — 系统安装、扩展、恢复与回退手册
+# PVE LXC 宿主机驱动多机代码保险库 — 系统安装、扩展、恢复与回退手册
 
 > **先看这里**：现在推荐的装法是「全部部署在 PVE，每台电脑只运行一次网页生成的命令」，一条脚本完成，步骤见 [`docs/pve-deploy.md`](../docs/pve-deploy.md)（已有部署的迁移和回退也在那里）。本手册是逐条手工安装的写法，保留作为参考，也用来说明每个文件和每条检查的含义；两种装法装出来的保险库是同一套程序和同一套数据。
 >
@@ -10,9 +10,9 @@
 
 ```text
 多台 Linux 电脑（主电脑名默认 desktop，其他电脑如 laptop，电脑名满足 ^[a-z0-9][a-z0-9-]{0,31}$）
-  ├── zfs-autosnap + zfs-autosnap-admin（按 vault.root 校验，默认 /data，其他电脑可用 /home/<用户>）
+  ├── /etc/code-vault/config.json（只有 vault 段：电脑名、根目录 vault.root（默认 /data，其他电脑可用 /home/<用户>）、目录与排除规则）
   ├── zfs-vault-agent（zfsbackup 受限账号：只有 config，打印本机校验过的 vault 设置；电脑上不写任何东西）
-  ├── code_vault_common.py（admin 与 agent 共用的保险库校验规则，与 PVE 宿主机、容器内是同一份）
+  ├── code_vault_common.py（agent 用的保险库校验规则，与 PVE 宿主机、容器内是同一份）
   └── root 专用密钥：command="/usr/bin/rrsync -ro <rrsync_root>",from="<CT_IP>",restrict
         ▲                                     │
         │                                     ▼ (步骤 1：SSH 取设置 + 只读拉取)
@@ -38,21 +38,17 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
 
 | 仓库路径 | 安装目标路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- | --- |
-| `system/zfs-autosnap` | `/usr/local/sbin/zfs-autosnap` | `root:root` | `0755` | 本机自动快照脚本（只读 `config.json` 可信映射） |
-| `system/zfs-autosnap-admin` | `/usr/local/sbin/zfs-autosnap-admin` | `root:root` | `0755` | 配置助手（写命令需 `pkexec` root；`vault-check-dir` / `vault-preview` 无需 root；`seed-map` 识别未挂载子数据集并校验 `findmnt`） |
-| `system/org.ppbox.zfs-autosnap.policy` | `/usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy` | `root:root` | `0644` | Polkit 策略（`auth_admin`，无 keep） |
 | `system/zfs-vault-agent` | `/usr/local/sbin/zfs-vault-agent` | `root:root` | `0755` | `zfsbackup` 的 SSH forced command（仅 `config`：校验并打印本机 `vault` 设置；不在电脑上写任何东西） |
-| `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 保险库配置的校验规则和保留规则，`zfs-autosnap-admin` 和 `zfs-vault-agent` 启动时从同目录导入；与宿主机、容器内是同一份 |
+| `system/code_vault_common.py` | `/usr/local/sbin/code_vault_common.py` | `root:root` | `0644` | 保险库配置的校验规则和保留规则，`zfs-vault-agent` 启动时从同目录导入；与宿主机、容器内是同一份 |
 
-> **升级已有安装时注意**：`zfs-autosnap-admin` 和 `zfs-vault-agent` 不再自带校验代码，必须与 `code_vault_common.py` 放在同一目录、同时更新。缺少该文件时两个程序都会在启动时报 `ModuleNotFoundError` 并退出：配置无法修改，保险库取不到这台电脑的设置（同步容器改用缓存的上次设置照常备份，不会写入任何未经校验的内容）。
+> **升级已有安装时注意**：`zfs-vault-agent` 不自带校验代码，必须与 `code_vault_common.py` 放在同一目录、同时更新。缺少该文件时它在启动时报 `ModuleNotFoundError` 并退出：保险库取不到这台电脑的设置（同步容器改用缓存的上次设置照常备份，不会写入任何未经校验的内容）。
 
 本机运行时目录与文件：
 
 | 路径 | 属主:属组 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| `/etc/zfs-autosnap/config.json` | `root:root` | `0644` | 本机快照、可信 `dir_datasets` 与 `vault`（含 `source_name`、`root`）配置 |
-| `/var/lib/zfs-autosnap/install-manifest.json` | `root:root` | `0644` | 客户端安装清单（记录本次新建账号标识、新建文件 SHA256、新建空目录和追加的授权行，供精确回退使用） |
-| `/var/lib/zfs-autosnap/status.json` | `root:root` | `0644` | `zfs-autosnap` 运行状态 |
+| `/etc/code-vault/config.json` | `root:root` | `0644` | 只有 `vault` 段（含 `source_name`、`root`）；`zfs-vault-agent` 读它 |
+| `/var/lib/code-vault/install-manifest.json` | `root:root` | `0644` | 客户端手工安装清单（记录本次新建账号标识、新建文件 SHA256、新建空目录和追加的授权行，供精确回退使用；用「添加电脑」命令加入的电脑是同目录的 `join-manifest.json`，由 `vault-uninstall.py` 撤销） |
 
 ### 2. PVE 宿主机（驱动与快照端，无任何客户端 SSH 私钥）
 
@@ -118,9 +114,8 @@ PVE 宿主机 (<PVE_IP>，root，唯一 timer：code-vault-snap.timer 每 5 分�
 ### 通用安全安装辅助函数（PVE 宿主机与客户端共用）
 
 > 首次安装采用**统一目标预检 + 存在即停**策略：
-> - 宿主机与客户端的每一个目标文件（程序、systemd unit、配置文件、Polkit 策略、`zfsbackup` 的 `authorized_keys`）都先通过 `precheck_install_file` 统一预检，全部通过后才执行任何写盘操作（包括宿主机 `/etc/modprobe.d/zfs.conf`），再通过 `safe_install_file` 安装；
+> - 宿主机与客户端的每一个目标文件（程序、systemd unit、配置文件、`zfsbackup` 的 `authorized_keys`）都先通过 `precheck_install_file` 统一预检，全部通过后才执行任何写盘操作（包括宿主机 `/etc/modprobe.d/zfs.conf`），再通过 `safe_install_file` 安装；
 > - **目标已存在即停止（无论内容是否相同）**，不再跳过已有文件，也不做「备份后替换」（后续升级另行编写升级流程）；
-> - `seed-map` 在独立的 `mktemp -d` 暂存目录内通过 `ZFS_AUTOSNAP_CONFIG=<暂存目录>/config.json` 执行，`.bak` 仅产生于暂存目录并随暂存目录删除，最终配置由 `safe_install_file` 安装到 `/etc/zfs-autosnap/config.json`，清单中记录最终配置的 SHA256；
 > - 创建账号前使用 `check_account_clean_for_install` 检查：账号已存在、家目录已存在或 `authorized_keys` 已存在（即使账号不存在），均立即停止；
 > - 清单由同目录 `mktemp` 排他创建临时文件后原子重命名落盘，记录 `users`（含 `created_by_install` 布尔值）、`created_files`（含 `sha256`）、`created_dirs`（仅本次新建目录）及 `authorized_keys_entries`。
 
@@ -161,29 +156,6 @@ safe_install_file() {
   printf '%s\t%s\n' "$dst" "$dst_sha" >> "$created_log"
 }
 # END safe_install_file
-
-# BEGIN prepare_seeded_config
-prepare_seeded_config() {
-  local raw_cfg="$1"
-  local admin_bin="$2"
-  local out_cfg="$3"
-  local seed_dir
-
-  if [[ ! -f "$raw_cfg" ]]; then
-    echo "ERROR: missing raw config file: ${raw_cfg}" >&2
-    return 1
-  fi
-  seed_dir="$(mktemp -d /tmp/snapui-seed-map.XXXXXX)"
-  cp -- "$raw_cfg" "${seed_dir}/config.json"
-  if ! ZFS_AUTOSNAP_CONFIG="${seed_dir}/config.json" "$admin_bin" seed-map >/dev/null; then
-    rm -rf -- "$seed_dir"
-    echo "ERROR: seed-map failed in isolated staging directory; /etc was not modified" >&2
-    return 1
-  fi
-  cp -- "${seed_dir}/config.json" "$out_cfg"
-  rm -rf -- "$seed_dir"
-}
-# END prepare_seeded_config
 
 # BEGIN safe_mkdir_tracked
 safe_mkdir_tracked() {
@@ -583,19 +555,21 @@ cat /var/lib/code-vault-sync/desktop/.ssh/report_key.pub
 
 ### 步骤 1C：主电脑 `desktop` 安全安装（统一冲突预检、账号与家目录检查、安全换行追加、写入安装清单）
 
+> 推荐用 PVE 页面「添加电脑」给出的那条命令（`deploy/pc/join.py`）代替本节：它装的是同样的文件，并记下清单，卸载用 `vault-uninstall.py`。
+>
 > - 先加载上方「通用安全安装辅助函数」；
-> - 先检查 `install-manifest.json`、检查 `zfsbackup` 账号及 `/var/lib/zfsbackup` 家目录/授权文件均不存在、并对**全部目标文件**统一执行 `precheck_install_file`；若任何目标文件（含旧版 `/usr/local/sbin/zfs-autosnap`、配置或 Polkit）已存在（无论内容是否相同），立即停止，由管理员手工确认/移走旧文件后再执行首次安装（不跳过、不做备份替换）；
-> - 在独立暂存目录通过 `prepare_seeded_config` 执行 `seed-map` 生成含可信 `dir_datasets` 的最终配置（不触碰 `/etc/zfs-autosnap/config.json.bak`），再用 `safe_install_file` 安装到 `/etc/zfs-autosnap/config.json`，清单记录最终配置的 SHA256；
+> - 先检查 `install-manifest.json`、检查 `zfsbackup` 账号及 `/var/lib/zfsbackup` 家目录/授权文件均不存在、并对**全部目标文件**统一执行 `precheck_install_file`；若任何目标文件（程序、配置）已存在（无论内容是否相同），立即停止，由管理员手工确认/移走旧文件后再执行首次安装（不跳过、不做备份替换）；
+> - 配置 `/etc/code-vault/config.json` 只有 `vault` 段，用 `safe_install_file` 安装，清单记录它的 SHA256；
 > - 追加 `/root/.ssh/authorized_keys` 前先确保文件以换行符结尾，绝不拼接到管理员原有密钥行；
-> - 清单 `/var/lib/zfs-autosnap/install-manifest.json` 经同目录 `mktemp` 排他创建后原子落盘，记录 `users`（含 `created_by_install: true`）、本次新建文件的 `sha256`、本次新建目录以及追加的授权行。
+> - 清单 `/var/lib/code-vault/install-manifest.json` 经同目录 `mktemp` 排他创建后原子落盘，记录 `users`（含 `created_by_install: true`）、本次新建文件的 `sha256`、本次新建目录以及追加的授权行。
 
 ```bash
 set -euo pipefail
 # 先加载上方「通用安全安装辅助函数」后再执行本节
 
 # 1) 预检清单文件、zfsbackup 账号/遗留家目录/遗留 authorized_keys（任一不满足即停止，不做任何改动！）
-if [[ -e /var/lib/zfs-autosnap/install-manifest.json || -L /var/lib/zfs-autosnap/install-manifest.json ]]; then
-  echo "ERROR: /var/lib/zfs-autosnap/install-manifest.json already exists; roll back or inspect previous install" >&2
+if [[ -e /var/lib/code-vault/install-manifest.json || -L /var/lib/code-vault/install-manifest.json ]]; then
+  echo "ERROR: /var/lib/code-vault/install-manifest.json already exists; roll back or inspect previous install" >&2
   exit 1
 fi
 check_account_clean_for_install zfsbackup /var/lib/zfsbackup /var/lib/zfsbackup/.ssh/authorized_keys
@@ -614,17 +588,6 @@ trap 'rm -rf -- "$CLIENT_STAGE"' EXIT
 
 cat <<'EOF' > "${CLIENT_STAGE}/config.json"
 {
-  "dirs": [
-    "/data",
-    "/home/<desktop-user>"
-  ],
-  "keep": {
-    "frequent": 96,
-    "hourly": 48,
-    "daily": 90,
-    "weekly": 52
-  },
-  "retired": {},
   "vault": {
     "source_name": "desktop",
     "root": "/data",
@@ -659,47 +622,37 @@ cat <<'EOF' > "${CLIENT_STAGE}/zfsbackup_authorized_keys"
 from="<CT_IP>",command="/usr/local/sbin/zfs-vault-agent",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,restrict <粘贴 desktop report_key.pub 整行> # snapshot-ui:code-vault
 EOF
 
-precheck_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap
 precheck_install_file system/code_vault_common.py /usr/local/sbin/code_vault_common.py
-precheck_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin
 precheck_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent
-precheck_install_file system/org.ppbox.zfs-autosnap.policy /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy
-precheck_install_file "${CLIENT_STAGE}/config.json" /etc/zfs-autosnap/config.json
+precheck_install_file "${CLIENT_STAGE}/config.json" /etc/code-vault/config.json
 precheck_install_file "${CLIENT_STAGE}/zfsbackup_authorized_keys" /var/lib/zfsbackup/.ssh/authorized_keys
 
-# 3) 在独立暂存目录内运行 seed-map 生成最终配置（.bak 仅产生在暂存目录并随暂存目录删除，不覆盖 /etc 已有 .bak！）
-prepare_seeded_config "${CLIENT_STAGE}/config.json" system/zfs-autosnap-admin "${CLIENT_STAGE}/config.final.json"
-
-# 4) 创建 zfsbackup 系统账号（不自动建家目录，家目录由 safe_mkdir_tracked 显式建并记入清单）
+# 3) 创建 zfsbackup 系统账号（不自动建家目录，家目录由 safe_mkdir_tracked 显式建并记入清单）
 useradd --system --no-create-home --home-dir /var/lib/zfsbackup \
   --shell /bin/sh --comment "Restricted ZFS vault config agent" zfsbackup
 passwd -l zfsbackup
 printf 'zfsbackup\ttrue\n' >> "$CLIENT_USERS_LOG"
 
-# 5) 创建本次新建目录（仅记录本次实际新建目录，供回退时按空目录 rmdir）
-safe_mkdir_tracked /etc/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
-safe_mkdir_tracked /var/lib/zfs-autosnap 0755 root root "$CLIENT_DIRS_LOG"
+# 4) 创建本次新建目录（仅记录本次实际新建目录，供回退时按空目录 rmdir）
+safe_mkdir_tracked /etc/code-vault 0755 root root "$CLIENT_DIRS_LOG"
+safe_mkdir_tracked /var/lib/code-vault 0755 root root "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup 0750 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 safe_mkdir_tracked /var/lib/zfsbackup/.ssh 0700 zfsbackup zfsbackup "$CLIENT_DIRS_LOG"
 
-# 6) 全部安装目标统一通过 safe_install_file 落盘（目标存在即停，config.json 安装的是 seed-map 后的最终版本，清单摘要与最终文件一致！）
-safe_install_file system/zfs-autosnap /usr/local/sbin/zfs-autosnap 0755 "$CLIENT_FILES_LOG"
+# 5) 全部安装目标统一通过 safe_install_file 落盘（目标存在即停，清单摘要与最终文件一致！）
 safe_install_file system/code_vault_common.py /usr/local/sbin/code_vault_common.py 0644 "$CLIENT_FILES_LOG"
-safe_install_file system/zfs-autosnap-admin /usr/local/sbin/zfs-autosnap-admin 0755 "$CLIENT_FILES_LOG"
 safe_install_file system/zfs-vault-agent /usr/local/sbin/zfs-vault-agent 0755 "$CLIENT_FILES_LOG"
-safe_install_file system/org.ppbox.zfs-autosnap.policy \
-  /usr/share/polkit-1/actions/org.ppbox.zfs-autosnap.policy 0644 "$CLIENT_FILES_LOG"
-safe_install_file "${CLIENT_STAGE}/config.final.json" /etc/zfs-autosnap/config.json 0644 "$CLIENT_FILES_LOG"
+safe_install_file "${CLIENT_STAGE}/config.json" /etc/code-vault/config.json 0644 "$CLIENT_FILES_LOG"
 safe_install_file "${CLIENT_STAGE}/zfsbackup_authorized_keys" \
   /var/lib/zfsbackup/.ssh/authorized_keys 0600 "$CLIENT_FILES_LOG" zfsbackup zfsbackup
 
-# 7) 追加 root 拉取授权行（确保独立成行）并经排他 mktemp 写入客户端安装清单
+# 6) 追加 root 拉取授权行（确保独立成行）并经排他 mktemp 写入客户端安装清单
 install -d -o root -g root -m 0700 /root/.ssh
 ROOT_AUTH_LINE='command="/usr/bin/rrsync -ro /data",from="<CT_IP>",restrict <粘贴 desktop pull_key.pub 整行> # snapshot-ui:code-vault'
 safe_append_marked_auth_line /root/.ssh/authorized_keys "$ROOT_AUTH_LINE"
 printf '/root/.ssh/authorized_keys\t # snapshot-ui:code-vault\n' >> "$CLIENT_AUTH_LOG"
 
-write_install_manifest /var/lib/zfs-autosnap/install-manifest.json \
+write_install_manifest /var/lib/code-vault/install-manifest.json \
   "$CLIENT_USERS_LOG" "$CLIENT_FILES_LOG" "$CLIENT_DIRS_LOG" "$CLIENT_AUTH_LOG"
 ```
 
@@ -722,11 +675,9 @@ write_install_manifest /var/lib/zfs-autosnap/install-manifest.json \
 
 ### 步骤 3：手动试跑一次并完成恢复验收
 
-1. **在主电脑**试跑 `zfs-autosnap` 与只读 `vault-preview`：
+1. **在主电脑**以 `zfsbackup` 身份试跑 agent，确认它读得到本机设置（打印 `vault` 段，`source_name` 是 `desktop`）：
    ```bash
-   /usr/local/sbin/zfs-autosnap hourly
-   cat /var/lib/zfs-autosnap/status.json
-   /usr/local/sbin/zfs-autosnap-admin vault-preview /data/projects --depth 2
+   runuser -u zfsbackup -- env -i PATH=/usr/bin:/bin SSH_ORIGINAL_COMMAND=config /usr/local/sbin/zfs-vault-agent
    ```
 2. **在 PVE 宿主机**手动运行一次 `code-vault-snap`（它将顺序驱动容器拉取 → 拍快照加锁 → 按保留规则清理）：
    ```bash
@@ -821,7 +772,7 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
 
 ### 4. 在新电脑上安装 `zfs-vault-agent` 与 `authorized_keys`，并核对主机指纹
 
-1. **在新电脑 (`<LAPTOP_IP>`)** 按步骤 1C 安装 `rsync`（确认 `/usr/bin/rrsync`）、`zfs-vault-agent`、同目录的 `code_vault_common.py` 与目录（只有 `/var/lib/zfsbackup` 和它的 `.ssh`），写 `/etc/zfs-autosnap/config.json`：
+1. **在新电脑 (`<LAPTOP_IP>`)** 按步骤 1C 安装 `rsync`（确认 `/usr/bin/rrsync`）、`zfs-vault-agent`、同目录的 `code_vault_common.py` 与目录（只有 `/var/lib/zfsbackup` 和它的 `.ssh`），写 `/etc/code-vault/config.json`（只有 `vault` 段）：
    - `"source_name": "laptop"`（强制绑定本机身份：容器取到的设置里电脑名对不上就停下，不会拿别台电脑的设置备份）；
    - `"root": "/home/alice"`，且 `dirs` 均位于 `/home/alice/` 之下（如 `["/home/alice/code"]`）。
 2. **在新电脑**使用 `safe_append_marked_auth_line` 配置 `laptop` 专属公钥：
@@ -870,8 +821,8 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
 ## 七、安全回退步骤（按安装清单精确撤销）
 
 > **重要约束**：
-> - 先停止宿主机和本机定时器再操作；
-> - 宿主机与客户端均严格按各自安装清单（`/var/lib/code-vault/install-manifest.json`、`/var/lib/zfs-autosnap/install-manifest.json`）通过 `rollback_from_manifest` 精确撤销：
+> - 先停止宿主机定时器再操作；
+> - 宿主机与手工安装的客户端均严格按各自机器上的安装清单 `/var/lib/code-vault/install-manifest.json` 通过 `rollback_from_manifest` 精确撤销（用「添加电脑」命令加入的电脑改用 `sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py`）：
 >   - 仅删除清单 `created_files` 中**SHA256 与安装时一致**的文件，已被人工修改的文件予以保留并给出提示；
 >   - 仅删除清单 `users` 中标记为 `created_by_install: true` 的账号，且使用 `userdel`（**绝不带 `-r`**），**事先已存在的账号绝不删除**；
 >   - 仅对清单 `created_dirs` 中的**空目录**按由深到浅顺序执行 `rmdir`，非空目录保留；
@@ -885,16 +836,10 @@ cat /var/lib/code-vault-sync/${NEW_NAME}/.ssh/report_key.pub
 systemctl disable --now code-vault-snap.timer
 ```
 
-若本机也要回退到旧版 bash `zfs-autosnap`，先暂停本机定时器：
-```bash
-systemctl stop zfs-autosnap-frequent.timer zfs-autosnap-hourly.timer zfs-autosnap-daily.timer zfs-autosnap-weekly.timer
-```
-
 ### 2. 客户端按清单精确回退
 
 ```bash
 set -euo pipefail
-HOME_DS='rpool/USERDATA/<home-dataset>'
 
 # BEGIN remove_root_marked_auth_lines
 remove_root_marked_auth_lines() {
@@ -970,7 +915,7 @@ remove_root_marked_auth_lines() {
 
 # BEGIN rollback_from_manifest
 rollback_from_manifest() {
-  local manifest_path="${1:-/var/lib/zfs-autosnap/install-manifest.json}"
+  local manifest_path="${1:-/var/lib/code-vault/install-manifest.json}"
   local userdel_cmd="${2:-userdel}"
 
   if [[ -L "$manifest_path" || ! -f "$manifest_path" ]]; then
@@ -1063,15 +1008,7 @@ PY
 }
 # END rollback_from_manifest
 
-rollback_from_manifest /var/lib/zfs-autosnap/install-manifest.json
-
-# 检查本机带锁快照（仅查看，不批量解锁）
-zfs list -H -t snapshot -o name -d 1 rpool/DATA "$HOME_DS" | while read -r s; do
-  zfs holds -H "$s"
-done
-
-# 恢复本机定时器
-systemctl start zfs-autosnap-frequent.timer zfs-autosnap-hourly.timer zfs-autosnap-daily.timer zfs-autosnap-weekly.timer
+rollback_from_manifest /var/lib/code-vault/install-manifest.json
 ```
 
 ### 3. PVE 宿主机与容器按清单回退（保留宿主机各电脑状态文件与保险库快照）
@@ -1104,4 +1041,4 @@ systemctl daemon-reload
 - **状态文件丢失或回滚后的高水位保护**：年龄高水位 `codevault:age_hw` 持久化在对应电脑的 ZFS 数据集上，宿主机状态 JSON 丢失或被换成旧的，单调计数也不会倒退（每轮按 `max(状态值, 数据集 codevault:age_hw)` 推进）。
 - **保险库可以没有目录（`empty`）**：电脑配置里的 `vault.dirs` 允许为空（0 到 50 个）。目录为空时容器不同步，`code-vault-sync` 返回 `outcome=empty`；宿主机不拍快照、不清理旧快照，写一份 `status=empty`（`ok=false`、`effective_config.dirs` 为空、无错误）的记录。已有的快照照常留在保险库里并继续被锁保护；清理只在拍过新快照的轮次进行，所以保险库为空期间不会删除任何历史。空目录轮次如果同时出现宿主机错误（例如高水位写入失败），记录为 `failed`。
 - **补写时间戳未确认时的限流与状态核对**：快照的 `codevault:age_clock` 写入成功但读回失败时，这次写入没有被确认（状态里仍是 `stamp_pending=true`），下一轮限流不再用这个未确认的属性，而用创建前下界 `codevault:age_lo` 计算距上次快照的间隔。状态里凡是带 `age_lo` 的快照记录，必须同时有布尔值 `stamp_pending` 和 `age_clock` 字段（已确认的记录要求是非负整数），缺失或类型不对即判状态不一致：停止自动清理并报 `failed`。
-- **页面上的时间与原因**：记录里的 `snapshots[]`、`last_snapshot` 与 `last_success` 由宿主机按 `createtxg` 从新到旧取值，不按墙上时钟排；页面上超过一年的时间差显示「一年以上」。宿主机、校验器和管理命令给出的英文原因由 `code_vault_common.reason_zh` 统一译成中文后显示（日志里仍是英文原文）。记录和配置的校验只有 `code_vault_common.py` 一份，宿主机、同步容器、`zfs-vault-agent` 和 PVE 页面都直接引用它。
+- **页面上的时间与原因**：记录里的 `snapshots[]`、`last_snapshot` 与 `last_success` 由宿主机按 `createtxg` 从新到旧取值，不按墙上时钟排；页面上超过一年的时间差显示「一年以上」。宿主机和校验器给出的英文原因由 `code_vault_common.reason_zh` 统一译成中文后显示（日志里仍是英文原文）。记录和配置的校验只有 `code_vault_common.py` 一份，宿主机、同步容器、`zfs-vault-agent` 和 PVE 页面都直接引用它。

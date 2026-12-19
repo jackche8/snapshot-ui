@@ -23,7 +23,7 @@ def _state_path() -> str:
 
 
 def _now_int() -> int:
-    for var in ("FAKEZFS_NOW", "ZFS_AUTOSNAP_NOW", "CODE_VAULT_NOW"):
+    for var in ("FAKEZFS_NOW", "CODE_VAULT_NOW"):
         raw = os.environ.get(var)
         if raw:
             return int(float(raw))

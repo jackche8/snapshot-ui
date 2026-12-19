@@ -249,7 +249,6 @@ def test_intake_source_has_no_way_to_delete_snapshots_or_change_retention() -> N
     # its config; nowhere else (snap.json's retention is not this program's to touch).
     retired = 'RETIRED_VAULT_KEYS = ("keep_all_days", "keep_daily_days")\n'
     assert text.count(retired) == 1
-    assert retired in (SYSTEM_DIR.parent / "deploy" / "pc" / "join.py").read_text(), "the same keys the computer drops"
     code = text.split('"""', 2)[2].replace(retired, "")
     for word in ('"destroy"', '"release"', '"hold"', '"rollback"', '"inherit"', "keep_all_days", "keep_daily_days",
                  "min_interval_minutes", "shutil"):

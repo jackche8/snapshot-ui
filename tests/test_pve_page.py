@@ -275,10 +275,35 @@ class FakeApi:
 # 浏览器与 Ui 辅助
 # ---------------------------------------------------------------------------
 
+def find_chrome() -> str | None:
+    """测试用的 Chromium：先看 SNAPSHOT_UI_CHROME；否则在 Playwright 的浏览器缓存（PLAYWRIGHT_BROWSERS_PATH，
+    默认 ~/.cache/ms-playwright）里取版本号最大的 chromium-*；都没有时返回 None，由 Playwright 用它自带的默认浏览器。"""
+    if os.environ.get("SNAPSHOT_UI_CHROME"):
+        return os.environ["SNAPSHOT_UI_CHROME"]
+    cache = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache" / "ms-playwright")
+    if cache == "0":  # 浏览器装在 playwright 包里面，交给 Playwright 自己找
+        return None
+    found = [(int(rev), exe) for exe in Path(cache).glob("chromium-*/chrome-linux*/chrome")
+             if exe.is_file() and (rev := exe.parent.parent.name.removeprefix("chromium-")).isdigit()]
+    return str(max(found)[1]) if found else None
+
+
+def launch_chromium(sync_api, p, **kw):
+    """按 find_chrome() 启动无头 Chromium；一个可用的浏览器都没有时跳过。"""
+    chrome = find_chrome()
+    if chrome and not os.path.isfile(chrome):
+        pytest.skip(f"没有找到浏览器 {chrome}")
+    try:
+        return p.chromium.launch(executable_path=chrome, headless=True, **kw)
+    except sync_api.Error as e:
+        if chrome is None and "Executable doesn't exist" in str(e):
+            pytest.skip("没有找到 Playwright 的 Chromium（可以运行 playwright install chromium）")
+        raise
+
+
 @pytest.fixture(scope="module")
 def browser():
     sync_api = pytest.importorskip("playwright.sync_api")
-    from test_snapshot_ui_e2e import launch_chromium
 
     SHOTS.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
@@ -1000,7 +1025,7 @@ def test_add_computer_wizard_end_to_end(joiner: tuple[Any, Web], ui: Any, tmp_pa
         script = tmp_path / "vault-join.py"
         script.write_bytes(_pc(web, code, "install.py", raw=True)[1])
         result: dict[str, Any] = {}
-        runner = threading.Thread(target=lambda: result.update(run=_run_script(script, pc_dir, False)), daemon=True)
+        runner = threading.Thread(target=lambda: result.update(run=_run_script(script, pc_dir)), daemon=True)
         runner.start()
         pg.wait_for_selector(".dlg >> text=和终端里显示的指纹一样，再点确认", timeout=30000)
         pg.locator(".dlg .btn", has_text="一致，继续").click()

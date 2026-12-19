@@ -1,7 +1,0 @@
-#!/bin/sh
-# 文件管理器（Nautilus）右键菜单「脚本 → 加入备份」。安装（由主管执行）：
-#   mkdir -p ~/.local/share/nautilus/scripts
-#   install -m 755 deploy/nautilus-加入备份 ~/.local/share/nautilus/scripts/加入备份
-# Nautilus 把选中项作为参数传入（工作目录是当前文件夹），这里原样交给启动脚本：
-# 路径不经 shell 展开，由 snapshot-ui-open 解析成真实路径、只接受文件夹、URL 编码后打开页面。
-exec /data/projects/snapshot-ui/deploy/snapshot-ui-open --src ctx -- "$@"

@@ -177,10 +177,9 @@ def test_the_page_interface_is_a_closed_list_with_nothing_destructive() -> None:
                          and not (n.value.strip().startswith(("保险库", "网页", "和宿主机")) and "\n" in n.value))
         for word in ("destroy", "zfs release", "rollback", "keep_all_days", "keep_daily_days", "pull_key"):
             assert word not in text, (path.name, word)
-    # The files shipped to a computer: only the read-only agent, the local snapshot tool and the restore helper.
+    # The files shipped to a computer: only the read-only agent, its common, the restore helper and the uninstall script.
     assert [name for _src, name in server.PC_BUNDLE] == [
-        "zfs-vault-agent", "code_vault_common.py", "code-vault-restore", "zfs-autosnap", "zfs-autosnap-admin",
-        "org.ppbox.zfs-autosnap.policy", "vault-uninstall.py"]
+        "zfs-vault-agent", "code_vault_common.py", "code-vault-restore", "vault-uninstall.py"]
     assert server.build_bundle() == server.build_bundle(), "the bundle is reproducible so its hash can be pinned"
 
 
@@ -1120,11 +1119,11 @@ def test_join_code_is_single_use_bound_to_one_computer_and_confirmed_first(joine
     # The computer reports in with its host keys; the page shows the fingerprints for the user to compare.
     # /j/ keeps A's error body (join.py on the computer reads only its text); the status is the error code's.
     assert _pc(web, code, "hello", {"host_keys": ["ssh-ed25519 not base64!"]}) == (422, {"ok": False, "error": "主机公钥格式不对"})
-    status, hello = _pc(web, code, "hello", {"host_keys": [HOST_KEY], "has_zfs": True, "hostname": "laptop"})
+    status, hello = _pc(web, code, "hello", {"host_keys": [HOST_KEY], "hostname": "laptop"})
     assert status == 200 and hello["state"] == "confirm" and hello["fingerprints"][0].startswith("SHA256:")
     view = b.get(f"/api/join?code={code}")[1]
     assert view["state"] == "hello" and view["fingerprints"] == hello["fingerprints"] and view["host"] == "127.0.0.1"
-    assert view["has_zfs"] is True
+    assert view["hostname"] == "laptop" and "has_zfs" not in view
     # A second computer (or someone on the LAN who saw the command) cannot use the same code.
     status, res = _pc(web, code, "hello", {"host_keys": [OTHER_KEY]})
     assert status == 409 and "另一台电脑" in res["error"]
@@ -1257,14 +1256,13 @@ def test_join_host_key_changed_requires_second_confirm_and_reaches_ready(joiner:
 # The one command on the computer, and its uninstall
 # ---------------------------------------------------------------------------
 
-def _run_script(script: Path, prefix: Path, zfs: bool, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_script(script: Path, prefix: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {"PATH": os.environ["PATH"], "CODE_VAULT_JOIN_PREFIX": str(prefix), "CODE_VAULT_JOIN_POLL": "0.05",
-           "CODE_VAULT_JOIN_FAKE_ZFS": "1" if zfs else "0", "SUDO_USER": "alice"}
+           "SUDO_USER": "alice"}
     return subprocess.run([sys.executable, "-B", str(script), *args], env=env, capture_output=True, text=True, check=False, timeout=60)
 
 
-@pytest.mark.parametrize("zfs", [True, False])
-def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tuple[Host, Web], tmp_path: Path, zfs: bool) -> None:
+def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tuple[Host, Web], tmp_path: Path) -> None:
     host, web = joiner
     b = web.browser().login()
     pc = tmp_path / "pc"
@@ -1289,14 +1287,12 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
             time.sleep(0.05)
 
     threading.Thread(target=confirm_when_asked, daemon=True).start()
-    first = _run_script(script, pc, zfs)
+    first = _run_script(script, pc)
     assert first.returncode == 0, first.stdout + first.stderr
-    assert ("有 ZFS：安装本机快照" in first.stdout) is zfs and ("没有 ZFS：只加入保险库" in first.stdout) is not zfs
-    assert "SHA256:" in first.stdout and "已加入保险库" in first.stdout
+    assert "ZFS" not in first.stdout and "SHA256:" in first.stdout and "已加入保险库" in first.stdout
     sbin = pc / "usr" / "local" / "sbin"
     installed = {p.name for p in sbin.iterdir()}
-    expected = {"zfs-vault-agent", "zfs-vault-agent.before-vault-join", "code_vault_common.py", "code-vault-restore"}
-    assert installed == expected | ({"zfs-autosnap", "zfs-autosnap-admin"} if zfs else set())
+    assert installed == {"zfs-vault-agent", "zfs-vault-agent.before-vault-join", "code_vault_common.py", "code-vault-restore"}
     assert (sbin / "zfs-vault-agent").read_bytes() == (SYSTEM_DIR / "zfs-vault-agent").read_bytes()
     root_auth = (pc / "root" / ".ssh" / "authorized_keys").read_text()
     assert root_auth.startswith(mine), "the user's own keys are kept"
@@ -1306,18 +1302,20 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
     assert len(agent_auth) == 1 and agent_auth[0].startswith(
         'from="192.168.1.50",command="/usr/local/sbin/zfs-vault-agent",no-pty,no-port-forwarding,') and "restrict" in agent_auth[0]
     assert "-ro" in root_auth and "rrsync /" not in root_auth
-    cfg = read_json(pc / "etc" / "zfs-autosnap" / "config.json")
+    cfg = read_json(pc / "etc" / "code-vault" / "config.json")
+    assert list(cfg) == ["vault"], "only the vault settings live on the computer"
     assert cfg["vault"]["source_name"] == "laptop" and cfg["vault"]["root"] == "/home/alice" and cfg["vault"]["dirs"] == []
-    assert cfg["dirs"] == (["/home/alice"] if zfs else [])
-    assert read_json(pc / "etc" / "zfs-autosnap" / "vault-managed.json") == {"url": web.base, "source": "laptop"}
+    man = read_json(pc / "var" / "lib" / "code-vault" / "join-manifest.json")
+    assert man["users"] == ["zfsbackup"] and "units" not in man
     commands = (pc / "commands.log").read_text()
-    assert "useradd --system" in commands and ("zfs-autosnap-frequent.timer" in commands) is zfs
-    assert (pc / "etc" / "systemd" / "system" / "zfs-autosnap-daily.timer").exists() is zfs
+    assert commands.splitlines() == ["useradd --system --no-create-home --home-dir /var/lib/zfsbackup --shell /bin/sh "
+                                     "--comment Restricted ZFS vault config agent zfsbackup", "passwd -l zfsbackup"]
+    assert not (pc / "etc" / "systemd").exists() and not (pc / "usr" / "share").exists()
     assert web.store.join(code)["state"] == "done"
 
     # Run it again: the code is used up, so it only checks what is installed and changes nothing.
     before = {str(p): p.read_bytes() for p in pc.rglob("*") if p.is_file() and p.name != "commands.log"}
-    second = _run_script(script, pc, zfs)
+    second = _run_script(script, pc)
     assert second.returncode == 0 and "只检查本机的状态" in second.stdout and "缺少" not in second.stdout
     assert before == {str(p): p.read_bytes() for p in pc.rglob("*") if p.is_file() and p.name != "commands.log"}
 
@@ -1327,7 +1325,7 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
     script2.write_bytes(_pc(web, code2, "install.py", raw=True)[1])
     code = code2
     threading.Thread(target=confirm_when_asked, daemon=True).start()
-    third = _run_script(script2, pc, zfs)
+    third = _run_script(script2, pc)
     assert third.returncode == 0, third.stdout + third.stderr
     assert third.stdout.count("[跳过]") >= 5 and "[安装]" not in third.stdout and "[写入]" not in third.stdout
     assert (pc / "root" / ".ssh" / "authorized_keys").read_text() == root_auth
@@ -1338,7 +1336,7 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
     code4 = b.post("/api/join", JOIN_PAGE_BODY("other", "/home/alice"))[1]["code"]
     script4 = tmp_path / "vault-join-4.py"
     script4.write_bytes(_pc(web, code4, "install.py", raw=True)[1])
-    fourth = _run_script(script4, pc, zfs)
+    fourth = _run_script(script4, pc)
     assert fourth.returncode == 1 and "不一样" in fourth.stderr
     v4 = b.get(f"/api/join?code={code4}")[1]
     assert v4["state"] == "failed" and v4["fingerprints"] == [] and v4["existing"] == {"name": "laptop", "root": "/home/alice"}
@@ -1347,28 +1345,20 @@ def test_one_command_on_the_computer_is_repeatable_and_can_be_undone(joiner: tup
     assert not (host.web / "sources" / "other.json").exists()
     assert (pc / "root" / ".ssh" / "authorized_keys").read_text() == root_auth
 
-    # Uninstall (Ruling Q3): removes only vault parts (deletes zfs-vault-agent without restoring old agent);
-    # preserves local ZFS auto-snapshots, timers/services, config.json, and code_vault_common.py when admin exists.
+    # Uninstall (Ruling Q3): removes the vault parts (deletes zfs-vault-agent without restoring the old agent), the account
+    # it made with its now empty home, and the folders it made; the user's own keys and files stay.
     uninstall = pc / "usr" / "local" / "lib" / "snapshot-ui" / "vault-uninstall.py"
-    undone = _run_script(uninstall, pc, zfs)
+    undone = _run_script(uninstall, pc)
     assert undone.returncode == 0, undone.stderr
     assert (pc / "root" / ".ssh" / "authorized_keys").read_text() == mine
-    assert (pc / "var" / "lib" / "zfsbackup" / ".ssh" / "authorized_keys").read_text() == ""
-    assert not (sbin / "zfs-vault-agent").exists(), "Ruling Q3: vault agent is deleted, never restored to old copy"
-    assert not (sbin / "code-vault-restore").exists()
-    assert not (pc / "etc" / "zfs-autosnap" / "vault-managed.json").exists()
-    assert not (pc / "var" / "lib" / "zfs-autosnap" / "join-manifest.json").exists()
-    assert not uninstall.exists()
-    assert (pc / "etc" / "zfs-autosnap" / "config.json").exists()
-    if zfs:
-        assert (sbin / "zfs-autosnap").exists() and (sbin / "zfs-autosnap-admin").exists()
-        assert (sbin / "code_vault_common.py").exists(), "kept for zfs-autosnap-admin"
-        assert sorted(p.name for p in (pc / "etc" / "systemd" / "system").glob("zfs-autosnap-*")) != []
-        assert "systemctl disable" not in (pc / "commands.log").read_text()
-    else:
-        assert not (sbin / "code_vault_common.py").exists()
+    assert not (pc / "var" / "lib" / "zfsbackup").exists(), "the account it made goes with its empty home"
+    assert (pc / "commands.log").read_text().splitlines()[-1] == "userdel zfsbackup"
+    assert sorted(p.name for p in sbin.iterdir()) == ["zfs-vault-agent.before-vault-join"], "Ruling Q3: never restored"
+    for gone in ("etc/code-vault", "var/lib/code-vault", "usr/local/lib/snapshot-ui"):
+        assert not (pc / gone).exists(), gone
+    assert (pc / "home" / "alice").is_dir()
     assert "laptop" in read_json(host.snap_json)["sources"], "uninstalling a computer deletes nothing on PVE"
-    assert _run_script(uninstall, pc, zfs).returncode in (0, 2), "the uninstall script removed itself; running a copy again is harmless"
+    assert _run_script(uninstall, pc).returncode in (0, 2), "the uninstall script removed itself; running a copy again is harmless"
 
 
 def test_change_password_validates_rate_limits_and_invalidates_other_sessions(chain: Chain) -> None:
@@ -1577,17 +1567,17 @@ def test_join_script_stops_before_installing_when_the_download_was_tampered_with
     real = web.httpd.app.bundle_sha256
     bad = tmp_path / "bad.py"
     bad.write_text(script.replace(real, "0" * 64))
-    res = _run_script(bad, pc, False)
+    res = _run_script(bad, pc)
     assert res.returncode == 1 and "校验不一致" in res.stderr
     assert not (pc / "usr").exists() and not (pc / "root").exists()
     # The repository copy has no parameters and refuses to run.
-    plain = _run_script(PROJECT_ROOT / "deploy" / "pc" / "join.py", pc, False)
+    plain = _run_script(PROJECT_ROOT / "deploy" / "pc" / "join.py", pc)
     assert plain.returncode == 2
     # No SSH server on the computer: explained, nothing installed.
     os.unlink(pc / "etc" / "ssh" / "ssh_host_ed25519_key.pub")
     ok = tmp_path / "ok.py"
     ok.write_text(script)
-    res = _run_script(ok, pc, False)
+    res = _run_script(ok, pc)
     assert res.returncode == 1 and "openssh-server" in res.stderr and not (pc / "usr").exists()
 
 

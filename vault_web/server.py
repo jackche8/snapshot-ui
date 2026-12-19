@@ -55,9 +55,6 @@ PC_BUNDLE = (
     ("system/zfs-vault-agent", "zfs-vault-agent"),
     ("system/code_vault_common.py", "code_vault_common.py"),
     ("system/code-vault-restore", "code-vault-restore"),
-    ("system/zfs-autosnap", "zfs-autosnap"),
-    ("system/zfs-autosnap-admin", "zfs-autosnap-admin"),
-    ("system/org.ppbox.zfs-autosnap.policy", "org.ppbox.zfs-autosnap.policy"),
     ("deploy/pc/uninstall.py", "vault-uninstall.py"),
 )
 

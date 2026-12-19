@@ -508,7 +508,7 @@ def test_install_on_an_existing_vault_changes_no_dataset_and_keeps_the_old_progr
     assert "vault_web/server.py" in names and "web/pve/index.html" in names and "deploy/pc/join.py" in names
     assert "deploy/pc/upgrade.py" in names
     assert not [n for n in names if "code-vault-sync" in n or "code-vault-snap" in n or "code-vault-intake" in n
-                or "pull_key" in n or "__pycache__" in n or n.split("/")[0] == "snapshot_ui"]
+                or "pull_key" in n or "__pycache__" in n or "autosnap" in n]
     assert (pve.root / "ct/121/etc/vault-web.env").read_text() == (
         "VAULT_WEB_LISTEN=0.0.0.0:8080\nVAULT_WEB_PUBLIC_URL=http://192.168.1.61:8080\n")
 
@@ -856,8 +856,7 @@ def test_install_on_f3d0b72_migrates_before_the_new_programs_and_sets_up_live_br
     lines = out.splitlines()
     i = next(n for n, line in enumerate(lines) if line.startswith("下一步："))
     assert "核对每台电脑的勾选" in lines[i] and "在每台已经加入的电脑上运行" in lines[i] and "运行生成的命令" not in lines[i]
-    assert lines[i + 1].strip() == ("cd <代码目录> && git pull && sudo python3 deploy/pc/upgrade.py && "
-                                    "systemctl --user restart snapshot-ui.service")
+    assert lines[i + 1].strip() == "cd <代码目录> && git pull && sudo python3 deploy/pc/upgrade.py"
     assert "运行之前那台电脑照常备份：用同步容器里存着的它上次的设置" in lines[i + 2]
     assert f"保留规则：{CVC.RETENTION_TEXT}" in lines[i + 3]
     for unit in ("code-vault-live.socket", "code-vault-live.service"):

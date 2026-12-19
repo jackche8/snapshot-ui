@@ -1,7 +1,7 @@
 """Shared constants, bounded subprocess runner, atomic I/O, and schema validators.
 
-The single copy of the vault config/report contract, imported by code-vault-snap, code-vault-sync,
-zfs-autosnap-admin and zfs-vault-agent. Installed identically to `/usr/local/sbin/code_vault_common.py`
+The single copy of the vault config/report contract, imported by the PVE host programs (code-vault-*),
+the PVE page (vault_web) and zfs-vault-agent. Installed identically to `/usr/local/sbin/code_vault_common.py`
 on the PVE host and on each client PC, and `/usr/local/bin/code_vault_common.py` inside the LXC sync container.
 Pure Python 3.11+ standard library.
 """
@@ -2491,7 +2491,7 @@ def sanitize_client_messages(
 
 
 # ---------------------------------------------------------------------------
-# 给界面看的中文说法（A4）。校验器、宿主机和管理命令的原因保持英文（日志只留 ASCII，测试也按英文断言），
+# 给界面看的中文说法（A4）。校验器和宿主机的原因保持英文（日志只留 ASCII，测试也按英文断言），
 # 界面显示前统一经过 reason_zh()；没有收录的原因原样返回，不会丢信息。只此一处，不在界面里另写一份。
 # ---------------------------------------------------------------------------
 _ZH_EXACT: dict[str, str] = {
@@ -2540,18 +2540,8 @@ _ZH_EXACT: dict[str, str] = {
     "report status=backed_up requires last_success and a complete snapshot": "报告说备份成功，却没有上次成功时间或完整快照",
     "report last_success does not match the newest complete snapshot": "报告的上次成功时间与最新完整快照对不上",
     "report status=empty requires empty effective_config.dirs and no errors": "报告说保险库为空，却带有目录或错误",
-    # 本机身份
-    "local config vault.source_name is not configured": "本机还没有设置保险库电脑名",
-    # 管理命令
-    "root privileges required": "需要管理员权限",
+    # 路径校验
     "path is required": "缺少路径",
-    "directory path is required": "缺少目录路径",
-    "pattern is required": "缺少排除规则",
-    "both OLD and NEW paths are required": "需要同时给出原目录和新目录",
-    "cannot remove the last configured directory": "至少要保留一个本机快照目录",
-    "failed to load config": "读取配置失败",
-    "failed to save config": "保存配置失败",
-    "invalid vault configuration": "保险库配置无效",
     **SYNC_ERROR_CODES,
 }
 
@@ -2583,23 +2573,13 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"^report truncated_fields must contain only values in .+$", "报告的截断字段名与约定不符"),
         (r"^report effective_config\.(\w+) out of range: (.+)$", r"报告的生效配置 \1 超出范围（\2）"),
         (r"^report invalid (\w+): (.+)$", r"报告的 \1 字段无效（\2）"),
-        # 本机身份与配置
-        (r"^cannot determine local source_name \((.+)\)$", r"无法确定本机的保险库电脑名（\1）"),
+        # 配置
         (r"^config file not found: (.+)$", r"找不到配置文件 \1"),
         (r"^vault\.dirs must be a list of at most (\d+) paths$", r"保险库目录最多 \1 个"),
         (r"^vault directories overlap: (.+) and (.+)$", r"保险库目录互相包含：\1 和 \2"),
         (r"^vault directory must not contain a backslash: (.+)$",
          r"名字里有反斜杠（\）的文件夹不能单独作为备份单元，可以勾选它的上一层：\1"),
-        (r"^vault config invalid: (.+)$", r"保险库配置无效：\1"),
-        # 管理命令
-        (r"^vault directory overlaps with existing directory: (.+) vs (.+)$", r"\1 与已有的保险库目录 \2 互相包含"),
-        (r"^new vault directory overlaps with existing directory: (.+) vs (.+)$", r"新目录 \1 与已有的保险库目录 \2 互相包含"),
-        (r"^vault directory not found in config \(exact match required\): (.+)$", r"配置里没有这个保险库目录：\1"),
-        (r"^directory not found in config \(exact match required\): (.+)$", r"配置里没有这个目录：\1"),
-        (r"^directory already configured: (.+)$", r"这个目录已经在备份里：\1"),
-        (r"^new (?:vault )?directory is identical to old directory: (.+)$", r"新目录与原目录相同：\1"),
-        (r"^maximum (\d+) vault directories allowed$", r"保险库目录最多 \1 个"),
-        (r"^maximum (\d+) exclude patterns allowed(?: per directory)?$", r"排除规则最多 \1 条"),
+        # 排除规则
         (r"^duplicate exclude pattern: (.+)$", r"排除规则重复：\1"),
         (r"^duplicate exclude pattern for (.+): (.+)$", r"目录 \1 的排除规则重复：\2"),
         (r"^vault\.exclude must be a list of at most (\d+) patterns$", r"排除规则最多 \1 条"),
@@ -2612,22 +2592,12 @@ _ZH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         (r"^exclude pattern must not start with '\.' followed by whitespace$", "排除规则不能以一个点加空格开头"),
         (r"^exclude pattern must not start with '(.+)'$", r"排除规则不能以 \1 开头"),
         (r"^exclude pattern must not contain '\.\.'$", "排除规则里不能有 .."),
-        (r"^exclude pattern already configured: (.+)$", r"这条排除规则已经存在：\1"),
-        (r"^exclude pattern not found in config: (.+)$", r"配置里没有这条排除规则：\1"),
-        (r"^failed to write config: (.+)$", r"写入配置失败：\1"),
-        (r"^keep count must be an integer: (.+)$", r"保留数量必须是整数：\1"),
-        (r"^keep\.(\w+) must be between (\d+) and (\d+), got (-?\d+)$", r"保留数量（\1）要在 \2 到 \3 之间，现在是 \4"),
-        (r"^vault\.(\w+) must be between (\d+) and (\d+), got (-?\d+)$", r"保险库设置 \1 要在 \2 到 \3 之间，现在是 \4"),
-        (r"^vault\.(\w+) must be an integer: (.+)$", r"保险库设置 \1 必须是整数：\2"),
-        (r"^(?:new )?path is not on ZFS: (.+)$", r"这个路径不在 ZFS 上：\1"),
-        (r"^rsync preview timed out after (\d+)s$", r"预览超过 \1 秒没有完成"),
-        (r"^rsync preview failed \(rc=(-?\d+)\): (.*)$", r"预览失败（rsync 退出码 \1）：\2"),
     )
 ]
 
 
 def reason_zh(text: Any) -> str:
-    """把校验器、宿主机报告和管理命令的英文原因换成中文说法；没有收录的原样返回。"""
+    """把校验器和宿主机报告的英文原因换成中文说法；没有收录的原样返回。"""
     if not isinstance(text, str):
         return ""
     hit = _ZH_EXACT.get(text)

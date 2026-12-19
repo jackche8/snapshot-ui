@@ -31,7 +31,6 @@
     "SHA256:1a2b3c4d5e6f7g8h9i0j1k2l3m4n5o6p7q8r9s0t1uV (ssh-ed25519)"
    ],
    "host_key_changed": true,
-   "has_zfs": true,
    "hostname": "desktop",
    "steps": null,
    "error": null,

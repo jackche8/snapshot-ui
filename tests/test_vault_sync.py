@@ -440,6 +440,35 @@ def test_zfs_vault_agent_only_prints_the_validated_config_and_writes_nothing(tmp
         cfg_path.write_text(bad_cfg, encoding="utf-8")
         r_bad = run_agent("config")
         assert r_bad.returncode == 1 and r_bad.stdout == b""
+
+    # Size limits: the settings file is read up to 256 KiB, the answer is at most 64 KiB; one byte more fails closed.
+    body = json.dumps({"vault": desk_vault}).encode("utf-8")
+    for size, ok in ((256 * 1024, True), (256 * 1024 + 1, False)):
+        cfg_path.write_bytes(body + b" " * (size - len(body)))
+        r_size = run_agent("config")
+        assert (r_size.returncode == 0, r_size.stdout != b"") == (ok, ok), (size, r_size.stderr)
+        assert ok or b"exceeds 262144 bytes" in r_size.stderr, r_size.stderr
+
+    def answer_len(vault: dict[str, Any]) -> int:
+        return len((json.dumps(cvc.validate_vault_config(vault)[0], indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    big: dict[str, Any] = {**desk_vault, "exclude": [], "dir_excludes": {d: [] for d in desk_vault["dirs"]}}
+    lists = [big["exclude"], *big["dir_excludes"].values()]
+    n = 0
+    while answer_len(big) < 64 * 1024:   # fill up to exactly 64 KiB; the last pattern takes the remainder
+        last = next(x for x in lists if len(x) < 200)
+        last.append(f"p{n:03d}")
+        n += 1
+        left = 64 * 1024 - answer_len(big)
+        assert left >= 0
+        last[-1] += "z" * (left if left <= 190 else min(190, left - 100))
+    write_json(cfg_path, {"vault": big})
+    r_exact = run_agent("config")
+    assert r_exact.returncode == 0 and len(r_exact.stdout) == 64 * 1024, r_exact.stderr
+    last[-1] += "z"
+    write_json(cfg_path, {"vault": big})
+    r_over = run_agent("config")
+    assert r_over.returncode == 1 and r_over.stdout == b"" and b"exceeds 65536 bytes" in r_over.stderr, r_over.stderr
     write_json(cfg_path, {"vault": desk_vault})
 
     # Nothing but `config`: the old report delivery is refused like any other command, and logged.

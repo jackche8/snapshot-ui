@@ -14,8 +14,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SYSTEM_DIR = PROJECT_ROOT / "system"
 TESTS_DIR = PROJECT_ROOT / "tests"
 
-AUTOSNAP_BIN = str(SYSTEM_DIR / "zfs-autosnap")
-ADMIN_BIN = str(SYSTEM_DIR / "zfs-autosnap-admin")
 AGENT_BIN = str(SYSTEM_DIR / "zfs-vault-agent")
 CODE_VAULT_COMMON_PATH = SYSTEM_DIR / "code_vault_common.py"
 CODE_VAULT_SYNC_BIN = str(SYSTEM_DIR / "code-vault-sync")

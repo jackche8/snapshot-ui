@@ -8,9 +8,9 @@
 
 ```text
 电脑（desktop、laptop …）                     PVE 宿主机
-  本机页面 127.0.0.1:4330                        code-vault-snap（root，每 5 分钟；拍快照、加锁、按保留规则清理）
-  （浏览和找回本机快照）                          code-vault-intake（root；处理页面排队的三种请求）
-  zfs-vault-agent、只读拉取授权                   code-vault-gate（账号 cvgate；只读小接口，没有网络）
+  zfs-vault-agent、只读拉取授权                   code-vault-snap（root，每 5 分钟；拍快照、加锁、按保留规则清理）
+  /etc/code-vault/config.json                    code-vault-intake（root；处理页面排队的三种请求）
+                                                 code-vault-gate（账号 cvgate；只读小接口，没有网络）
                                                  code-vault-live（root；经同步容器只读列出、预览电脑上现在的文件）
         ▲  只读拉取（rrsync -ro）                        ▲ 只经过一个套接字文件
         │                                               │
@@ -22,7 +22,7 @@
 - **网页在一个新的、独立的非特权容器里**，不和同步容器合并。它里面没有拉取密钥，没有 SSH 私钥，也没有挂保险库的任何目录。
 - **网页读快照的方式：宿主机上的只读小接口**（`code-vault-gate`）。网页容器只通过一个套接字文件和它说话；这个文件所在的目录以只读方式挂进容器。
 - **页面上勾选要备份的内容时，看到的是电脑上现在的文件**：小接口把请求交给宿主机上的 `code-vault-live`，它在同步容器里以这台电脑专用的浏览账号 `vb-<电脑>` 运行一次只读的 rsync。用的是原有的只读拉取授权，电脑上不新增任何授权。
-- **本机快照留在电脑上**，仍由本机页面（127.0.0.1:4330）浏览和找回。PVE 没有任何进入电脑的通道。
+- **备份历史只在 PVE 上**。电脑上没有本机快照、没有本机页面，只有只读的 `zfs-vault-agent`、找回命令和两行只读授权。PVE 没有任何进入电脑的通道。
 
 ### 为什么用小接口，不把快照目录直接挂进网页容器
 
@@ -74,7 +74,7 @@
 
 **网页容器**（新建）：`/opt/snapshot-ui/`（页面程序）、`/etc/vault-web.env`、`/etc/systemd/system/vault-web.service`（账号 `vaultweb`）、`/var/lib/vault-web/`（密码的散列、加入码）。
 
-**每台电脑**（由「添加电脑」那条命令安装；升级已有的保险库后，每台已经加入的电脑运行一次 `deploy/pc/upgrade.py`，见「迁移现有部署」）：`/usr/local/sbin/{zfs-vault-agent,code_vault_common.py,code-vault-restore}`，有 ZFS 时还有 `zfs-autosnap`、`zfs-autosnap-admin` 和 polkit 策略；账号 `zfsbackup`；两行授权；`/etc/zfs-autosnap/vault-managed.json`；卸载脚本 `/usr/local/lib/snapshot-ui/vault-uninstall.py`。
+**每台电脑**（由「添加电脑」那条命令安装；升级已有的保险库后，每台已经加入的电脑运行一次 `deploy/pc/upgrade.py`，见「迁移现有部署」）：`/usr/local/sbin/{zfs-vault-agent,code_vault_common.py,code-vault-restore}`；账号 `zfsbackup`；两行授权；保险库设置 `/etc/code-vault/config.json`（只有 `vault` 段）；加入清单 `/var/lib/code-vault/join-manifest.json`；卸载脚本 `/usr/local/lib/snapshot-ui/vault-uninstall.py`。
 
 ## 部署（在 PVE 宿主机上，root）
 
@@ -202,15 +202,14 @@ printf '%s\n' '新密码至少十个字符' | pct exec 121 -- runuser -u vaultwe
 
 这条命令做的事：
 
-- 检测 ZFS（根目录是不是在 ZFS 上）。**没有 ZFS 的电脑只加入保险库**，不装本机快照。
-- 安装 `zfs-vault-agent` 和找回命令；有 ZFS 时安装本机快照 `zfs-autosnap`、`zfs-autosnap-admin`，电脑上还没有快照定时器时一并建好。
+- 安装 `zfs-vault-agent` 和找回命令，写保险库设置 `/etc/code-vault/config.json`；电脑有没有 ZFS 都一样，不装本机快照。这个文件只属于保险库：已经有了就要求它只有一个 `vault` 段、登记的就是这台电脑，否则停下说明，不合并、不改写。
 - 写入两行授权，都限定来源为同步容器的地址：root 的只读拉取（`rrsync -ro <根目录>`），和 `zfsbackup` 取设置的通道（只能运行 `zfs-vault-agent`，它只会打印这台电脑的保险库设置）。
 - 核对主机指纹（上面第 3 步）。
 - 它**不安装系统软件包**。缺 `rsync`（要有 `/usr/bin/rrsync`）或 SSH 服务时，它停下来告诉你装什么。
 
 脚本本身的校验值写在命令里，它下载的程序包的校验值写在脚本里；任何一个对不上就停。
 
-**可以重复运行**：加入码用过之后，同一条命令只核对已装好的部分，不改任何东西；要重装或更新，从页面再生成一条命令，已装好而且内容相同的部分会跳过，被替换的文件留一份 `<文件>.before-vault-join`。
+**可以重复运行**：加入码用过之后，同一条命令只核对已装好的部分，不改任何东西；要重装或更新，从页面再生成一条命令，已装好而且内容相同的部分会跳过，被替换的程序（不是这条命令装的那份）留一份 `<文件>.before-vault-join`；保险库设置已有时不改。
 
 **卸载**（在电脑上）：
 
@@ -218,9 +217,9 @@ printf '%s\n' '新密码至少十个字符' | pct exec 121 -- runuser -u vaultwe
 sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py
 ```
 
-它只撤掉保险库部分（两行自己写入的授权、`zfs-vault-agent`、`code-vault-restore`、`vault-managed.json`、它新建的 `zfsbackup` 账号），不还原旧 agent；保留本机 ZFS 自动快照程序与定时器、`code_vault_common.py`（本机快照管理命令依赖它）、本机快照和 `/etc/zfs-autosnap/config.json`；PVE 上已有的备份历史不受影响。
+它按加入清单撤掉加入时装的一切：两行自己写入的授权（手写的行不动）、`zfs-vault-agent`、`code_vault_common.py`、`code-vault-restore`、`/etc/code-vault/config.json`、它新建的 `zfsbackup` 账号和它空了的家目录、清单和卸载脚本本身，以及空了的 `/etc/code-vault`、`/var/lib/code-vault`；不还原旧 agent。你自己的文件、电脑上的 ZFS 快照和 PVE 上已有的备份历史都不受影响。
 
-**加入之后，保险库备份哪些目录、排除哪些，在 PVE 页面上管理。** 电脑上的本机页面会显示这一点并给出 PVE 页面的地址，不再接受这几项修改（避免两边各改各的）。在页面上第一次修改之前，沿用电脑自己原来的目录列表。
+**加入之后，保险库备份哪些目录、排除哪些，只在 PVE 页面上管理。** 在页面上第一次修改之前，沿用电脑 `/etc/code-vault/config.json` 里原来的目录列表。
 
 ## 找回保险库里的文件
 
@@ -250,26 +249,14 @@ code-vault-restore 'http://192.168.1.61:8080/r/<一次性凭证>'
 - **找回命令（写）**：只在 `<目标>/<时间点>/` 下面写。逐级打开目录时不跟随符号链接；文件用「必须新建」的方式创建，已存在就换名字；包里的绝对路径和 `..` 拒绝。**符号链接最后才建**，所以前面写的任何文件都不会经过一个刚解出来的链接写到别处；链接建好后原样保留，指向哪里由你自己判断。包中途断了会报出来，不会当成完整。
 - **测试**：`tests/test_vault_gate.py`、`tests/test_vault_restore_helper.py`、`tests/test_vault_web.py` 里有对应的用例（指向 `/etc/passwd` 的链接、`../` 越界、同名文件、截断的包）。
 
-## 本机快照的浏览与找回
-
-本机快照在电脑的 ZFS 上，不在 PVE 上。两种方案：
-
-| | 电脑上保留一个只听 127.0.0.1 的小服务（选用） | PVE 通过只读通道去读电脑上的快照 |
-|---|---|---|
-| 是什么 | 现有的本机页面 `snapshot_ui`（127.0.0.1:4330，带令牌） | 在每台电脑上再开一条给 PVE 的 SSH 只读授权，指向 `.zfs/snapshot` |
-| 好处 | PVE 没有任何进入电脑的通道；不新增授权；电脑不在线也不影响 PVE 页面 | 所有东西在一个页面里 |
-| 代价 | 本机快照要在那台电脑上看；两个页面 | 网页容器（经同步容器或另一条通道）能读电脑上的全部历史，等于把「网页容器被攻破」的影响从保险库扩大到每台电脑；电脑关机时这部分是空的 |
-
-选第一种。PVE 页面左侧的「本机快照」一项说明这一点并给出本机页面的地址（在那台电脑上打开）。这没有削弱任何一条红线：PVE 侧没有新增能力，电脑侧没有新增对外的服务。
-
 ## 迁移现有部署
 
-现状：PVE 上有 vault 池和同步容器，电脑上有本机页面（4330）和手工安装的 agent、授权。
+现状：PVE 上有 vault 池和同步容器，电脑上有手工安装的 agent、授权。
 
 1. **在 PVE 上**按上面「已经有保险库」先运行 `install.sh --check`，看清每台电脑走哪个分支，再正式安装并运行 `verify.sh`。
 2. **打开页面**，登录。每台电脑和它已有的全部时间点都在；勾选就是它原来备份的内容（修订 1）。核对一遍。
 3. **电脑上的授权和密钥不用动。** 同步容器照旧用原来的拉取授权备份；实时浏览用的是同一把拉取密钥在同步容器里的副本，电脑上不新增授权。电脑要做的只有下面第 4 步，先做后做都行，不影响备份。
-4. **更新电脑上的程序和本机页面**：在电脑的仓库目录里 `git pull && sudo python3 deploy/pc/upgrade.py`，然后 `systemctl --user restart snapshot-ui.service`。运行之前这台电脑照常备份，用的是同步容器里存着的它上次的设置（日志里会提示取不到能用的设置）。本机页面的保险库目录变成只读，并给出打开 PVE 页面的链接；本机快照的浏览和找回照旧。
+4. **更新电脑上的程序**：在电脑的仓库目录里 `git pull && sudo python3 deploy/pc/upgrade.py`。它先用新的 agent 读一遍电脑的设置，读得懂才把加入命令装的四个文件换成这一份（缺的补上），设置一个字节也不改。设置里还带着 f3d0b72 时期的 `keep_all_days`、`keep_daily_days` 时，它按 agent 的校验停下（`unknown vault config keys`），不替你去掉：以 root 从 `/etc/code-vault/config.json` 的 `vault` 段删掉这两项再运行。
 5. 在页面上点一次「立即备份」，确认出现新的时间点、状态是「正常」、勾选显示已经生效。再运行一次 `bash deploy/pve/verify.sh`：它会核对安装前记下的时间点是否都还在。
 
 从这以后，每台电脑备份哪些内容以 PVE 页面上保存的勾选为准；保留规则对所有电脑都一样：最近 7 天的时间点全部保留，更早的每天留一份，永久保留。网页和电脑都删不了备份。
@@ -332,13 +319,7 @@ bash deploy/pve/rollback.sh --programs
 
 **回退不做的事**：不跑备份；不删除数据集、快照和锁，不销毁容器，不运行任何会改数据的 zfs 命令（测试守着）。脚本也不核对时间点「只增不减」：每一轮备份本来就按保留规则清理到期的时间点，跨一轮的核对会误报。
 
-**电脑上**（每台加入过的，以 root），让本机页面重新可以管理保险库目录：
-
-```bash
-rm -f /etc/zfs-autosnap/vault-managed.json
-```
-
-回退后旧的保留规则重新生效：每台电脑按它自己设置里的 `keep_all_days`、`keep_daily_days` 清理（不少于 `snap.json` 里的下限），新版本永久保留的每天一份超过这个天数的会被删掉。已经运行过 `deploy/pc/upgrade.py` 的电脑，设置里没有 `keep_all_days`、`keep_daily_days`，换回旧程序后它的每一轮都会失败（不删任何时间点），要把电脑上的程序和设置换回升级前的版本；仓库里没有做这件事的工具。没有运行过的电脑，只读拉取授权、`zfs-vault-agent` 和本机快照都不用动。本机页面是从电脑上的仓库直接运行的：把仓库换回升级前的版本并 `systemctl --user restart snapshot-ui.service`，保险库目录就恢复成可以编辑。
+回退后旧的保留规则重新生效：每台电脑按它自己设置里的 `keep_all_days`、`keep_daily_days` 清理（不少于 `snap.json` 里的下限），新版本永久保留的每天一份超过这个天数的会被删掉。已经运行过 `deploy/pc/upgrade.py` 的电脑，设置里没有 `keep_all_days`、`keep_daily_days`，换回旧程序后它的每一轮都会失败（不删任何时间点），要把电脑上的程序和设置换回升级前的版本；仓库里没有做这件事的工具。没有运行过的电脑，只读拉取授权和 `zfs-vault-agent` 都不用动。回退后页面不再管理目录，要改就以 root 编辑电脑上的 `/etc/code-vault/config.json`。
 
 想重新启用，再运行一次 `install.sh`。
 
@@ -395,8 +376,6 @@ bash deploy/pve/verify.sh
 - **添加电脑**：单个弹窗里的分步清单，见上面「添加电脑」一节。
 - **离线和出错**：电脑离线时只能看时间点、只能取消勾选，重新上线后自动恢复；读取超时、PVE 不知道这台电脑的根目录、空间达到停止阈值，各有自己的提示。
 
-电脑上的本机页面（127.0.0.1:4330）里，保险库目录是只读的，并给出打开 PVE 页面的链接；本机快照的浏览和找回照旧。
-
 ### 页面的测试
 
 页面测试在无头 Chromium（Playwright）里打开真实的 `web/pve/`，由真实的页面服务连同它的 CSP 一起提供。分三个文件，可以按文件并行：
@@ -405,7 +384,7 @@ bash deploy/pve/verify.sh
 - `tests/test_pve_page_save.py`：勾选、改动清单、试算和保存、离线、保存被拒；
 - `tests/test_pve_page_async.py`：PVE 没有及时答复的保存和它的结果、迟到的回答、读勾选、列表什么时候重读。
 
-接口一律用 `tests/fixtures/pve_api/*.json` 的样例回答；页面发出的每个请求、收到的每个回答都按契约（`vault_web/contract.py`）检查，没有样例的请求让测试失败。少数测试把接口转给真实的页面服务。做法见 [`docs/pve-page/README.md`](pve-page/README.md)。运行它们（以及本机页面的 `tests/test_snapshot_ui_e2e.py`）需要 Playwright 和测试用的 Chromium。
+接口一律用 `tests/fixtures/pve_api/*.json` 的样例回答；页面发出的每个请求、收到的每个回答都按契约（`vault_web/contract.py`）检查，没有样例的请求让测试失败。少数测试把接口转给真实的页面服务。做法见 [`docs/pve-page/README.md`](pve-page/README.md)。运行它们需要 Playwright 和测试用的 Chromium。
 
 `tests/pve_page_logic.js` 用 node 检查页面里的纯函数，不需要浏览器：`node tests/pve_page_logic.js web/pve/logic.js tests/fixtures/pve_api`。
 

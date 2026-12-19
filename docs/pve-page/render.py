@@ -8,7 +8,7 @@
 
 用法（在仓库根目录）：
     python3 docs/pve-page/render.py
-需要 pytest、playwright 和测试用的 Chromium（怎么找浏览器见 tests/test_snapshot_ui_e2e.py 的 find_chrome）。
+需要 pytest、playwright 和测试用的 Chromium（怎么找浏览器见 tests/test_pve_page.py 的 find_chrome）。
 不启动任何图形会话：运行前去掉 DISPLAY、WAYLAND_DISPLAY 和 DBUS_SESSION_BUS_ADDRESS。
 """
 import os

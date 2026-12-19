@@ -2,7 +2,7 @@
 
 写于 2026-12-14，代码状态为提交 `cb0fc1b`。从这个提交起由云端 AI 编码。主管只做三件事：拉取提交并运行测试、写反馈、维护 ppwiki 记录。
 
-> **之后改过的设计（以代码和 `docs/pve-deploy.md` 为准）**：保留规则写死在程序里，最近 7 天的时间点全部保留，更早的每天留一份，永久保留，没有 `keep_all_days`、`keep_daily_days`、`keep_daily_days_floor`，页面也不改保留期；PVE 不再给电脑发报告，每轮记录只写给 PVE 页面，电脑上的 `zfs-vault-agent` 只剩 `config`，电脑上没有报告目录和「立即备份」请求目录。下面各篇写到这些的地方是旧设计。
+> **之后改过的设计（以代码和 `docs/pve-deploy.md` 为准）**：保留规则写死在程序里，最近 7 天的时间点全部保留，更早的每天留一份，永久保留，没有 `keep_all_days`、`keep_daily_days`、`keep_daily_days_floor`，页面也不改保留期；PVE 不再给电脑发报告，每轮记录只写给 PVE 页面，电脑上的 `zfs-vault-agent` 只剩 `config`，电脑上没有报告目录和「立即备份」请求目录。2026-12-19 起（决策 #46）电脑上没有本机快照（`zfs-autosnap`、`zfs-autosnap-admin`）、本机页面（4330，`snapshot_ui/`、`tests/test_snapshot_ui_e2e.py`）和备份保护钩子，保险库设置在 `/etc/code-vault/config.json`，真实 ZFS 演练是 17 步。下面各篇写到这些的地方是旧设计。
 
 ## 0. 先读
 

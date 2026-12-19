@@ -171,11 +171,8 @@ fi
 
 cat <<'TXT'
 
-还要在每台加入过的电脑上做一件事（以 root 运行），让本机页面重新可以管理保险库目录：
-
-    rm -f /etc/zfs-autosnap/vault-managed.json
-
-电脑上的只读拉取授权、zfs-vault-agent 和本机快照都不用动：备份照常进行。上面「[对照]」列出的差异，按需要在电脑上重新设置。
+电脑上的只读拉取授权和 zfs-vault-agent 都不用动：备份照常进行。上面「[对照]」列出的差异，按需要在电脑的
+/etc/code-vault/config.json 里重新设置。
 要把这台电脑彻底退出保险库，在电脑上运行：sudo python3 /usr/local/lib/snapshot-ui/vault-uninstall.py
 已有的时间点仍然按保留规则保留在 PVE 上。
 TXT

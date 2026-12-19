@@ -29,7 +29,6 @@
    ],
    "old_fingerprints": [],
    "host_key_changed": false,
-   "has_zfs": true,
    "hostname": "desktop",
    "steps": null,
    "error": null,

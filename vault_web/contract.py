@@ -428,7 +428,7 @@ JOIN_VIEW = {
     "code": "join_code", "state": enum(*JOIN_STATES), "name": "source", "root": "abs_path", "port": "int",
     "host": nullable("str"), "expires": "epoch", "fingerprints": list_of("str", 4),
     "old_fingerprints": list_of("str", 8), "host_key_changed": "bool",
-    "has_zfs": nullable("bool"), "hostname": nullable("str"), "steps": nullable(map_of("str", 12)),
+    "hostname": nullable("str"), "steps": nullable(map_of("str", 12)),
     "error": nullable("str"), "already_registered": "bool", "existing": nullable(JOIN_EXISTING),
 }
 JOIN_START = {**JOIN_VIEW, "command": "str", "uninstall": "str"}

@@ -27,7 +27,6 @@
    ],
    "old_fingerprints": [],
    "host_key_changed": false,
-   "has_zfs": true,
    "hostname": "spare2",
    "steps": null,
    "error": null,

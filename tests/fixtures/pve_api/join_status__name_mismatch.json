@@ -27,7 +27,6 @@
    "fingerprints": [],
    "old_fingerprints": [],
    "host_key_changed": false,
-   "has_zfs": true,
    "hostname": "desktop",
    "steps": null,
    "error": "这台电脑上已登记为 'desktop'（根目录 '/data'），和页面上填的 'ubrutn'（'/data'）不一样。请改用电脑上的名字重新添加",
